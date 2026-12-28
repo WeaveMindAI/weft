@@ -859,7 +859,7 @@ fn mirror_mtime(src: &Path, dst: &Path) {
 /// wall-clock mtime `dst` already has (newer than anything cached, so
 /// cargo recompiles), hence warn-only, and loud for the reason above.
 pub(crate) fn stamp_mtime(dst: &Path, modified: std::time::SystemTime) {
-    let result = filetime::set_file_mtime(dst, filetime::FileTime::from_system_time(modified));
+    let result = std::fs::set_times(dst, std::fs::FileTimes::new().set_modified(modified));
     if let Err(e) = result {
         tracing::warn!(
             target: "weft_compiler::build",

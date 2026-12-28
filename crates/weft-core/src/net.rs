@@ -48,6 +48,15 @@ pub fn is_loopback_url(url: &str) -> bool {
         .unwrap_or(true)
 }
 
+/// The crypto every TLS connection weft makes runs on: ring, so a build of
+/// weft compiles no C library with cmake (rustls's other provider,
+/// aws-lc-rs, does). rustls marks this function deprecated because ring
+/// has no post-quantum key exchange, which is the cost of that choice.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Install ring as the process-level rustls crypto provider, once.
 /// Called at every binary's startup (and the worker's process entry).
 /// ring is the only provider weft builds (the S3 stack is handed a ring
@@ -60,7 +69,7 @@ pub fn is_loopback_url(url: &str) -> bool {
 /// pin ring explicitly in [`tls_config`]. Idempotent (a second install is
 /// a no-op).
 pub fn install_crypto_provider() {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let _ = crypto_provider().install_default();
 }
 
 /// A builder for an HTTP client: every client weft builds starts here.
@@ -121,9 +130,7 @@ pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
                     native.errors
                 ));
             }
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
+            rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("TLS protocol setup failed: {e}"))
             .map(|b| Arc::new(b.with_root_certificates(roots).with_no_client_auth()))

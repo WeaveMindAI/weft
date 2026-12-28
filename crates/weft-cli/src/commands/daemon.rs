@@ -57,11 +57,11 @@ const PG_DB: &str = "weft";
 /// The object store every local install on this machine shares.
 const OBJECT_STORE_CONTAINER: &str = "weft-object-store";
 // SYNC: OBJECT_STORE_IMAGE <-> setup.sh (the purge's `remove_docker_object image chrislusf/seaweedfs:...`)
-const OBJECT_STORE_IMAGE: &str = "chrislusf/seaweedfs:4.51";
+const OBJECT_STORE_IMAGE: &str = "chrislusf/seaweedfs:4.59";
 
 
 /// The tunnel that brings the open internet to the outside doors.
-const TUNNEL_IMAGE: &str = "cloudflare/cloudflared:2026.10.5";
+const TUNNEL_IMAGE: &str = "cloudflare/cloudflared:2026.12.2";
 
 /// The Kubernetes cluster an older weft ran on this machine.
 const OLD_KIND_CLUSTER: &str = "weft-local";
@@ -77,10 +77,10 @@ pub enum DaemonAction {
     Logs { tail: usize, follow: bool },
     /// Say which install this command acts on, touching nothing.
     Which,
-    /// Bring the install's database and the machine's object store up as
-    /// the last start left them: the runtime's own start line runs this
-    /// before the runtime, at every start a service manager makes (a
-    /// reboot included).
+    /// Bring the install's database, the machine's object store and the
+    /// runtime's image back to what the last start made: the runtime's own
+    /// start line runs this before the runtime, at every start a service
+    /// manager makes (a reboot included).
     Prepare,
 }
 
@@ -1678,18 +1678,18 @@ fn sh_quoted(text: &str) -> String {
 /// The shell line every manager runs: the person's PATH as this start
 /// sees it (a systemd or launchd service starts with a bare one, and the
 /// runtime's builds, needs checks and workers use the person's own tools:
-/// cargo, python3, Homebrew's), then `cli daemon prepare` on this install
-/// (the stores as the last start left them, [`prepare`]; the runtime does
-/// not start when it fails), the secrets into the environment, then the
-/// runtime, which keeps its log bounded itself (`--log`); what escapes it
-/// (a panic's last words) is appended to the same file, which the runtime
+/// cargo, python3, Homebrew's), the secrets into the environment (they name
+/// the checkout this install builds from), then `cli daemon prepare` on this
+/// install (what the last start made, [`prepare`]; the runtime does not
+/// start when it fails), then the runtime, which keeps its log bounded
+/// itself (`--log`); what escapes it (a panic's last words) is appended to the same file, which the runtime
 /// keeps its stderr on across each roll (`weft_runtime::log_file`). A
 /// bare `exit` ends with the prepare's own status.
 fn runtime_command(install: &Install, cli: &Path, bin: &Path) -> String {
     let log = sh_quoted(&install.log_path().display().to_string());
     format!(
-        "export PATH={path}; {env}={install_name} {cli} daemon prepare >> {log} 2>&1 || exit; \
-         set -a; . {secrets}; set +a; exec {bin} serve --config {config} --log {log} >> {log} 2>&1",
+        "export PATH={path}; set -a; . {secrets}; set +a; \
+         {env}={install_name} {cli} daemon prepare >> {log} 2>&1 || exit; exec {bin} serve --config {config} --log {log} >> {log} 2>&1",
         path = sh_quoted(&std::env::var("PATH").unwrap_or_default()),
         env = weft_core::infra::INSTALL_ENV,
         install_name = sh_quoted(install.id.env_value()),
@@ -2045,13 +2045,13 @@ async fn ensure_stores(install: &Install, postgres_port: u16, object_store_port:
     ensure_object_store(object_store_port).await
 }
 
-/// Bring the stores up again on what the last start of `install` wrote,
-/// before its runtime starts ([`runtime_command`] runs this first). A
-/// service manager starts the runtime on its own at boot, where Docker
-/// restarts the containers by itself, sometimes before what they mount
-/// is there; this puts right whatever came up wrong. Waits for Docker for
-/// as long as it takes: at boot Docker Desktop starts only once a person
-/// logs in.
+/// Bring the stores and the runtime's image back to what the last start of
+/// `install` made, before its runtime starts ([`runtime_command`] runs this
+/// first). A service manager starts the runtime on its own at boot, where
+/// Docker restarts the containers by itself, sometimes before what they
+/// mount is there; this puts right whatever came up wrong. Waits for Docker
+/// for as long as it takes: at boot Docker Desktop starts only once a
+/// person logs in.
 async fn prepare(install: &Install) -> Result<()> {
     let config = InstallConfig::load(&install.config_path())
         .with_context(|| format!("install '{}' has no config to prepare from; run `weft daemon start`", install.id.label_value()))?;
@@ -2068,6 +2068,8 @@ async fn prepare(install: &Install) -> Result<()> {
     let stopped = || std::os::unix::process::parent_id() != shell;
     wait_for_docker(&stopped).await?;
     anyhow::ensure!(!stopped(), "the runtime's start was stopped while it waited for Docker; the stores are left as they are");
+    bring_back_runtime_image(install, config).await?;
+    anyhow::ensure!(!stopped(), "the runtime's start was stopped while its image was built; the stores are left as they are");
     let (access, secret) = ensure_stores(install, ports.postgres, store_port).await?;
     // The keys the store now runs on must be the ones the runtime is about
     // to read; putting new keys in the secrets is a start's job.
@@ -2079,6 +2081,52 @@ async fn prepare(install: &Install) -> Result<()> {
         install.id.label_value()
     );
     Ok(())
+}
+
+/// Build the runtime's image again when Docker no longer has it. A local
+/// install's image is built on this machine and no registry holds it, and a
+/// Docker cleanup (`docker image prune -a`) removes any image no container
+/// uses, which this one is whenever no infra unit is up; the runtime cannot
+/// start without it.
+///
+/// The image is made around the installed `weft-runtime`, from the checkout
+/// as it is now. A checkout that moved since the last start gives it another
+/// ref, which the install's config and its record of the images it uses then
+/// name, so a ref never stands for something it was not built from.
+async fn bring_back_runtime_image(install: &Install, mut config: InstallConfig) -> Result<()> {
+    let recorded = local_of(&config).runtime_image.clone();
+    if images::image_present(&recorded).await? {
+        return Ok(());
+    }
+    eprintln!("Docker no longer has the runtime's image {recorded} (a cleanup such as `docker image prune -a` removes it); making it again");
+    let rebuilt = async {
+        let image = images::local_runtime_image(&runtime_binary()?)?;
+        if image.image_ref != recorded {
+            // Recorded before it is made, as a start does: a machine-wide
+            // sweep meanwhile then keeps it.
+            let mut refs = weft_core::images::ImageRefs::load(&install.dir)?
+                .ok_or_else(|| anyhow::anyhow!("{} has no record of the images it uses", install.dir.display()))?;
+            refs.runtime = image.image_ref.clone();
+            refs.save(&install.dir)?;
+        }
+        image.ensure(false).await?;
+        if image.image_ref != recorded {
+            name_runtime_image(&mut config, image.image_ref);
+            weft_core::infra::write_whole(&install.dir, CONFIG_FILE, &serde_json::to_vec_pretty(&config)?, 0o644)?;
+        }
+        anyhow::Ok(())
+    };
+    rebuilt.await.with_context(|| {
+        format!("Docker no longer has the runtime's image {recorded} and it could not be made again; run ./setup.sh in your weft checkout")
+    })
+}
+
+/// Point a local install's config at `image`.
+fn name_runtime_image(config: &mut InstallConfig, image: String) {
+    match &mut config.platform {
+        PlatformConfig::Local(local) => local.runtime_image = image,
+        PlatformConfig::Gcp(_) => unreachable!("the daemon only ever writes a local install's config"),
+    }
 }
 
 /// The port of the object store a config reaches, which a start wrote
@@ -2558,6 +2606,19 @@ mod tests {
         assert!(!is_runtime_command_line(&other, &format!("/bin/sh -c {preparing}")));
     }
 
+    /// The image made again under another ref is the one the config names,
+    /// and nothing else in the config moves.
+    #[test]
+    fn a_config_names_the_runtime_image_made_again() {
+        let ports = Ports { public: 14111, internal: 14113, outside: 14112, postgres: 14114, tunnel_metrics: 14117 };
+        let mut config = install_config(&install(None), ports, "weft-runtime:x".into(), None, Levers::default()).unwrap();
+        let mut expected = serde_json::to_value(&config).unwrap();
+        name_runtime_image(&mut config, "weft-runtime:again".into());
+        assert_eq!(local_of(&config).runtime_image, "weft-runtime:again");
+        expected["platform"]["runtimeImage"] = "weft-runtime:again".into();
+        assert_eq!(serde_json::to_value(&config).unwrap(), expected);
+    }
+
     #[test]
     fn a_named_install_names_its_things_apart() {
         let d = install(None);
@@ -2573,7 +2634,8 @@ mod tests {
         let line = runtime_command(&install(None), Path::new("/bin/weft"), Path::new("/bin/weft-runtime"));
         let path = std::env::var("PATH").unwrap_or_default().replace('\'', "'\\''");
         assert!(line.starts_with(&format!("export PATH='{path}'; ")), "{line}");
-        assert!(line.contains(" || exit; set -a; . '/home/u/.local/share/weft/secrets.env'; set +a; exec '/bin/weft-runtime' serve --config '/home/u/.local/share/weft/config.json' --log"), "{line}");
+        assert!(line.contains("; set -a; . '/home/u/.local/share/weft/secrets.env'; set +a; WEFT_INSTALL="), "{line}");
+        assert!(line.contains(" || exit; exec '/bin/weft-runtime' serve --config '/home/u/.local/share/weft/config.json' --log"), "{line}");
         assert!(line.ends_with(">> '/home/u/.local/share/weft/runtime.log' 2>&1"));
     }
 
@@ -2585,7 +2647,7 @@ mod tests {
     fn the_runtime_line_prepares_its_install_first() {
         let default = runtime_command(&install(None), Path::new("/opt/weft's/weft"), Path::new("/bin/weft-runtime"));
         assert!(
-            default.contains("; WEFT_INSTALL='default' '/opt/weft'\\''s/weft' daemon prepare >> '/home/u/.local/share/weft/runtime.log' 2>&1 || exit; set -a;"),
+            default.contains("; WEFT_INSTALL='default' '/opt/weft'\\''s/weft' daemon prepare >> '/home/u/.local/share/weft/runtime.log' 2>&1 || exit; exec "),
             "{default}"
         );
         let named = runtime_command(&install(Some("cell3")), Path::new("/bin/weft"), Path::new("/bin/weft-runtime"));

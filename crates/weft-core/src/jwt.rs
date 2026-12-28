@@ -219,17 +219,17 @@ NQIDAQAB
     /// HS256 signs and checks with one shared secret, and refuses another.
     #[test]
     fn an_hs256_token_checks_out_with_its_secret_only() {
-        let token = encode(&Header::default(), &claims(), &EncodingKey::from_secret(b"k")).unwrap();
+        let token = encode(&Header::default(), &claims(), &EncodingKey::from_secret(b"k").unwrap()).unwrap();
         let validation = Validation::new(Algorithm::HS256);
-        decode::<serde_json::Value>(&token, &DecodingKey::from_secret(b"k"), &validation).unwrap();
-        let refused = decode::<serde_json::Value>(&token, &DecodingKey::from_secret(b"other"), &validation).unwrap_err();
+        decode::<serde_json::Value>(&token, &DecodingKey::from_secret(b"k").unwrap(), &validation).unwrap();
+        let refused = decode::<serde_json::Value>(&token, &DecodingKey::from_secret(b"other").unwrap(), &validation).unwrap_err();
         assert_eq!(*refused.kind(), errors::ErrorKind::InvalidSignature, "{refused}");
     }
 
     /// An algorithm weft does not serve fails as an invalid algorithm.
     #[test]
     fn an_algorithm_weft_does_not_serve_is_refused() {
-        let refused = encode(&Header::new(Algorithm::HS512), &claims(), &EncodingKey::from_secret(b"k")).unwrap_err();
+        let refused = encode(&Header::new(Algorithm::HS512), &claims(), &EncodingKey::from_secret(b"k").unwrap()).unwrap_err();
         assert_eq!(*refused.kind(), errors::ErrorKind::InvalidAlgorithm, "{refused}");
     }
 }

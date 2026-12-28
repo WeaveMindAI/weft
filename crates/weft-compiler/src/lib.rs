@@ -73,8 +73,8 @@ pub mod validate;
 // `build` INSIDE the module.
 pub mod hash;
 // The build path. Gated behind the `build` feature (default on) because it
-// pulls weft-core's runtime types + native filetime; the browser WASM parse
-// build turns it off.
+// pulls weft-core's runtime types; the browser WASM parse build turns it
+// off.
 #[cfg(feature = "build")]
 pub mod codegen;
 #[cfg(feature = "build")]

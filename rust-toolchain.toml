@@ -9,6 +9,11 @@
 # feature once it's usable), change `channel` to `nightly-YYYY-MM-DD`.
 # Every build path follows automatically because they all install
 # rustup with `--default-toolchain none` and let this file select.
+#
+# Held below 1.101: from there Cargo keeps a crate's build output in
+# `build/<crate>/` and no longer in `deps/` and `.fingerprint/`, which the
+# worker builds read (`weft-compiler`'s `build.rs` and `weft-cache-gc.sh`,
+# `weft-platform-local`'s `cargo_cache.rs`): every worker compile fails.
 [toolchain]
 channel = "1.99.1"
 profile = "minimal"

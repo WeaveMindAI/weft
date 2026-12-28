@@ -40,12 +40,11 @@ const CAUGHT_UP: &str = "caught_up";
 
 pub async fn run(ctx: Ctx, project: String) -> anyhow::Result<()> {
     let client = ctx.client()?;
-    let never: std::convert::Infallible = watch_sse::<Value, _>(&client, ctx.on(), FollowTarget::Project(&project), |event| {
+    match watch_sse::<Value, std::convert::Infallible>(&client, ctx.on(), FollowTarget::Project(&project), |event| {
         print_event(&serde_json::to_value(event)?);
         Ok(ControlFlow::Continue(()))
     })
-    .await?;
-    match never {}
+    .await? {}
 }
 
 /// Follow one run to its end, each event printed the way the program

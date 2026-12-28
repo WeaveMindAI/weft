@@ -239,12 +239,12 @@ mod tests {
     /// hands it ring.
     #[test]
     fn the_jwt_library_has_a_crypto_backend() {
-        let key = weft_core::jwt::EncodingKey::from_secret(b"k");
+        let key = weft_core::jwt::EncodingKey::from_secret(b"k").unwrap();
         let token = weft_core::jwt::encode(&weft_core::jwt::Header::default(), &serde_json::json!({ "sub": "x", "exp": 4_000_000_000u64 }), &key)
             .expect("signs");
         let data = weft_core::jwt::decode::<serde_json::Value>(
             &token,
-            &weft_core::jwt::DecodingKey::from_secret(b"k"),
+            &weft_core::jwt::DecodingKey::from_secret(b"k").unwrap(),
             &weft_core::jwt::Validation::new(weft_core::jwt::Algorithm::HS256),
         )
         .expect("verifies");

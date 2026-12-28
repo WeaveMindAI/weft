@@ -290,6 +290,19 @@ mod server_tests {
         }
     }
 
+    /// A body whose raw values nest inside one another is refused: the JSON
+    /// library once followed them down until the stack ran out, which
+    /// aborted the whole process (RUSTSEC-2026-0650).
+    #[test]
+    fn a_body_of_nested_raw_values_is_refused() {
+        let mut nested = "1".to_string();
+        for _ in 0..20 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120)).replace('\\', "\\u005c").replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        assert!(read_json::<serde_json::Value>(nested.as_bytes()).is_err());
+    }
+
     async fn read(body: &'static str) -> Result<Vec<u32>, (http::StatusCode, String)> {
         read_as(true, body).await
     }

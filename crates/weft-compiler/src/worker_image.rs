@@ -1663,9 +1663,9 @@ mod tests {
             assert!(status.success());
         }
 
-        fn age(&self, path: &std::path::Path, days: i64) {
-            let when = filetime::FileTime::from_unix_time(filetime::FileTime::now().unix_seconds() - days * 24 * 3600, 0);
-            filetime::set_file_mtime(path, when).unwrap();
+        fn age(&self, path: &std::path::Path, days: u64) {
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 3600);
+            std::fs::set_times(path, std::fs::FileTimes::new().set_modified(when)).unwrap();
         }
     }
 

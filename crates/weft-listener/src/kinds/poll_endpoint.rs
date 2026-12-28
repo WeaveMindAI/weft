@@ -625,11 +625,19 @@ const POLL_FAILURE_ESCALATION: u32 = 3;
 
 /// An RSS/Atom body as the delta pipeline's item JSON:
 /// `{ "items": [{ id, title, link, summary, published, author }] }`.
-/// The id is the feed's own GUID; for a feed that mints none, the
-/// parser synthesizes a stable content hash, so dedup always has
-/// something durable.
+/// The id is the feed's own GUID; an entry without one gets a hash of its
+/// link and title, and one without a link either gets a hash of what it
+/// says, so the same entry has the same id at every poll. (The parser on
+/// its own gives the last kind a random id, which would make it new each
+/// time.)
 fn feed_items(body: &str) -> Result<Value, String> {
-    let feed = feed_rs::parser::parse(body.as_bytes())
+    let feed = feed_rs::parser::Builder::new()
+        .id_generator(|links, title, uri| match links {
+            [] => String::new(),
+            _ => feed_rs::parser::generate_id(links, title, uri),
+        })
+        .build()
+        .parse(body.as_bytes())
         .map_err(|e| format!("feed does not parse: {e}"))?;
     let items: Vec<Value> = feed
         .entries
@@ -637,12 +645,27 @@ fn feed_items(body: &str) -> Result<Value, String> {
         .map(|e| {
             let link = e.links.first().map(|l| l.href.clone());
             let title = e.title.as_ref().map(|t| t.content.clone());
+            // In UTC, whatever zone the feed wrote it in.
+            let published = e
+                .published
+                .as_ref()
+                .or(e.updated.as_ref())
+                .and_then(|at| chrono::DateTime::from_timestamp_micros(at.timestamp().as_microsecond()));
+            let id = match e.id.as_str() {
+                "" => {
+                    let summary = e.summary.as_ref().map(|s| &s.content);
+                    let written = e.published.as_ref().map(|at| at.timestamp().as_microsecond());
+                    let says = serde_json::json!([title, summary, written]).to_string();
+                    weft_core::project::hash::sha256_hex(says.as_bytes())
+                }
+                given => given.to_string(),
+            };
             serde_json::json!({
-                "id": e.id,
+                "id": id,
                 "title": title,
                 "link": link,
                 "summary": e.summary.as_ref().map(|s| s.content.clone()),
-                "published": e.published.or(e.updated).map(|t| t.to_rfc3339()),
+                "published": published.map(|at| at.to_rfc3339()),
                 "author": e.authors.first().map(|a| a.name.clone()),
             })
         })
@@ -1210,7 +1233,8 @@ mod tests {
         let rss = r#"<?xml version="1.0"?>
             <rss version="2.0"><channel><title>Blog</title>
               <item><title>Post one</title><link>https://b.example/1</link>
-                <guid>tag:1</guid><description>first</description></item>
+                <guid>tag:1</guid><description>first</description>
+                <pubDate>Tue, 10 Jun 2025 09:30:00 +0200</pubDate></item>
               <item><title>Post two</title><link>https://b.example/2</link></item>
             </channel></rss>"#;
         let parsed = feed_items(rss).unwrap();
@@ -1219,6 +1243,8 @@ mod tests {
         assert_eq!(items[0]["id"], json!("tag:1"));
         assert_eq!(items[0]["title"], json!("Post one"));
         assert_eq!(items[0]["summary"], json!("first"));
+        assert_eq!(items[0]["published"], json!("2025-06-10T07:30:00+00:00"), "in UTC, whatever zone the feed names");
+        assert_eq!(items[1]["published"], json!(null));
         let synthesized = items[1]["id"].as_str().unwrap();
         assert!(
             !synthesized.is_empty() && synthesized != "tag:1",
@@ -1230,6 +1256,24 @@ mod tests {
             "the synthesized id is stable across polls"
         );
         assert!(feed_items("not a feed").is_err());
+    }
+
+    /// An entry with neither a GUID nor a link keeps one id from poll to
+    /// poll, so it fires once, and two such entries keep apart.
+    #[test]
+    fn a_feed_entry_without_guid_or_link_keeps_its_id() {
+        let rss = r#"<?xml version="1.0"?>
+            <rss version="2.0"><channel><title>Status</title>
+              <item><title>Down</title><description>since 9:00</description></item>
+              <item><title>Down</title><description>since 11:00</description></item>
+            </channel></rss>"#;
+        let ids = || {
+            let items = feed_items(rss).unwrap();
+            [items["items"][0]["id"].as_str().unwrap().to_string(), items["items"][1]["id"].as_str().unwrap().to_string()]
+        };
+        let first = ids();
+        assert_eq!(first, ids());
+        assert_ne!(first[0], first[1]);
     }
 
     /// Everyone asking within one interval names the same moment, so a

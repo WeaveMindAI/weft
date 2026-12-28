@@ -1967,274 +1967,6 @@ fn head_of(body: &str) -> String {
 }
 
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A token endpoint answering every request with `status` and `body`;
-    /// returns its URL.
-    async fn token_endpoint(status: u16, body: &'static str) -> String {
-        let app = axum::Router::new().route(
-            "/token",
-            axum::routing::post(move || async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{addr}/token")
-    }
-
-    /// A token endpoint busy or down (408, 429, 5xx), or never reached,
-    /// refused nothing, so the request is answered as not reached and
-    /// tried again; any other refusal is of the request.
-    #[tokio::test]
-    async fn a_token_endpoint_busy_or_down_is_not_reached_and_a_refusal_is_invalid() {
-        let oauth = TokenAnswer::default();
-        for status in [408, 429, 500, 502, 503] {
-            let err = token_request(&token_endpoint(status, "busy").await, &[], None, &oauth).await.unwrap_err();
-            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{status}: {err:#}");
-        }
-        for status in [400, 401, 403, 404] {
-            let err = token_request(&token_endpoint(status, r#"{"error":"invalid_grant"}"#).await, &[], None, &oauth).await.unwrap_err();
-            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{status}: {err:#}");
-        }
-        // A refusal answered 200 is seen where the reader says, and read
-        // by its code: busy is tried again, anything else is of the
-        // request. Slack's reader declares its success flag.
-        let slack: TokenAnswer = serde_json::from_value(serde_json::json!({ "okPath": "ok" })).unwrap();
-        let instagram: TokenAnswer = serde_json::from_value(serde_json::json!({ "errorPath": "error_type" })).unwrap();
-        let refused_200 = |reader: TokenAnswer, body: &'static str| async move {
-            token_request(&token_endpoint(200, body).await, &[], None, &reader).await.unwrap_err()
-        };
-        for (reader, body) in [
-            (slack.clone(), r#"{"ok":false,"error":"ratelimited"}"#),
-            (oauth.clone(), r#"{"error":"temporarily_unavailable"}"#),
-            (instagram.clone(), r#"{"error_type":"temporarily_unavailable"}"#),
-        ] {
-            let err = refused_200(reader, body).await;
-            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{body}: {err:#}");
-        }
-        for (reader, body) in [
-            (slack.clone(), r#"{"ok":false,"error":"invalid_auth"}"#),
-            (slack.clone(), r#"{"ok":false}"#),
-            (oauth.clone(), r#"{"error":"invalid_grant"}"#),
-            (oauth.clone(), r#"{"error":{"message":"bad code","type":"OAuthException"}}"#),
-            (instagram.clone(), r#"{"error_type":"OAuthException","error":"ratelimited"}"#),
-        ] {
-            let err = refused_200(reader, body).await;
-            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{body}: {err:#}");
-        }
-        assert!(refused_200(oauth.clone(), r#"{"error":{"message":"bad code"}}"#).await.to_string().contains("bad code"));
-        // A success flag nobody declared is just data.
-        let ok = token_request(&token_endpoint(200, r#"{"ok":false,"access_token":"t"}"#).await, &[], None, &oauth).await.unwrap();
-        assert_eq!(ok["access_token"], "t");
-        // Nothing listens on the port once its listener is dropped.
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let err = token_request(&format!("http://{closed}/token"), &[], None, &oauth).await.unwrap_err();
-        assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{err:#}");
-        let ok = token_request(&token_endpoint(200, r#"{"access_token":"t"}"#).await, &[], None, &oauth).await.unwrap();
-        assert_eq!(ok["access_token"], "t");
-    }
-
-    /// A test call the provider answers busy or down (429, 5xx, or a 200
-    /// whose code says so, Slack's `ratelimited`) refused nothing about
-    /// the credential, so it is answered as not reached; a refusal of
-    /// the credential stays invalid.
-    #[tokio::test]
-    async fn a_test_call_busy_or_down_is_not_reached_and_a_refusal_is_invalid() {
-        let test = |url: String, reader: serde_json::Value| -> TestCall {
-            let mut raw = serde_json::json!({ "url": url, "method": "POST" });
-            raw.as_object_mut().unwrap().extend(reader.as_object().unwrap().clone());
-            serde_json::from_value(raw).unwrap()
-        };
-        let slack = serde_json::json!({ "okPath": "ok", "errorPath": "error" });
-        let run = |call: TestCall| async move { run_test_call(Some(&call), &[], &mut BTreeMap::new()).await };
-        for status in [429, 500, 503] {
-            let err = run(test(token_endpoint(status, "busy").await, serde_json::json!({}))).await.unwrap_err();
-            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{status}: {err:#}");
-        }
-        let err = run(test(token_endpoint(200, r#"{"ok":false,"error":"ratelimited"}"#).await, slack.clone()))
-            .await
-            .unwrap_err();
-        assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{err:#}");
-        for (status, body) in [(401, "{}"), (200, r#"{"ok":false,"error":"invalid_auth"}"#)] {
-            let err = run(test(token_endpoint(status, body).await, slack.clone())).await.unwrap_err();
-            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{status} {body}: {err:#}");
-        }
-        run(test(token_endpoint(200, r#"{"ok":true}"#).await, slack)).await.expect("a passing test call");
-    }
-
-    /// A renewal answer naming no expiry, or one that does not read,
-    /// lasts the lifetime the connection last had, so it is never stored
-    /// as already dead; a connection that never stored one keeps none.
-    #[test]
-    fn a_renewal_naming_no_usable_expiry_reuses_the_known_lifetime() {
-        let hour = chrono::Duration::hours(1);
-        for expiry in [TokenExpiry::Unknown, TokenExpiry::Unreadable("garbled".into())] {
-            let life = renewed_life(expiry, Some(hour)).expect("an expiry");
-            assert_eq!(life.lifetime, hour, "the stated lifetime is kept whole, never re-measured");
-            let off = (life.at - (chrono::Utc::now() + hour)).num_seconds().abs();
-            assert!(off <= 2, "{}", life.at);
-        }
-        assert_eq!(renewed_life(TokenExpiry::Unknown, None), None);
-        assert_eq!(renewed_life(TokenExpiry::Never, Some(hour)), None);
-        let stated = TokenLife::lasting(chrono::Utc::now(), chrono::Duration::seconds(60));
-        assert_eq!(renewed_life(TokenExpiry::At(stated), Some(hour)), Some(stated));
-        assert_eq!(life_columns(Some(stated)), (Some(stated.at), Some(60)), "the stored lifetime is the stated one");
-        assert_eq!(life_columns(None), (None, None));
-    }
-
-    /// A connect refuses a renewable token whose answer names no expiry
-    /// (nothing would ever renew it), naming where to declare one, and an
-    /// expiry that does not read; a token nothing renews lasts.
-    #[test]
-    fn a_connect_refuses_a_renewable_token_with_no_known_expiry() {
-        let spec: AccessSpec = serde_json::from_value(serde_json::json!({
-            "service": "fakeoauth",
-            "acquisition": {
-                "kind": "oauth2",
-                "grant": { "kind": "authorization_code", "authUrl": "https://p/auth" },
-                "tokenUrl": "https://p/token"
-            },
-            "auth": [{ "kind": "header", "name": "Authorization", "value": "Bearer {token}" }],
-        }))
-        .expect("spec parses");
-        let renewable = BTreeMap::from([("refresh_token".to_string(), "r".to_string())]);
-        let err = connect_expiry(&spec, TokenExpiry::Unknown, &renewable).unwrap_err().to_string();
-        assert!(err.contains("expiresInPath") && err.contains("neverExpires"), "{err}");
-        let err = connect_expiry(&spec, TokenExpiry::Unreadable("garbled".into()), &renewable).unwrap_err().to_string();
-        assert!(err.contains("garbled"), "{err}");
-        assert_eq!(connect_expiry(&spec, TokenExpiry::Unknown, &BTreeMap::new()).unwrap(), None);
-        assert_eq!(connect_expiry(&spec, TokenExpiry::Never, &renewable).unwrap(), None);
-    }
-
-    /// The first answer is the connection's whole token set: no refresh
-    /// token in it leaves none (an `afterExchange` answer drops the
-    /// exchange's); a renewal without one keeps the stored one.
-    #[test]
-    fn a_first_answer_replaces_the_refresh_token_and_a_renewal_keeps_it() {
-        let read = |refresh: Option<&str>| TokenRead {
-            token: "t2".into(),
-            refresh_token: refresh.map(str::to_string),
-            expiry: TokenExpiry::Unknown,
-            scope: None,
-        };
-        let stored = || BTreeMap::from([("token".to_string(), "t1".to_string()), ("refresh_token".to_string(), "r1".to_string())]);
-        let mut values = stored();
-        store_token(read(None), &mut values, AnswerOf::First);
-        assert_eq!(values.get("refresh_token"), None, "the exchange's refresh token belonged to the discarded token");
-        assert_eq!(values["token"], "t2");
-        let mut values = stored();
-        store_token(read(None), &mut values, AnswerOf::Renewal);
-        assert_eq!(values["refresh_token"], "r1");
-        let mut values = stored();
-        store_token(read(Some("r2")), &mut values, AnswerOf::Renewal);
-        assert_eq!(values["refresh_token"], "r2");
-    }
-
-    /// A chooser gets the raw token, so only the caller's own
-    /// connection passes: never the runtime's, and never the author's
-    /// for an instance, even though an instance's RUN may use it.
-    #[test]
-    fn the_picker_gate_passes_only_the_callers_own_connection() {
-        use weft_core::instance::{InstanceId, InstanceScope};
-        let ada = InstanceId::new("ada").unwrap();
-        let as_ada = InstanceScope { project_id: uuid::Uuid::from_u128(1), instance: ada.clone() };
-        assert!(own_connection_gate(&CredentialOwner::Author, None, None).is_ok());
-        assert!(own_connection_gate(&CredentialOwner::Platform, None, None).is_err());
-        assert!(own_connection_gate(&CredentialOwner::Instance(ada.clone()), None, Some(&as_ada)).is_ok());
-        let err = own_connection_gate(&CredentialOwner::Author, None, Some(&as_ada)).unwrap_err();
-        assert!(err.contains("connect your own account"), "{err}");
-        assert!(own_connection_gate(&CredentialOwner::Platform, None, Some(&as_ada)).is_err());
-        let bob = InstanceId::new("bob").unwrap();
-        assert!(own_connection_gate(&CredentialOwner::Instance(bob), None, Some(&as_ada)).is_err());
-        // Ada's name in another project is another person.
-        let other = Some(uuid::Uuid::from_u128(2));
-        assert!(own_connection_gate(&CredentialOwner::Instance(ada.clone()), other, Some(&as_ada)).is_err());
-    }
-
-
-    /// A connection left unnamed is named after its app, else its
-    /// service, so no list ever shows a nameless row a person made.
-    #[test]
-    fn an_unnamed_connection_is_named_after_its_app_else_its_service() {
-        let spec: AccessSpec = serde_json::from_value(serde_json::json!({
-            "service": "firecrawl",
-            "label": "Firecrawl",
-            "acquisition": { "kind": "static", "ways": [{ "fields": [{ "name": "api_key" }] }] },
-        }))
-        .expect("a static spec");
-        let app = Some(AppRegistration {
-            label: "Acme app".into(),
-            client_id: "id".into(),
-            client_secret: None,
-            extra: BTreeMap::new(),
-        });
-        assert_eq!(connection_name(Some(" acme-scraper ".into()), &app, &spec), "acme-scraper");
-        assert_eq!(connection_name(Some("  ".into()), &app, &spec), "Acme app");
-        assert_eq!(connection_name(None, &None, &spec), "Firecrawl");
-    }
-
-    /// What lands on the row: only an authoritative rung with a
-    /// provider-produced set records VERIFIED; a non-authoritative
-    /// rung records the claimed ticks even when something echoed, and
-    /// a missing echo always records claimed.
-    #[test]
-    fn recorded_permissions_needs_an_authoritative_provider_answer() {
-        let claimed = vec!["x".to_string()];
-        let reported = vec!["x".to_string(), "y".to_string()];
-
-        let (set, verified) = recorded_permissions(
-            VerificationRung::ReportsPermissions,
-            Some(reported.clone()),
-            claimed.clone(),
-        );
-        assert_eq!(set, reported);
-        assert!(verified);
-
-        let (set, verified) = recorded_permissions(
-            VerificationRung::SelfIntrospect,
-            Some(reported.clone()),
-            claimed.clone(),
-        );
-        assert!(verified);
-        assert_eq!(set, reported);
-
-        // A liveness-only rung proves nothing about the set.
-        let (set, verified) = recorded_permissions(
-            VerificationRung::ReportsValidity,
-            Some(reported.clone()),
-            claimed.clone(),
-        );
-        assert!(!verified);
-        assert_eq!(set, claimed);
-
-        let (set, verified) =
-            recorded_permissions(VerificationRung::ReportsPermissions, None, claimed.clone());
-        assert!(!verified);
-        assert_eq!(set, claimed);
-
-        let (set, verified) =
-            recorded_permissions(VerificationRung::Silent, None, Vec::new());
-        assert!(!verified);
-        assert!(set.is_empty());
-    }
-
-    /// The self-introspection capture parses both a JSON array and a
-    /// delimited string, and an absent capture is None.
-    #[test]
-    fn introspected_permissions_parse_both_shapes() {
-        let mut values = BTreeMap::new();
-        assert!(introspected_permissions(&values).is_none());
-
-        values.insert(GRANTED_PERMISSIONS_CAPTURE.into(), r#"["a","b"]"#.into());
-        assert_eq!(introspected_permissions(&values).unwrap(), vec!["a", "b"]);
-
-        values.insert(GRANTED_PERMISSIONS_CAPTURE.into(), "a b,c".into());
-        assert_eq!(introspected_permissions(&values).unwrap(), vec!["a", "b", "c"]);
-    }
-}
-
 // ---------- Published connections (a node opens what it runs) ----------
 
 /// A node handing out a connection to something it runs itself: the
@@ -2711,4 +2443,272 @@ pub async fn forget_instance_grants(
             &[&tenant, &project_id, &instance.as_str()],
         )
         .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A token endpoint answering every request with `status` and `body`;
+    /// returns its URL.
+    async fn token_endpoint(status: u16, body: &'static str) -> String {
+        let app = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move || async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/token")
+    }
+
+    /// A token endpoint busy or down (408, 429, 5xx), or never reached,
+    /// refused nothing, so the request is answered as not reached and
+    /// tried again; any other refusal is of the request.
+    #[tokio::test]
+    async fn a_token_endpoint_busy_or_down_is_not_reached_and_a_refusal_is_invalid() {
+        let oauth = TokenAnswer::default();
+        for status in [408, 429, 500, 502, 503] {
+            let err = token_request(&token_endpoint(status, "busy").await, &[], None, &oauth).await.unwrap_err();
+            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{status}: {err:#}");
+        }
+        for status in [400, 401, 403, 404] {
+            let err = token_request(&token_endpoint(status, r#"{"error":"invalid_grant"}"#).await, &[], None, &oauth).await.unwrap_err();
+            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{status}: {err:#}");
+        }
+        // A refusal answered 200 is seen where the reader says, and read
+        // by its code: busy is tried again, anything else is of the
+        // request. Slack's reader declares its success flag.
+        let slack: TokenAnswer = serde_json::from_value(serde_json::json!({ "okPath": "ok" })).unwrap();
+        let instagram: TokenAnswer = serde_json::from_value(serde_json::json!({ "errorPath": "error_type" })).unwrap();
+        let refused_200 = |reader: TokenAnswer, body: &'static str| async move {
+            token_request(&token_endpoint(200, body).await, &[], None, &reader).await.unwrap_err()
+        };
+        for (reader, body) in [
+            (slack.clone(), r#"{"ok":false,"error":"ratelimited"}"#),
+            (oauth.clone(), r#"{"error":"temporarily_unavailable"}"#),
+            (instagram.clone(), r#"{"error_type":"temporarily_unavailable"}"#),
+        ] {
+            let err = refused_200(reader, body).await;
+            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{body}: {err:#}");
+        }
+        for (reader, body) in [
+            (slack.clone(), r#"{"ok":false,"error":"invalid_auth"}"#),
+            (slack.clone(), r#"{"ok":false}"#),
+            (oauth.clone(), r#"{"error":"invalid_grant"}"#),
+            (oauth.clone(), r#"{"error":{"message":"bad code","type":"OAuthException"}}"#),
+            (instagram.clone(), r#"{"error_type":"OAuthException","error":"ratelimited"}"#),
+        ] {
+            let err = refused_200(reader, body).await;
+            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{body}: {err:#}");
+        }
+        assert!(refused_200(oauth.clone(), r#"{"error":{"message":"bad code"}}"#).await.to_string().contains("bad code"));
+        // A success flag nobody declared is just data.
+        let ok = token_request(&token_endpoint(200, r#"{"ok":false,"access_token":"t"}"#).await, &[], None, &oauth).await.unwrap();
+        assert_eq!(ok["access_token"], "t");
+        // Nothing listens on the port once its listener is dropped.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let err = token_request(&format!("http://{closed}/token"), &[], None, &oauth).await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{err:#}");
+        let ok = token_request(&token_endpoint(200, r#"{"access_token":"t"}"#).await, &[], None, &oauth).await.unwrap();
+        assert_eq!(ok["access_token"], "t");
+    }
+
+    /// A test call the provider answers busy or down (429, 5xx, or a 200
+    /// whose code says so, Slack's `ratelimited`) refused nothing about
+    /// the credential, so it is answered as not reached; a refusal of
+    /// the credential stays invalid.
+    #[tokio::test]
+    async fn a_test_call_busy_or_down_is_not_reached_and_a_refusal_is_invalid() {
+        let test = |url: String, reader: serde_json::Value| -> TestCall {
+            let mut raw = serde_json::json!({ "url": url, "method": "POST" });
+            raw.as_object_mut().unwrap().extend(reader.as_object().unwrap().clone());
+            serde_json::from_value(raw).unwrap()
+        };
+        let slack = serde_json::json!({ "okPath": "ok", "errorPath": "error" });
+        let run = |call: TestCall| async move { run_test_call(Some(&call), &[], &mut BTreeMap::new()).await };
+        for status in [429, 500, 503] {
+            let err = run(test(token_endpoint(status, "busy").await, serde_json::json!({}))).await.unwrap_err();
+            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{status}: {err:#}");
+        }
+        let err = run(test(token_endpoint(200, r#"{"ok":false,"error":"ratelimited"}"#).await, slack.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{err:#}");
+        for (status, body) in [(401, "{}"), (200, r#"{"ok":false,"error":"invalid_auth"}"#)] {
+            let err = run(test(token_endpoint(status, body).await, slack.clone())).await.unwrap_err();
+            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{status} {body}: {err:#}");
+        }
+        run(test(token_endpoint(200, r#"{"ok":true}"#).await, slack)).await.expect("a passing test call");
+    }
+
+    /// A renewal answer naming no expiry, or one that does not read,
+    /// lasts the lifetime the connection last had, so it is never stored
+    /// as already dead; a connection that never stored one keeps none.
+    #[test]
+    fn a_renewal_naming_no_usable_expiry_reuses_the_known_lifetime() {
+        let hour = chrono::Duration::hours(1);
+        for expiry in [TokenExpiry::Unknown, TokenExpiry::Unreadable("garbled".into())] {
+            let life = renewed_life(expiry, Some(hour)).expect("an expiry");
+            assert_eq!(life.lifetime, hour, "the stated lifetime is kept whole, never re-measured");
+            let off = (life.at - (chrono::Utc::now() + hour)).num_seconds().abs();
+            assert!(off <= 2, "{}", life.at);
+        }
+        assert_eq!(renewed_life(TokenExpiry::Unknown, None), None);
+        assert_eq!(renewed_life(TokenExpiry::Never, Some(hour)), None);
+        let stated = TokenLife::lasting(chrono::Utc::now(), chrono::Duration::seconds(60));
+        assert_eq!(renewed_life(TokenExpiry::At(stated), Some(hour)), Some(stated));
+        assert_eq!(life_columns(Some(stated)), (Some(stated.at), Some(60)), "the stored lifetime is the stated one");
+        assert_eq!(life_columns(None), (None, None));
+    }
+
+    /// A connect refuses a renewable token whose answer names no expiry
+    /// (nothing would ever renew it), naming where to declare one, and an
+    /// expiry that does not read; a token nothing renews lasts.
+    #[test]
+    fn a_connect_refuses_a_renewable_token_with_no_known_expiry() {
+        let spec: AccessSpec = serde_json::from_value(serde_json::json!({
+            "service": "fakeoauth",
+            "acquisition": {
+                "kind": "oauth2",
+                "grant": { "kind": "authorization_code", "authUrl": "https://p/auth" },
+                "tokenUrl": "https://p/token"
+            },
+            "auth": [{ "kind": "header", "name": "Authorization", "value": "Bearer {token}" }],
+        }))
+        .expect("spec parses");
+        let renewable = BTreeMap::from([("refresh_token".to_string(), "r".to_string())]);
+        let err = connect_expiry(&spec, TokenExpiry::Unknown, &renewable).unwrap_err().to_string();
+        assert!(err.contains("expiresInPath") && err.contains("neverExpires"), "{err}");
+        let err = connect_expiry(&spec, TokenExpiry::Unreadable("garbled".into()), &renewable).unwrap_err().to_string();
+        assert!(err.contains("garbled"), "{err}");
+        assert_eq!(connect_expiry(&spec, TokenExpiry::Unknown, &BTreeMap::new()).unwrap(), None);
+        assert_eq!(connect_expiry(&spec, TokenExpiry::Never, &renewable).unwrap(), None);
+    }
+
+    /// The first answer is the connection's whole token set: no refresh
+    /// token in it leaves none (an `afterExchange` answer drops the
+    /// exchange's); a renewal without one keeps the stored one.
+    #[test]
+    fn a_first_answer_replaces_the_refresh_token_and_a_renewal_keeps_it() {
+        let read = |refresh: Option<&str>| TokenRead {
+            token: "t2".into(),
+            refresh_token: refresh.map(str::to_string),
+            expiry: TokenExpiry::Unknown,
+            scope: None,
+        };
+        let stored = || BTreeMap::from([("token".to_string(), "t1".to_string()), ("refresh_token".to_string(), "r1".to_string())]);
+        let mut values = stored();
+        store_token(read(None), &mut values, AnswerOf::First);
+        assert_eq!(values.get("refresh_token"), None, "the exchange's refresh token belonged to the discarded token");
+        assert_eq!(values["token"], "t2");
+        let mut values = stored();
+        store_token(read(None), &mut values, AnswerOf::Renewal);
+        assert_eq!(values["refresh_token"], "r1");
+        let mut values = stored();
+        store_token(read(Some("r2")), &mut values, AnswerOf::Renewal);
+        assert_eq!(values["refresh_token"], "r2");
+    }
+
+    /// A chooser gets the raw token, so only the caller's own
+    /// connection passes: never the runtime's, and never the author's
+    /// for an instance, even though an instance's RUN may use it.
+    #[test]
+    fn the_picker_gate_passes_only_the_callers_own_connection() {
+        use weft_core::instance::{InstanceId, InstanceScope};
+        let ada = InstanceId::new("ada").unwrap();
+        let as_ada = InstanceScope { project_id: uuid::Uuid::from_u128(1), instance: ada.clone() };
+        assert!(own_connection_gate(&CredentialOwner::Author, None, None).is_ok());
+        assert!(own_connection_gate(&CredentialOwner::Platform, None, None).is_err());
+        assert!(own_connection_gate(&CredentialOwner::Instance(ada.clone()), None, Some(&as_ada)).is_ok());
+        let err = own_connection_gate(&CredentialOwner::Author, None, Some(&as_ada)).unwrap_err();
+        assert!(err.contains("connect your own account"), "{err}");
+        assert!(own_connection_gate(&CredentialOwner::Platform, None, Some(&as_ada)).is_err());
+        let bob = InstanceId::new("bob").unwrap();
+        assert!(own_connection_gate(&CredentialOwner::Instance(bob), None, Some(&as_ada)).is_err());
+        // Ada's name in another project is another person.
+        let other = Some(uuid::Uuid::from_u128(2));
+        assert!(own_connection_gate(&CredentialOwner::Instance(ada.clone()), other, Some(&as_ada)).is_err());
+    }
+
+
+    /// A connection left unnamed is named after its app, else its
+    /// service, so no list ever shows a nameless row a person made.
+    #[test]
+    fn an_unnamed_connection_is_named_after_its_app_else_its_service() {
+        let spec: AccessSpec = serde_json::from_value(serde_json::json!({
+            "service": "firecrawl",
+            "label": "Firecrawl",
+            "acquisition": { "kind": "static", "ways": [{ "fields": [{ "name": "api_key" }] }] },
+        }))
+        .expect("a static spec");
+        let app = Some(AppRegistration {
+            label: "Acme app".into(),
+            client_id: "id".into(),
+            client_secret: None,
+            extra: BTreeMap::new(),
+        });
+        assert_eq!(connection_name(Some(" acme-scraper ".into()), &app, &spec), "acme-scraper");
+        assert_eq!(connection_name(Some("  ".into()), &app, &spec), "Acme app");
+        assert_eq!(connection_name(None, &None, &spec), "Firecrawl");
+    }
+
+    /// What lands on the row: only an authoritative rung with a
+    /// provider-produced set records VERIFIED; a non-authoritative
+    /// rung records the claimed ticks even when something echoed, and
+    /// a missing echo always records claimed.
+    #[test]
+    fn recorded_permissions_needs_an_authoritative_provider_answer() {
+        let claimed = vec!["x".to_string()];
+        let reported = vec!["x".to_string(), "y".to_string()];
+
+        let (set, verified) = recorded_permissions(
+            VerificationRung::ReportsPermissions,
+            Some(reported.clone()),
+            claimed.clone(),
+        );
+        assert_eq!(set, reported);
+        assert!(verified);
+
+        let (set, verified) = recorded_permissions(
+            VerificationRung::SelfIntrospect,
+            Some(reported.clone()),
+            claimed.clone(),
+        );
+        assert!(verified);
+        assert_eq!(set, reported);
+
+        // A liveness-only rung proves nothing about the set.
+        let (set, verified) = recorded_permissions(
+            VerificationRung::ReportsValidity,
+            Some(reported.clone()),
+            claimed.clone(),
+        );
+        assert!(!verified);
+        assert_eq!(set, claimed);
+
+        let (set, verified) =
+            recorded_permissions(VerificationRung::ReportsPermissions, None, claimed.clone());
+        assert!(!verified);
+        assert_eq!(set, claimed);
+
+        let (set, verified) =
+            recorded_permissions(VerificationRung::Silent, None, Vec::new());
+        assert!(!verified);
+        assert!(set.is_empty());
+    }
+
+    /// The self-introspection capture parses both a JSON array and a
+    /// delimited string, and an absent capture is None.
+    #[test]
+    fn introspected_permissions_parse_both_shapes() {
+        let mut values = BTreeMap::new();
+        assert!(introspected_permissions(&values).is_none());
+
+        values.insert(GRANTED_PERMISSIONS_CAPTURE.into(), r#"["a","b"]"#.into());
+        assert_eq!(introspected_permissions(&values).unwrap(), vec!["a", "b"]);
+
+        values.insert(GRANTED_PERMISSIONS_CAPTURE.into(), "a b,c".into());
+        assert_eq!(introspected_permissions(&values).unwrap(), vec!["a", "b", "c"]);
+    }
 }

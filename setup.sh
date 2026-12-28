@@ -1497,7 +1497,7 @@ if [[ $do_uninstall -eq 1 || $do_purge -eq 1 ]]; then
       # The object store's image: niche enough that nothing else on the
       # host wants it, so a purge removes it unconditionally.
       # SYNC: seaweedfs image <-> crates/weft-cli/src/commands/daemon.rs (OBJECT_STORE_IMAGE)
-      remove_docker_object image chrislusf/seaweedfs:4.51
+      remove_docker_object image chrislusf/seaweedfs:4.59
       remove_docker_object image chrislusf/seaweedfs:3.80 " ${C_DIM}(an older weft's)${C_RESET}"
 
       if docker buildx prune --force >/dev/null 2>&1; then

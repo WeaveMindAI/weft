@@ -7,7 +7,7 @@ RUN apk add --no-cache git
 # Both versions pinned: `pnpm@latest` in a Dockerfile is a build-
 # reproducibility bug regardless of which version it points at
 # right now.
-RUN corepack enable && corepack prepare pnpm@11.28.8 --activate
+RUN corepack enable && corepack prepare pnpm@11.29.1 --activate
 
 WORKDIR /app
 
