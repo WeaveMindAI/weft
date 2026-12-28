@@ -733,6 +733,17 @@ pub struct GoingRun {
     pub phase: crate::primitive::Phase,
 }
 
+/// A project's own address: where its callers reach its routes, at the
+/// root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ProjectAddress {
+    Serving { url: String },
+    /// It has one and it cannot be served right now, and why (another
+    /// program holds its port).
+    Unavailable { why: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,15 +877,4 @@ mod tests {
         assert_eq!(serde_json::from_value::<StatusRequest>(wire).unwrap(), no_trigger);
         assert!(serde_json::from_value::<StatusRequest>(serde_json::json!({ "desired_binary_hash": "b" })).is_err());
     }
-}
-
-/// A project's own address: where its callers reach its routes, at the
-/// root.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ProjectAddress {
-    Serving { url: String },
-    /// It has one and it cannot be served right now, and why (another
-    /// program holds its port).
-    Unavailable { why: String },
 }

@@ -4,6 +4,28 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## 2026-12-28 (0.2.294)
+
+**What gets better:**
+
+**Nobody can crash a worker with a crafted JSON body any more.** The library
+weft reads JSON with crashed the whole process on a small body nested in a
+special way. Update if you have a route or a socket open to the internet. A
+project keeps the library it was built with until it is built again:
+`weft maintenance off` does that for the ones it brings back, and
+`weft resync` does it for any other.
+
+**A local install starts again after a Docker cleanup.** `docker image prune
+-a` removes the image weft's runtime starts from, and the runtime then
+restarted over and over. It now makes the image again by itself.
+
+**A feed entry with no id and no link no longer fires at every poll.** It
+was given a new random id each time, so a trigger on that feed took it for a
+new entry over and over.
+
+**The VS Code extension is downloaded again instead of built on your
+machine** when you run `./setup.sh`: releases had stopped carrying it.
+
 ## 2026-11-26 (0.2.293)
 
 **What breaks after this update:**

@@ -69,7 +69,7 @@ FROM ${RUNTIME_BINARY} AS binary
 # the machine's unit on the machine's own Docker through its socket.
 FROM debian:trixie-slim AS docker-cli
 ARG TARGETARCH
-ARG DOCKER_VERSION=29.9.2
+ARG DOCKER_VERSION=29.10.2
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*

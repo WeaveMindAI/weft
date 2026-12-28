@@ -22,7 +22,7 @@ env:
   CARGO_TERM_COLOR: always
   # The cargo-nextest the test jobs download, prebuilt, from the project's
   # own install script. scripts/check-pins.sh reads it from here.
-  NEXTEST_VERSION: 0.9.150
+  NEXTEST_VERSION: 0.9.154
 
 # Read-only token for every job: nothing here writes to the repo.
 permissions:

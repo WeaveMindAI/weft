@@ -21,7 +21,7 @@ pub(crate) fn connector() -> MakeRustlsConnect {
     static CONNECTOR: OnceLock<MakeRustlsConnect> = OnceLock::new();
     CONNECTOR
         .get_or_init(|| {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(weft_core::net::crypto_provider());
             let config = rustls::ClientConfig::builder_with_provider(provider.clone())
                 .with_safe_default_protocol_versions()
                 .expect("ring supports rustls's default protocol versions")

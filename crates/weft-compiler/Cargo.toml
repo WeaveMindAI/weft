@@ -39,8 +39,6 @@ uuid = { workspace = true }
 url = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
-# Native-only; used by the codegen mtime-preservation path. Gated behind `build`.
-filetime = { workspace = true, optional = true }
 # Temp dir for `seed_catalog_into_upload` (server-side create: materialize the
 # upload, seed the catalog, read the self-contained folder back). Gated behind
 # `build`.
@@ -52,10 +50,10 @@ weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack", option
 [features]
 default = ["build"]
 # The build path: codegen (emit a cargo crate), the host build and the worker
-# Dockerfile staging, and the build hashes. Pulls weft-core's runtime layer (codegen names
-# the runtime `Node`/`NodeCatalog`) + filetime (native). The browser WASM parse
+# Dockerfile staging, and the build hashes. Pulls weft-core's runtime layer
+# (codegen names the runtime `Node`/`NodeCatalog`). The browser WASM parse
 # build turns this off; it needs only parse + enrich + validate.
-build = ["weft-core/runtime", "dep:filetime", "dep:weft-catalog", "dep:tempfile", "dep:weft-workspace-hack"]
+build = ["weft-core/runtime", "dep:weft-catalog", "dep:tempfile", "dep:weft-workspace-hack"]
 
 [dev-dependencies]
 uuid = { workspace = true }

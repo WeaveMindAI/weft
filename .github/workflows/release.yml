@@ -139,7 +139,7 @@ jobs:
       # Outside the checkout: the image refs hash the source tree, and the
       # two legs' binaries differ.
       - run: chmod +x "$RUNNER_TEMP"/bin/*
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -215,7 +215,7 @@ jobs:
             echo "::error::the two architecture legs computed different image refs; both halves are already pushed (orphaned suffixed tags, the bare refs stay absent so users fall back to building). Check for a WEFT_IMAGE_REGISTRY or WEFT_*_IMAGE override differing between runners."
             exit 1
           }
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -302,7 +302,7 @@ jobs:
       # working-directory, not `pnpm -C`: dlx spawns the tool in the
       # PROCESS cwd, so with -C vsce would look for package.json at the
       # repo root and refuse.
-      - run: pnpm dlx @vscode/vsce@4.0.0 package --no-dependencies
+      - run: pnpm dlx @vscode/vsce@4.1.1 package --no-dependencies
         working-directory: extension-vscode
       # One stable asset name; the version lives in manifest.json and
       # in the package itself.
@@ -385,6 +385,12 @@ jobs:
           pattern: weft-*-linux
           path: dist
           merge-multiple: true
+      # By name: this job never runs without the vsix job, so a missing
+      # package fails it here rather than going out as "not published".
+      - uses: actions/download-artifact@v8
+        with:
+          name: weft-vscode.vsix
+          path: dist
       # A pattern, so a failed browser job just means fewer files (the
       # manifest then carries no sha for them, which setup-side reads
       # as "not published"): `name:` would fail the whole job instead.
@@ -539,7 +545,7 @@ jobs:
       - uses: ./.github/actions/publish-and-record
         with:
           store: the VS Code Marketplace
-          run: pnpm dlx @vscode/vsce@4.0.0 publish --packagePath "$GITHUB_WORKSPACE/weft-vscode.vsix" --azure-credential
+          run: pnpm dlx @vscode/vsce@4.1.1 publish --packagePath "$GITHUB_WORKSPACE/weft-vscode.vsix" --azure-credential
           tag: ${{ fromJSON(needs.vsix.outputs.tags).marketplace }}
 
   publish-openvsx:
@@ -567,7 +573,7 @@ jobs:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
           set -euo pipefail
-          out="$(pnpm dlx ovsx@1.3.0 create-namespace weavemind -p "$OVSX_PAT" 2>&1)" \
+          out="$(pnpm dlx ovsx@1.5.0 create-namespace weavemind -p "$OVSX_PAT" 2>&1)" \
             || { grep -qi "already exists" <<<"$out" || { printf '%s\n' "$out" >&2; exit 1; }; }
           printf '%s\n' "$out"
       - uses: ./.github/actions/publish-and-record
@@ -575,7 +581,7 @@ jobs:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         with:
           store: Open VSX
-          run: pnpm dlx ovsx@1.3.0 publish "$GITHUB_WORKSPACE/weft-vscode.vsix"
+          run: pnpm dlx ovsx@1.5.0 publish "$GITHUB_WORKSPACE/weft-vscode.vsix"
           tag: ${{ fromJSON(needs.vsix.outputs.tags).openvsx }}
 
   publish-browser:
