@@ -41,7 +41,7 @@ memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 once_cell = { version = "1" }
 p256 = { version = "0.14", features = ["ecdh"] }
-phf_shared = { version = "0.11", default-features = false, features = ["std"] }
+phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.13", default-features = false, features = ["charset", "form", "http2", "json", "query", "rustls-no-provider", "stream"] }
@@ -95,7 +95,7 @@ memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 once_cell = { version = "1" }
 p256 = { version = "0.14", features = ["ecdh"] }
-phf_shared = { version = "0.11", default-features = false, features = ["std"] }
+phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.13", default-features = false, features = ["charset", "form", "http2", "json", "query", "rustls-no-provider", "stream"] }
@@ -132,7 +132,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 rustix = { version = "1", features = ["fs", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-spin = { version = "0.10" }
+spin = { version = "0.12" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
@@ -146,7 +146,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 rustix = { version = "1", features = ["fs", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-spin = { version = "0.10" }
+spin = { version = "0.12" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
@@ -160,7 +160,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 rustix = { version = "1", features = ["fs", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-spin = { version = "0.10" }
+spin = { version = "0.12" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
@@ -174,7 +174,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 rustix = { version = "1", features = ["fs", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-spin = { version = "0.10" }
+spin = { version = "0.12" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
@@ -189,7 +189,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 rustix = { version = "1", features = ["fs", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-spin = { version = "0.10" }
+spin = { version = "0.12" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
@@ -204,7 +204,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 rustix = { version = "1", features = ["fs", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-spin = { version = "0.10" }
+spin = { version = "0.12" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
@@ -219,7 +219,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 rustix = { version = "1", features = ["fs", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-spin = { version = "0.10" }
+spin = { version = "0.12" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
@@ -234,7 +234,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 rustix = { version = "1", features = ["fs", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-spin = { version = "0.10" }
+spin = { version = "0.12" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }

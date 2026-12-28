@@ -173,11 +173,11 @@ bytes = "1"
 # bounds a caller who vanished without saying so.
 socket2 = "0.6"
 regex = "1"
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 inventory = "0.3"
 url = "2"
 # Hidden-echo terminal input for pasted credentials (`weft connect`).
-rpassword = "7"
+rpassword = "8"
 # Open the browser on the OAuth consent URL (`weft connect`).
 open = "5"
 terminal_size = "0.4"
