@@ -501,6 +501,7 @@ async fn an_instance_token_is_one_project_and_expires(pool: Pool) {
         created_at: 0,
         instance: instance.cloned(),
         connections: false,
+        triggers_off: false,
         expires_at,
         kind: weft_core::signal_token::TokenKind::Caller,
     };
@@ -556,6 +557,7 @@ async fn a_connections_key_is_one_program_and_nothing_else(pool: Pool) {
         created_at: 0,
         instance: None,
         connections: true,
+        triggers_off: false,
         expires_at: None,
         kind: weft_core::signal_token::TokenKind::Caller,
     };

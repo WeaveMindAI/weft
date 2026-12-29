@@ -27,6 +27,10 @@
 //! program door (`/program/connections`), for a website's admin page, and
 //! reaches nothing else.
 //!
+//! Whether a token may switch triggers off is chosen here too
+//! (`--triggers-off`), off unless asked for: mint's summary and `ls` both
+//! say which it is.
+//!
 //! Tokens are general (not tied to one consumer kind). An external
 //! listener picks the `human_in_the_loop` scope at setup time; a
 //! future Slack bot would pick its own kind. Same dispatcher surface
@@ -49,6 +53,8 @@ pub enum TokenAction {
         instance: Option<weft_core::instance::InstanceId>,
         /// A connections key for one project's program (`--connections`).
         connections: bool,
+        /// Whether the token may switch triggers off (`--triggers-off`).
+        triggers_off: bool,
         expires_in_secs: Option<u64>,
     },
     /// An operator key: the install's admin credential, no scope.
@@ -74,6 +80,7 @@ pub async fn run(ctx: Ctx, action: TokenAction) -> anyhow::Result<()> {
                 all_displays: false,
                 instance: None,
                 connections: false,
+                triggers_off: false,
                 expires_in_secs,
                 kind: TokenKind::Operator,
             };
@@ -89,7 +96,7 @@ pub async fn run(ctx: Ctx, action: TokenAction) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        TokenAction::Mint { name, projects, tags, displays, all_displays, instance, connections, expires_in_secs } => {
+        TokenAction::Mint { name, projects, tags, displays, all_displays, instance, connections, triggers_off, expires_in_secs } => {
             let displays = grants_for(&ctx, &displays)?;
             let projects = if connections { connections_project(&ctx, projects)? } else { instance_projects(&ctx, instance.as_ref(), projects)? };
             let allowed_projects = projects
@@ -104,6 +111,7 @@ pub async fn run(ctx: Ctx, action: TokenAction) -> anyhow::Result<()> {
                 all_displays,
                 instance,
                 connections,
+                triggers_off,
                 expires_in_secs,
                 kind: TokenKind::Caller,
             };
@@ -132,6 +140,7 @@ pub async fn run(ctx: Ctx, action: TokenAction) -> anyhow::Result<()> {
                 &minted.allowed_tags,
                 &minted.allowed_displays,
                 minted.all_displays,
+                minted.triggers_off,
             );
             print_instance_summary(minted.instance.as_ref(), minted.expires_at_unix);
             Ok(())
@@ -167,6 +176,7 @@ pub async fn run(ctx: Ctx, action: TokenAction) -> anyhow::Result<()> {
                     &t.allowed_tags,
                     &t.allowed_displays,
                     t.all_displays,
+                    t.triggers_off,
                 );
                 print_instance_summary(t.instance.as_ref(), t.expires_at_unix);
             }
@@ -308,12 +318,14 @@ fn grant_node(grant: &str) -> String {
 
 /// Pretty-print the scope. Projects and tags are empty-means-any and
 /// render as "(any)"; displays are the other way round and render as
-/// "(none)", which is what a token that was never given one reads.
+/// "(none)", which is what a token that was never given one reads. The
+/// last line says whether the token may switch triggers off.
 fn print_scope_summary(
     projects: &[uuid::Uuid],
     tags: &[String],
     displays: &[String],
     all_displays: bool,
+    triggers_off: bool,
 ) {
     eprintln!("  scope:");
     eprintln!("    projects: {}", scope_or_any(&projects.iter().map(ToString::to_string).collect::<Vec<_>>()));
@@ -328,6 +340,15 @@ fn print_scope_summary(
             displays.iter().map(|g| grant_node(g)).collect::<Vec<_>>().join(", ")
         }
     );
+    eprintln!("    triggers: {}", triggers_line(triggers_off));
+}
+
+/// What a token's summary says of the triggers it sees.
+fn triggers_line(triggers_off: bool) -> &'static str {
+    match triggers_off {
+        true => "may switch them off (--triggers-off)",
+        false => "cannot switch them off",
+    }
 }
 
 fn scope_or_any(xs: &[String]) -> String {

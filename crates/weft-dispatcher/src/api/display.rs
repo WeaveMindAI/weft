@@ -668,6 +668,7 @@ mod scope_tests {
             created_at: 0,
             instance: None,
             connections: false,
+            triggers_off: false,
             expires_at: None,
         }
     }

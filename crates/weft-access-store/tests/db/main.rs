@@ -6,4 +6,5 @@
 //! dependency tree once instead of once per file.
 
 mod migrate;
+mod own_key;
 mod store_flows;

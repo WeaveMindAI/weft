@@ -48,6 +48,11 @@ your nodes' displays.
 | `--display <node>` | Also lets it read one node's display, and press the buttons on it |
 | `--displays` | Every node display in the token's projects |
 
+One more flag widens a token instead of narrowing it. If you want the popup's
+**Clear all** to switch your triggers off as well as cancel what is waiting,
+mint the token with `--triggers-off`. Without it, Clear all cancels the waiting
+runs and leaves every trigger on.
+
 The display scope is the one that grants nothing by default, because a display
 can be a credential: a bridge showing a QR code to scan, a database showing the
 password it just minted.

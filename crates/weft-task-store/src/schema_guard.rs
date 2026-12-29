@@ -199,7 +199,7 @@ fn validate_groups(groups: &[&SchemaGroup]) -> anyhow::Result<()> {
 
 /// A plain SQL identifier (`[a-z_][a-z0-9_]*`): safe to splice into SQL
 /// and into the reset text an error prints.
-pub(crate) fn is_identifier(name: &str) -> bool {
+pub fn is_identifier(name: &str) -> bool {
     !name.is_empty()
         && name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
@@ -694,7 +694,7 @@ where
 /// How long a release's schema work waits for one table lock before it
 /// gives way to the writes queued behind it, and how long, in all, it keeps
 /// trying again before the boot fails naming the contention.
-pub(crate) const LOCK_WAIT: &str = "5s";
+pub const LOCK_WAIT: &str = "5s";
 const CONTENDED_FIRST: std::time::Duration = std::time::Duration::from_millis(500);
 const CONTENDED_LONGEST: std::time::Duration = std::time::Duration::from_secs(10);
 const CONTENDED_FOR: std::time::Duration = std::time::Duration::from_secs(180);

@@ -149,17 +149,7 @@ the "Your own" page when you connect.
 
 ## Encryption
 
-Everything stored is sealed under `CREDENTIAL_ENCRYPTION_KEY`, which is 32
-bytes in base64:
-
-```bash
-openssl rand -base64 32
-```
-
-Set it before you store a credential you care about. Without it weft uses a
-public development key from its own source and warns you once, which protects a
-database dump from nobody.
-
-Keep it. There is no rotation: change the key and everything sealed under the
-old one is unreadable until you put it back. Lose it and you reconnect
-everything.
+Everything stored is sealed under a key the install makes for itself at its
+first `./setup.sh`. If you want to know where it is, what to back up with the
+database, or what to do when it is lost, go and read
+[where the secrets are](how-they-work.md#where-the-secrets-are).

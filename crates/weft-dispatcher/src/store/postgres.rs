@@ -654,10 +654,19 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
             -- so it is a caller token of exactly one project with no
             -- instance, tag or display.
             connections BOOLEAN NOT NULL DEFAULT FALSE,
+            -- Whether the token may switch triggers off (remove the signal
+            -- of a trigger it sees), chosen at the mint (`weft token mint
+            -- --triggers-off`). Off unless asked for, and on a token made
+            -- before the option existed. Only a caller token that sees
+            -- whole projects carries it.
+            triggers_off BOOLEAN NOT NULL DEFAULT FALSE,
             CONSTRAINT signal_token_connections_is_one_program
                 CHECK (NOT connections OR (kind = 'caller' AND instance_id IS NULL
                     AND cardinality(allowed_projects) = 1 AND cardinality(allowed_tags) = 0
                     AND cardinality(allowed_displays) = 0 AND NOT all_displays)),
+            CONSTRAINT signal_token_triggers_off_sees_whole_projects
+                CHECK (NOT triggers_off OR (kind = 'caller' AND instance_id IS NULL
+                    AND NOT connections AND cardinality(allowed_tags) = 0)),
             CONSTRAINT signal_token_instance_has_one_project
                 CHECK (instance_id IS NULL OR cardinality(allowed_projects) = 1),
             CONSTRAINT signal_token_instance_expires
@@ -1958,8 +1967,8 @@ impl TokenStore for PostgresStore {
             .execute(
                 "INSERT INTO signal_token \
                  (id, token_hash, recognizer, tenant_id, name, allowed_projects, allowed_tags, \
-                  allowed_displays, all_displays, created_at, instance_id, expires_at, kind, connections) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                  allowed_displays, all_displays, created_at, instance_id, expires_at, kind, connections, triggers_off) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
                 &[
                     &tok.id,
                     &tok.token_hash,
@@ -1975,6 +1984,7 @@ impl TokenStore for PostgresStore {
                     &expires_at,
                     &tok.kind.as_str(),
                     &tok.connections,
+                    &tok.triggers_off,
                 ],
             )
             .await?;
@@ -1986,7 +1996,7 @@ impl TokenStore for PostgresStore {
             .pool
             .opt(
                 "SELECT id, token_hash, recognizer, tenant_id, name, allowed_projects, allowed_tags, \
-                        allowed_displays, all_displays, created_at, instance_id, expires_at, kind, connections \
+                        allowed_displays, all_displays, created_at, instance_id, expires_at, kind, connections, triggers_off \
                  FROM signal_token WHERE token_hash = $1",
                 &[&token_hash],
             )
@@ -1999,7 +2009,7 @@ impl TokenStore for PostgresStore {
             .pool
             .all(
                 "SELECT id, token_hash, recognizer, tenant_id, name, allowed_projects, allowed_tags, \
-                        allowed_displays, all_displays, created_at, instance_id, expires_at, kind, connections \
+                        allowed_displays, all_displays, created_at, instance_id, expires_at, kind, connections, triggers_off \
                  FROM signal_token WHERE tenant_id = $1 ORDER BY created_at DESC",
                 &[&tenant],
             )
@@ -2837,7 +2847,7 @@ pub(crate) async fn revoke_project_bound_tokens(db: &impl Client, project_id: uu
 
 /// The `signal_token` SELECT row shape (id, token_hash, recognizer, tenant_id,
 /// name, allowed_projects, allowed_tags, allowed_displays, all_displays,
-/// created_at, instance_id, expires_at, kind, connections). One tuple type so both readers decode it through the single
+/// created_at, instance_id, expires_at, kind, connections, triggers_off). One tuple type so both readers decode it through the single
 /// fallible `row_to_signal_token`.
 type SignalTokenRow = (
     uuid::Uuid,
@@ -2853,6 +2863,7 @@ type SignalTokenRow = (
     Option<String>,
     Option<i64>,
     String,
+    bool,
     bool,
 );
 
@@ -2872,6 +2883,7 @@ fn row_to_signal_token(row: SignalTokenRow) -> anyhow::Result<SignalToken> {
         expires_at,
         kind,
         connections,
+        triggers_off,
     ) = row;
     let kind = weft_core::signal_token::TokenKind::parse(&kind).ok_or_else(|| anyhow::anyhow!(
         "signal_token row {id} has unknown kind '{kind}'; must be one of: {}",
@@ -2894,6 +2906,7 @@ fn row_to_signal_token(row: SignalTokenRow) -> anyhow::Result<SignalToken> {
             .transpose()
             .map_err(|e| anyhow::anyhow!("signal_token {id}: corrupt instance_id: {e}"))?,
         connections,
+        triggers_off,
         expires_at: expires_at.map(|at| at as u64),
     })
 }

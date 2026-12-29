@@ -496,13 +496,35 @@ export async function cancelRun(task: PendingTask): Promise<void> {
   }
 }
 
+/// Whether clearing with this api_token also switches triggers off:
+/// only a token minted with `weft token mint --triggers-off` does. Asked
+/// before a clear-all, so the confirm names triggers only when they are
+/// at stake. An install that does not say (one older than the option,
+/// where every whole-project token removes triggers) counts as "it does",
+/// so the warning is never missing where the triggers would go.
+// SYNC: tokenSwitchesTriggersOff <-> crates/weft-dispatcher/src/api/signal.rs signal_token_health
+export async function tokenSwitchesTriggersOff(token: ApiToken): Promise<boolean> {
+  const resp = await fetch(`${token.dispatcherUrl}/signal-token/health`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token.token}` },
+  });
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(`HTTP ${resp.status}: ${text}`);
+  }
+  const body = (await resp.json()) as { triggersOff?: boolean };
+  return body.triggersOff !== false;
+}
+
 /// Clear all visible tasks for one api_token. Cancels every
 /// distinct run this token sees (one cancel per run, not
 /// per task). Same scope rule as cancelRun: token must be
-/// ≥ project-scoped. The install tries every project: when some could
-/// not be cleared it answers 409 or 500 with the same body, the counts
-/// of what did go and each project that stayed, which is an answer
-/// here and never a throw.
+/// ≥ project-scoped. The triggers the token sees go with them only
+/// when it was minted to switch triggers off
+/// (`tokenSwitchesTriggersOff`). The install tries every project: when
+/// some could not be cleared it answers 409 or 500 with the same body,
+/// the counts of what did go and each project that stayed, which is an
+/// answer here and never a throw.
 export async function clearAll(token: ApiToken): Promise<ClearAllAnswer> {
   const url = `${token.dispatcherUrl}/signal-token/signals`;
   const resp = await fetch(url, {

@@ -19,6 +19,7 @@ mod crypt;
 mod flows;
 pub mod instance_tokens;
 pub mod migrate;
+pub mod own_key;
 mod picks;
 mod resolve;
 mod subscriptions;
@@ -27,7 +28,7 @@ mod transfer;
 use weft_task_store::db::{Client as _, JsonText, Transaction};
 use weft_task_store::documents::Rederived;
 
-pub use crypt::{open_json, open_str, seal_json, seal_str};
+pub use crypt::{open_json, open_str, seal_json, seal_str, SealingKey, KEY_ENV};
 
 pub use flows::{
     begin_oauth, begin_picker, own_connection_gate, change_instance_values, complete_oauth, connection_handle, connect_direct, delete_grant,
