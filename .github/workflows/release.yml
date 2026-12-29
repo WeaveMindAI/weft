@@ -714,8 +714,11 @@ jobs:
       fail-fast: false
       matrix:
         store: ${{ fromJSON(needs.browser.outputs.pending) }}
+    # id-token: Google gives the chrome leg its access for being this
+    # repo's release on main, so no Chrome password is stored.
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-node-workspace
@@ -725,26 +728,44 @@ jobs:
         with:
           name: browser-zips
           path: extension-browser/build
-      # The per-store zip arguments live here because only this job
-      # knows which zips the packaging step wrote; the publish itself
-      # and its record go through the shared action.
-      - id: args
+      # The trust is on Google's side: the `weft-release` provider takes
+      # only this repo, only from main, and `chrome-publish` is the
+      # service account named in the Chrome dashboard's settings.
+      - id: google
+        if: matrix.store == 'chrome'
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: projects/776584052247/locations/global/workloadIdentityPools/github/providers/weft-release
+          service_account: chrome-publish@weft-chrome-publish.iam.gserviceaccount.com
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          create_credentials_file: false
+      # The per-store command lives here because only this job knows
+      # which zips the packaging step wrote; the publish itself and its
+      # record go through the shared action.
+      - id: command
         env:
           STORE: ${{ matrix.store }}
         run: |
           set -euo pipefail
           case "$STORE" in
-            chrome)  args="--chrome-zip build/weft-extension-chrome.zip" ;;
-            firefox) args="--firefox-zip build/weft-extension-firefox.zip --firefox-sources-zip build/weft-extension-sources.zip" ;;
+            # The publisher and the extension, both public ids.
+            chrome)
+              version="$(jq -r .version extension-browser/package.json)"
+              command="scripts/publish-chrome.sh 812b4e05-cc0b-43c1-adb6-e5fa85bc6243 mddobmalhoelphnmhbenmbmeibfpoppm extension-browser/build/weft-extension-chrome.zip $version"
+              ;;
+            # `exec` (not a bare command): pnpm only keeps -C for builtins
+            # and package scripts; an unknown bare command re-parses argv
+            # and dies on "extension-browser" as a command name.
+            firefox)
+              command="pnpm -C extension-browser exec wxt submit --firefox-zip build/weft-extension-firefox.zip --firefox-sources-zip build/weft-extension-sources.zip"
+              ;;
             *) echo "::error::no submit shape for store '$STORE'"; exit 1 ;;
           esac
-          echo "value=$args" >> "$GITHUB_OUTPUT"
+          echo "value=$command" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/publish-and-record
         env:
-          CHROME_EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
-          CHROME_CLIENT_ID: ${{ secrets.CHROME_CLIENT_ID }}
-          CHROME_CLIENT_SECRET: ${{ secrets.CHROME_CLIENT_SECRET }}
-          CHROME_REFRESH_TOKEN: ${{ secrets.CHROME_REFRESH_TOKEN }}
+          CHROME_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
           # SYNC: FIREFOX_EXTENSION_ID + the build/*.zip basenames <->
           #       extension-browser/wxt.config.ts (the gecko.id and the
           #       zip artifactTemplate/sourcesTemplate + package.json name),
@@ -755,8 +776,5 @@ jobs:
           FIREFOX_CHANNEL: listed
         with:
           store: ${{ matrix.store }}
-          # `exec` (not a bare command): pnpm only keeps -C for builtins
-          # and package scripts; an unknown bare command re-parses argv
-          # and dies on "extension-browser" as a command name.
-          run: pnpm -C extension-browser exec wxt submit ${{ steps.args.outputs.value }}
+          run: ${{ steps.command.outputs.value }}
           tag: ${{ fromJSON(needs.browser.outputs.tags)[matrix.store] }}
