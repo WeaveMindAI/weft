@@ -1006,8 +1006,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       };
     }
     try {
-      // The parse lives in the shared package (`parseStatusPayload`)
-      // so every host builds the exact same snapshot.
+      // The parse lives in the weft-graph package (`parseStatusPayload`),
+      // the one place the payload is read.
       const json = JSON.parse(out) as import('../../packages/weft-graph/src/status').RawStatusPayload;
       const result = {
         snapshot: parseStatusPayload(json),

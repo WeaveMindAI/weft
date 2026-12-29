@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { badgeCount, showBadge } from '../../lib/badge';
   import { fetchPendingTasks, skipTask, cancelRun, clearAll, getTokens, addToken, removeToken, hostPermissionPattern, isTrigger, releaseHostIfUnused, GRANT_DECLINED_MESSAGE, type PendingTask, type ApiToken } from '../../lib/api';
   import { getSettings, saveSettings } from '../../lib/settings';
 
@@ -121,6 +122,8 @@
       // One storage read: the fetch returns the configured tokens it
       // used, so this list and the results can never disagree.
       const result = await fetchPendingTasks({ timeoutMs: 10000 });
+      // The icon says what this list says, from the same answer.
+      void showBadge(badgeCount(result));
       tokens = result.configured;
       const ungranted = await tokensWithoutGrant(tokens);
       if (tokens.length === 0) {
@@ -238,7 +241,7 @@
     error = null;
 
     try {
-      // Accepted formats (the address the website / `weft token mint` copies):
+      // Accepted formats (the address `weft token mint` gives):
       //   http://host:port/signal-token/TOKEN          (server-qualified address)
       //   http://host:port/signal-token/TOKEN/signals  (with the /signals suffix)
       //   TOKEN                                        (uses LOCAL_INSTALL_URL)

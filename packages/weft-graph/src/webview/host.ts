@@ -1,20 +1,14 @@
-// The graph's host bridge: how the editor sends messages to its host and
-// receives messages back. Lives in the shared package so any host can reuse one
-// graph renderer; the editor talks to whatever host is injected.
+// The graph's host bridge: how the editor sends messages to its host, the
+// VS Code extension, and receives messages back.
 //
-// Components import `send` / `onMessage` / `resolveStoredFileUrl` from here and
-// know nothing about who is on the other end. Everything routes through an
-// injectable `HostTransport`. Adding a host means writing one transport and
-// calling `setHostTransport(...)` once before mount: nothing else in the editor
-// changes. Two exist today, a VS Code webview and the website's dispatcher HTTP
-// client, and VS Code's is the default only because `acquireVsCodeApi` being
-// present is a reliable way to detect it.
+// Components import `send` / `onMessage` / `resolveStoredFileUrl` from here.
+// Everything routes through one `HostTransport`: VS Code's webview messaging
+// unless a test put its own in with `setHostTransport`.
 
 import type { HostMessage, StoredFileDownload, ValuesAnswer, ValuesRequest, WebviewMessage } from '../protocol';
 
-/// The seam each consumer implements: deliver a `WebviewMessage` to the host,
-/// and call `receive` for every `HostMessage` the host emits. `dispose` tears
-/// down any listeners.
+/// Delivers a `WebviewMessage` to the host, and calls `receive` for every
+/// `HostMessage` the host emits.
 export interface HostTransport {
   post(msg: WebviewMessage): void;
   subscribe(receive: (msg: HostMessage) => void): () => void;
@@ -25,17 +19,8 @@ let transport: HostTransport | null = null;
 // swap can unbind the old one before binding the new.
 let transportUnsub: (() => void) | null = null;
 
-/// Inject the host transport. A host outside VS Code calls this once before the
-/// editor mounts. Inside VS Code the default is used.
-///
-/// A single-page web host remounts the editor (and injects a fresh
-/// dispatcher-backed transport) every time the user opens a different project,
-/// WITHOUT a full page reload. The `send`/`onMessage` fan-out below is module
-/// global, so swapping the transport must re-point that fan-out at the new
-/// transport: unbind the old subscription and, if the fan-out is already live,
-/// rebind it to `t`. Otherwise the editor's listeners stay wired to the previous
-/// (now-dead) transport and never see the new project's `parseResult` / action
-/// bar / source-toggle echoes (the graph hangs on "loading..." until a reload).
+/// Put a transport in place of VS Code's (a test's). Whatever already
+/// listens through `onMessage` is moved over to it.
 export function setHostTransport(t: HostTransport): void {
   if (transportUnsub) {
     transportUnsub();
@@ -114,13 +99,8 @@ export function onMessage(l: Listener): () => void {
   return () => listeners.delete(l);
 }
 
-/// Detach the fan-out from the current transport, driving its receiver count to
-/// zero so a host that tears down on "no receivers" (the dispatcher HTTP host
-/// closes its SSE + pull timer) actually does. The editor App calls this on
-/// unmount when no `onMessage` listeners remain: without it the module-global
-/// `fanOut` stays subscribed forever, pinning the last-opened project's live
-/// connection open after the user navigates away. A later `onMessage`
-/// re-subscribes cleanly (`ensureSubscribed` re-arms).
+/// Stop receiving from the current transport. A later `onMessage`
+/// subscribes again.
 export function teardownTransport(): void {
   if (transportUnsub) {
     transportUnsub();

@@ -35,15 +35,21 @@
 	import { LOCAL_INSTALL, SHOULD_FLOW_PORT, SHOULD_NOT_FLOW_PORT, portVar } from "../../../../protocol";
 	import { PORT_TYPE_COLORS } from "../../constants/colors";
 	import { autoOrganize } from "../../auto-organize";
-	import { updateLayoutEntry, removeLayoutEntryEveryView, parseLayoutCode, renameLayoutSubtree, computeContainmentFloors, expandedOf, expandedToWrite, parseViewMode, setViewMode, LAYOUT_VERB, SIMPLIFIED_LAYOUT_VERB, type ViewMode, type LayoutVerb } from "../../layout";
+	import { updateLayoutEntry, parseLayoutCode, renameLayoutSubtree, expandedOf, expandedToWrite, parseViewMode, setViewMode, LAYOUT_VERB, SIMPLIFIED_LAYOUT_VERB, type ViewMode, type LayoutVerb } from "../../layout";
 	import { SIMPLIFIED_IN_HANDLE, SIMPLIFIED_OUT_HANDLE, SIMPLIFIED_SQUARE_PX, SIMPLIFIED_CARD_MAX_W_PX } from "../../constants/simplified-view";
 	import { mergeSimplifiedEdges } from "../../simplified-edges";
 	import { metadataPortSigs } from "../../utils/metadata-ports";
 	import { metadataExprNamesInside, metadataExprSource, metadataRefLabel } from "../../utils/metadata-expr";
 	import { revealPlan } from "../../utils/reveal";
+	import { scopedLayoutKey } from "../../utils/ungroup-layout";
+	import { anyOverlap, pictureWithChrome, sameArrangement, sameBoxes, type ArrangeBox, type Arranged, type PictureMemo } from "../../utils/arrangement";
+	import { planGesture, type DrawnBox, type Gesture, type PictureBefore } from "../../utils/gesture-saves";
+	import { LookSchedule, PictureMemory, enginePicture, inPicture, pictureKeyOf, savePicture, screenState, type Sizes } from "../../utils/reorganised";
+	import { configStripPx, containerChildrenTopPx, containerMinHeightPx, type ContainerChrome } from "../../utils/container-chrome";
+	import { containerPaddingPx, expandedContainerMinPx } from "../../constants/container-layout";
 	import { Boxes } from "@lucide/svelte";
 	import { formatConfigValue } from "../../value-format";
-	import { measureTextWidth, nodeLabelFont } from "../../utils/measure-text";
+	import { measureTextWidth, nodeLabelFont, stripFonts } from "../../utils/measure-text";
 	import { foldOps } from "../../projection/apply";
 	import { diffPortLiteralOps, VIEW_KEYS, NON_SOURCE_KEYS } from "../../projection/config-diff";
 	import { classifyUpdate } from "../../projection/update-classify";
@@ -79,7 +85,6 @@
 		hasInfraInGraph = false,
 		hasTriggersInGraph = false,
 		runState,
-		autoOrganizeOnMount = false,
 		displayByNode,
 		onOpenInclude = () => {},
 		callPath = [],
@@ -167,7 +172,6 @@
 		// are pulsing right now, last-observed node outputs, etc.
 		// Independent of action-bar state.
 		runState?: import('../../types').RunState;
-		autoOrganizeOnMount?: boolean;
 		/// What each node is showing, keyed by node id. Read for the
 		/// nodes that have a display (an infra node serving `/live`, a
 		/// trigger); ignored for the rest.
@@ -220,16 +224,74 @@
 	// A gesture's layout half is PURE: `(currentLayout) => newLayout`. The
 	// engine runs it against the right layout and captures the diff, so the
 	// binding never reaches into engine state (no `engine.layoutCode = ...`).
-	function recordEdit(ops: EditOp[], mutateLayout: import('../../projection/engine.svelte').LayoutMutator = (l) => l, typingKey?: string): void {
-		engine.recordEdit(ops, mutateLayout, typingKey);
+	//
+	// A gesture that saved nothing changes no state, so nothing would draw
+	// the graph again, and the screen would keep what the gesture left
+	// there: a box let go on its place, a group pulled to its smallest size
+	// a second time. This is the one place that draws again for all of them.
+	//
+	// A gesture made while a reorganised picture is on screen (see "Where
+	// each box is drawn") was made in the picture the person sees. So that
+	// whole picture is saved with it, in the same undo step: no other box
+	// moves at the drop, and one undo returns to the picture before.
+	/// The key what is drawn over `layout` is known by (`pictureKeyOf`):
+	/// its saved places, and the closed groups a followed link draws open.
+	/// The one way this component names a picture. Kept for the last text
+	/// asked: typing asks for the same one at every key.
+	let lastKey: { layout: string; verb: LayoutVerb; open: string; key: string } | null = null;
+	function keyOf(layout: string, verb: LayoutVerb): string {
+		const open = [...revealing].sort().join(' ');
+		if (lastKey?.layout !== layout || lastKey.verb !== verb || lastKey.open !== open) {
+			lastKey = { layout, verb, open, key: pictureKeyOf(parseLayoutCode(layout, verb), verb, revealing) };
+		}
+		return lastKey.key;
 	}
-	/** Persist a layout-only change with NO undo entry (automatic re-flows the user
-	 *  didn't author, e.g. a content-driven re-organize). */
-	function persistLayoutEdit(mutateLayout: import('../../projection/engine.svelte').LayoutMutator): void {
-		engine.persistLayoutEdit(mutateLayout);
+	type Recorded = { ops: EditOp[]; mutateLayout: import('../../projection/engine.svelte').LayoutMutator; changesBoxes: boolean };
+	/// The edits of a `transaction` under way: recorded as one at its end.
+	let buffered: Recorded[] | null = null;
+	function recordEdit(ops: EditOp[], mutateLayout: import('../../projection/engine.svelte').LayoutMutator = (l) => l, typingKey?: string, burst?: string, changesBoxes = false): void {
+		if (buffered) {
+			buffered.push({ ops, mutateLayout, changesBoxes });
+			return;
+		}
+		commit({ ops, mutateLayout, changesBoxes }, typingKey, burst);
 	}
+	/// Several edits recorded as one pending op and one undo step.
 	function transaction(fn: () => void): void {
-		engine.transaction(fn);
+		if (buffered) {
+			fn();
+			return;
+		}
+		const edits: Recorded[] = [];
+		buffered = edits;
+		try {
+			fn();
+		} finally {
+			buffered = null;
+		}
+		if (edits.length === 0) return;
+		commit({
+			ops: edits.flatMap(e => e.ops),
+			mutateLayout: (layout) => edits.reduce((l, e) => e.mutateLayout(l), layout),
+			changesBoxes: edits.some(e => e.changesBoxes),
+		});
+	}
+	/// The one way an edit reaches the engine, alone or as a transaction,
+	/// so the picture it was made in is always saved with it and what is
+	/// known of the saved places always follows.
+	function commit(edit: Recorded, typingKey?: string, burst?: string): void {
+		const layoutWas = engine.layoutCode;
+		const verb = layoutVerb;
+		const keyWas = keyOf(layoutWas, verb);
+		const shown = pictures.get(keyWas)?.picture;
+		const mutate = shown ? inPicture(edit.mutateLayout, shown, pictureBefore(), verb, edit.changesBoxes) : edit.mutateLayout;
+		engine.recordEdit(edit.ops, mutate, typingKey, burst);
+		if (engine.layoutCode !== layoutWas) {
+			pictures.gestureSaved(keyWas, keyOf(engine.layoutCode, verb), leafSizes(), new Set(specsOnScreen.map(spec => spec.box.id)));
+		}
+		if (edit.ops.length === 0 && engine.layoutCode === layoutWas) {
+			queueMicrotask(() => { if (!destroyed) rebuildFromProjection(); });
+		}
 	}
 	function undo(): void {
 		engine.undo();
@@ -259,13 +321,6 @@
 	let saveStatus = $state<'idle' | 'saved'>('idle');
 	let saveStatusTimer: ReturnType<typeof setTimeout> | null = null;
 
-	/** The one scoped-layout-key idiom: a node/group is keyed by its enclosing
-	 *  scope + its local id. The single place this string is shaped, so the
-	 *  position writer and the scope-move rename can never disagree on it. */
-	function scopedLayoutKey(localId: string, parentId: string | undefined): string {
-		return parentId ? `${parentId}.${localId}` : localId;
-	}
-
 	/** The scoped layout key for a node, from its CURRENT scope (`parentId`) +
 	 *  local id. With the projection model these always agree with `node.id`
 	 *  (nodes are never optimistically re-parented), but keying off `parentId`
@@ -275,84 +330,32 @@
 		return scopedLayoutKey(node.id.split('.').pop()!, parentId);
 	}
 
-	/** A PURE layout mutator writing a node's current position/size/state into
-	 *  `layout`. Never touches source. Returned for composition into a gesture's
-	 *  `mutateLayout` (the engine runs it against the right layout). */
-	function layoutUpdateAny(node: Node): (layout: string) => string {
-		const cfg = node.data.config as Record<string, unknown> | undefined;
-		const key = getLayoutKey(node);
-		const verb = layoutVerb;
-		let w = cfg?.width as number | undefined;
-		let h = cfg?.height as number | undefined;
-		// A persisted size is one fact (the layout format cannot hold half of
-		// one, and `updateLayoutEntry` throws on a half-set). Config CAN hold
-		// half: the group min-height auto-enforce writes a bare `{height}`,
-		// and a group whose layout never carried a size has no width to pair
-		// it with. Complete the fact from the rendered box, which is the size
-		// actually on screen.
-		if ((w === undefined) !== (h === undefined)) {
-			const rect = getNodeRect(node);
-			w ??= rect.width;
-			h ??= rect.height;
-		}
-		return (layout) => updateLayoutEntry(layout, key,
-			node.position.x, node.position.y,
-			w, h,
-			expandedToWrite(cfg?.expanded as boolean | undefined, node.data as { anonymous?: boolean }),
-			cfg?.configOpen as boolean | undefined ?? undefined,
-			verb);
-	}
-
-	/** Move a node or group to a different scope: emit the move intent (Rust
-	 *  rewrites the source) and re-key its layout entries (the moved decl AND, for
-	 *  a group, its whole subtree) to the new scoped address, then set the moved
-	 *  decl's new position. `targetGroupId` is the target group's SCOPED id
-	 *  (undefined = top level).
+	/** What a finished gesture saves, recorded as one undo step: the one
+	 *  place every gesture on a box goes through (a drag, a resize, a fold,
+	 *  a group removed). The decision is `planGesture`'s, from the picture
+	 *  as it was before the gesture; this only turns the boxes that change
+	 *  group into the edits the source needs, ahead of `ops`.
 	 *
-	 *  Both the moved decl and the target are identified to Rust by their SCOPED id
-	 *  (`node.id`, `targetGroupId`), never a bare label. A bare label is ambiguous
-	 *  across scopes and, crucially, can't be compared against a scoped parent path:
-	 *  the old label-based op made the Rust no-op guard misfire at nesting depth >= 2
-	 *  (a no-op move was applied destructively). Scoped-id everywhere makes the
-	 *  resolve and the no-op comparison exact at any depth.
-	 *
-	 *  Layout view-state is the single source of truth for positions/sizes; the
-	 *  re-key + position write here is the ONLY layout change a move makes, and
-	 *  it runs at record time so the projection's pure merge reads it. No
-	 *  carry/remap is needed: the projected (and later re-parsed) nodes carry
-	 *  the new scoped ids and the merge finds their re-keyed entries directly.
-	 *
-	 *  The visual reparent comes from the projection re-derive; nothing mutates
-	 *  live nodes, so `getLayoutKey(node)` always reads the OLD key. `newPos` is
-	 *  the node's position RELATIVE to the new parent (the caller computes it
-	 *  from the drag's absolute drop point). */
-	function weftMoveScopeAny(node: Node, targetGroupId: string | undefined, newPos: { x: number; y: number }) {
-		const oldKey = getLayoutKey(node);
-		const isContainer = node.type === 'group' || node.type === 'groupCollapsed';
-		// Group and Loop have distinct move ops; the Rust side rejects a
-		// mismatched-kind move loudly. Projection-built containers always carry
-		// their kind in data.nodeType, so the dispatch is total.
-		const op: EditOp = isContainer
-			? (containerKindOf(node.data?.nodeType) === 'Loop'
-				? { op: 'move_loop_scope', loopId: node.id, targetGroup: targetGroupId ?? null }
-				: { op: 'move_group_scope', group: node.id, targetGroup: targetGroupId ?? null })
-			: { op: 'move_node_scope', node: node.id, targetGroup: targetGroupId ?? null };
-		const localId = node.id.split('.').pop()!;
-		const newKey = scopedLayoutKey(localId, targetGroupId);
-		recordEdit([op], (layout) => {
-			let next = layout;
-			if (oldKey !== newKey) {
-				// Re-key the moved subtree's layout entries to the new address (exact,
-				// not a regex prefix-sweep). Descendants keep their (parent-relative)
-				// coords under their re-keyed ids.
-				next = renameLayoutSubtree(next, oldKey, newKey);
-			}
-			// The position write targets the ACTIVE view's block (the drop
-			// coordinates are that view's geometry); the re-key above already
-			// covered both views.
-			const entry = parseLayoutCode(next, layoutVerb)[newKey];
-			return updateLayoutEntry(next, newKey, newPos.x, newPos.y, entry?.w, entry?.h, entry?.expanded ?? null, undefined, layoutVerb);
+	 *  A box that changes group is named to Rust by its SCOPED id, and so
+	 *  is the group it goes into: a bare label is ambiguous across scopes.
+	 *  The visual reparent comes from the projection re-derive; nothing
+	 *  mutates live nodes. */
+	function saveGesture(gesture: Gesture, ops: EditOp[] = [], burst?: string): { blocked: string[] } {
+		const plan = planGesture(pictureBefore(), gesture, layoutVerb);
+		const scopeOps = plan.scopeMoves.map((m): EditOp => {
+			const node = nodes.find(n => n.id === m.id);
+			const isContainer = node?.type === 'group' || node?.type === 'groupCollapsed';
+			// Group and Loop have distinct move ops; the Rust side rejects a
+			// mismatched-kind move loudly.
+			if (!isContainer) return { op: 'move_node_scope', node: m.id, targetGroup: m.into ?? null };
+			return containerKindOf(node?.data?.nodeType) === 'Loop'
+				? { op: 'move_loop_scope', loopId: m.id, targetGroup: m.into ?? null }
+				: { op: 'move_group_scope', group: m.id, targetGroup: m.into ?? null };
 		});
+		// A gesture that deletes a box or moves one to another group
+		// saves a reorganised picture it was made in, whatever it writes.
+		recordEdit([...scopeOps, ...ops], plan.layout, undefined, burst, scopeOps.length + ops.length > 0);
+		return { blocked: plan.blocked };
 	}
 
 	/**
@@ -768,10 +771,15 @@
 
 			// Recompute visibility for all nodes and edges based on ancestor chain
 			if (isExpandToggle) recomputeVisibility();
+			/// Set where the gesture is recorded, further down, when it makes
+			/// the view reorganise: resolves once that is saved and drawn.
+			let reorganised: Promise<boolean> | undefined;
 
-			// Expand/collapse: run ELK, then adjust viewport so the toggled node's
-			// top-right corner stays at the same screen position (no node shifting),
-			// then, for a group, zoom so what is on screen reads.
+			// Expand/collapse: once the view is reorganised around the new size,
+			// adjust the viewport so the toggled node's top-right corner stays at
+			// the same screen position, then, for a group, zoom so what is on
+			// screen reads. The fold itself is recorded below, with the rest of
+			// the update, and the reorganised places after it (`reorganised`).
 			if (isExpandToggle) {
 				// A zoom still playing from the last toggle would fight the pin.
 				stopGroupZoom();
@@ -788,12 +796,11 @@
 				tick().then(() => {
 					requestAnimationFrame(() => {
 						requestAnimationFrame(() => {
-							runAutoOrganize(false).then((outcome) => {
-								// If the organize bailed (view toggled away, or the editor
-								// closed) nothing was repositioned, so the viewport-pin math is
-								// meaningless and touching the viewport on a destroyed component
-								// could throw. Only adjust when the layout actually applied.
-								if (outcome !== 'applied') return;
+							(reorganised ?? pictureSettled()).then((settled) => {
+								// The view was toggled away or the editor closed while the
+								// sizes settled: the viewport-pin math is meaningless, and
+								// touching the viewport on a destroyed component could throw.
+								if (!settled) return;
 								// Compute new top-right corner in flow coordinates
 								const postNode = nodes.find(n => n.id === pinnedNodeId);
 								if (postNode) {
@@ -824,7 +831,6 @@
 										return e;
 									});
 								}
-								// runAutoOrganize already persisted layout + history.
 							});
 						});
 					});
@@ -839,7 +845,7 @@
 			// Build structured edit intents from what changed. Rust applies
 			// them to the source (the webview never edits `.weft` text). Layout
 			// keys (width/height/expanded) are NOT source edits: they go to the
-			// companion layout file via layoutUpdateAny.
+			// companion layout file (`planGesture`).
 			const ops: import('../../../../protocol').EditOp[] = [];
 
 			// Layout mutations are a PURE `(layout) => layout` transform the engine
@@ -847,6 +853,14 @@
 			// only changes (resize/collapse) carry no source ops.
 			let mutateLayout: import('../../projection/engine.svelte').LayoutMutator = (l) => l;
 			let hasLayout = false;
+			// The gestures this update carries on the box itself. A resize
+			// is reported by its handle at release, with the place the
+			// handle left the box at.
+			const boxGestures: Gesture[] = [];
+			if (updates.resized) {
+				const r = updates.resized;
+				boxGestures.push({ kind: 'resize', id: nodeId, at: { x: r.x, y: r.y }, size: { w: r.width, h: r.height } });
+			}
 
 			if ('label' in updates) {
 				const node = nodes.find(n => n.id === nodeId);
@@ -876,57 +890,42 @@
 			}
 			if ('config' in updates) {
 				const cfg = updates.config!;
-				// `needsLayout` means a layout key (width/height/expanded) actually
-				// CHANGED vs what's persisted, not merely that it's present. A field
-				// edit re-sends the full config including the UNCHANGED dims; treating
-				// mere presence as a change would churn the layout file (and history)
-				// on every keystroke. We compare against the PERSISTED layout entry
-				// (the source of truth for dims) so a bundled config+ops update can
-				// safely persist its layout part only when the dims really moved,
-				// closing the "layout dropped when bundled with ops" gap.
-				// Look up by the node's live SCOPED layout key (the exact key the writer
-				// `layoutUpdateAny` uses), not the raw `nodeId`: the two diverge for one
-				// frame after a drag reparents a node, and keying off `nodeId` there would
-				// miss the entry (read undefined -> every dim looks "changed" -> a spurious
-				// layout write + history churn on a keystroke).
-				const layoutEntry = liveNode ? parseLayoutCode(layoutCode, layoutVerb)[getLayoutKey(liveNode)] : undefined;
+				// A fold or a strip toggle is saved only when it actually
+				// CHANGED against what is persisted, not merely when it is
+				// present: a field edit re-sends the full config, and treating
+				// presence as a change would churn the layout file (and
+				// history) on every keystroke. A size never comes this way:
+				// only a resize handle reports one (`updates.resized`).
+				const layoutEntry = liveNode ? parseLayoutCode(layoutCode, layoutVerb)[nodeId] : undefined;
 				// `expanded` compares against what the node draws with, the
 				// default included: an included file's group is open with no
 				// entry written, and an edit re-sending that `expanded: true`
 				// has not changed it.
-				const persistedDim = (key: string): unknown =>
-					key === 'width' ? layoutEntry?.w
-						: key === 'height' ? layoutEntry?.h
-						: key === 'configOpen' ? layoutEntry?.configOpen
+				const persisted = (key: 'expanded' | 'configOpen'): unknown =>
+					key === 'configOpen' ? layoutEntry?.configOpen
 						: expandedOf(layoutEntry?.expanded, (liveNode?.data ?? {}) as { anonymous?: boolean });
-				let needsLayout = false;
-				for (const [key, value] of Object.entries(cfg)) {
-					if (['width', 'height', 'expanded', 'configOpen'].includes(key)) {
-						// Only a CHANGED layout key needs a layout write: a field edit
-						// re-sends the full config including unchanged dims, and treating
-						// mere presence as a change churns the layout file + history on a
-						// keystroke. `configOpen` (the loop config strip) is a layout
-						// key too, so it rides the same changed-not-present gate.
-						if (value !== persistedDim(key)) needsLayout = true;
-					}
+				const changed = (key: 'expanded' | 'configOpen'): boolean => key in cfg && (cfg as Record<string, unknown>)[key] !== persisted(key);
+				if (liveNode && changed('expanded')) {
+					boxGestures.push({ kind: 'fold', id: nodeId, expanded: expandedToWrite(cfg.expanded as boolean | undefined, (liveNode.data ?? {}) as { anonymous?: boolean }) ?? null });
+				}
+				if (liveNode && changed('configOpen')) {
+					boxGestures.push({ kind: 'strip', id: nodeId, configOpen: (cfg.configOpen as boolean | undefined) ?? null });
 				}
 				// Source ops were diffed up front (the toggle classifier needs
 				// them); the diff ran against the pre-merge config, which is
 				// equivalent here because the live merge only touches VIEW_KEYS
 				// and the diff skips every NON_SOURCE_KEY.
 				ops.push(...configOps);
-				if (needsLayout) {
-					// The node in `nodes` was already updated (merged config + new
-					// dims) by the synchronous map above, so persist its live state
-					// directly. (Previously this overrode config with the update's
-					// `cfg`, which is fine for a full-config update but wrong for a
-					// partial one like `{height}` now that config merges.)
-					mutateLayout = (layout) => {
-						const n = nodes.find(nd => nd.id === nodeId);
-						return n ? layoutUpdateAny(n)(layout) : layout;
-					};
-					hasLayout = true;
-				}
+			}
+			if (boxGestures.length > 0) {
+				// What each saves is decided from the picture before the
+				// gesture (`planGesture`): only what the person changed.
+				const before = pictureBefore();
+				const verb = layoutVerb;
+				const plans = boxGestures.map(g => planGesture(before, g, verb));
+				const prior = mutateLayout;
+				mutateLayout = (layout) => plans.reduce((next, plan) => plan.layout(next), prior(layout));
+				hasLayout = true;
 			}
 			if ('portLiterals' in updates && updates.portLiterals) {
 				// Port-driven values: diff against the PROJECTION's portLiterals
@@ -1111,19 +1110,6 @@
 				});
 			}
 
-			// Resize vs collapse/expand are distinct events (see the value-change
-			// classifier above). A TOGGLE flips `expanded` and is handled by the
-			// isExpandToggle block above (visual restyle + visibility + viewport
-			// pin + ELK, which records the layout incl. the toggled flag). A RESIZE
-			// changes width/height with `expanded` unchanged: it reflows neighbours
-			// via ELK with NO viewport pin.
-			// A resize is the USER dragging the resize handle (flagged `resized`), the
-			// only dimension change that should re-run ELK so neighbours make room. A
-			// programmatic dimension write (min-height auto-enforce, a rebuild after a
-			// move) carries width/height too but is NOT a user resize, so it must not
-			// reshuffle the graph. Gate on the explicit flag, never on key-presence.
-			const isResize = !!updates.resized && !isExpandToggle;
-
 			// Dispatch. `hasLayout` now means a layout dim ACTUALLY changed (not just
 			// present), so the only thing that should debounce is pure config-value
 			// typing: source `config` ops, no structural ports/label, no real layout
@@ -1138,19 +1124,7 @@
 			const metadataTyping = updates.metadataValue && Object.keys(updates).length === 1
 				? `meta:${nodeId}:${updates.metadataValue.port}`
 				: undefined;
-			if (isExpandToggle) {
-				// Pure collapse/expand: the ELK pass above records the layout
-				// including the toggled flag; nothing to record here. A toggle
-				// bundled with ops (the connection pick sends its handle +
-				// `expanded: true` as one gesture) never reaches this branch
-				// (the classifier requires no other work) and commits below as
-				// one recordEdit(ops, mutateLayout): one write, one undo step,
-				// no whole-graph reflow.
-			} else if (isResize) {
-				// User resize: a new footprint means neighbours reflow, so re-run ELK
-				// (no viewport pin); runAutoOrganize records the layout.
-				void runAutoOrganize(false);
-			} else if (metadataTyping) {
+			if (metadataTyping) {
 				recordEdit(ops, undefined, metadataTyping);
 			} else if (isPureConfigTyping) {
 				// Config-value typing: one pending op per node, its value replaced in
@@ -1159,10 +1133,20 @@
 				// typing burst.
 				recordEdit(ops, undefined, `cfg:${nodeId}`);
 			} else if (ops.length > 0 || hasLayout) {
-				// Structural (ports/label) ops, and/or a LAYOUT-only change with no
-				// source ops (the min-height auto-enforce sends just `{height}`).
-				// Both persist immediately as one reversible action.
-				recordEdit(ops, mutateLayout);
+				// Structural (ports/label) ops, a layout change the person
+				// made (a fold, a resize, a loop's config strip), or both: recorded as
+				// one reversible action. A layout change alone is saved at
+				// once; one that comes with source ops is saved when the
+				// host confirms them.
+				const layoutWas = engine.layoutCode;
+				const burst = `box ${nodeId} ${++gestureRun}`;
+				recordEdit(ops, mutateLayout, undefined, burst);
+				// A fold, an unfold or a resize by hand changed a box's
+				// size: the view is reorganised around it and saved, in the
+				// same undo step as the gesture.
+				if ((isExpandToggle || updates.resized) && ops.length === 0 && engine.layoutCode !== layoutWas) {
+					reorganised = reorganiseAndSave(burst);
+				}
 			}
 		};
 	}
@@ -1200,8 +1184,8 @@
 	const isSpecialNodeType = (nodeType: string): boolean =>
 		isContainerNodeType(nodeType) || nodeType === 'Annotation' || nodeType === INCLUDE_NODE_TYPE;
 
-	// `liveNodes` is the CURRENTLY-rendered xyflow array, read only for last-render
-	// measured sizes (the simplified containment floor). It is passed explicitly
+	// `liveNodes` is the CURRENTLY-rendered xyflow array, read only for the sizes
+	// the screen last measured (`sizedBoxes`). It is passed explicitly
 	// rather than read from the module-level `nodes` because buildNodes runs inside
 	// the `let nodes = $state.raw(buildNodes(...))` initializer, where reading
 	// `nodes` would hit its temporal dead zone (the "Loading graph..." crash). At
@@ -1228,6 +1212,141 @@
 		if (interactive) void loadInstallPicks();
 	});
 
+	// ── Where each box is drawn ────────────────────────────────────────────
+	// At its saved place, or at its place in a reorganised picture
+	// (../../utils/reorganised.ts). The saved places were made for boxes of
+	// some size. When a box has another size now (a preview appeared, a run
+	// made it taller, it got more ports), when the saved places of a file
+	// just opened overlap at the sizes on screen, or when a box has no
+	// saved place (it came from the text), the layout engine (ELK) lays
+	// the whole view out again and that picture is drawn. It is kept in
+	// memory only: the layout file changes for what a person does. When
+	// every box is back at the size the saved places were made for, they
+	// are drawn again.
+	//
+	// `arrange` then turns places into the picture: an open container
+	// takes the size that holds what is inside it, and a box is kept
+	// inside its container. It moves no box because of another.
+	const ARRANGE_GAP_PX = 30;
+	/// A box as `arrange` takes it, with what is needed to give it its size
+	/// again when the screen has measured it.
+	interface BoxSpec {
+		box: ArrangeBox;
+		/// A box the screen sizes (a node, a closed group): what it is drawn
+		/// as, so a size measured for another shape of it is not used.
+		shape?: string;
+		/// An open container: its saved height, and its chrome.
+		chrome?: { savedH: number; of: ContainerChrome; configOpen: boolean };
+		/// A group or a loop, open or closed.
+		container?: boolean;
+	}
+	/// What is known of each saved layout text: the sizes its places were
+	/// made for, and the reorganised picture drawn over it.
+	const pictures = new PictureMemory();
+	/// Numbers the gestures that reorganise the view, for their undo step.
+	let gestureRun = 0;
+	/// The closed groups drawn open while a "comes from" link is followed,
+	/// before their folds are saved (`revealNode`).
+	const revealing = new Set<string>();
+	/// Counts the links followed: one that is no longer the last stops.
+	let revealRun = 0;
+	/// The last size the screen measured for each box in each shape it was
+	/// drawn as (keyed `id|shape`). A rebuild makes new node objects, which
+	/// carry no measured size until the screen measures them again, one
+	/// frame later.
+	const knownSizes = new Map<string, { w: number; h: number }>();
+	/// What the picture on screen was made from, and the picture.
+	let specsOnScreen: BoxSpec[] = [];
+	let boxesOnScreen: ArrangeBox[] = [];
+	let pictureOnScreen: Map<string, Arranged> = new Map();
+	let pictureMemo: PictureMemo | null = null;
+
+	function shapeOfLive(n: Node): string {
+		return `${n.type}:${drawnExpanded(!!n.data.pinnedOpen, n.data.config as Record<string, unknown>)}:${!!n.data.simplified}`;
+	}
+	/// The boxes at the sizes the screen has for them: measured now, else
+	/// measured last, else the guess the spec carries.
+	function sizedBoxes(specs: BoxSpec[], live: Node[]): ArrangeBox[] {
+		const liveById = new Map(live.map(n => [n.id, n]));
+		return specs.map((spec) => {
+			if (!spec.shape) return spec.box;
+			const id = spec.box.id;
+			const node = liveById.get(id);
+			const w = node?.measured?.width;
+			const h = node?.measured?.height;
+			if (node && w && h && shapeOfLive(node) === spec.shape) {
+				// Whole pixels: a size that wobbles by a fraction is the same size.
+				const size = { w: Math.ceil(w), h: Math.ceil(h) };
+				knownSizes.set(`${id}|${spec.shape}`, size);
+				return { ...spec.box, ...size };
+			}
+			const known = knownSizes.get(`${id}|${spec.shape}`);
+			return known ? { ...spec.box, ...known } : spec.box;
+		});
+	}
+	/// The picture for these boxes. An open container's strip wraps its text
+	/// at the width the box draws at, and that width comes out of the
+	/// picture (`pictureWithChrome`).
+	function pictureOf(specs: BoxSpec[], sized: ArrangeBox[], simplifiedView: boolean): Map<string, Arranged> {
+		const pad = containerPaddingPx(simplifiedView);
+		const opts = {
+			gap: ARRANGE_GAP_PX,
+			margin: { right: Math.min(40, pad.side), bottom: Math.min(40, pad.bottom) },
+			first: { root: { x: 0, y: 0 }, inside: { x: 40, y: 80 } },
+		};
+		const fonts = stripFonts();
+		pictureMemo = pictureWithChrome(sized, (box, i, width) => {
+			const chrome = specs[i].chrome;
+			if (!chrome) return box;
+			const strip = configStripPx(chrome.of, simplifiedView, chrome.configOpen, width, measureTextWidth, fonts);
+			return {
+				...box,
+				h: Math.max(chrome.savedH, containerMinHeightPx(chrome.of, simplifiedView, strip)),
+				top: containerChildrenTopPx(strip),
+			};
+		}, opts, pictureMemo);
+		return pictureMemo.picture;
+	}
+	/// The picture as it is before a gesture is recorded: every drawn box at
+	/// its place, an open container at the size the picture gives it, any
+	/// other box at the last size the screen had for it. What a gesture
+	/// saves is decided from this (`planGesture`), never from the live
+	/// nodes, which a rebuild can have put back at their old places.
+	function pictureBefore(): PictureBefore {
+		const sized = sizedBoxes(specsOnScreen, nodes);
+		const before = new Map<string, DrawnBox>();
+		specsOnScreen.forEach((spec, i) => {
+			const at = pictureOnScreen.get(spec.box.id);
+			if (!at) return;
+			const open = !!spec.box.open;
+			before.set(spec.box.id, {
+				x: at.x,
+				y: at.y,
+				w: open ? at.w : sized[i].w,
+				h: open ? at.h : sized[i].h,
+				...(spec.box.parent !== undefined ? { parent: spec.box.parent } : {}),
+				...(spec.container ? { container: true } : {}),
+				...(open ? { open: true } : {}),
+			});
+		});
+		return before;
+	}
+	/// The size of each drawn box the screen sizes, as measured now. Null
+	/// while one of them is not measured yet in the shape it is drawn as.
+	function leafSizes(): Sizes | null {
+		const live = new Map(nodes.map(n => [n.id, n]));
+		const sizes = new Map<string, string>();
+		for (const spec of specsOnScreen) {
+			if (!spec.shape) continue;
+			const node = live.get(spec.box.id);
+			const w = node?.measured?.width;
+			const h = node?.measured?.height;
+			if (!node || !w || !h || shapeOfLive(node) !== spec.shape) return null;
+			sizes.set(spec.box.id, `${Math.ceil(w)}x${Math.ceil(h)}`);
+		}
+		return sizes;
+	}
+
 	function buildNodes(projectNodes: typeof project.nodes, projectEdges: typeof project.edges, layoutMap?: Record<string, { x: number; y: number; w?: number; h?: number; expanded?: boolean; configOpen?: boolean }>, liveNodes: Node[] = []): Node[] {
 		// Pure merge step: overlay each node's layout entry (width/height/expanded)
 		// onto its config UP FRONT, so the structural parse (which carries none of
@@ -1240,7 +1359,7 @@
 		// Position is applied per-node below (also from the layout entry).
 		projectNodes = projectNodes.map(n => {
 			const e = layoutMap?.[n.id];
-			const expanded = expandedOf(e?.expanded, n);
+			const expanded = revealing.has(n.id) ? true : expandedOf(e?.expanded, n);
 			if (!e && expanded === undefined) return n;
 			const cfg = { ...(n.config as Record<string, unknown>) };
 			if (e?.w !== undefined) cfg.width = e.w;
@@ -1310,137 +1429,98 @@
 		for (const g of groupNodes) visitGroup(g);
 		const sortedNodes = [...sortedGroups, ...otherNodes];
 
-		// Placement for nodes with NO layout entry (e.g. just typed into the code
-		// panel, or a fresh file before ELK): stack them BELOW the laid-out content
-		// so they're visible without overlapping at the origin, instead of all
-		// landing at (0,0). This is the ONE placement rule, shared by the initial
-		// mount and every post-edit re-render (both go through buildNodes), so the
-		// two paths can't diverge (mount used to leave such nodes stacked at 0,0).
-		// Top-level only: a child with no entry stays at its own (parent-relative)
-		// position, which a later ELK/auto-organize resolves.
-		let nextFreeY = 0;
-		for (const n of sortedNodes) {
-			const e = layoutMap?.[n.id];
-			if (e) nextFreeY = Math.max(nextFreeY, e.y + (e.h ?? 120) + 40);
-		}
-		// Visible nodes with no saved position in the active view, with the
-		// fallback position this pass gave them. Nobody placed these: they were
-		// typed into the source tab, written by an agent, or the view is being
-		// shown for the first time (a fresh file, or the simplified view of a
-		// project only ever laid out in the builder). Every graph gesture that
-		// creates a node writes its layout entry in the same edit, so a node
-		// the user placed by hand never lands here. One rule follows, in
-		// `organizeUnplaced`: any unplaced node organizes the whole active
-		// view once, automatically, after which every visible node holds an
-		// entry and the next rebuild places nothing (a fixpoint).
-		const unplaced: Array<[string, { x: number; y: number }]> = [];
-
-		// Containment floors: an expanded container's drawn box grows to enclose
-		// its children, recursively, so a container child (a Loop inside a
-		// Group) can never render ejected outside its parent. Saved sizes win
-		// when already large enough; a full auto-organize recomputes properly.
-		// Measured DOM size of the currently-rendered node, if any. Used in
-		// simplified view so the containment floor reflects a node's REAL drawn size
-		// (a live-display card is bigger than the base square), keeping a grown child
-		// inside its parent. The square is only the lower bound before measurement.
-		const measuredOf = (id: string) => {
-			const live = liveNodes.find(ln => ln.id === id)?.measured;
-			return live?.width && live?.height ? { w: live.width, h: live.height } : undefined;
+		// Which nodes are drawn: one under a closed container is not.
+		const byId = new Map(sortedNodes.map(n => [n.id, n]));
+		const openOf = (n: (typeof projectNodes)[number]): boolean =>
+			drawnExpanded(pinnedIds.has(n.id), n.config as Record<string, unknown>);
+		const hiddenById = new Map<string, boolean>();
+		const hiddenOf = (n: (typeof projectNodes)[number]): boolean => {
+			const known = hiddenById.get(n.id);
+			if (known !== undefined) return known;
+			// Set first, so a ring of parents (never written by the parser) ends.
+			hiddenById.set(n.id, false);
+			const parent = byId.get((n.config as Record<string, string>)?.parentId ?? '');
+			const hidden = parent ? !openOf(parent) || hiddenOf(parent) : false;
+			hiddenById.set(n.id, hidden);
+			return hidden;
 		};
-		const floors = computeContainmentFloors(
-			sortedNodes.map(n => {
-				const cfg = n.config as Record<string, unknown>;
-				const entry = layoutMap?.[n.id];
-				const isContainer = isContainerNodeType(n.nodeType);
-				// ContainmentItem.w/h is the DRAWN size. A collapsed node keeps its
-				// saved expanded dims in config (restored on re-expand) but draws as a
-				// min-width chip; feeding the saved dims here would floor the parent at
-				// the node's pre-collapse footprint, so the parent never shrinks.
-				const pinned = pinnedIds.has(n.id);
-				const drawsAtConfigDims = n.nodeType === 'Annotation'
-					|| drawnExpanded(pinned, cfg);
-				// Simplified leaf: prefer the MEASURED size (real drawn footprint of the
-				// square or the live-display card), falling back to the base square as a
-				// lower bound before the DOM is measured. NEVER the builder min-width
-				// (>= 200px), which inflated the group's right edge on the rightmost
-				// node (the lopsided-gap bug). Builder leaf keeps its min-width.
-				const measured = simplified ? measuredOf(n.id) : undefined;
-				// The DRAWN footprint, branch order mirroring computeSizing
-				// exactly (simplified leaf first, then annotation/container
-				// saved dims, then expanded, then collapsed), so the floor
-				// can never disagree with what is drawn.
-				let w: number | undefined;
-				let h: number | undefined;
-				if (!isContainer && n.nodeType !== 'Annotation' && simplified) {
-					// Simplified view draws EVERY leaf as the square/card
-					// before any expanded check, so the floor reports the
-					// measured footprint, never config dims or the builder
-					// min-width (which inflated the group's right edge, the
-					// lopsided-gap bug).
-					w = Math.max(SIMPLIFIED_SQUARE_PX, measured?.w ?? 0);
-					h = Math.max(SIMPLIFIED_SQUARE_PX, measured?.h ?? 0);
-				} else if (drawsAtConfigDims) {
-					if (isContainer || n.nodeType === 'Annotation') {
-						w = cfg?.width as number | undefined;
-						h = cfg?.height as number | undefined;
-					} else {
-						// A saved width below the port minimum draws floored
-						// at that minimum; a width without a height is
-						// ignored (auto); dims absent means the expanded
-						// fallback. All one rule with computeSizing, so the
-						// parent can never size below what the child draws.
-						w = expandedProjectWidth(
-							cfg?.width as number | undefined,
-							cfg?.height as number | undefined,
-							n.inputs, n.outputs,
-						);
-						h = cfg?.width && cfg?.height ? cfg.height as number : undefined;
-					}
-				} else {
-					// Collapsed: the min-width chip (or, for a collapsed
-					// group in simplified view, the square).
-					w = simplified ? Math.max(SIMPLIFIED_SQUARE_PX, measured?.w ?? 0) : computeMinNodeWidth(n.inputs, n.outputs);
-					h = simplified ? Math.max(SIMPLIFIED_SQUARE_PX, measured?.h ?? 0) : undefined;
-				}
+		/// The container a drawn node sits in ('' at the top level).
+		const levelOf = (n: (typeof projectNodes)[number]): string => {
+			const pid = (n.config as Record<string, string>)?.parentId;
+			return pid && byId.has(pid) ? pid : '';
+		};
+		const drawn = sortedNodes.filter(n => !hiddenOf(n));
+
+		// The place of each box: in the reorganised picture drawn over
+		// this saved layout when there is one, else its saved place. A box
+		// with neither goes below the others (`arrange`) for the moment it
+		// takes to reorganise the view (`checkPicture`).
+		const shown = pictures.get(pictureKeyOf(layoutMap ?? {}, layoutVerb, revealing))?.picture;
+		const placeOfBox = (n: (typeof projectNodes)[number]): { x: number; y: number } | undefined =>
+			shown?.places.get(n.id) ?? layoutMap?.[n.id];
+		const containerMin = expandedContainerMinPx(simplified);
+		const specs: BoxSpec[] = drawn.map((n) => {
+			const cfg = n.config as Record<string, unknown>;
+			const isContainer = isContainerNodeType(n.nodeType);
+			const open = openOf(n);
+			const at = placeOfBox(n);
+			const base = { id: n.id, ...(levelOf(n) ? { parent: levelOf(n) } : {}), x: at?.x, y: at?.y };
+			if (n.nodeType === 'Annotation') {
+				return { box: { ...base, w: (cfg?.width as number) || 250, h: (cfg?.height as number) || 120, free: true } };
+			}
+			if (isContainer && open) {
+				// In a reorganised picture, the size that picture gives it.
+				const size = shown?.groupSizes.get(n.id) ?? { width: cfg?.width as number | undefined, height: cfg?.height as number | undefined };
 				return {
-					id: n.id,
-					parentId: cfg?.parentId as string | undefined,
-					container: isContainer && drawnExpanded(pinned, cfg),
-					x: entry?.x ?? n.position.x,
-					y: entry?.y ?? n.position.y,
-					w,
-					h,
+					container: true,
+					box: { ...base, w: Math.max(size.width ?? 0, containerMin.w), h: containerMin.h, open: true },
+					chrome: {
+						savedH: size.height ?? 0,
+						configOpen: cfg?.configOpen === true,
+						of: {
+							id: n.id,
+							nodeType: n.nodeType,
+							inputs: n.inputs ?? [],
+							outputs: n.outputs ?? [],
+							portLiterals: (n as typeof n & { portLiterals?: Record<string, unknown> }).portLiterals,
+							config: cfg,
+							metadataPorts: n.metadataPorts,
+							metadataInputs: n.metadataInputs,
+						},
+					},
 				};
-			}),
-			{ w: 280, h: 120 },
-			{ right: 40, bottom: 40 },
-		);
+			}
+			// A box the screen sizes. Until it has, a guess: the square in
+			// the simplified view, else the width `computeSizing` gives it
+			// and a usual height.
+			const shape = `${isContainer ? 'groupCollapsed' : 'project'}:${open}:${simplified}`;
+			if (simplified) return { box: { ...base, w: SIMPLIFIED_SQUARE_PX, h: SIMPLIFIED_SQUARE_PX }, shape, container: isContainer };
+			if (!isContainer && open) {
+				const bothDims = cfg?.width && cfg?.height;
+				return {
+					box: {
+						...base,
+						w: expandedProjectWidth(cfg?.width as number | undefined, cfg?.height as number | undefined, n.inputs, n.outputs),
+						h: bothDims ? cfg.height as number : 120,
+					},
+					shape,
+				};
+			}
+			return { box: { ...base, w: computeMinNodeWidth(n.inputs, n.outputs), h: 120 }, shape, container: isContainer };
+		});
+		const sized = sizedBoxes(specs, liveNodes);
+		const picture = pictureOf(specs, sized, simplified);
+		specsOnScreen = specs;
+		boxesOnScreen = sized;
+		pictureOnScreen = picture;
+		for (const key of knownSizes.keys()) if (!byId.has(key.slice(0, key.indexOf('|')))) knownSizes.delete(key);
 
 		const built = sortedNodes.map((n) => {
 			const isGroup = isContainerNodeType(n.nodeType);
 			const isAnnotation = n.nodeType === 'Annotation';
 			const rawParentId = (n.config as Record<string, string>)?.parentId;
-			// Walk up the ancestor chain: hide if any ancestor is collapsed
-			let hiddenByCollapsedGroup = false;
-			let parentGroupExpanded = true;
-			if (rawParentId) {
-				const directParent = projectNodes.find(g => g.id === rawParentId);
-				parentGroupExpanded = directParent
-					? drawnExpanded(pinnedIds.has(directParent.id), directParent.config as Record<string, unknown>)
-					: false;
-				// Check full ancestor chain
-				let pid: string | undefined = rawParentId;
-				while (pid) {
-					const ancestor = projectNodes.find(g => g.id === pid);
-					if (!ancestor) break;
-					if (!drawnExpanded(pinnedIds.has(ancestor.id), ancestor.config as Record<string, unknown>)) {
-						hiddenByCollapsedGroup = true;
-						break;
-					}
-					pid = (ancestor.config as Record<string, string>)?.parentId;
-				}
-			}
-			const parentId = (rawParentId && parentGroupExpanded && !hiddenByCollapsedGroup) ? rawParentId : undefined;
+			const hiddenByCollapsedGroup = hiddenOf(n);
+			const parentId = !hiddenByCollapsedGroup && rawParentId && byId.has(rawParentId) ? rawParentId : undefined;
 
 			const configWidth = (n.config as Record<string, number>)?.width;
 			const configHeight = (n.config as Record<string, number>)?.height;
@@ -1453,48 +1533,33 @@
 				let pid: string | undefined = rawParentId;
 				while (pid) {
 					nestingDepth++;
-					const p = projectNodes.find(g => g.id === pid);
+					const p = byId.get(pid);
 					pid = p ? (p.config as Record<string, string>)?.parentId : undefined;
 				}
 			}
-			// One sizing ladder (shared with applyNodeSizing). Group expanded dims
-			// fall back to the saved layout entry when config doesn't specify, and
-			// are floored by the children-containment minimum (see above).
-			const layoutEntry = layoutMap?.[n.id];
-			const floor = isGroup && isExpanded ? floors.get(n.id) : undefined;
+			// One sizing ladder (shared with applyNodeSizing). An open
+			// container draws at the size the picture gives it: its saved
+			// size, grown to hold its ports and its children.
+			const drawnAt = picture.get(n.id);
+			const drawnOpen = isGroup && isExpanded && drawnAt !== undefined;
 			const sizing = computeSizing({
 				isGroup,
 				isAnnotation,
 				isExpanded,
-				configWidth: floor && configWidth !== undefined ? Math.max(configWidth, floor.w) : configWidth,
-				configHeight: floor && configHeight !== undefined ? Math.max(configHeight, floor.h) : configHeight,
-				fallbackWidth: floor ? Math.max(layoutEntry?.w ?? 0, floor.w) : layoutEntry?.w,
-				fallbackHeight: floor ? Math.max(layoutEntry?.h ?? 0, floor.h) : layoutEntry?.h,
+				configWidth: drawnOpen ? drawnAt.w : configWidth,
+				configHeight: drawnOpen ? drawnAt.h : configHeight,
 				inputs: n.inputs,
 				outputs: n.outputs,
 				nestingDepth,
 				simplified,
 			});
 
-			// Position is layout's job: the merge places a node at its saved layout
-			// entry when present. A node with NO entry is placed somewhere visible
-			// for the moment (top-level: below existing laid-out content; a child:
-			// its parent-relative position) and reported as unplaced, which
-			// organizes the view (see `unplaced` above). Hidden nodes are not
-			// reported: an organize never writes them, so they would ask forever.
-			// This single placement rule lives here so mount and re-render agree.
-			// (`n.position` is the structural parse's 0,0.)
-			let position: { x: number; y: number };
-			if (layoutEntry) {
-				position = { x: layoutEntry.x, y: layoutEntry.y };
-			} else if (!rawParentId) {
-				position = { x: 0, y: nextFreeY };
-				nextFreeY += 140;
-				if (!hiddenByCollapsedGroup) unplaced.push([n.id, position]);
-			} else {
-				position = n.position;
-				if (!hiddenByCollapsedGroup) unplaced.push([n.id, position]);
-			}
+			// A hidden node has no place in the picture; it keeps the one
+			// the layout has for it, which nothing reads until it is shown.
+			const layoutEntry = layoutMap?.[n.id];
+			const position = drawnAt
+				? { x: drawnAt.x, y: drawnAt.y }
+				: { x: layoutEntry?.x ?? 0, y: layoutEntry?.y ?? 0 };
 
 			return {
 				id: n.id,
@@ -1564,64 +1629,7 @@
 				parentId,
 			};
 		});
-		if (unplaced.length > 0) {
-			// Deferred: buildNodes runs inside reactive derivations, and the
-			// organize writes layout, which would mutate engine state mid-derive.
-			const verb = layoutVerb;
-			queueMicrotask(() => {
-				if (destroyed) return;
-				organizeUnplaced(verb, unplaced);
-			});
-		}
 		return built;
-	}
-
-	// The one automatic organize: fired by a rebuild that found unplaced
-	// nodes (see buildNodes). Runs at most one ELK pass at a time; a rebuild
-	// landing mid-run (live data, another external edit) queues one re-check
-	// instead of racing a second `nodes =` write. After a run that APPLIED,
-	// every visible node has an entry, so the re-check finds nothing and stops
-	// (the fixpoint). After a run that FAILED (ELK refused the graph; the user
-	// saw the toast), the fallback placements are persisted as real entries
-	// so the rebuild stops asking. 'view-changed' leaves the new view to its
-	// own rebuild, which is exactly what the queued re-check is.
-	let organizeInFlight: Promise<OrganizeOutcome> | null = null;
-	let organizeRecheck = false;
-	function organizeUnplaced(verb: LayoutVerb, fallback: Array<[string, { x: number; y: number }]>): void {
-		if (organizeInFlight) { organizeRecheck = true; return; }
-		// The camera is fitted only when this organize is what first
-		// reveals the canvas. Later ones (an agent or the source tab adding
-		// nodes) keep the zoom and position the person left: fitting each
-		// time yanked the view back out on every edit.
-		organizeInFlight = runAutoOrganize(!canvasReady, false);
-		void organizeInFlight.then((outcome) => {
-			if (outcome === 'failed') {
-				persistLayoutEdit((layout) => fallback.reduce(
-					(l, [id, p]) => updateLayoutEntry(l, id, p.x, p.y, undefined, undefined, undefined, undefined, verb),
-					layout,
-				));
-			}
-			if (outcome !== 'destroyed') canvasReady = true;
-		}).catch((err) => {
-			// `runAutoOrganize` turns an ELK refusal into 'failed', but a
-			// throw around it (the measure loop, the layout write) rejects
-			// here. The canvas is revealed whatever happened: a blank,
-			// unclickable editor with only a console line to say why is
-			// the one outcome nobody can recover from.
-			console.error('[auto-organize] layout of unplaced nodes failed', err);
-			if (!destroyed) canvasReady = true;
-		}).finally(() => {
-			organizeInFlight = null;
-			if (!organizeRecheck || destroyed) return;
-			organizeRecheck = false;
-			// Re-derive against the ACTIVE view: an entry-less visible node
-			// means the mid-run rebuild (or a view switch) still needs a pass.
-			const entries = parseLayoutCode(layoutCode, layoutVerb);
-			const still: Array<[string, { x: number; y: number }]> = nodes
-				.filter(n => !n.hidden && !entries[n.id])
-				.map(n => [n.id, n.position]);
-			if (still.length > 0) organizeUnplaced(layoutVerb, still);
-		});
 	}
 
 	// The INITIAL graph snapshot, seeded ONCE from the props. The live
@@ -2229,39 +2237,14 @@
 		});
 	});
 
-	// A node whose content grows on its own (a QR code or an image arrives, a feed
-	// fills, a debug value gets longer) takes more room than the layout gave it, and
-	// would overlap its neighbours. So in both views, when a leaf's measured size
-	// differs from the size the layout on screen was computed for, the whole view is
-	// laid out again. That overrides hand-placed positions, accepted in exchange for
-	// never showing overlaps. Keyed off the REAL measured sizes of leaf
-	// (non-container) nodes, so it catches any resize without a "has live display"
-	// predicate, and never loops: auto-organize moves nodes and sizes containers, it
-	// never changes a leaf's content-driven size.
-	//
-	// `laidOutFor` is what each view's layout was computed for: runAutoOrganize
-	// records the leaf sizes it laid out with, and a view whose layout came from the
-	// saved file takes the first settled sizes it is seen at. Comparing against it,
-	// rather than against the previous reading, is what keeps a view toggle quiet:
-	// the sizes swing from one view's boxes to the other's and back, and a toggle
-	// that ends at the sizes the layout was made for changes nothing.
-	const laidOutFor = new Map<LayoutVerb, Map<string, string>>();
-	function leafSizes(): Map<string, string> {
-		return new Map(
-			nodes
-				.filter(n => !n.hidden && (n.type === 'project' || n.type === 'groupCollapsed'))
-				.map(n => [n.id, `${n.measured?.width ?? 0}x${n.measured?.height ?? 0}`]),
-		);
-	}
-	let resizeCheckTimer: ReturnType<typeof setTimeout> | null = null;
 	// True once the component is torn down, so an in-flight async organize that
 	// resolves after teardown does not write `nodes` / persist on dead state.
 	let destroyed = false;
 	// Nothing is moved under the person's hand: while a pointer is held (dragging
 	// a node, pulling a resize handle, stretching a text box, drawing a selection)
-	// a check that lands waits for the release.
+	// the picture stays as it is, and is looked at again at the release.
 	let pointerHeld = false;
-	let resizeCheckAfterRelease = false;
+	let sizesChangedWhileHeld = false;
 	// Where the pointer last was, in window coordinates: what a group toggle's
 	// zoom is centered on. Null while the pointer is outside the window (or
 	// before it first came in), so a zoom never centers on where it left.
@@ -2269,16 +2252,37 @@
 	const trackPointer = (e: PointerEvent) => { lastPointer = { clientX: e.clientX, clientY: e.clientY }; };
 	// `pointerout` with nothing it moved into is the pointer leaving the window.
 	const forgetPointer = (e: PointerEvent) => { if (!e.relatedTarget) lastPointer = null; };
+	// Counts the holds, so a release that is still waiting its turn does
+	// not let go of a pointer pressed again since.
+	let holds = 0;
 	const holdPointer = (e: PointerEvent) => {
+		holds++;
 		pointerHeld = true;
 		trackPointer(e);
 		// The person took hold of the canvas: a group toggle's zoom stops where it is.
 		stopGroupZoom();
 	};
+	// `pointerup` comes before the `mouseup` that ends a drag or a resize.
+	// The picture is looked at again only once those have run and the
+	// gesture is recorded: redrawing first would put the box back where it
+	// was, without a measured size, under the handler that is about to read
+	// where it was dropped.
 	const releasePointer = () => {
-		pointerHeld = false;
-		if (resizeCheckAfterRelease) { resizeCheckAfterRelease = false; scheduleResizeCheck(); }
+		const hold = holds;
+		setTimeout(() => {
+			if (destroyed || hold !== holds) return;
+			pointerHeld = false;
+			if (sizesChangedWhileHeld) { sizesChangedWhileHeld = false; settleSizes(); }
+			scheduleCheck();
+			for (const go of waitingForRelease.splice(0)) go();
+		}, 0);
 	};
+	/// Resolves once no pointer is held (at once when none is), or the
+	/// editor is closed.
+	const waitingForRelease: Array<() => void> = [];
+	function released(): Promise<void> {
+		return pointerHeld && !destroyed ? new Promise(go => waitingForRelease.push(go)) : Promise.resolve();
+	}
 	// Capture phase, so a node that stops the event from bubbling still counts.
 	$effect(() => {
 		window.addEventListener('pointerdown', holdPointer, true);
@@ -2296,42 +2300,162 @@
 	});
 	onDestroy(() => {
 		destroyed = true;
-		if (resizeCheckTimer) { clearTimeout(resizeCheckTimer); resizeCheckTimer = null; }
 		stopGroupZoom();
+		// Whoever waits for the pointer finds the editor closed.
+		for (const go of waitingForRelease.splice(0)) go();
 	});
-	/// Debounced so a burst of streaming updates (and the frames a resize takes to
-	/// settle) triggers one check, not dozens.
-	function scheduleResizeCheck(): void {
-		if (resizeCheckTimer) clearTimeout(resizeCheckTimer);
-		resizeCheckTimer = setTimeout(checkResize, 250);
-	}
-	function checkResize(): void {
-		resizeCheckTimer = null;
+	/// An open container takes the size that holds what is inside it: draw
+	/// the graph again when the sizes on screen give its boxes another
+	/// picture than the one drawn. Costs a comparison per box otherwise.
+	function settleSizes(): void {
 		if (destroyed) return;
-		if (pointerHeld) { resizeCheckAfterRelease = true; return; }
-		// An organize running now records its own sizes when it lands, and its
-		// end schedules another check. A view with unplaced nodes is
-		// `organizeUnplaced`'s job.
-		if (organizesRunning > 0) return;
-		const entries = parseLayoutCode(layoutCode, layoutVerb);
-		if (!nodes.every(n => n.hidden || entries[n.id])) return;
-		const now = leafSizes();
-		const base = laidOutFor.get(layoutVerb);
-		// Only a node the layout already placed counts: a new one has no size to
-		// differ from, and a removed one leaves nothing to overlap.
-		const resized = base !== undefined && [...now].some(([id, size]) => base.has(id) && base.get(id) !== size);
-		if (!resized) { laidOutFor.set(layoutVerb, now); return; }
-		// No fitView (don't yank the camera mid-run); non-undoable (an
-		// automatic re-flow is not a user action, must not pollute the undo stack).
-		void runAutoOrganize(false, false);
+		if (pointerHeld) { sizesChangedWhileHeld = true; return; }
+		const sized = sizedBoxes(specsOnScreen, nodes);
+		if (sameBoxes(sized, boxesOnScreen)) return;
+		const picture = pictureOf(specsOnScreen, sized, simplified);
+		boxesOnScreen = sized;
+		if (sameArrangement(picture, pictureOnScreen)) return;
+		rebuildFromProjection();
+	}
+
+	// A box whose content grows on its own (a QR code or an image arrives, a
+	// feed fills, a debug value gets longer) can come to cover its neighbour,
+	// and a view can open with such a box already grown, or with a box that
+	// has no saved place. `checkPicture` looks at what is on screen once the
+	// sizes have stopped moving and picks the picture to draw
+	// (`choosePicture`): the saved places, or the view laid out again by
+	// ELK. What it draws is never written and is no undo entry.
+	const CHECK_AFTER_MS = 250;
+	let checkTimer: ReturnType<typeof setTimeout> | null = null;
+	/// The reorganisations in flight. The check waits for them: a gesture's
+	/// own (`reorganiseAndSave`) is about to save places for the new sizes.
+	let reorganising = 0;
+	/// The check running, for the ones that wait for the picture to settle.
+	let checking: Promise<void> | null = null;
+	/// When the screen is looked at, and what is still due.
+	const looks = new LookSchedule();
+	/// What the screen shows now (`screenState`). Null while a drawn box is
+	/// not measured.
+	function shownState(): string | null {
+		const sizes = leafSizes();
+		return sizes ? screenState(keyOf(engine.layoutCode, layoutVerb), specsOnScreen.map(spec => spec.box.id), sizes) : null;
+	}
+	function scheduleCheck(): void {
+		if (destroyed) return;
+		if (checkTimer) clearTimeout(checkTimer);
+		checkTimer = setTimeout(() => {
+			checkTimer = null;
+			void checkPicture();
+		}, CHECK_AFTER_MS);
+	}
+	function checkPicture(): Promise<void> {
+		if (checking) return checking;
+		if (destroyed) return Promise.resolve();
+		// Held back while the pointer is down, while a reorganisation is in
+		// flight, and until every box is measured. It stays due (`looks`):
+		// the release, the end of the reorganisation, or the measuring
+		// brings it back.
+		const state = shownState();
+		if (!looks.due(state, pointerHeld || reorganising > 0) || state === null) return Promise.resolve();
+		looks.lookedAt(state);
+		const now = leafSizes()!;
+		const verb = layoutVerb;
+		const saved = parseLayoutCode(engine.layoutCode, verb);
+		const key = keyOf(engine.layoutCode, verb);
+		const drawn = specsOnScreen.map(spec => spec.box.id);
+		const todo = pictures.look(key, now, drawn, new Set(Object.keys(saved)), () => !anyOverlap(boxesOnScreen, pictureOnScreen));
+		if (todo === 'nothing') return Promise.resolve();
+		if (todo === 'redraw') {
+			rebuildFromProjection();
+			return Promise.resolve();
+		}
+		// ELK already left a drawn box out of this very screen, and would
+		// again: what is drawn stands until a box or a size changes.
+		if (!looks.mayAsk(state)) return Promise.resolve();
+		reorganising++;
+		// No picture could be made: what is on screen stands for these
+		// sizes, so the check stops asking.
+		const keepWhatIsDrawn = (): void => {
+			if (destroyed || layoutVerb !== verb || keyOf(engine.layoutCode, verb) !== key) return;
+			pictures.setPicture(key, {
+				places: new Map([...pictureOnScreen].map(([id, at]) => [id, { x: at.x, y: at.y }])),
+				groupSizes: new Map(),
+				sizes: leafSizes() ?? now,
+			});
+		};
+		checking = elkPicture().then((result) => {
+			if (result === 'destroyed' || result === 'view-changed') return;
+			// The saved layout changed while ELK worked (a gesture, a write
+			// from outside): this picture was for another one. And nothing
+			// moves under a held pointer: the release looks again.
+			if (pointerHeld || keyOf(engine.layoutCode, verb) !== key) return;
+			if (result === 'failed') {
+				// ELK refused the graph (the person saw the toast).
+				keepWhatIsDrawn();
+				return;
+			}
+			const picture = enginePicture(result.positions, result.groupSizes, result.drawn, result.madeFor ?? now);
+			if (result.state !== null && result.drawn.some(id => !picture.places.has(id))) looks.leftOut(result.state);
+			pictures.setPicture(key, picture);
+			rebuildFromProjection();
+		}).catch((err) => {
+			console.error('[auto-organize] reorganising the view failed', err);
+			keepWhatIsDrawn();
+		}).finally(() => {
+			reorganising--;
+			checking = null;
+			// A size that moved, or a box that arrived, while ELK worked.
+			scheduleCheck();
+		});
+		return checking;
+	}
+	/// A gesture changed a box's size (a fold, an unfold, a resize by
+	/// hand): lay the view out again around it and save every place, in
+	/// the undo step of the gesture (`burst`). Resolves true once that is
+	/// drawn, false when the view changed or the editor closed meanwhile.
+	async function reorganiseAndSave(burst: string): Promise<boolean> {
+		const verb = layoutVerb;
+		const key = keyOf(engine.layoutCode, verb);
+		reorganising++;
+		try {
+			// The screen draws the gesture first, so ELK is fed the new size.
+			await tick();
+			await new Promise<void>(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+			for (;;) {
+				// Nothing moves under a held pointer: ELK is asked once it
+				// is let go, and again if it was pressed while ELK worked.
+				await released();
+				const result = await elkPicture();
+				if (result === 'destroyed' || result === 'view-changed') return false;
+				if (pointerHeld) continue;
+				// Saved only as part of the gesture's own undo step. When
+				// the person did something else meanwhile (another gesture,
+				// an edit of the source, an undo), that stands, and the
+				// check reorganises on screen if it has to.
+				if (result !== 'failed' && keyOf(engine.layoutCode, verb) === key && engine.endsWithBurst(burst)) saveElkPicture(result, verb, burst);
+				break;
+			}
+			await tick();
+			return !destroyed && layoutVerb === verb;
+		} finally {
+			reorganising--;
+			scheduleCheck();
+		}
 	}
 	$effect(() => {
-		// Read measured sizes reactively so this re-runs when xyflow re-measures,
-		// and the view so a toggle re-checks against the new view's layout.
+		// Read the measured sizes reactively, so this runs when xyflow
+		// measures a node again, and the view, so a toggle looks at the
+		// new view's saved places.
+		for (const n of nodes) { void n.measured?.width; void n.measured?.height; }
 		void layoutVerb;
-		leafSizes();
-		untrack(scheduleResizeCheck);
+		untrack(() => {
+			settleSizes();
+			// A run redraws the boxes at every event: the wait starts again
+			// only for a screen that changed, or for a look still due.
+			if (looks.shows(shownState())) scheduleCheck();
+		});
 	});
+	onDestroy(() => { if (checkTimer) clearTimeout(checkTimer); });
 
 	let selectedNodeId = $state<string | null>(null);
 
@@ -2561,7 +2685,7 @@
 	// height prop so xyflow reads the real DOM size into `n.measured`, which is what
 	// the layout engine consumes. `min-width`/`min-height` floor the empty square;
 	// `max-width` caps a runaway card. When a live display appears and the node
-	// resizes, the resize check (`checkResize`) lays the view out again around it.
+	// resizes, the picture is worked out again around it (`settleSizes`).
 	// A `function` (hoisted), not a const arrow: computeSizing runs during the
 	// `$state.raw(buildNodes(...))` initializer above, so a const declared here
 	// would be in its temporal dead zone (the "Loading graph..." crash).
@@ -2607,8 +2731,7 @@
 	/// width without a height draws auto at the fallback, so the width
 	/// alone is ignored, matching computeSizing's both-dims gate), else
 	/// max(320, port minimum). The one definition, shared with the
-	/// containment floors, so a parent can never size below what its
-	/// child actually draws.
+	/// size the picture guesses for it before the screen has measured it.
 	function expandedProjectWidth(
 		configWidth: number | undefined,
 		configHeight: number | undefined,
@@ -2744,45 +2867,52 @@
 		return portYMap;
 	}
 
-	// `undoable`: a user-initiated organize (palette button, collapse/expand,
-	// first-show) records an undo entry; an AUTOMATIC re-flow (a node resized
-	// because live-display content arrived) persists without one, so a streaming
-	// run can't bury the user's real edits under reflow frames.
-	// Outcome of an organize: it APPLIED, or it bailed because the active view
-	// CHANGED mid-run (the new view's own rebuild organizes it if it needs
-	// it), or because the component was DESTROYED, or ELK FAILED (nothing
-	// moved, the user was told by toast). `organizeUnplaced` persists its
-	// fallback placements only on 'failed', and re-inferring the reason at the
-	// call site is fragile, so it's returned explicitly.
-	type OrganizeOutcome = 'applied' | 'view-changed' | 'destroyed' | 'failed';
-	/// Organizes in progress, whoever started them: the resize check stands back
-	/// while one runs, and each one's end re-checks, so a node that grew while ELK
-	/// was busy still gets its layout.
-	let organizesRunning = 0;
-	async function runAutoOrganize(andFitView = false, undoable = true): Promise<OrganizeOutcome> {
-		organizesRunning++;
+	// What ELK gave: a place for each drawn box and a size for each open
+	// container. Or why there is none: the active view CHANGED mid-run, the
+	// component was DESTROYED, or ELK FAILED (the person was told by toast).
+	type ElkPicture = {
+		/// The sizes on screen when ELK started: what its picture is made
+		/// for. Null when a box was not measured by then.
+		madeFor: Sizes | null;
+		/// The boxes drawn when ELK started.
+		drawn: string[];
+		/// What the screen showed when ELK started (`shownState`).
+		state: string | null;
+		positions: Map<string, { x: number; y: number }>;
+		groupSizes: Map<string, { width: number; height: number }>;
+	};
+	type ElkOutcome = ElkPicture | 'view-changed' | 'destroyed' | 'failed';
+	/// Auto Organize: the person asked for the whole view to be laid out. It
+	/// is their gesture, so every drawn box is saved where ELK put it, as
+	/// one undo step.
+	async function runAutoOrganize(andFitView = false): Promise<'applied' | 'view-changed' | 'destroyed' | 'failed'> {
+		const verb = layoutVerb;
+		reorganising++;
 		try {
-			return await organizeOnce(andFitView, undoable);
+			const result = await elkPicture();
+			if (typeof result === 'string') return result;
+			saveElkPicture(result, verb);
 		} finally {
-			organizesRunning--;
-			scheduleResizeCheck();
+			reorganising--;
+			scheduleCheck();
 		}
+		if (andFitView) setTimeout(() => { if (!destroyed) doFitView(); }, 50);
+		return 'applied';
 	}
-	async function organizeOnce(andFitView: boolean, undoable: boolean): Promise<OrganizeOutcome> {
-		// The view this organize is FOR. ELK runs across an up-to-2s measure-wait,
-		// during which the user can toggle views or close the editor. The result is
-		// only valid for the view that was active at entry, so the apply step below
-		// bails if the active view changed (or the component was destroyed) by the
-		// time ELK resolves. Without this, a reflow scheduled in simplified view
-		// could resolve after a toggle and persist BUILDER positions (wrong verb,
-		// non-undoable), or write `nodes` on a torn-down component.
-		const startVerb = layoutVerb;
-		// Wait until every visible node has a measured DOM size before reading
-		// sizes. ELK is only as good as the sizes it's fed: a node measured at a
+	/// Save the places ELK gave, made for the sizes on screen. Only places:
+	/// a size in the layout is one a person chose.
+	function saveElkPicture(result: ElkPicture, verb: LayoutVerb, burst?: string): void {
+		const { places } = enginePicture(result.positions, result.groupSizes, result.drawn, result.madeFor ?? new Map());
+		recordEdit([], (layout) => savePicture(layout, places, verb), undefined, burst);
+		if (result.madeFor) pictures.setMadeFor(keyOf(engine.layoutCode, verb), result.madeFor);
+	}
+	/// Wait until every drawn node has a measured size that has stopped
+	/// moving, a frame at a time, for 2 seconds at most.
+	async function sizesSettled(): Promise<void> {
+		// ELK is only as good as the sizes it's fed: a node measured at a
 		// stale (pre-toggle) size makes ELK place neighbours against the wrong
-		// edge (the "node stuck to the collapsed group" bug). The palette path got
-		// this right by waiting externally; doing it HERE makes every caller
-		// correct (collapse/expand, mount, manual) with one wait. Cap at 2s.
+		// edge (the "node stuck to the collapsed group" bug). Waiting HERE
+		// makes every caller correct with one wait.
 		{
 			// Wait until sizes are not just present but STABLE across two reads. A
 			// bare "every node has a measured size" check breaks too early right after
@@ -2801,7 +2931,7 @@
 			// A frame OR the rest of the cap, whichever comes first. A
 			// hidden webview is served no animation frames at all, so a
 			// bare `requestAnimationFrame` wait there never resolves:
-			// the organize hangs, and with it the promise the canvas
+			// the wait hangs, and with it the promise the canvas
 			// waits on to become visible. Open a .weft, switch tabs, come
 			// back to a blank graph.
 			const nextFrame = () => new Promise<void>(resolve => {
@@ -2855,6 +2985,24 @@
 				);
 			}
 		}
+	}
+	/// Lay the drawn graph out with ELK, at the sizes on screen. The result
+	/// is for the view that was active at entry: ELK runs across the wait
+	/// above, during which the person can toggle views or close the editor.
+	async function elkPicture(): Promise<ElkOutcome> {
+		const startVerb = layoutVerb;
+		await sizesSettled();
+		if (destroyed) return 'destroyed';
+		if (layoutVerb !== startVerb) return 'view-changed';
+		const madeFor = leafSizes();
+		const drawn = nodes.filter(n => !n.hidden).map(n => n.id);
+		const state = shownState();
+		// A size the layout has for an open container is one a person
+		// gave it by hand: ELK keeps it at least that big.
+		const chosenSizes = new Map<string, { width: number; height: number }>();
+		for (const [id, e] of Object.entries(parseLayoutCode(engine.layoutCode, startVerb))) {
+			if (e.w !== undefined && e.h !== undefined) chosenSizes.set(id, { width: e.w, height: e.h });
+		}
 		const sizes = new Map<string, { width: number; height: number }>();
 		for (const n of nodes) {
 			if (n.measured?.width && n.measured?.height) {
@@ -2873,13 +3021,21 @@
 		}
 
 		// Build current node/edge data from SvelteFlow state (not stale project prop)
+		// ELK is told what is drawn: a container is open when it is drawn
+		// open (`group`, which a pin can make it whatever its config
+		// says), and a box whose container is not in the program is at the
+		// top level, where it is drawn. Reading the config for either
+		// would leave such a box with no place.
+		const known = new Set(nodes.map(n => n.id));
 		const currentNodes = nodes.map(n => ({
 			id: n.id,
 			nodeType: n.data.nodeType as string,
 			label: (n.data.label as string | null) || null,
-			config: (n.data.config as Record<string, unknown>) || {},
+			config: n.type === 'group' || n.type === 'groupCollapsed'
+				? { ...(n.data.config as Record<string, unknown>), expanded: n.type === 'group' }
+				: (n.data.config as Record<string, unknown>) || {},
 			position: n.position,
-			parentId: (n.data.config as Record<string, string>)?.parentId,
+			parentId: known.has((n.data.config as Record<string, string>)?.parentId ?? '') ? (n.data.config as Record<string, string>).parentId : undefined,
 			inputs: inputsOf(n.data.inputs),
 			outputs: outputsOf(n.data.outputs),
 			metadataPorts: n.data.metadataPorts as MetadataPort[] | undefined,
@@ -2905,58 +3061,33 @@
 		for (const n of nodes) {
 			if (typeof n.data.boxWidth === 'number') boxWidths.set(n.id, n.data.boxWidth);
 		}
-		return autoOrganize(currentNodes, rawEdges, sizes, portPositions, simplified, boxWidths).then(({ positions, groupSizes }) => {
-			// The view changed (toggle) or the editor closed while ELK ran: this
-			// result is stale, discard it rather than write the wrong view's layout
-			// or mutate a destroyed component. (layoutVerb is the view identity:
-			// @slayout in simplified, @layout in builder.)
+		return autoOrganize(currentNodes, rawEdges, sizes, portPositions, simplified, boxWidths, chosenSizes).then((result): ElkOutcome => {
+			// The view changed (toggle) or the editor closed while ELK ran:
+			// this result is for a view no longer shown.
 			if (destroyed) return 'destroyed';
 			if (layoutVerb !== startVerb) return 'view-changed';
-			// The sizes this layout is for: the resize check compares against them.
-			laidOutFor.set(startVerb, leafSizes());
-			nodes = nodes.map((n) => {
-				const pos = positions.get(n.id);
-				const groupSize = groupSizes.get(n.id);
-				let updated = n;
-				if (pos) updated = { ...updated, position: pos };
-				if (groupSize) {
-					const w = groupSize.width;
-					const h = groupSize.height;
-					const newConfig = { ...(updated.data.config as Record<string, unknown>), width: w, height: h };
-					// An expanded container's strip wraps at the width it now draws at.
-					const boxWidth = typeof updated.data.boxWidth === 'number' ? { boxWidth: w } : {};
-					updated = { ...updated, style: `width: ${w}px; height: ${h}px;`, data: { ...updated.data, config: newConfig, ...boxWidth } };
-				}
-				return updated;
-			});
-			// ELK positions are LAYOUT, not source. Persist EVERY visible node, not
-			// only the ones ELK repositioned: ELK may leave a node in place (no
-			// `positions` entry), and a collapse/expand toggle drives this path
-			// precisely to persist the toggled node's `expanded` flag. Gating on ELK
-			// movement dropped that flag for untouched nodes, so they snapped back to
-			// their default on the next rebuild (the intermittent recollapse). Hidden
-			// nodes (display:none under a collapsed ancestor) keep their stored entry.
-			// Undoable (user-initiated) captures one reversible layout action; an
-			// automatic re-flow persists with no undo entry.
-			const persistAll = (layout: string) => {
-				let next = layout;
-				for (const n of nodes) {
-					if (n.hidden) continue;
-					next = layoutUpdateAny(n)(next);
-				}
-				return next;
-			};
-			if (undoable) recordEdit([], persistAll);
-			else persistLayoutEdit(persistAll);
-			if (andFitView) setTimeout(() => doFitView(), 50);
-			return 'applied';
+			return { ...result, madeFor, drawn, state };
 		}, (e: unknown) => {
 			// ELK refused the graph. Nothing moved, and the user has to be
 			// told, because from the canvas a failed organize and a no-op
 			// look the same.
 			if (!destroyed) toast.error(`Auto organize failed: ${e instanceof Error ? e.message : String(e)}`, { duration: 8000 });
-			return 'failed';
+			return 'failed' as const;
 		});
+	}
+	/// Whether the picture has settled: the sizes on screen have stopped
+	/// moving and the picture drawn is the one for them. False when the
+	/// view changed or the editor closed meanwhile.
+	async function pictureSettled(): Promise<boolean> {
+		const verb = layoutVerb;
+		await sizesSettled();
+		if (destroyed || layoutVerb !== verb) return false;
+		settleSizes();
+		await tick();
+		if (checkTimer) { clearTimeout(checkTimer); checkTimer = null; }
+		await checkPicture();
+		await tick();
+		return !destroyed && layoutVerb === verb;
 	}
 
 	/** Apply a host parseResult (a text-tab edit, focus change, background
@@ -2970,43 +3101,34 @@
 
 	// Fit view to graph on initial load
 	let hasFitView = $state(false);
-	// Hide canvas until the first layout is settled, to avoid a flash of
-	// unorganized positions. Set by the mount effect when every node already
-	// had a saved position, or by the unplaced-node organize otherwise.
+	// Hide canvas until the first picture is settled, to avoid a flash of
+	// boxes at places that are about to change.
 	let canvasReady = $state(false);
-	// The mount only fits the view. Laying out a view that has no positions
-	// (a fresh file, a view shown for the first time, nodes that arrived from
-	// the source tab or an agent) is not a mount concern: buildNodes reports
-	// every visible node without a saved position and `organizeUnplaced`
-	// organizes the view, on mount and at any later time alike, so there is
-	// exactly one path that decides "this needs a layout".
+	// The mount only waits for the first picture, fits the view and shows
+	// the canvas. A view with no places, or with places that do not fit
+	// the sizes on screen, is not a mount concern: `checkPicture` decides
+	// "this view is reorganised", on mount and at any later time alike.
 	$effect(() => {
 		if (hasFitView) return;
 		if (nodes.length === 0) {
 			// An empty project's mount is complete; the first node an agent
-			// writes arrives unplaced and organizes, the first node the user
-			// places by hand arrives with its entry and stays where it was put.
+			// writes arrives with no place and is laid out, the first node the
+			// person places by hand arrives with its entry and stays there.
 			hasFitView = true;
 			canvasReady = true;
 			return;
 		}
 		hasFitView = true;
-		const entries = parseLayoutCode(layoutCode, layoutVerb);
-		const everyNodePlaced = nodes.every(n => n.hidden || entries[n.id]);
-		if (everyNodePlaced && !autoOrganizeOnMount) {
-			setTimeout(() => { doFitView(); canvasReady = true; }, 100);
-		} else if (everyNodePlaced && autoOrganizeOnMount) {
-			// The host asked for a layout on open (no layout file at all).
-			// The canvas is revealed whatever happens: an organize that
-			// throws (ELK refusing a graph, say) would otherwise leave a
-			// blank, unclickable editor with only a console line to say
-			// why. A bad layout the user can see and fix beats none.
-			void runAutoOrganize(true)
-				.catch((err) => console.error('[auto-organize] layout on open failed', err))
-				.finally(() => { canvasReady = true; });
-		}
-		// Otherwise buildNodes already queued the organize, which fits and
-		// reveals the canvas when it lands.
+		// Shown whatever happened: a blank, unclickable editor is the one
+		// outcome nobody can recover from.
+		void untrack(() => pictureSettled()).catch((err) => {
+			console.error('[auto-organize] the first picture failed', err);
+			return true;
+		}).then((settled) => {
+			if (destroyed) return;
+			if (settled) doFitView();
+			canvasReady = true;
+		});
 	});
 
 	// Handle actions from command palette
@@ -3017,7 +3139,7 @@
 	const STRUCTURAL_ACTIONS = new Set(['duplicate', 'delete', 'addNode', 'paste', 'group', 'ungroup']);
 	function handlePaletteAction(action: string) {
 		if (simplified && STRUCTURAL_ACTIONS.has(action)) {
-			toast.info('Switch to the builder view to edit the graph', { description: 'Simplified view is read-only (you can still move, expand, and collapse).', duration: 4000 });
+			toast.info('Switch to the builder view to edit the graph', { description: 'Simplified view is read-only (you can still expand and collapse).', duration: 4000 });
 			return;
 		}
 		switch (action) {
@@ -3087,8 +3209,8 @@
 				pendingConnection = null;
 				break;
 			case 'autoOrganize': {
-				// Re-layout the current graph with ELK. No re-parse (rendered
-				// nodes are current); runAutoOrganize persists the layout itself.
+				// Lay the current graph out with ELK and save it (no re-parse:
+				// the rendered nodes are current).
 				void runAutoOrganize(true);
 				break;
 			}
@@ -3355,7 +3477,7 @@
 		// Simplified view is read-only for structure: refuse node creation (the
 		// command palette / context menu reach this directly, not via the gate).
 		if (simplified) {
-			toast.info('Switch to the builder view to add nodes', { description: 'Simplified view is read-only (you can still move, expand, and collapse).', duration: 4000 });
+			toast.info('Switch to the builder view to add nodes', { description: 'Simplified view is read-only (you can still expand and collapse).', duration: 4000 });
 			return;
 		}
 		const isGroup = type === 'Group';
@@ -3424,9 +3546,8 @@
 		recordEdit(edgeOp ? [op, edgeOp] : [op], (layout) => {
 			if (isContainer) {
 				// Default container size: groups get 500x350, loops a taller box to
-				// fit the config strip plus a few body nodes. GroupNode's min-height
-				// logic bumps it once ports are added; a generous start keeps the
-				// first paint pleasant. Loop config left empty: parallel defaults to
+				// fit the config strip plus a few body nodes. Once ports are added it is
+				// drawn at least as tall as they need (`containerMinHeightPx`). Loop config left empty: parallel defaults to
 				// false, over/carry to empty lists.
 				const w = isLoop ? 600 : 500;
 				const h = isLoop ? 500 : 350;
@@ -3473,7 +3594,7 @@
 		// `remove_group outer.inner` unresolvable ("node not found"). Removing the
 		// deepest container first never touches a shallower one's id (children
 		// climb INTO the shallower container, whose id is unchanged), so every op
-		// resolves and the final ids match computeUngroupLayoutMoves' mapping.
+		// resolves and the final ids match `ungroupMoves`' mapping.
 		const containersDeepFirst = [...containers].sort(
 			(a, b) => b[0].split('.').length - a[0].split('.').length,
 		);
@@ -3481,80 +3602,9 @@
 			ops.push(kind === 'Loop' ? { op: 'remove_loop', loopId: nodeId } : { op: 'remove_group', group: nodeId });
 			layoutKeysToDrop.push(nodeId);
 		}
-		// A removed container UNGROUPS: every node under it climbs out, its
-		// scoped id losing each removed-container segment (`outer.inner.child`
-		// with both `outer` and `outer.inner` removed -> `child`). The layout
-		// entries must follow, re-keyed to the final id and offset so the node
-		// stays put visually (a child's coords were relative to its dissolved
-		// parent, which itself sat somewhere in the grandparent frame; summing
-		// every dissolved ancestor's position gives the total shift). Computing
-		// each node's FINAL mapping in one pass (not one hop per container)
-		// composes correctly at any nesting depth, the failure of the naive
-		// per-container version. Without this, children strand under dead keys
-		// and buildNodes re-stacks them at the origin.
-		const childMoves = computeUngroupLayoutMoves(containers, fold.project.nodes, parseLayoutCode(engine.layoutCode));
-		recordEdit(ops, (layout) => {
-			let next = layout;
-			// A deleted node is gone in BOTH views: sweep every verb's block,
-			// or the inactive view keeps an orphan line for a dead node forever.
-			for (const key of layoutKeysToDrop) next = removeLayoutEntryEveryView(next, key);
-			// Rename deepest keys first so a parent's rename can't swallow a
-			// child's not-yet-processed entry (renameLayoutSubtree re-keys a
-			// whole subtree; deepest-first keeps each move exact).
-			for (const m of childMoves) {
-				next = renameLayoutSubtree(next, m.oldKey, m.newKey);
-				if (m.dx !== 0 || m.dy !== 0) {
-					const e = parseLayoutCode(next)[m.newKey];
-					if (e) next = updateLayoutEntry(next, m.newKey, e.x + m.dx, e.y + m.dy, e.w, e.h, e.expanded ?? null, e.configOpen ?? null);
-				}
-			}
-			return next;
-		});
-	}
-
-	/** The layout re-key moves for ungrouping `removed` containers: for every
-	 *  node that climbs out, its FINAL new scoped id (removed-container segments
-	 *  stripped) and the cumulative position offset (sum of each dissolved
-	 *  ancestor's layout position). Pure geometry over the projected nodes +
-	 *  the current layout map; mirrors apply.ts's ungroup id semantics. Moves
-	 *  are returned DEEPEST-key-first so subtree renames don't clobber. */
-	function computeUngroupLayoutMoves(
-		removed: Map<string, 'Group' | 'Loop'>,
-		projectNodes: import('../../types').NodeInstance[],
-		layoutMap: Record<string, import('../../layout').LayoutEntry>,
-	): Array<{ oldKey: string; newKey: string; dx: number; dy: number }> {
-		const byId = new Map(projectNodes.map(n => [n.id, n] as const));
-		const moves: Array<{ oldKey: string; newKey: string; dx: number; dy: number }> = [];
-		for (const node of projectNodes) {
-			if (removed.has(node.id)) continue; // the container itself is dropped, not re-keyed
-			// Walk up from the node's parent collecting the CONTIGUOUS removed
-			// ancestors (the ones whose frames the node falls through), stopping
-			// at the first surviving ancestor. Removed ancestors ABOVE a
-			// surviving intermediate parent don't move THIS node (its surviving
-			// parent does), so they must not count toward its offset.
-			const dissolved: string[] = [];
-			let pid = node.parentId;
-			while (pid && removed.has(pid)) {
-				dissolved.push(pid);
-				pid = byId.get(pid)?.parentId;
-			}
-			if (dissolved.length === 0) continue; // direct parent survived: no climb
-			const survivingParent = pid; // first non-removed ancestor (or undefined = root)
-			const localId = node.id.split('.').pop()!;
-			const newKey = scopedLayoutKey(localId, survivingParent);
-			// Offset: sum of the fallen-through frames' parent-relative positions.
-			let dx = 0, dy = 0;
-			for (const anc of dissolved) {
-				const e = layoutMap[anc];
-				dx += e?.x ?? 0;
-				dy += e?.y ?? 0;
-			}
-			moves.push({ oldKey: node.id, newKey, dx, dy });
-		}
-		// Deepest old key first (more dots = deeper) so a renameLayoutSubtree of
-		// an ancestor doesn't pre-empt a descendant's own move.
-		moves.sort((a, b) => b.oldKey.split('.').length - a.oldKey.split('.').length);
-		return moves;
+		// A removed container UNGROUPS: every node under it climbs out and
+		// stays where it was drawn, under its new id (`ungroupLayout`).
+		saveGesture({ kind: 'ungroup', removed: new Set(containers.keys()), nodes: fold.project.nodes, dropped: layoutKeysToDrop }, ops);
 	}
 
 	// The single canvas keymap: chord -> action name, dispatched through
@@ -3590,6 +3640,19 @@
 	];
 
 	function handleKeyDown(event: KeyboardEvent) {
+		// The canvas already handled this key (it comes here after): an
+		// arrow key it took is one that moved the selected boxes a few
+		// pixels, and they are at their new places by now. The canvas
+		// library has no event for it. Each press is saved here, at once,
+		// like a drag that ended: there is no moment where the move is
+		// only on screen. Presses in a row on the same boxes are one undo
+		// step (the engine joins them).
+		if (event.defaultPrevented && event.key.startsWith('Arrow') && !simplified
+			&& (event.target as HTMLElement).closest?.('.svelte-flow__node, .svelte-flow__selection-wrapper')) {
+			const moved = nodes.filter(n => n.selected);
+			saveDrag(moved, `keys ${moved.map(n => n.id).sort().join(' ')}`);
+			return;
+		}
 		const target = event.target as HTMLElement;
 		const isEditableElement =
 			target.tagName === 'INPUT' ||
@@ -3683,37 +3746,6 @@
 		edgeMenu = null;
 	}
 
-	function getGroupDimensions(group: Node): { width: number; height: number } {
-		const measured = (group as unknown as { measured?: { width?: number; height?: number } }).measured;
-		if (measured?.width && measured?.height) {
-			return { width: measured.width, height: measured.height };
-		}
-		const widthMatch = group.style?.match(/width:\s*(\d+)px/);
-		const heightMatch = group.style?.match(/height:\s*(\d+)px/);
-		return {
-			width: widthMatch ? parseInt(widthMatch[1]) : 400,
-			height: heightMatch ? parseInt(heightMatch[1]) : 300,
-		};
-	}
-
-	/** Is `node`'s CENTRE inside `group`'s box? The ONE containment test shared by
-	 *  every drag in/out decision (leave-group, captured-by-group, group-captures).
-	 *  Keying on the node's centre (not its top-left corner) makes "leaves" and
-	 *  "enters" symmetric about the same boundary: a node leaves exactly when its
-	 *  centre exits and is captured exactly when its centre enters. The old
-	 *  top-left-corner tests disagreed by the node's own width/height, so a node
-	 *  could be dragged visually out of (or into) a group without its corner
-	 *  crossing the edge, and no move op was emitted (a silent non-move). */
-	function nodeCentreInGroup(node: Node, group: Node): boolean {
-		const nodeAbs = getAbsolutePosition(node);
-		const nodeDims = getNodeRect(node);
-		const cx = nodeAbs.x + nodeDims.width / 2;
-		const cy = nodeAbs.y + nodeDims.height / 2;
-		const groupAbs = getAbsolutePosition(group);
-		const { width: gw, height: gh } = getGroupDimensions(group);
-		return cx >= groupAbs.x && cx <= groupAbs.x + gw && cy >= groupAbs.y && cy <= groupAbs.y + gh;
-	}
-
 	function onNodeDragStart({ targetNode }: { targetNode: Node | null; event: MouseEvent | TouchEvent; nodes: Node[] }) {
 		// Bring dragged node to front. No pre-drag position snapshot: a rejected
 		// drop snaps back by re-deriving from the projection (one rollback path).
@@ -3723,76 +3755,43 @@
 		}
 	}
 	
-	function onNodeDragStop({ targetNode, nodes: draggedNodes }: { targetNode: Node | null; nodes: Node[] }) {
-		if (!targetNode) return;
-
-		// One pending op + one undo unit for the whole gesture: any reparent
-		// (move ops from the drop/capture resolution) + the final positions are
-		// recorded together. A move the preflight rejects (e.g. the node still
-		// has in-scope wires) rejects the WHOLE gesture: the projection
-		// re-derive snaps every dragged node back, one toast explains why.
-		const draggedIds = new Set(draggedNodes.map(dn => dn.id));
-		transaction(() => {
-			const movedIds = new Set<string>();
-			// Simplified view never reaches here: its layout is machine-owned, so
-			// node dragging is disabled outright (`nodesDraggable` on the canvas).
-			const currentNode = nodes.find(n => n.id === targetNode.id);
-			if (currentNode) {
-				if (applyNodeScopeChange(currentNode)) movedIds.add(currentNode.id);
-				if (currentNode.type === 'group' || currentNode.type === 'groupCollapsed') {
-					checkGroupCapturesNodes(currentNode, draggedIds);
-				}
-			}
-			recordEdit([], (layout) => {
-				let next = layout;
-				for (const dn of draggedNodes) {
-					if (skipGenericPositionWrite(dn.id, movedIds)) continue;
-					const n = nodes.find(nd => nd.id === dn.id);
-					if (n) next = layoutUpdateAny(n)(next);
-				}
-				return next;
-			});
+	/// A drag ended: the boxes dropped, where the screen has them now. What
+	/// that saves, and which of them change group, is `planGesture`'s to
+	/// say, from the picture as it was before the drag. One pending op and
+	/// one undo unit for the whole gesture; a move the preflight rejects
+	/// (the box still has wires in its scope) rejects all of it, the
+	/// projection re-derive snaps every box back and one toast says why.
+	/// The simplified view never reaches here: boxes cannot be dragged
+	/// there (`nodesDraggable` on the canvas).
+	function saveDrag(dragged: Node[], burst?: string): void {
+		if (dragged.length === 0) return;
+		const boxes = dragged.map((d) => {
+			const live = nodes.find(n => n.id === d.id) ?? d;
+			return { id: d.id, at: { x: live.position.x, y: live.position.y } };
 		});
+		// A dragged open group takes in the top-level boxes it covers,
+		// except the ones still wired at the top level.
+		const dragsOpenGroup = dragged.some(d => d.type === 'group');
+		const wired = new Set(dragsOpenGroup
+			? nodes.filter(n => !n.parentId && nodeHasConnectionsInScope(n.id, undefined)).map(n => n.id)
+			: []);
+		const { blocked } = saveGesture({ kind: 'move', boxes, wired }, [], burst);
+		if (blocked.length > 0) {
+			toast.warning('Node not captured', {
+				description: 'A covered node keeps its scope: disconnect it from its current scope first.',
+				duration: 3000,
+			});
+		}
 	}
 
-	/** A co-dragged node's generic position write must be SKIPPED when the node
-	 *  itself OR any ancestor changed scope: the move closure's subtree re-key
-	 *  already owns its position under the NEW scoped key, and a generic write
-	 *  keys off the still-old parent, stranding a stale layout entry. */
-	function skipGenericPositionWrite(nodeId: string, movedIds: Set<string>): boolean {
-		if (movedIds.has(nodeId)) return true;
-		let pid = (nodes.find(n => n.id === nodeId)?.data.config as Record<string, string> | undefined)?.parentId;
-		while (pid) {
-			if (movedIds.has(pid)) return true;
-			pid = (nodes.find(n => n.id === pid)?.data.config as Record<string, string> | undefined)?.parentId;
-		}
-		return false;
+
+	function onNodeDragStop({ targetNode, nodes: draggedNodes }: { targetNode: Node | null; nodes: Node[] }) {
+		if (!targetNode) return;
+		saveDrag(draggedNodes.some(d => d.id === targetNode.id) ? draggedNodes : [targetNode, ...draggedNodes]);
 	}
 
 	function onSelectionDragStop(_event: MouseEvent, selectedNodes: Node[]) {
-		// One pending op + one undo unit for the whole multi-select drag.
-		const draggedIds = new Set(selectedNodes.map(sn => sn.id));
-		transaction(() => {
-			const movedIds = new Set<string>();
-			// Simplified view never reaches here (dragging disabled, see onNodeDragStop).
-			for (const selectedNode of selectedNodes) {
-				const node = nodes.find(n => n.id === selectedNode.id);
-				if (!node) continue;
-				if (applyNodeScopeChange(node)) movedIds.add(node.id);
-				if (node.type === 'group' || node.type === 'groupCollapsed') {
-					checkGroupCapturesNodes(node, draggedIds);
-				}
-			}
-			recordEdit([], (layout) => {
-				let next = layout;
-				for (const sn of selectedNodes) {
-					if (skipGenericPositionWrite(sn.id, movedIds)) continue;
-					const n = nodes.find(nd => nd.id === sn.id);
-					if (n) next = layoutUpdateAny(n)(next);
-				}
-				return next;
-			});
-		});
+		saveDrag(selectedNodes);
 	}
 
 	function nodeHasConnectionsInScope(nodeId: string, scopeParentId: string | undefined): boolean {
@@ -3807,58 +3806,6 @@
 			if (edge.target === nodeId && sameScope.has(edge.source)) return true;
 		}
 		return false;
-	}
-
-	/** The group a dragged node should END UP in, given where its centre landed:
-	 *  the deepest, then smallest, EXPANDED, visible group whose box contains the
-	 *  centre (excluding the node itself and its own descendants), or `undefined`
-	 *  for top level. This single resolver subsumes both "leaves its group" (the
-	 *  centre escaped the parent, so the parent is no longer the best container)
-	 *  and "captured by a group" (the centre entered one). Computing the NET
-	 *  destination once is what lets a drag emit exactly one move instead of a
-	 *  leave-then-enter pair whose second op referenced the node's stale id. */
-	function resolveDropGroup(node: Node): string | undefined {
-		let bestGroup: Node | undefined;
-		let bestDepth = -1;
-		let bestArea = Infinity;
-		for (const group of nodes) {
-			if (group.type !== 'group') continue; // expanded groups only (collapsed = 'groupCollapsed')
-			if (group.id === node.id) continue;
-			if (isDescendantOf(group.id, node.id)) continue;
-			if (group.hidden) continue;
-			if (!nodeCentreInGroup(node, group)) continue;
-			const { width: gw, height: gh } = getGroupDimensions(group);
-			const depth = getGroupDepth(group);
-			const area = gw * gh;
-			if (depth > bestDepth || (depth === bestDepth && area < bestArea)) {
-				bestDepth = depth;
-				bestArea = area;
-				bestGroup = group;
-			}
-		}
-		return bestGroup?.id;
-	}
-
-	/** Apply the net scope change for a single dragged node: ONE move op to the
-	 *  group its centre landed in (or top level). No live-node mutation: the
-	 *  visual reparent comes from the projection re-derive, and a blocked move
-	 *  (in-scope wires) is rejected by the gesture's preflight (whole-gesture
-	 *  snap-back, one toast). Returns true when a move op was recorded, so the
-	 *  caller's generic position write skips this node (the move's layout
-	 *  closure already wrote its position under the NEW scoped key; a generic
-	 *  write would key off the still-old parent and strand a stale entry). */
-	function applyNodeScopeChange(node: Node): boolean {
-		const targetGroupId = resolveDropGroup(node);
-		const currentParentId = node.parentId ?? undefined;
-		if (targetGroupId === currentParentId) return false; // net scope unchanged
-
-		// New position: relative to the new parent when entering a group, absolute
-		// when moving to top level. Computed from the node's current absolute spot.
-		const nodeAbs = getAbsolutePosition(node);
-		const targetGroup = targetGroupId ? nodes.find(n => n.id === targetGroupId) : undefined;
-		const groupAbs = targetGroup ? getAbsolutePosition(targetGroup) : { x: 0, y: 0 };
-		weftMoveScopeAny(node, targetGroupId, { x: nodeAbs.x - groupAbs.x, y: nodeAbs.y - groupAbs.y });
-		return true;
 	}
 
 	/// Draw every node and wire as the containers' open state says: a node
@@ -3920,11 +3867,19 @@
 	/// view centers on it at the zoom the person has. A node inside an
 	/// include goes to the include's box, all the editor draws of it
 	/// (`revealPlan`). Opening groups is a layout change like any open, one
-	/// undo step, and the layout then makes room.
+	/// undo step, and the view is reorganised around them.
 	async function revealNode(id: string): Promise<void> {
+		// A link followed while another is still opening its groups takes
+		// over: what that one drew open and had not saved is closed again.
+		const run = ++revealRun;
+		if (revealing.size > 0) {
+			revealing.clear();
+			rebuildFromProjection();
+		}
+		const gone = (): void => { toast.error(`'${id}' is not drawn in this graph.`); };
 		const plan = revealPlan(fold.project.nodes, id);
 		if (!plan) {
-			toast.error(`'${id}' is not drawn in this graph.`);
+			gone();
 			return;
 		}
 		const closed = plan.open
@@ -3932,28 +3887,50 @@
 			.filter((n): n is Node => n !== undefined && !drawnExpanded(!!n.data.pinnedOpen, n.data.config as Record<string, unknown>));
 		selectedNodeId = plan.select;
 		if (closed.length > 0) {
-			// Opened the way a toggle opens a container: drawn open now, and
-			// the reflow records the layout with the open state in it, one
-			// undo step for the whole follow.
-			const opening = new Set(closed.map((n) => n.id));
-			nodes = nodes.map((n) => opening.has(n.id)
-				? applyNodeSizing(n, { ...n.data, config: { ...(n.data.config as Record<string, unknown>), expanded: true } })
-				: n);
-			recomputeVisibility();
-			await tick();
-			const outcome = await runAutoOrganize(false);
-			if (outcome === 'view-changed') {
-				toast.info(`The view changed while '${plan.select}' was being shown: follow the link again to go there.`);
-				return;
+			// One level at a time, outermost first, as a person opening them
+			// by hand: each is drawn open, so the next one is in the picture
+			// before its fold is planned. Nothing is saved until all are
+			// open; then every fold is recorded together and the view is
+			// reorganised around them, one undo step for the whole follow.
+			const verb = layoutVerb;
+			for (const group of closed) {
+				revealing.add(group.id);
+				rebuildFromProjection();
+				await tick();
+				const settled = await pictureSettled();
+				if (run !== revealRun) return;
+				if (!settled) {
+					// The view was switched, or the editor closed: nothing was
+					// saved, so the groups go back to how the layout has them.
+					revealing.clear();
+					if (!destroyed) {
+						rebuildFromProjection();
+						toast.info(`The view changed while '${plan.select}' was being shown: follow the link again to go there.`);
+					}
+					return;
+				}
 			}
-			if (outcome === 'failed') {
-				toast.error(`Could not lay out the groups opened to show '${plan.select}'.`);
-				return;
+			// The picture has them open already; the layout has them closed.
+			const before = new Map(pictureBefore());
+			for (const group of closed) {
+				const drawn = before.get(group.id);
+				if (drawn) before.set(group.id, { ...drawn, open: false });
 			}
-			if (outcome !== 'applied') return;
+			const folds = closed.map((n) => planGesture(before, { kind: 'fold', id: n.id, expanded: true }, verb));
+			revealing.clear();
+			const layoutWas = engine.layoutCode;
+			const burst = `reveal ${++gestureRun}`;
+			recordEdit([], (layout) => folds.reduce((next, f) => f.layout(next), layout), undefined, burst);
+			if (engine.layoutCode !== layoutWas) await reorganiseAndSave(burst);
+			else await tick();
+			if (run !== revealRun) return;
 		}
 		const target = nodes.find((n) => n.id === plan.select);
-		if (!target) return;
+		if (!target) {
+			// Deleted (from the text, by an agent) while its groups opened.
+			gone();
+			return;
+		}
 		nodes = nodes.map((n) => (n.id === plan.select) !== !!n.selected ? { ...n, selected: n.id === plan.select } : n);
 		stopGroupZoom();
 		const abs = getAbsolutePosition(target);
@@ -3976,52 +3953,6 @@
 			current = nodes.find(n => n.id === current!.parentId);
 		}
 		return false;
-	}
-
-	function getGroupDepth(group: Node): number {
-		let depth = 0;
-		let current: Node | undefined = group;
-		while (current?.parentId) {
-			depth++;
-			current = nodes.find(n => n.id === current!.parentId);
-		}
-		return depth;
-	}
-
-	/** A dragged GROUP swallows stationary top-level nodes its box now covers.
-	 *  `draggedIds` are the nodes in the SAME drag gesture; they must be excluded:
-	 *  a co-dragged node is going to its OWN drop target (handled by its own
-	 *  `applyNodeScopeChange`), so letting the group passively capture it would
-	 *  steal it into the wrong scope.
-	 *
-	 *  A coverable node that still has wires in its scope is SKIPPED (with a
-	 *  toast), not captured: its capture is a passive side effect of the
-	 *  group's drag, and folding a doomed move into the batch would reject the
-	 *  user's whole (otherwise valid) gesture. This is gesture shaping, before
-	 *  preflight; the rejected-gesture path stays singular. */
-	function checkGroupCapturesNodes(group: Node, draggedIds: Set<string> = new Set()) {
-		// Collapsed groups don't capture nodes
-		if (!((group.data.config as Record<string, unknown>)?.expanded ?? false)) return;
-
-		const groupAbs = getAbsolutePosition(group);
-		let blocked = false;
-		for (const n of nodes) {
-			if (n.parentId || n.type === 'group' || n.type === 'groupCollapsed' || n.id === group.id) continue;
-			if (draggedIds.has(n.id)) continue; // co-dragged: goes to its own drop target, not swallowed
-			if (!nodeCentreInGroup(n, group)) continue;
-			if (nodeHasConnectionsInScope(n.id, n.parentId)) {
-				blocked = true;
-				continue;
-			}
-			const nodeAbs = getAbsolutePosition(n);
-			weftMoveScopeAny(n, group.id, { x: nodeAbs.x - groupAbs.x, y: nodeAbs.y - groupAbs.y });
-		}
-		if (blocked) {
-			toast.warning('Node not captured', {
-				description: 'A covered node keeps its scope: disconnect it from its current scope first.',
-				duration: 3000,
-			});
-		}
 	}
 
 	/** Whether a node's context menu has anything to show: every item in
@@ -4284,26 +4215,15 @@
 	}
 
 	// Explicit save (Ctrl+S / palette): the source is already the host's via the
-	// edit-server, so this only flushes pending GUI edits and persists layout.
+	// edit-server, so this only flushes pending GUI edits. The layout needs no
+	// write here: the engine hands every change a person makes to the host as
+	// it happens, and writing it again would create an empty layout file for a
+	// program nobody arranged.
 	function saveProject() {
 		flushAllPendingSaves();
-		// Persist the COMMITTED layout. flushAllPendingSaves() above commits pending
-		// GUI edits, so layoutBase now holds the authoritative layout; using the
-		// derived layoutCode (base + any still-optimistic ops) could persist a layout
-		// the engine hasn't committed.
-		void onPersistLayout(engine.layoutBase);
 		flashSaveStatus();
 	}
 
-	/// Persist ONLY the layout (positions/sizes), not the source. Graph edits
-	/// send the source via onApplyEdits; their layout side (drop position of a
-	/// new node, a drag, a resize) persists through here so it survives a fresh
-	/// reload. Without this a GUI-placed node would lose its position.
-	///
-	/// Takes the layout string to persist. It must be the engine's COMMITTED
-	/// `layoutBase`, NOT the derived `layoutCode` (base + in-flight optimistic
-	/// ops): persisting the optimistic view would write a layout the engine has
-	/// not yet committed, so a rejected/rebased layout op would leak to disk.
 	// HeaderPortLike (from header-ports) is the ONE port shape both sig
 	// builders read, so the `declaredType` the node emitter depends on is
 	// visible in the type of everything feeding it (a projection to a

@@ -429,8 +429,8 @@ export class ActionBarStore {
 }
 
 function snapshotFromSlot(slot: Slot | undefined): BackendSnapshot {
-  // The shared projection: one derivation for both hosts, and the
-  // same empty snapshot before any status has arrived.
+  // The one derivation, and the same empty snapshot before any status
+  // has arrived.
   return backendFromSnapshot(slot?.backend ?? emptyActionAvailability());
 }
 

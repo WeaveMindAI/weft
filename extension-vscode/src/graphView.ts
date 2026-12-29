@@ -1373,17 +1373,6 @@ export class GraphViewController {
       case 'listRuntimeFiles':
         void this.runListRuntimeFiles(msg.requestId);
         break;
-      case 'editActiveSource':
-        void this.adoptActiveSource(msg.source);
-        break;
-      case 'replayRun':
-        // Intentionally ignored by the VS Code host: replaying a past run
-        // onto the canvas is a web-host affordance (its RightPanel history picker
-        // emits this). VS Code surfaces past runs through its own history
-        // UI, so it never wires the canvas replay. Listed explicitly (not dropped
-        // to default) so the exhaustive `never` check below stays a real guarantee
-        // that no NEW kind is silently ignored.
-        break;
       default: {
         // Every webview->host message kind must be handled explicitly. A silently
         // dropped message is a contract break that only shows up as "the editor
@@ -1394,33 +1383,6 @@ export class GraphViewController {
         console.error('[weft] unhandled webview message kind', (unhandled as { kind?: string }).kind);
       }
     }
-  }
-
-  /// The webview's code panel edited the active file's `.weft` source directly.
-  /// Adopt `source` as the watched document's new text and re-parse: the parse
-  /// path posts a NON-fresh `parseResult`, so the editor adopts it as external
-  /// truth (canvas updates, pending ops re-apply) instead of rebuilding. The
-  /// mirror of a graph gesture: a graph edit writes the source, this is the
-  /// source writing the graph. Serialized on the doc's path so it can't race a
-  /// concurrent edit transaction to the same file.
-  private async adoptActiveSource(source: string): Promise<void> {
-    if (this.refusedOnInstall('Editing the source')) return;
-    const doc = this.watchedDoc;
-    if (!doc) {
-      console.error('[weft] editActiveSource with no watched document');
-      return;
-    }
-    const key = doc.uri.fsPath;
-    try {
-      await this.serializeOnPath(key, () => this.writeTextRaw(doc.uri, source));
-    } catch (err) {
-      // The write lost the full-document range (buffer changed mid-write) or the
-      // save failed. Surface it and re-parse the live doc so the webview re-syncs
-      // to whatever the document actually holds now, rather than silently keeping
-      // the source it thinks it wrote.
-      console.error('[weft] editActiveSource write failed', err);
-    }
-    await this.triggerParse();
   }
 
   /// Drive one storage-plane verb for the webview: POST the body to the
@@ -2342,5 +2304,5 @@ function dialogFiltersForAccept(
   }
 }
 
-// isLiveDataItem lives in the shared weft-graph
-// package (imported above), so both hosts use one copy.
+// isLiveDataItem lives in the weft-graph package (imported above), so
+// the extension and the webview use one copy.

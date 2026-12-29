@@ -39,7 +39,7 @@ export type RunsMode = 'flat' | 'byVersion';
 // SYNC: RunStatus <-> crates/weft-core/src/program.rs RunStatus
 export type RunStatus = 'running' | 'waiting_for_input' | 'completed' | 'failed' | 'cancelled';
 
-// SYNC: RunSummary <-> crates/weft-core/src/program.rs (RunSummary), weavemind/website/src/routes/(app)/executions/+page.ts (Execution)
+// SYNC: RunSummary <-> crates/weft-core/src/program.rs (RunSummary)
 export interface RunSummary {
   runId: string;
   projectId: string;
@@ -653,7 +653,7 @@ export class LoadMoreNode extends vscode.TreeItem {
 }
 
 /** The `/runs` response: a page plus the total matching count. */
-// SYNC: RunPage <-> crates/weft-core/src/program.rs (RunPage), weavemind/website/src/routes/(app)/executions/+page.ts (ExecutionPage, in the weavemind repo)
+// SYNC: RunPage <-> crates/weft-core/src/program.rs (RunPage)
 interface RunPage {
   runs: RunSummary[];
   total: number;

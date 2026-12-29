@@ -331,9 +331,38 @@ Moving a box in or out of a group changes your program, because it changes what
 that box can reach. Dragging a box anywhere else does not: positions live in
 `layouts/`, beside your source, not in it.
 
+What goes into `layouts/` is what you do:
+
+- If you drag a box, its place. The arrow keys move a selected box too: each
+  press is saved, and one undo takes back the presses you made in a row.
+- If you open or close a box (a node's body, a group), that it is open or
+  closed. The box changed size, so weft lays the whole view out again around
+  it, and those places are saved with it.
+- If you resize a box, its size, and the view laid out again around it in the
+  same way. A group you resized stays at least that big through every later
+  layout, until you resize it again.
+- If you open or close a loop's settings, that they are open or closed.
+- If you delete a group, the places its boxes are left at.
+- If you press Auto Organize Layout, every box on screen, where it puts them.
+- If you flip the Simplified view switch, one line saying which view the
+  program opens in.
+
+Each of these is one undo. Running a program never changes that folder.
+
+If a box changes size by itself (a preview appears, a log gets longer), weft
+lays the whole view out again so that nothing is covered, on screen only.
+When the box is back at its old size, your saved places are back too. weft
+does the same, also without saving, when you open a program whose saved
+places overlap at the sizes its boxes have now, when a node arrived from the
+text and has no place yet, and when nobody has arranged the program at all.
+
+If you move or delete a box while you are looking at such a picture, the
+whole picture is saved with it, so no other box jumps when you let go. One
+undo takes you back to the picture you had before.
+
 To show your program to somebody, there is a **Simplified view** switch at the
 top right. Every box becomes a plain square with one dot on each side. You can
-still move boxes and fold groups, and you cannot wire anything, which is the
-point.
+still fold groups. You cannot move boxes there (weft lays that view out
+itself) and you cannot wire anything, which is the point.
 
 Next, [connect an account](connections.md).

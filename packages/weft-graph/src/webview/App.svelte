@@ -13,44 +13,13 @@
   import type { ProjectDefinition as V1Project, NodeFiring, RunState } from './lib/types';
   import { bareRecord } from './lib/types';
   import { runValues } from './lib/utils/run-values.svelte';
-  import type { ActionBarState, CatalogWarning, ActionAvailability, LifecycleAction, NodeFeedState, TextEdit, EditOp, FileContent, Diagnostic, FollowMode, ProjectDefinition as ProtocolProject, HostMessage, RunCheck, WebviewMessage } from '../protocol';
+  import type { ActionBarState, CatalogWarning, ActionAvailability, LifecycleAction, NodeFeedState, TextEdit, EditOp, FileContent, FollowMode, ProjectDefinition as ProtocolProject, HostMessage, RunCheck, WebviewMessage } from '../protocol';
   import type { EditRpcResult } from './lib/projection/types';
   import { idleActionBarState } from '../status';
   import { credentialOwnerKind } from '../protocol';
-  import type { Snippet } from 'svelte';
-  import type { EditorContext } from './editor-context';
-
-  // Panel SLOTS. The editor renders the canvas + toolbar; a consumer (a
-  // browser-based host) injects its own side panels into these slots, while
-  // another (the VS Code extension) injects none and uses its native chrome
-  // instead (a file tab, its own right sidebar). Each slot is handed the FULL `EditorContext` (all
-  // live editor state + the `send`/`onMessage` channel to the host), so a panel
-  // can do anything a first-class part of the editor could; the editor never
-  // curates what a panel may see. Absent snippet = empty region (VS Code).
-  let {
-    leftPanel,
-    rightPanel,
-    toolbarLeading,
-    toolbarTrailing,
-  }: {
-    leftPanel?: Snippet<[EditorContext]>;
-    rightPanel?: Snippet<[EditorContext]>;
-    // Host-injected controls at the START of the editor's floating toolbar
-    // (before Live), handed the full EditorContext. A web host can put
-    // a "back to projects" button here so it sits inline with the editor's own
-    // buttons; VS Code injects nothing. Absent = nothing rendered.
-    toolbarLeading?: Snippet<[EditorContext]>;
-    // Host-injected controls at the END of the toolbar (after the editor's
-    // buttons), handed the full EditorContext. Symmetric with toolbarLeading.
-    toolbarTrailing?: Snippet<[EditorContext]>;
-  } = $props();
 
   let project: V1Project | null = $state(null);
   let error: string | null = $state(null);
-  // Structured parse/enrich diagnostics (line + column) for the active file,
-  // from the latest parseResult. Exposed on the context so a code panel paints
-  // inline squiggles. Cleared to [] when a fresh parse has no diagnostics.
-  let diagnostics: Diagnostic[] = $state([]);
   // Catalog feedback, independent of the parse banner: a full-load
   // failure (catalogError.error) or per-node soft warnings. Lives on
   // its own so a successful parse can't erase a live catalog problem.
@@ -113,9 +82,6 @@
       const translated = translateProject(reply.response.project, reply.source, layoutCode);
       registerCatalog(reply.response.catalog);
       recomputeSourceFlags(reply.response.project);
-      // Advance the active source so a code-view slot bound to
-      // `ctx.activeSource` reflects the edit LIVE.
-      activeSource = reply.source;
       error = null;
       releaseTranslationLock();
       return { inverse: reply.inverse ?? null, project: translated, weftCode: reply.source };
@@ -153,7 +119,6 @@
       const translated = translateProject(reply.response.project, reply.source, layoutCode);
       registerCatalog(reply.response.catalog);
       recomputeSourceFlags(reply.response.project);
-      activeSource = reply.source;
       releaseTranslationLock();
       return { project: translated, weftCode: reply.source };
     } catch (e) {
@@ -200,21 +165,13 @@
   let interactive = $state(true);
   /// The installs the project can be shown on (the switch, top right).
   let installView = $state<import('../protocol').InstallView | undefined>(undefined);
-  // The raw source text of the CURRENTLY ACTIVE file (the entry file at depth 0,
-  // or the included sub-file after navigation). Set from every `parseResult`'s
-  // `source`, so it tracks include navigation. Exposed on `EditorContext` for
-  // panel slots (e.g. a host's code view) that render the active source.
-  let activeSource = $state('');
   // Resolved state of @file targets, keyed by the marker's relative path:
   // content or a read error. The display value for a file-backed field;
   // config holds only the marker.
   let fileContents = $state<Record<string, FileContent>>({});
-  // Set true when the opened file has no saved layout, so the editor runs
-  // auto-organize on mount instead of piling nodes at the origin.
-  let autoOrganizeOnMount = $state(false);
   // Bumped on every fresh view (first open + each include navigation) so the
-  // ProjectEditor is keyed to remount, re-running its mount-time layout
-  // (auto-organize when the file has no saved layout).
+  // ProjectEditor is keyed to remount, re-running its mount-time layout (a
+  // node with no saved place is arranged on screen, and nothing is saved).
   let viewGeneration = $state(0);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let editorRef: any = $state();
@@ -411,8 +368,8 @@
       if (msg.kind === 'parseResult') {
         registerCatalog(msg.response.catalog);
         // A navigation file-swap (freshMount) rebuilds the view from scratch,
-        // same as the very first mount, so it takes the rebuild path (and
-        // auto-organizes when the file has no layout) rather than the
+        // same as the very first mount, so it takes the rebuild path (which
+        // arranges on screen whatever has no saved place) rather than the
         // in-place edit-reconciliation path.
         const freshMount = project === null || msg.freshMount === true;
         layoutCode = msg.layoutCode;
@@ -422,10 +379,6 @@
         // banner (the same one parse failures use) rather than freezing
         // the view on the previous project. (This is the inline banner
         // only; it does not also push to the action-bar error slot.)
-        // Track the active file's source for the panel slots (the code view).
-        // Updated here so it follows include navigation (each nav sends a fresh
-        // parseResult with the included file's source).
-        activeSource = msg.source;
         let translated;
         try {
           translated = translateProject(msg.response.project, msg.source, msg.layoutCode);
@@ -439,9 +392,6 @@
           // Sweep them so its engine chain settles (a promise left pending
           // forever wedges it) and no late reply lands in the new view.
           cancelPendingHostRequests('the view changed');
-          // No saved layout (fresh file, or layout absent): auto-organize on
-          // mount so the graph isn't a pile at the origin.
-          autoOrganizeOnMount = msg.layoutCode.trim() === '';
           viewGeneration += 1;
           project = translated;
         } else if (editorRef) {
@@ -450,9 +400,6 @@
         recomputeSourceFlags(msg.response.project);
         error = null;
         releaseTranslationLock();
-        // Surface the structured diagnostics (line + column) so the code panel
-        // paints inline squiggles. A clean parse resets them to [].
-        diagnostics = msg.response.diagnostics ?? [];
         return;
       }
       if (msg.kind === 'parseError') {
@@ -876,11 +823,7 @@
       // The whole editor is going away: settle every in-flight host request
       // so nothing awaits a reply that will never be consumed.
       cancelPendingHostRequests('the editor closed');
-      // Last consumer of this editor mount is gone: detach the module-global
-      // fan-out from the transport so a host that tears down on "no receivers"
-      // (the browser host closes its SSE + pull timer) actually does. The VS
-      // Code transport is idempotent under this; a browser host stops leaking
-      // the last-opened project's live connection after navigation.
+      // Nothing listens any more: stop receiving from the host.
       teardownTransport();
     };
   });
@@ -983,31 +926,6 @@
   // A resync that stopped is taken up again with the take-down choice it
   // was started with, and never as a new resync.
   function onResumeResync() { send({ kind: 'resumeResync' }); }
-
-  // The context handed to the panel slots. Getters (not a snapshot) so each read
-  // is reactive: a slot consumer that reads `ctx.activeSource` / `ctx.runState`
-  // re-renders when those change, while the object identity stays stable. `send`
-  // / `onMessage` are the editor's own host channel, exposed verbatim so a panel
-  // can drive the system however it wants.
-  const editorContext: EditorContext = {
-    get project() { return project; },
-    get activeSource() { return activeSource; },
-    get activeFileName() { return navFileName; },
-    get navDepth() { return navDepth; },
-    get callPath() { return callPath; },
-    get runState() { return shownRunState; },
-    get error() { return error; },
-    get diagnostics() { return diagnostics; },
-    editActiveSource(source: string) { send({ kind: 'editActiveSource', source }); },
-    // The proper applyEdits RPC: it registers a pending resolver, so the host's
-    // `editApplied` reply carries the post-edit truth back into `project` (the
-    // canvas AND any panel reading `ctx.project` refresh). A raw
-    // `send({applyEdits})` would apply + autosave on the host but the reply
-    // would be dropped (no resolver) and the on-screen graph would stay stale.
-    applyEdits(ops: EditOp[]) { return onApplyEdits(ops); },
-    send,
-    onMessage,
-  };
 </script>
 
 <div class="absolute inset-0">
@@ -1047,19 +965,10 @@
     </div>
   {/if}
   {#if project}
-    <!-- Editor frame: toolbar on top, then a row of [left slot | canvas | right
-         slot]. A host fills the slots (e.g. a web host injects a code view +
-         replay bar); when a snippet is absent (the VS Code extension) its region
-         simply doesn't render and the canvas spans the full width. -->
     <div class="flex h-full w-full flex-col">
       <div class="flex min-h-0 flex-1">
-        {#if leftPanel}{@render leftPanel(editorContext)}{/if}
         <!-- The canvas. `relative` so ProjectEditor's `absolute inset-0` fills
-             this cell; `min-w-0` so a wide panel can't shove it off-screen. The
-             editor's own floating toolbar (follow toggle / Source / nav) lives
-             INSIDE this cell so it floats over the CANVAS only: when the left
-             panel opens it pushes the canvas right, and the toolbar travels with
-             it instead of overlapping the panel. -->
+             this cell, and the editor's own toolbar floats over it. -->
         <div class="relative min-w-0 flex-1">
           <GraphToolbar
             mode={followMode}
@@ -1072,12 +981,6 @@
             {interactive}
             {onNavigateBack}
           >
-            {#snippet leading()}
-              {#if toolbarLeading}{@render toolbarLeading(editorContext)}{/if}
-            {/snippet}
-            {#snippet trailing()}
-              {#if toolbarTrailing}{@render toolbarTrailing(editorContext)}{/if}
-            {/snippet}
             {#snippet below()}
               <!-- The run's conversation with its caller. A run-level
                    fact, so it lives beside the run's own controls rather
@@ -1146,7 +1049,6 @@
       {fileContents}
       {installView}
       onSwitchInstall={(install) => send({ kind: 'switchInstall', install })}
-      {autoOrganizeOnMount}
       {onRun}
       {onBranchTo}
       {onStop}
@@ -1168,7 +1070,6 @@
     </svelte:boundary>
     {/key}
         </div>
-        {#if rightPanel}{@render rightPanel(editorContext)}{/if}
       </div>
     </div>
   {:else if error || catalogError}

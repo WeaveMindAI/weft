@@ -9,6 +9,7 @@ import { ProjectionEngine } from './engine.svelte';
 import {
 	FakeHost, addEdgeOp, addNodeOp, baseProject, catalog, inverse, node, ok, project, setConfigOp,
 } from './engine.test-rig';
+import { removeLayoutEntryEveryView, renameLayoutSubtree, updateLayoutEntry } from '../layout';
 
 let host: FakeHost;
 let engine: ProjectionEngine;
@@ -531,6 +532,66 @@ describe('undo / redo', () => {
 		expect(engine.layoutCode.trim()).toBe('a @layout 50 60');
 	});
 
+	it('gestures of one burst, in a row, are one undo step', async () => {
+		// Three presses of an arrow key on `a`: each is saved at once, and
+		// one undo takes all three back.
+		engine.recordEdit([], () => 'a @layout 5 0\nb @layout 9 9', undefined, 'keys a');
+		const first = engine.undoStack[0].seq;
+		engine.recordEdit([], l => l.replace('a @layout 5 0', 'a @layout 10 0'), undefined, 'keys a');
+		engine.recordEdit([], l => l.replace('a @layout 10 0', 'a @layout 10 5'), undefined, 'keys a');
+		expect(host.layoutSaves).toHaveLength(3);
+		expect(engine.layoutCode.trim()).toBe('a @layout 10 5\nb @layout 9 9');
+		expect(engine.undoStack).toHaveLength(1);
+		// The step keeps its identity: an undo press already aimed at it finds it.
+		expect(engine.undoStack[0].seq).toBe(first);
+		engine.undo();
+		await engine.settled();
+		expect(engine.layoutCode).toBe('');
+		engine.redo();
+		await engine.settled();
+		expect(engine.layoutCode.trim()).toBe('a @layout 10 5\nb @layout 9 9');
+	});
+
+	it('a burst ends at anything recorded in between, at another burst, and at an undo', async () => {
+		engine.recordEdit([], () => 'a @layout 5 0', undefined, 'keys a');
+		engine.recordEdit([], () => 'a @layout 50 60'); // a drag
+		engine.recordEdit([], () => 'a @layout 55 60', undefined, 'keys a');
+		expect(engine.undoStack).toHaveLength(3);
+		engine.recordEdit([], l => `${l}\nb @layout 5 5`, undefined, 'keys b');
+		expect(engine.undoStack).toHaveLength(4);
+		engine.undo();
+		await engine.settled();
+		engine.undo();
+		await engine.settled();
+		expect(engine.layoutCode.trim()).toBe('a @layout 50 60');
+		// The last step is the drag: a key move after it is a step of its own.
+		engine.recordEdit([], () => 'a @layout 55 60', undefined, 'keys a');
+		expect(engine.undoStack).toHaveLength(3);
+		expect(engine.redoStack).toHaveLength(0);
+	});
+
+	it('says whether a gesture of a burst would still join the last undo step', async () => {
+		// A fold, then the view reorganised around it: the second part is
+		// recorded only while it can be part of the first.
+		expect(engine.endsWithBurst('box g 1')).toBe(false);
+		engine.recordEdit([], () => 'g @layout 0 0 collapsed', undefined, 'box g 1');
+		expect(engine.endsWithBurst('box g 1')).toBe(true);
+		expect(engine.endsWithBurst('box g 2')).toBe(false);
+		// An undo then a redo: the step is back, and is no longer one the
+		// reorganised places may join.
+		engine.undo();
+		await engine.settled();
+		expect(engine.endsWithBurst('box g 1')).toBe(false);
+		engine.redo();
+		await engine.settled();
+		expect(engine.layoutCode.trim()).toBe('g @layout 0 0 collapsed');
+		expect(engine.endsWithBurst('box g 1')).toBe(false);
+		// Another edit recorded in between ends it too.
+		engine.recordEdit([], l => `${l}\nb @layout 1 1`, undefined, 'box b 3');
+		engine.recordEdit([addNodeOp('late')]);
+		expect(engine.endsWithBurst('box b 3')).toBe(false);
+	});
+
 	it('a new forward edit clears the redo branch', async () => {
 		engine.recordEdit([], () => 'a @layout 50 60');
 		engine.undo();
@@ -699,7 +760,7 @@ describe('layout fold (base + log)', () => {
 	});
 
 	it('a reflow touching an optimistic node leaves no orphan when that node is rejected', async () => {
-		// The add is in flight; an auto-organize (persistLayoutEdit) moves
+		// The add is in flight; an organize the person asked for moves
 		// EVERY visible node, including the optimistic one. The optimistic
 		// node's entry must ride the add's own layer: when the add is
 		// rejected, the node never existed, so no layout line for it may
@@ -708,7 +769,7 @@ describe('layout fold (base + log)', () => {
 		host.resyncScript.push({ project: baseProject(), weftCode: 'v0' });
 		engine.recordEdit([addNodeOp('text_2')], () => 'text_2 @layout 1 1');
 		for (let i = 0; i < 50 && host.held.length === 0; i++) await Promise.resolve();
-		engine.persistLayoutEdit(() => 'text_2 @layout 4 4\na @layout 7 7');
+		engine.recordEdit([], () => 'text_2 @layout 4 4\na @layout 7 7');
 		host.held.shift()!();
 		await engine.settled();
 		expect(engine.layoutLog).toHaveLength(0);
@@ -742,7 +803,7 @@ describe('layout fold (base + log)', () => {
 		host.resyncScript.push({ project: baseProject(), weftCode: 'v0' });
 		engine.recordEdit([addNodeOp('text_2')]); // deliberately no mutateLayout
 		for (let i = 0; i < 50 && host.held.length === 0; i++) await Promise.resolve();
-		engine.persistLayoutEdit((l) => l + (l ? '\n' : '') + 'text_2 @layout 7 7');
+		engine.recordEdit([], (l) => l + (l ? '\n' : '') + 'text_2 @layout 7 7');
 		host.held.shift()!();
 		await engine.settled();
 		expect(engine.layoutLog).toHaveLength(0);
@@ -782,9 +843,9 @@ describe('layout fold (base + log)', () => {
 		host.resyncScript.push({ project: baseProject(), weftCode: 'v0' });
 		engine.recordEdit([{ op: 'remove_node', node: 'a' }]);
 		for (let i = 0; i < 50 && host.held.length === 0; i++) await Promise.resolve();
-		// A reflow while the delete is in flight: 'a' is not visible, so the
-		// reflow's output has no line for it (a removeEntry in the diff).
-		engine.persistLayoutEdit(() => 'b @layout 7 7');
+		// An organize while the delete is in flight: 'a' is not visible, so
+		// its output has no line for it (a removeEntry in the diff).
+		engine.recordEdit([], () => 'b @layout 7 7');
 		host.held.shift()!();
 		await engine.settled();
 		expect(posOf(engine.layoutBase, 'a')).toBe('a @layout 1 1'); // survived
@@ -861,7 +922,7 @@ describe('layout fold (base + log)', () => {
 		for (let i = 0; i < 50 && host.held.length === 0; i++) await Promise.resolve();
 		engine.recordEdit([addNodeOp('a')]); // op-2, queued behind op-1
 		expect(engine.visibleProject().nodes.some(n => n.id === 'a')).toBe(true);
-		engine.persistLayoutEdit(() => 'a @layout 7 7\nb @layout 1 1');
+		engine.recordEdit([], () => 'a @layout 7 7\nb @layout 1 1');
 		host.editScript.push(ok(baseProject(), 'v2'));
 		host.held.shift()!();
 		await engine.settled();
@@ -876,7 +937,7 @@ describe('layout fold (base + log)', () => {
 		host.editScript.push(ok(after, 'v1', true));
 		engine.recordEdit([addNodeOp('text_2')], () => 'text_2 @layout 1 1');
 		for (let i = 0; i < 50 && host.held.length === 0; i++) await Promise.resolve();
-		engine.persistLayoutEdit(() => 'text_2 @layout 4 4\na @layout 7 7');
+		engine.recordEdit([], () => 'text_2 @layout 4 4\na @layout 7 7');
 		host.held.shift()!();
 		await engine.settled();
 		expect(engine.layoutLog).toHaveLength(0);
@@ -921,59 +982,32 @@ describe('layout fold (base + log)', () => {
 		expect(posOf(engine.layoutBase, 'text_2')).toBeUndefined();
 	});
 
-	it('undoing an op does NOT erase a reflow position routed onto it', async () => {
-		// A reflow (persistLayoutEdit, no undo entry of its own) that touches a
-		// still-optimistic node rides a ROUTED layer owned by that node's op.
-		// A REJECTION re-judges routed ops in place. An UNDO of the same op must
-		// too: the reflow's position is a REAL position the user saw, authored
-		// by a different gesture, and undoing the add is not consent to discard
-		// it. dropLayoutLayers drops by owner alone, so the routed reflow of the
-		// SURVIVING node dies with the op it never belonged to.
-		host.editScript.push(ok(project([...baseProject().nodes, node({ id: 'text_2', nodeType: 'Text' })]), 'v1', true));
-		engine.recordEdit([addNodeOp('text_2')], () => 'text_2 @layout 1 1');
-		for (let i = 0; i < 50 && host.held.length === 0; i++) await Promise.resolve();
-		// A reflow places BOTH the optimistic node and the pre-existing `a`.
-		engine.persistLayoutEdit(() => 'text_2 @layout 50 60\na @layout 9 9');
-		expect(posOf(engine.layoutCode, 'a')).toBe('a @layout 9 9');
-		expect(posOf(engine.layoutCode, 'text_2')).toBe('text_2 @layout 50 60');
-		// Undo the add at press time (the op is still pending: sync revoke).
-		engine.undo();
-		host.held.shift()!();
-		await engine.settled();
-		// `a` is not the undone op's node; its reflow position must survive.
-		expect(posOf(engine.layoutBase, 'a')).toBe('a @layout 9 9');
-		// text_2's node is genuinely gone with the undo, so its key goes too.
-		expect(posOf(engine.layoutBase, 'text_2')).toBeUndefined();
-		// The redo entry must carry the position the user LAST saw (50 60), not
-		// the stale forward layout of the original gesture (1 1).
-		const redoTop = engine.redoStack.at(-1)!;
-		expect(redoTop.kind).toBe('reapply');
-		expect(redoTop.kind === 'reapply' ? redoTop.layout : undefined)
-			.toEqual([{ op: 'setEntry', id: 'text_2', entry: { x: 50, y: 60 } }]);
-	});
 
-	it('a reflow that DROPS the optimistic node line leaves no removeEntry in the redo', async () => {
-		// The sibling above covers a reflow that MOVES the optimistic node.
-		// This is the other half: a reflow whose output has no line for it at
-		// all (the node is off-canvas, or the organizer emitted a smaller set),
-		// which diffs to a removeEntry routed onto the op. That removeEntry is
-		// the LAST op for the key, so a redo layout built as "last op per dead
-		// key" would carry a REMOVAL as the gesture's forward layout. Replaying
-		// it on redo deletes whatever line the key has then, and since the
-		// re-attach diff comes back empty the op gets no layoutUndo either, so
-		// the next undo cannot restore it. A removal is never a position: the
-		// key died with the op, so the redo must simply carry nothing for it.
-		engine.persistLayoutEdit(() => 'text_2 @layout 3 3\na @layout 0 0');
+	it('a gesture that DROPS the optimistic node line leaves no removeEntry in the redo', async () => {
+		// A layout gesture made while the add is in flight whose result has
+		// no line for the optimistic node (an Auto Organize that left it
+		// out) diffs to a removeEntry routed onto the add's op. That
+		// removeEntry is the LAST op for the key, so a redo layout built as
+		// "last op per dead key" would carry a REMOVAL as the gesture's
+		// forward layout. Replaying it on redo deletes whatever line the key
+		// has then, and since the re-attach diff comes back empty the op
+		// gets no layoutUndo either, so the next undo cannot restore it. A
+		// removal is never a position: the key died with the op, so the redo
+		// must simply carry nothing for it.
+		engine.recordEdit([], () => 'text_2 @layout 3 3\na @layout 0 0');
 		await engine.settled();
 		host.editScript.push(ok(project([...baseProject().nodes, node({ id: 'text_2', nodeType: 'Text' })]), 'v1', true));
 		engine.recordEdit([addNodeOp('text_2')], (l) => l);
 		for (let i = 0; i < 50 && host.held.length === 0; i++) await Promise.resolve();
-		engine.persistLayoutEdit(() => 'a @layout 0 0'); // drops text_2's line
+		engine.recordEdit([], () => 'a @layout 0 0'); // drops text_2's line
+		// Two presses: the drop (it waits behind the add's reply), then the
+		// add itself, undone at press time while still pending.
 		engine.undo();
-		const redoTop = engine.redoStack.at(-1)!;
-		expect(redoTop.kind).toBe('reapply');
-		const redoLayout = redoTop.kind === 'reapply' ? redoTop.layout : undefined;
-		expect(redoLayout?.some(o => o.op === 'removeEntry')).not.toBe(true);
+		engine.undo();
+		const reapply = engine.redoStack.find(e => e.kind === 'reapply');
+		expect(reapply).toBeDefined();
+		const redoLayout = reapply?.kind === 'reapply' ? reapply.layout : undefined;
+		expect((redoLayout ?? []).some(o => o.op === 'removeEntry')).toBe(false);
 		host.held.shift()!();
 		await engine.settled();
 		// The pre-existing durable position survived the undo.
@@ -983,6 +1017,92 @@ describe('layout fold (base + log)', () => {
 		engine.redo();
 		await engine.settled();
 		expect(posOf(engine.layoutBase, 'text_2')).toBe('text_2 @layout 3 3');
+	});
+});
+
+describe('the layout file holds what a person placed, and nothing else', () => {
+	const posOf = (layout: string, id: string): string | undefined =>
+		layout.split('\n').find(l => l.startsWith(id + ' '));
+	const SAVED = 'a @layout 0 0\nb @layout 300 0\n';
+	/// An engine on a program whose two boxes a person has placed.
+	const arranged = (): ProjectionEngine =>
+		new ProjectionEngine(host, catalog, { project: baseProject(), weftCode: 'v0' }, SAVED);
+
+	it('the layout the binding reads is the saved one: the engine holds no place of its own', async () => {
+		// A reorganised picture is the binding's, kept in memory there.
+		// The engine has nothing to store it in.
+		engine = arranged();
+		expect(engine.layoutCode).toBe(SAVED);
+		host.editScript.push(ok(baseProject(), 'v1'));
+		engine.recordEdit([setConfigOp('a', '"x"')]);
+		await engine.settled();
+		expect(engine.layoutCode).toBe(SAVED);
+		expect(host.layoutSaves).toEqual([]);
+		expect(engine.undoStack).toHaveLength(1);
+	});
+
+	it('dragging one box saves that box and no other', async () => {
+		engine = arranged();
+		engine.recordEdit([], (l) => updateLayoutEntry(l, 'a', 50, 60));
+		await engine.settled();
+		expect(host.layoutSaves).toEqual(['a @layout 50 60\nb @layout 300 0\n']);
+		engine.undo();
+		await engine.settled();
+		expect(engine.layoutBase).toBe(SAVED);
+		expect(host.layoutSaves.at(-1)).toBe(SAVED);
+	});
+
+	it('a program nobody arranged: opening it writes nothing, typing in a field neither', async () => {
+		host.editScript.push(ok(baseProject(), 'v1'));
+		engine.recordEdit([setConfigOp('a', '"x"')]);
+		await engine.settled();
+		expect(engine.layoutBase).toBe('');
+		expect(host.layoutSaves).toEqual([]);
+	});
+
+
+
+
+
+
+
+
+
+
+
+	it('renaming a node re-keys its saved place', async () => {
+		engine = arranged();
+		const renamed = project([baseProject().nodes[0], node({ id: 'b2', nodeType: 'Debug' })]);
+		host.editScript.push(ok(renamed, 'v1'));
+		engine.recordEdit(
+			[{ op: 'remove_node', node: 'b' }, { op: 'add_node', id: 'b2', nodeType: 'Debug', parentGroup: null }],
+			(l) => renameLayoutSubtree(l, 'b', 'b2'),
+		);
+		await engine.settled();
+		expect(host.layoutSaves).toEqual(['a @layout 0 0\nb2 @layout 300 0\n']);
+	});
+
+	it('deleting a node removes its line from the file', async () => {
+		engine = arranged();
+		host.editScript.push(ok(project([baseProject().nodes[0]]), 'v1'));
+		engine.recordEdit([{ op: 'remove_node', node: 'b' }], (l) => removeLayoutEntryEveryView(l, 'b'));
+		await engine.settled();
+		expect(host.layoutSaves).toEqual(['a @layout 0 0\n']);
+	});
+
+	it('the saved file echoed back by a parse changes nothing, and writes nothing', async () => {
+		engine = arranged();
+		engine.applyExternalSource(baseProject(), 'v0', SAVED);
+		await engine.settled();
+		expect(engine.layoutBase).toBe(SAVED);
+		expect(host.layoutSaves).toEqual([]);
+	});
+
+	it('a layout file changed from outside is the layout from then on, and nothing is written back', async () => {
+		engine = arranged();
+		engine.applyExternalSource(baseProject(), 'v0', 'a @layout 0 0\nb @layout 900 900\n');
+		expect(engine.layoutCode).toBe('a @layout 0 0\nb @layout 900 900\n');
+		expect(host.layoutSaves).toEqual([]);
 	});
 });
 

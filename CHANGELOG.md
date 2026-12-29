@@ -4,6 +4,48 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What gets better:**
+
+**The graph editor writes to `layouts/` only for what you do.** A drag, a
+resize, a fold, a group you delete, Auto Organize and the Simplified view
+switch are saved. Opening a program, running it, or a box that grows because
+its preview appeared no longer change that folder, so it stops showing up in
+`git status` when you only looked.
+
+**A box that grows no longer costs you the places you chose.** The whole view
+is still laid out again so that nothing is covered, but on screen only, and
+with no undo entry. When the box is back at its old size, your saved places
+are back too. The same goes for a program you open whose saved places overlap
+at the sizes its boxes have now, and for a node that arrived from the text
+with no place yet.
+
+**If you move or delete a box while such a picture is on screen, the whole
+picture is saved with it**, so no other box jumps when you let go, and one
+undo takes you back to the picture you had before.
+
+**A fold, an unfold and a resize by hand still lay the view out again and
+save it**, and the gesture and the new places are one undo.
+
+**A group you resize by hand keeps the size you gave it.** It used to snap
+back to the size that just fits its boxes as soon as the view was laid out
+again. It still grows when its boxes need more room.
+
+**The arrow keys move a selected box and the move is kept.** It used to be
+lost at the next redraw. Each press is saved, and one undo takes back the
+presses you made in a row.
+
+**Smaller things.** Clicking a resize handle without dragging saves nothing.
+A "comes from" link whose node was deleted while its groups were opening
+now tells you so.
+
+**The browser extension asks your runtime for waiting tasks only while you
+are using the browser.** It stops as soon as you switch to another program,
+and a minute after your last key press or pointer move, so a cloud install
+nobody is using can go to sleep. For this the extension holds one more
+permission, `idle`.
+
 ## 2026-12-28 (0.2.294)
 
 **What gets better:**

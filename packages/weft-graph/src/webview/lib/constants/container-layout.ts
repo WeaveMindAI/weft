@@ -13,6 +13,14 @@ export const CONFIG_STRIP_BAR_PX = 28;
 /// top of this.
 export const GROUP_PORTS_TOP_PX = 40;
 
+/// One side port of an expanded container, from the top of its row to the
+/// top of the next: the row (its label over its dots) and the gap under
+/// it, which is the `gap` of `.expanded-side-ports` in GroupNode.svelte.
+/// One value for the box's smallest height and for where the layout
+/// engine expects each port.
+export const GROUP_PORT_GAP_PX = 6;
+export const GROUP_PORT_ROW_PX = 30 + GROUP_PORT_GAP_PX;
+
 import { SIMPLIFIED_SQUARE_PX } from './simplified-view';
 
 /// The room an expanded container keeps between its border and its

@@ -403,6 +403,13 @@ it does. Once the window has been out of focus or untouched for 5 minutes,
 the editor closes that connection, and opens it again when you come back.
 Switching the editor back to your local install closes it at once.
 
+The [browser extension](browser-extension.md) asks the install for waiting
+questions every 30 seconds while somebody is using that browser, and each ask
+reads your database. So your database stays awake while a person with the
+extension has a browser window in front of them. The asking stops at once when
+they switch to another program, and a minute after their last key press or
+pointer move.
+
 If you want to change one of the install's defaults (how many triggers a
 holder takes, the CPU holders aim for and the CPU at which one hands
 triggers over, a holder's

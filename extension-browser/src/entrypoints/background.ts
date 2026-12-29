@@ -1,8 +1,16 @@
 import { fetchPendingTasks, isTrigger, type PendingTask } from '../lib/api';
+import { badgeCount, showBadge } from '../lib/badge';
+import { pollStep, presenceOf, type Moment, type Presence } from '../lib/presence';
 import { getSettings } from '../lib/settings';
 import { singleFlight } from '../lib/single-flight';
 
+const POLL_ALARM = 'poll-tasks';
 const POLL_INTERVAL_MS = 30000;
+// How long with no input before the browser reports the person gone
+// (`idle`). Chrome reports a locked screen at once (`locked`); Firefox
+// does not report it at all, so there a locked screen is `idle` once
+// this long has passed.
+const AWAY_AFTER_SECONDS = 60;
 
 // Notification ids carry the signal token after this prefix, so the
 // click handler can rebuild the task URL with no state held in the
@@ -46,21 +54,43 @@ async function writeSeen(seen: SeenByToken): Promise<void> {
 export default defineBackground(() => {
   console.log('[weft] Background service started', { id: browser.runtime.id });
 
-  // Checked on EVERY worker wake, armed only when absent: creating an
-  // alarm that already exists would reset its countdown (a wake for a
-  // notification click would keep deferring the next poll), while
-  // never re-checking would leave polling dead for the whole session
-  // any time the browser dropped the alarm without firing onInstalled
-  // or onStartup (a disable/enable cycle from the extensions page).
-  // The immediate poll runs only when the alarm was actually armed,
-  // so a wake CAUSED by the alarm never double-polls beside it.
-  ensurePolling();
-  browser.runtime.onInstalled.addListener(ensurePolling);
-  browser.runtime.onStartup.addListener(ensurePolling);
+  // The installs are asked only while somebody is using the browser:
+  // the computer has had input lately and a browser window has the
+  // focus (`pollStep` holds the rule). An ask is a request to each
+  // install, and one that never stops keeps a cloud install nobody uses
+  // awake.
+  //
+  // Checked on EVERY worker wake, the alarm armed only when absent:
+  // creating an alarm that already exists would reset its countdown (a
+  // wake for a notification click would keep deferring the next poll),
+  // while never re-checking would leave polling dead for the whole
+  // session any time the browser dropped the alarm without firing
+  // onInstalled or onStartup (a disable/enable cycle from the
+  // extensions page).
+  if (idleApi) {
+    idleApi.setDetectionInterval(AWAY_AFTER_SECONDS);
+    // They left: the alarm comes down. They came back: one ask at
+    // once, so the icon and the notifications catch up with whatever
+    // arrived meanwhile, and the alarm goes up again.
+    idleApi.onStateChanged.addListener(() => step('presence-changed'));
+    // The focus left every browser window (the person is in another
+    // program), or came to one. Whichever window: with several open,
+    // what counts is that one of them has it.
+    windowsApi?.onFocusChanged.addListener(() => step('presence-changed'));
+  } else {
+    console.warn(
+      '[weft] This browser cannot say whether anybody is at it (no idle API), so waiting tasks '
+      + 'are looked for when the browser starts and when the popup or the task page opens, '
+      + 'never on a timer.',
+    );
+  }
+  void step('wake');
+  browser.runtime.onInstalled.addListener(() => step('wake'));
+  browser.runtime.onStartup.addListener(() => step('wake'));
 
   browser.alarms.onAlarm.addListener(async (alarm) => {
-    if (alarm.name === 'poll-tasks') {
-      await pollForTasks();
+    if (alarm.name === POLL_ALARM) {
+      await step('timer');
     }
   });
 
@@ -85,18 +115,60 @@ export default defineBackground(() => {
 const pollFlight = singleFlight(runPoll);
 const pollForTasks = pollFlight.join;
 
-// Single-flight too: the module body, onInstalled and onStartup can
-// all fire on one wake, and a second concurrent `alarms.get` seeing
-// "absent" would re-create the alarm and reset its countdown.
-const ensurePolling = singleFlight(async () => {
+// Absent on a browser with no idle API (Safari), whatever the types say.
+const idleApi: typeof browser.idle | undefined = browser.idle;
+
+// Absent on Firefox for Android: there the idle state alone decides.
+const windowsApi: typeof browser.windows | undefined = browser.windows;
+
+async function presenceNow(): Promise<Presence> {
+  if (!idleApi) return presenceOf(undefined, undefined);
+  const idle = await idleApi.queryState(AWAY_AFTER_SECONDS);
+  const focused = idle === 'active' && windowsApi
+    ? (await windowsApi.getAll()).some((w) => w.focused)
+    : undefined;
+  return presenceOf(idle, focused);
+}
+
+// When the background last asked, so coming back to the browser asks at
+// once only if the timer would have asked by now. In memory on purpose: a
+// worker the browser stopped had no event for its whole idle timeout (30
+// seconds, the interval), so after a restart the last ask is at least one
+// interval old, which is what "never asked" stands for here.
+let lastAskAt: number | undefined;
+
+// One at a time: the module body, onInstalled, onStartup and a presence
+// change can all fire on one wake, and a second concurrent `alarms.get`
+// seeing "absent" would re-create the alarm and reset its countdown.
+let deciding: Promise<unknown> = Promise.resolve();
+
+/// Do what `moment` calls for: arm or clear the alarm, and ask the
+/// installs when the rule says so.
+async function step(moment: Moment): Promise<void> {
   try {
-    if (await browser.alarms.get('poll-tasks')) return;
-    browser.alarms.create('poll-tasks', { periodInMinutes: POLL_INTERVAL_MS / 60000 });
-    await pollForTasks();
+    const decided = deciding.then(() => decide(moment));
+    deciding = decided.catch(() => {});
+    if (await decided) await pollForTasks();
   } catch (error) {
-    console.error('[weft] Could not arm the task poll:', error);
+    console.error('[weft] Could not decide whether to look for waiting tasks:', error);
   }
-}).join;
+}
+
+/// Whether to ask now, the alarm armed or cleared on the way.
+async function decide(moment: Moment): Promise<boolean> {
+  const presence = await presenceNow();
+  const armed = (await browser.alarms.get(POLL_ALARM)) !== undefined;
+  const now = Date.now();
+  const { timer, ask } = pollStep(
+    moment, presence, armed,
+    lastAskAt === undefined ? undefined : now - lastAskAt,
+    POLL_INTERVAL_MS,
+  );
+  if (ask) lastAskAt = now;
+  if (timer === 'arm') browser.alarms.create(POLL_ALARM, { periodInMinutes: POLL_INTERVAL_MS / 60000 });
+  if (timer === 'clear') await browser.alarms.clear(POLL_ALARM);
+  return ask;
+}
 
 async function runPoll() {
   try {
@@ -110,17 +182,13 @@ async function runPoll() {
     // count on the badge; triggers just stay listed in the popup (see
     // `isTrigger` for the distinction).
     const actionable = result.tasks.filter(t => !isTrigger(t));
-    // The badge is zero when nothing is reachable: the count is
-    // unknown then, and a stale number would contradict the popup's
-    // Offline card. (With SOME tokens failed the count is partial;
-    // the popup's per-token banner is where that is said.)
-    const badgeCount = result.anyReachable ? actionable.length : 0;
+    const badge = badgeCount(result);
 
     if (seenByToken === null) {
       // Unknown notified-state: skip the notify/clear/persist phase
       // (missing one round of alerts is recoverable, a false burst of
       // twelve is not) but keep the badge truthful.
-      await updateBadge(badgeCount);
+      await showBadge(badge);
       return;
     }
 
@@ -133,7 +201,7 @@ async function runPoll() {
 
     if (!result.anyReachable) {
       await writeSeen(seenByToken);
-      await updateBadge(badgeCount);
+      await showBadge(badge);
       return;
     }
 
@@ -196,7 +264,7 @@ async function runPoll() {
     }
     await writeSeen(seenByToken);
 
-    await updateBadge(badgeCount);
+    await showBadge(badge);
   } catch (error) {
     console.error('[weft] Poll error:', error);
   }
@@ -221,27 +289,5 @@ async function showNotification(task: PendingTask, enabled: boolean): Promise<bo
   } catch (error) {
     console.error('[weft] Notification error:', error);
     return false;
-  }
-}
-
-async function updateBadge(count: number) {
-  try {
-    // MV3 exposes `action`, MV2 (Firefox, Safari) exposes
-    // `browserAction`; WXT's `browser` is a plain namespace pick, not
-    // a polyfill, so both spellings are read here.
-    const badgeApi = browser.action ?? browser.browserAction;
-    if (!badgeApi) {
-      console.error('[weft] No badge API on this browser; the count cannot be shown');
-      return;
-    }
-
-    if (count > 0) {
-      await badgeApi.setBadgeText({ text: count.toString() });
-      await badgeApi.setBadgeBackgroundColor({ color: '#6366f1' });
-    } else {
-      await badgeApi.setBadgeText({ text: '' });
-    }
-  } catch (error) {
-    console.error('[weft] Badge error:', error);
   }
 }
