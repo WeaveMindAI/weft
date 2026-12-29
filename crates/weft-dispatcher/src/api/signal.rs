@@ -113,7 +113,7 @@ pub async fn skip_signal(
     Path(token): Path<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let routing = match lookup_signal_routing(&state, &token).await {
+    let routing = match presented_signal_routing(&state, &token).await {
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
@@ -143,7 +143,7 @@ async fn fire_signal_inner(
     payload: Value,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let routing = match lookup_signal_routing(state, token).await {
+    let routing = match presented_signal_routing(state, token).await {
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
@@ -432,13 +432,28 @@ pub(crate) async fn lookup_signal_routing(
     state: &DispatcherState,
     token: &str,
 ) -> Result<FireGateInfo, (StatusCode, String)> {
-    let row = state
+    find_signal_routing(state, token).await?.ok_or((StatusCode::NOT_FOUND, "unknown signal token".into()))
+}
+
+/// The routing of the signal `token` names, `None` when no signal has it.
+async fn find_signal_routing(state: &DispatcherState, token: &str) -> Result<Option<FireGateInfo>, (StatusCode, String)> {
+    state
         .pg_pool
         .opt::<weft_task_store::db::Row>(&gate_select(), &[&token])
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal lookup: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, "unknown signal token".into()))?;
-    gate_info(&row)
+        .map(|row| gate_info(&row))
+        .transpose()
+}
+
+/// [`lookup_signal_routing`] for a token the CALLER presented, in the
+/// address of a public door: one no signal has counts as a guess
+/// (`crate::entry_limits::note_unknown_token`).
+async fn presented_signal_routing(state: &DispatcherState, token: &str) -> Result<FireGateInfo, (StatusCode, String)> {
+    find_signal_routing(state, token).await?.ok_or_else(|| {
+        crate::entry_limits::note_unknown_token();
+        (StatusCode::NOT_FOUND, "unknown signal token".into())
+    })
 }
 
 
@@ -535,13 +550,17 @@ pub(crate) async fn delete_signals(
 ///
 /// For an entry-trigger signal (is_resume=false, e.g. a webhook),
 /// there's no run to cancel: the signal row gets dropped
-/// and the listener registration unregistered.
+/// and the listener registration unregistered, which switches the
+/// trigger off. Only a token made with that option does it
+/// ([`crate::store::SignalToken::may_switch_triggers_off`]); any other is
+/// refused (403, naming the option) and the trigger stays.
 ///
 /// Auth: requires `Authorization: Bearer <signal_token>` AND the
-/// token's scope must be ≥ project (kinds + tags both empty,
-/// project covered). Tag-scoped tokens cannot cancel because
-/// cancellation reaches into sibling signals the token can't see.
-/// Tag-scoped tokens can still skip via POST /signal/{token}/skip.
+/// token's scope must be ≥ project (no tags, project covered).
+/// Tag-scoped tokens cannot cancel (403) because cancellation reaches
+/// into sibling signals the token can't see; they can still skip via
+/// POST /signal/{token}/skip. A signal the token does not reach is
+/// answered like one that does not exist (404).
 pub async fn cancel_signal(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
@@ -550,27 +569,32 @@ pub async fn cancel_signal(
     let scoping_token = bearer_token(&headers)?;
     let scope = require_scoped_signal_token(&state, &scoping_token).await?;
 
+    // A tag-scoped token cancels nothing, whatever it names: cancelling
+    // reaches the run's other waits, which it cannot see. Said before the
+    // row is looked at, so the answer tells nothing about the row.
+    if !scope.row.allowed_tags.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "cancel requires a token whose scope is at least the whole project (no tag restrictions)".into(),
+        ));
+    }
+    // One answer, a 404, for a signal that is not there and for one this
+    // token does not reach (another tenant's, another project's, another
+    // instance's): a caller holding one right token cannot use this door
+    // to learn which signal tokens exist outside what it sees.
+    // An unknown one is not counted as a guess
+    // (`crate::entry_limits::note_unknown_token`): a wait that was just
+    // answered, or whose run ended, has no row either, and nothing here
+    // tells that right caller from a guesser.
+    let unknown = || (StatusCode::NOT_FOUND, "unknown signal token".to_string());
     let row = state
         .registrations
         .signal_get(&signal_token)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal_get: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, "unknown signal token".into()))?;
-
-    // Tenant wall FIRST, as a 404: a signal token owned by ANOTHER tenant must be
-    // indistinguishable from a nonexistent one (both "unknown signal token" / 404),
-    // so a caller holding one valid token of their own cannot probe which tokens
-    // exist on other accounts (a cross-tenant existence oracle). Only AFTER the
-    // signal is confirmed same-tenant do we distinguish the intra-tenant
-    // scope-too-narrow case as a 403 (which reveals nothing across the wall).
-    if !scope.same_tenant(&row) {
-        return Err((StatusCode::NOT_FOUND, "unknown signal token".into()));
-    }
-    if !scope.can_cancel_within_tenant(&row) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "cancel requires a token whose scope is at least the whole project (no kind/tag restrictions)".into(),
-        ));
+        .ok_or_else(unknown)?;
+    if !scope.reaches_to_cancel(&row) {
+        return Err(unknown());
     }
 
     if let Some(run_id) = row.run_id {
@@ -583,6 +607,7 @@ pub async fn cancel_signal(
         // Entry-trigger signal: no run to cancel. Single
         // signal deletion via the shared helper that owns the
         // DB-first-listener-second ordering.
+        scope.row.may_switch_triggers_off().map_err(|why| (StatusCode::FORBIDDEN, why))?;
         delete_signals(&state, std::slice::from_ref(&row)).await?;
     }
     Ok(StatusCode::NO_CONTENT)
@@ -763,14 +788,17 @@ pub fn consumer_listing(visible: Vec<crate::store::SignalRegistration>) -> Vec<V
     out
 }
 
-/// `GET /signal-token/health` (Bearer-authenticated). Liveness + auth probe.
+/// `GET /signal-token/health` (Bearer-authenticated). Liveness + auth
+/// probe, which also says whether the token may switch triggers off, so a
+/// client offers only what its token can do.
+// SYNC: the health answer <-> extension-browser/src/lib/api.ts tokenSwitchesTriggersOff
 pub async fn signal_token_health(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let signal_token = bearer_token(&headers)?;
-    require_scoped_signal_token(&state, &signal_token).await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let scope = require_scoped_signal_token(&state, &signal_token).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "triggersOff": scope.row.triggers_off })))
 }
 
 /// `DELETE /signal-token/signals` (signal token in `Authorization: Bearer`).
@@ -778,7 +806,10 @@ pub async fn signal_token_health(
 /// every run this token has visibility over. Distinct runs
 /// cancel once each (cancel_run_id drops every sibling signal of
 /// the same run), so a 5-parallel HumanQuery set under one
-/// run costs one cancel call.
+/// run costs one cancel call. The triggers it sees are switched off with
+/// them only when the token was made with that option
+/// ([`cleared_by`]); any other token leaves every trigger as it is and
+/// answers `entrySignalsDropped: 0`.
 ///
 /// Auth: token's scope must be ≥ project (kinds + tags empty).
 /// Tag-scoped or kind-scoped tokens get 403: clear-all reaches
@@ -809,19 +840,7 @@ pub async fn clear_all_signals(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("filter: {e}")))?;
 
-    // Distinct runs only. cancel_run_id drops every sibling
-    // signal of the same run, so cancelling once per run is
-    // both correct AND avoids duplicate work on parallel HumanQueries.
-    let mut run_ids: std::collections::BTreeSet<weft_core::RunId> = Default::default();
-    let mut entry_signals: Vec<crate::store::SignalRegistration> = Vec::new();
-    for s in visible {
-        match s.run_id {
-            Some(c) => {
-                run_ids.insert(c);
-            }
-            None => entry_signals.push(s),
-        }
-    }
+    let (run_ids, entry_signals) = cleared_by(&scope.row, visible);
 
     for run_id in &run_ids {
         cancel_run_id_logged(&state, *run_id).await;
@@ -834,6 +853,29 @@ pub async fn clear_all_signals(
         "runIdsCancelled": run_ids.len(),
         "entrySignalsDropped": entry_signals.len(),
     })))
+}
+
+/// What a clear-all by `token` takes of the signals it sees: the runs
+/// waiting behind them, each once (`cancel_run_id` drops every sibling
+/// signal of the same run, so cancelling once per run is both correct and
+/// avoids duplicate work on parallel HumanQueries), and the triggers'
+/// own signals only when the token may switch triggers off.
+fn cleared_by(
+    token: &crate::store::SignalToken,
+    visible: Vec<crate::store::SignalRegistration>,
+) -> (std::collections::BTreeSet<weft_core::RunId>, Vec<crate::store::SignalRegistration>) {
+    let mut run_ids: std::collections::BTreeSet<weft_core::RunId> = Default::default();
+    let mut entry_signals: Vec<crate::store::SignalRegistration> = Vec::new();
+    for s in visible {
+        match s.run_id {
+            Some(c) => {
+                run_ids.insert(c);
+            }
+            None if token.may_switch_triggers_off().is_ok() => entry_signals.push(s),
+            None => {}
+        }
+    }
+    (run_ids, entry_signals)
 }
 
 /// Best-effort `cancel_run_id` wrapper for the admin sweep path:
@@ -883,21 +925,37 @@ async fn require_scoped_signal_token(
 /// The live caller token a PRESENTED value names, whatever it grants. The
 /// DB stores only the sha256 of the value (show-once), so the lookup
 /// hashes first: a fixed-width digest match, never a raw-secret equality.
-/// 401 if the token doesn't exist, expired, or is an operator key.
+/// 401 if the token doesn't exist, expired, or is an operator key. The
+/// first and the last count as a guess
+/// (`crate::entry_limits::note_unknown_token`); an expired token is one
+/// weft made for this door, which nobody arrives at by guessing.
 async fn caller_token(state: &DispatcherState, token: &str) -> Result<crate::store::SignalToken, (StatusCode, String)> {
     let hash = weft_core::signal_token::token_hash(token);
     let row = state
         .tokens
         .get_signal_token(&hash)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal_token: {e}")))?
-        .ok_or((StatusCode::UNAUTHORIZED, "unknown signal token".into()))?;
-    if row.expired(crate::lease::now_unix() as u64) {
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal_token: {e}")))?;
+    live_caller_token(row, crate::lease::now_unix() as u64)
+}
+
+/// The caller token of the row a lookup found, or the refusal: no row
+/// (marked as a guess), one that has expired, or an operator key.
+fn live_caller_token(row: Option<crate::store::SignalToken>, now: u64) -> Result<crate::store::SignalToken, (StatusCode, String)> {
+    let Some(row) = row else {
+        crate::entry_limits::note_unknown_token();
+        return Err((StatusCode::UNAUTHORIZED, "unknown signal token".into()));
+    };
+    if row.expired(now) {
         return Err((StatusCode::UNAUTHORIZED, "this token has expired; ask for a new one".into()));
     }
     // An operator key is never taken on the outside doors: it would be
-    // an admin key living in a frontend. Answered like an unknown token.
+    // an admin key living in a frontend. Answered like an unknown token
+    // in every way, the count included, so nothing here (not even when
+    // the 429 comes) tells its holder it is a key. No caller of weft's
+    // sends one to these doors.
     if row.kind != weft_core::signal_token::TokenKind::Caller {
+        crate::entry_limits::note_unknown_token();
         return Err((StatusCode::UNAUTHORIZED, "unknown signal token".into()));
     }
     Ok(row)
@@ -947,6 +1005,14 @@ impl TokenScope {
     /// Rule (within the tenant): covered project AND no tag restriction. Empty
     /// allowed_tags = "I see everything in the projects I'm allowed in." A
     /// tag-scoped token can only skip its own visible signals, never cancel.
+    /// Whether this token reaches `sig` to cancel it: its own tenant's,
+    /// and within it a signal it may cancel. The one question
+    /// `DELETE /signal/{token}` asks of a row, answered the same way for
+    /// every row it does not reach.
+    fn reaches_to_cancel(&self, sig: &crate::store::SignalRegistration) -> bool {
+        self.same_tenant(sig) && self.can_cancel_within_tenant(sig)
+    }
+
     fn can_cancel_within_tenant(&self, sig: &crate::store::SignalRegistration) -> bool {
         if !self.row.allowed_tags.is_empty() {
             return false;
@@ -1682,9 +1748,57 @@ mod can_cancel_tests {
                 created_at: 0,
                 instance: None,
                 connections: false,
+                triggers_off: false,
                 expires_at: None,
             },
         }
+    }
+
+    /// Only a token no outside door takes counts as a guess: one no
+    /// lookup knows, and an operator key, which is answered like it in
+    /// every way. An expired token is refused with the same 401 and
+    /// counted for nothing: weft made it for this door, so a website's
+    /// server passing on many people's old tokens never gets its address
+    /// blocked for it.
+    #[tokio::test]
+    async fn only_a_token_no_lookup_knows_is_a_guess() {
+        use axum::http::StatusCode;
+        let asked = |row: Option<SignalToken>| {
+            crate::entry_limits::answer_noting_unknown_token(async move { super::live_caller_token(row, 100).map(|_| ()).map_err(|e| e.0) })
+        };
+        let live = || token("tenant-a", vec![], vec![]).row;
+        assert_eq!(asked(None).await, (Err(StatusCode::UNAUTHORIZED), true));
+        assert_eq!(asked(Some(SignalToken { expires_at: Some(50), ..live() })).await, (Err(StatusCode::UNAUTHORIZED), false));
+        let operator = SignalToken { kind: weft_core::signal_token::TokenKind::Operator, ..live() };
+        assert_eq!(asked(Some(operator)).await, (Err(StatusCode::UNAUTHORIZED), true));
+        assert_eq!(asked(Some(live())).await, (Ok(()), false));
+    }
+
+    /// A token made without the option never removes a trigger's signal:
+    /// one alone is refused with a message naming the option, and a
+    /// clear-all cancels the waiting runs and leaves every trigger. A
+    /// token made with it takes both.
+    #[test]
+    fn only_a_token_made_for_it_switches_triggers_off() {
+        let pid = uuid::Uuid::from_u128(1);
+        let trigger = signal("tenant-a", pid);
+        let (first, second) = (uuid::Uuid::from_u128(7), uuid::Uuid::from_u128(8));
+        let waiting = |run| SignalRegistration { run_id: Some(run), is_resume: true, ..signal("tenant-a", pid) };
+        let seen = || vec![trigger.clone(), waiting(first), waiting(first), waiting(second)];
+
+        let plain = token("tenant-a", vec![pid], vec![]);
+        let refused = plain.row.may_switch_triggers_off().unwrap_err();
+        assert!(refused.contains("--triggers-off"), "{refused}");
+        let (runs, triggers) = super::cleared_by(&plain.row, seen());
+        assert_eq!(runs.into_iter().collect::<Vec<_>>(), vec![first, second], "each waiting run once");
+        assert!(triggers.is_empty(), "the trigger stays");
+
+        let mut may = token("tenant-a", vec![pid], vec![]);
+        may.row.triggers_off = true;
+        assert!(may.row.may_switch_triggers_off().is_ok());
+        let (runs, triggers) = super::cleared_by(&may.row, seen());
+        assert_eq!(runs.len(), 2);
+        assert_eq!(triggers.len(), 1);
     }
 
     fn signal(tenant: &str, project: uuid::Uuid) -> SignalRegistration {
@@ -1777,11 +1891,21 @@ mod can_cancel_tests {
         let other = uuid::Uuid::from_u128(2);
         let a = token("tenant-a", vec![covered], vec![]);
         let sig = signal("tenant-a", other);
-        assert!(a.same_tenant(&sig), "same tenant, so it is a 403 (scope), not a 404");
-        assert!(
-            !a.can_cancel_within_tenant(&sig),
-            "a project-scoped token can't cancel outside its projects (403)"
-        );
+        assert!(a.same_tenant(&sig));
+        assert!(!a.can_cancel_within_tenant(&sig), "a project-scoped token can't cancel outside its projects");
+    }
+
+    /// A signal the token does not reach is one question with one
+    /// answer, whichever wall it is behind (another tenant, another
+    /// project, another instance), so the cancel door answers each like a
+    /// signal that is not there.
+    #[test]
+    fn a_signal_out_of_reach_is_one_answer_whatever_the_wall() {
+        let (covered, other) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let a = token("tenant-a", vec![covered], vec![]);
+        assert!(a.reaches_to_cancel(&signal("tenant-a", covered)));
+        assert!(!a.reaches_to_cancel(&signal("tenant-b", covered)), "another tenant's");
+        assert!(!a.reaches_to_cancel(&signal("tenant-a", other)), "another project's");
     }
 
     #[test]

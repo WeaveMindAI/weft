@@ -343,6 +343,16 @@ pub fn secrets_file(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join(SECRETS_FILE)
 }
 
+/// Where a local install's start line says why it ended before the
+/// runtime served, beside the runtime's log `log`: written by whichever
+/// part ended (the prepare, or the runtime whose boot failed), removed by
+/// the start that waits on it.
+// SYNC: ended_file <-> crates/weft-cli/src/commands/daemon.rs (start, prepare, wait_for_runtime),
+//       crates/weft-runtime/src/main.rs (Command::Serve)
+pub fn ended_file(log: &std::path::Path) -> std::path::PathBuf {
+    log.with_extension("ended")
+}
+
 /// [`secret_in`], with a file naming no such line an error saying how to
 /// have it written.
 fn secret_required(path: &std::path::Path, env_value: &str, name: &str) -> Result<String, String> {
@@ -368,12 +378,22 @@ fn secret_in(path: &std::path::Path, env_value: &str, name: &str) -> Result<Opti
 }
 
 /// The values of an env file (`secrets.env`, `tunnel.env`): one
-/// `NAME=value` per line, both sides trimmed, later lines winning.
+/// `NAME=value` per line ([`env_line`]), later lines winning.
 pub fn env_file_values(body: &str) -> std::collections::BTreeMap<String, String> {
-    body.lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect()
+    body.lines().filter_map(env_line).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+/// The name and value one line of an env file gives, both trimmed, `None`
+/// for a line with no `=`. A leading `export ` is part of neither: the
+/// shell that starts the runtime sources the secrets file and reads such
+/// a line, so every other reader does too. A commented line keeps its
+/// `#` in its name, so it names nothing a reader asks for.
+// SYNC: env_line <-> scripts/run-e2e.sh (install_secret)
+pub fn env_line(line: &str) -> Option<(&str, &str)> {
+    let (name, value) = line.split_once('=')?;
+    let name = name.trim();
+    let name = name.strip_prefix("export").filter(|rest| rest.starts_with(char::is_whitespace)).map_or(name, str::trim);
+    Some((name, value.trim()))
 }
 
 /// Write `bytes` to the file `name` in an install's `dir`, whole: to a
@@ -381,7 +401,10 @@ pub fn env_file_values(body: &str) -> std::collections::BTreeMap<String, String>
 /// owner may read, its secrets), then renamed over it. The editor, the
 /// CLI and setup.sh read an install's files while it starts, and a rename
 /// on one filesystem means they see the old content or the new, never
-/// half.
+/// half. The file's bytes reach the disk before the rename and the
+/// rename before this returns, so a power cut leaves the old file or the
+/// new one, never an empty one: an install's secrets are among these, and
+/// what its database holds opens under no other copy of them.
 pub fn write_whole(dir: &std::path::Path, name: &str, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -395,8 +418,14 @@ pub fn write_whole(dir: &std::path::Path, name: &str, bytes: &[u8], mode: u32) -
         .create_new(true)
         .mode(mode)
         .open(&partial)
-        .and_then(|mut file| file.write_all(bytes))
-        .and_then(|()| std::fs::rename(&partial, dir.join(name)));
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&partial, dir.join(name)))
+        // The rename is an entry of the folder: it is kept once the
+        // folder itself is.
+        .and_then(|()| std::fs::File::open(dir)?.sync_all());
     if written.is_err() {
         // The save failed either way; this only keeps a stray file out of
         // the install's folder.
@@ -588,6 +617,19 @@ mod tests {
         assert_eq!(mode_of(SECRETS_FILE), 0o600);
         write_whole(dir.path(), "ports.json", b"{}", 0o644).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "no partial file is left beside them");
+    }
+
+    /// An env file's line is read the way the shell that sources the
+    /// secrets file reads it: `export` in front is no part of the name. A
+    /// commented line names nothing a reader asks for.
+    #[test]
+    fn an_env_line_is_read_as_the_shell_reads_it() {
+        assert_eq!(env_line(" A = 1 "), Some(("A", "1")));
+        assert_eq!(env_line("export A=1"), Some(("A", "1")));
+        assert_eq!(env_line("exportA=1"), Some(("exportA", "1")));
+        assert_eq!(env_line("# A=1"), Some(("# A", "1")));
+        assert_eq!(env_line("no value here"), None);
+        assert_eq!(env_file_values("export A=1\nB=2\nB=3\n").into_iter().collect::<Vec<_>>(), vec![("A".into(), "1".into()), ("B".into(), "3".into())]);
     }
 
     /// Where the front door could tell no install, a command that asks

@@ -275,6 +275,7 @@ install_secret() {
     { eq = index($0, "=") }
     eq > 0 {
       key = substr($0, 1, eq - 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+      sub(/^export[[:space:]]+/, "", key)
       if (key == want) { value = substr($0, eq + 1); gsub(/^[[:space:]]+|[[:space:]]+$/, "", value) }
     }
     END { print value }' "$SECRETS")"
@@ -288,6 +289,13 @@ if [ -z "${WEFT_E2E_DATABASE_URL:-}" ]; then
   WEFT_E2E_DATABASE_URL="$(install_secret WEFT_DATABASE_URL)" || exit 1
   export WEFT_E2E_DATABASE_URL
 fi
+# A test that plants a sealed row (a saved connection) seals it in its
+# own process, under the key the install's runtime opens it with. Always
+# the install's: a different one in the shell would plant rows it cannot
+# open.
+# SYNC: CREDENTIAL_ENCRYPTION_KEY <-> crates/weft-access-store/src/crypt.rs (KEY_ENV)
+CREDENTIAL_ENCRYPTION_KEY="$(install_secret CREDENTIAL_ENCRYPTION_KEY)" || exit 1
+export CREDENTIAL_ENCRYPTION_KEY
 
 # An S3 store: the machine already runs one ('weft-object-store', its keys
 # made once per machine, shared by every install); a bucket of the install's

@@ -1851,6 +1851,21 @@ fail_on_missing_tools "Extensions"
 # runtime.
 # SYNC: resource names <-> crates/weft-core/src/infra/install.rs (resource_prefix)
 wipe_stale_db=0
+# 1 when this run's start is the one that gives the install its sealing
+# key (set just before the start).
+sealing_key_new=0
+# Say where the sealing key this run's start gave the install is kept
+# and why to keep it, never the key. Nothing when the install had one
+# already, or when the start stopped before writing one.
+# SYNC: this wording <-> crates/weft-cli/src/commands/daemon.rs (sealing_key_kept_line)
+sealing_key_note() {
+  [[ $sealing_key_new -eq 1 ]] || return 0
+  grep -Eq '^[[:space:]]*(export[[:space:]]+)?CREDENTIAL_ENCRYPTION_KEY[[:space:]]*=[[:space:]]*[^[:space:]]' "${install_dir}/secrets.env" 2>/dev/null || return 0
+  printf '\n'
+  warn "${C_BOLD}This install now has its own key for sealing saved connections.${C_RESET}"
+  hint "It is the CREDENTIAL_ENCRYPTION_KEY line of ${C_BOLD}${install_dir}/secrets.env${C_RESET}${C_DIM} (weft daemon which prints that path)."
+  hint "A backup of the database opens nothing without that file: back them up together."
+}
 if [[ $build_cli -eq 1 || $refresh_daemon -eq 1 ]] && command -v docker >/dev/null 2>&1; then
   if [[ "${install_env}" == "default" ]]; then install_prefix="weft"; else install_prefix="weft-${install_env}"; fi
   pg_container="${install_prefix}-postgres"
@@ -2059,8 +2074,19 @@ if [[ $refresh_daemon -eq 1 ]]; then
     # start says so, compiles it with cargo inside docker; and one whose
     # standard worker moved compiles that on this machine: as heavy as
     # the CLI build.
+    # Whether the install already has the key that seals its saved
+    # connections: the start below gives it one when it has none (a
+    # random one, or the operator's own from the shell or the .env),
+    # writing it before anything else, and this run then says where it
+    # is kept: at its end, or right here when the start fails after the
+    # key was written, so the words are never lost with a failed start.
+    # SYNC: CREDENTIAL_ENCRYPTION_KEY, secrets.env <-> crates/weft-cli/src/commands/daemon.rs (settle_sealing_key, sealing_key_kept_line)
+    if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?CREDENTIAL_ENCRYPTION_KEY[[:space:]]*=[[:space:]]*[^[:space:]]' "${install_dir}/secrets.env" 2>/dev/null; then
+      sealing_key_new=1
+    fi
     spin "starting weft (pulls or builds its images the first time)" \
-      with_build_slot "${install_env_cmd[@]}" daemon start ${rebuild_flag} ${public_url_flag}
+      with_build_slot "${install_env_cmd[@]}" daemon start ${rebuild_flag} ${public_url_flag} \
+      || { rc=$?; sealing_key_note; exit "${rc}"; }
     record_checkout_install
 
     # Drop what an engine change strands (the standard worker program of
@@ -2619,3 +2645,7 @@ if [[ $build_cli -eq 1 ]]; then
       "${C_DIM}" "${C_RESET}"
   fi
 fi
+
+# The sealing key this run's start gave the install, said last so it is
+# not scrolled past.
+sealing_key_note

@@ -2671,6 +2671,7 @@ async fn removing_a_project_takes_what_its_instances_had(pool: Pool) {
         created_at: 0,
         instance,
         connections,
+        triggers_off: false,
         expires_at,
         kind: weft_core::signal_token::TokenKind::Caller,
     };

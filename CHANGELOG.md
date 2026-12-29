@@ -4,6 +4,54 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What you need to do:**
+
+**Back up `secrets.env` together with your database.** A local install used
+to seal saved connections under a key written in weft's public source, so a
+copy of the database was enough to read them. Each install now makes its own
+key at its next `./setup.sh` and seals what it already holds again under it.
+The key is the `CREDENTIAL_ENCRYPTION_KEY` line of the install's `secrets.env`
+(`~/.local/share/weft/secrets.env` for the default install, and
+`weft daemon which` prints the path of any other). A database backup opens
+nothing without that file. If the file is lost for good, the install no
+longer starts on a new key by itself: `weft daemon forget-unreadable` lists
+what the new key does not open, asks you to confirm, and forgets exactly
+that, and then you connect every service again. An install that already had its own `CREDENTIAL_ENCRYPTION_KEY` keeps
+it and nothing is sealed again, and cloud installs, which always had one, do
+not change.
+
+**A different key in your shell or `.env` now stops the start.** It used to
+replace the key the install kept, which made every saved connection
+unreadable. The start now changes nothing and tells you where the kept key
+is. An install also refuses to start under a key that does not open what its
+database holds, naming the file and what to put back. And a start whose
+runtime keeps ending now says why after half a minute of new tries, where it
+used to wait three minutes and name the log.
+
+**A token made before this update can no longer switch a trigger off.** A
+token covering a whole project could remove that project's triggers, and the
+browser extension's "Clear all" did so. That is now an option chosen when the
+token is made, and it is off unless you ask: `weft token mint --triggers-off`.
+Tokens you already handed out keep working for everything else. Asked to
+remove a trigger, they are refused with a message naming the option, and
+"Clear all" cancels the waiting runs and leaves your triggers on. If a site or
+an extension of yours relied on removing triggers, make it a new token with
+the option.
+
+**What gets better:**
+
+Repeated wrong tokens on a program's own address (`/program/...`) are now
+slowed down like on weft's other doors, so a token cannot be guessed there.
+A caller with a right token notices nothing.
+
+The API the CLI and the editor talk to slows down repeated wrong operator
+keys the same way: after 30 from one address in a minute, that address gets
+`429` until the minute ends. Calls from the install's own machine are never
+counted, and wrong keys there and wrong tokens on a program's address are
+counted apart, so one never blocks the other.
+
 ## 2026-12-28 (0.2.294)
 
 **What gets better:**

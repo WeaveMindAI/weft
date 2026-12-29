@@ -90,6 +90,9 @@ pub mod signal;
 // Signal-token values and their at-rest hash: minted by the dispatcher
 // (`weft token mint`) and the broker (a program's instance token).
 pub mod signal_token;
+// The sealing key's variable and the one check of a value given for it.
+#[cfg(feature = "runtime")]
+pub mod sealing_key;
 #[cfg(feature = "runtime")]
 pub mod signed_token;
 // Mostly pure (key grammar, wire types, marker builders: the compiler needs

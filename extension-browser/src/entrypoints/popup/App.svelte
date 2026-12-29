@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { fetchPendingTasks, skipTask, cancelRun, clearAll, getTokens, addToken, removeToken, hostPermissionPattern, isTrigger, releaseHostIfUnused, GRANT_DECLINED_MESSAGE, type PendingTask, type ApiToken } from '../../lib/api';
+  import { fetchPendingTasks, skipTask, cancelRun, clearAll, tokenSwitchesTriggersOff, getTokens, addToken, removeToken, hostPermissionPattern, isTrigger, releaseHostIfUnused, GRANT_DECLINED_MESSAGE, type PendingTask, type ApiToken } from '../../lib/api';
   import { getSettings, saveSettings } from '../../lib/settings';
 
   // Where the default install answers; a bare token goes there.
@@ -182,16 +182,36 @@
     }
   }
 
-  /// Clear all = cancel every run AND delete every trigger the tokens
-  /// see. The trigger half is the sharp edge (a deleted trigger is a
-  /// project's entry point, gone until the project re-registers), so
-  /// the confirm names it and the result reports the real counts.
+  /// Clear all = cancel every run the tokens see. A token minted with
+  /// `--triggers-off` also switches off every trigger it sees (a
+  /// project's entry point, off until the project is activated again),
+  /// so each token is asked first: the confirm names triggers only when
+  /// one of them can do that, and the result reports the real counts.
   async function handleClearAll() {
-    if (!confirm(
-      'Cancel every pending run AND delete every trigger these tokens see? '
-      + 'Runs end cancelled (still inspectable in the journal); deleted '
-      + 'triggers come back only when their project re-registers.',
-    )) {
+    // A runtime that does not answer cannot say what its token would
+    // take, so that token clears nothing and is reported with the rest
+    // of the failures below.
+    const answering: ApiToken[] = [];
+    const failed: string[] = [];
+    let triggersAtStake = false;
+    await Promise.all(tokens.map(async (token) => {
+      try {
+        const switchesOff = await tokenSwitchesTriggersOff(token);
+        answering.push(token);
+        triggersAtStake ||= switchesOff;
+      } catch (e) {
+        console.warn('[weft] no answer about triggers from', token.name, e);
+        failed.push(token.name);
+      }
+    }));
+    const question = triggersAtStake
+      ? 'Cancel every pending run AND switch off every trigger these tokens see? '
+        + 'Runs end cancelled (still inspectable in the journal). A token here was '
+        + 'minted with --triggers-off: the triggers it sees stay off until their '
+        + 'project is activated again.'
+      : 'Cancel every pending run these tokens see? Runs end cancelled (still '
+        + 'inspectable in the journal). Your triggers stay on.';
+    if (!confirm(question)) {
       return;
     }
     // Clear-all calls the per-token endpoint once per token. Each
@@ -200,10 +220,9 @@
     // are COLLECTED and reported, never swallowed: a runtime that was
     // down still has its runs pending, and a popup that looks cleared
     // over them would be lying.
-    const failed: string[] = [];
     let cancelled = 0;
     let triggersDropped = 0;
-    for (const t of tokens) {
+    for (const t of answering) {
       try {
         const counts = await clearAll(t);
         cancelled += counts.runsCancelled;
@@ -218,8 +237,10 @@
     // counts must not vanish behind it (the clear already happened).
     const refreshError = error;
     const summary =
-      `Cancelled ${cancelled} run${cancelled === 1 ? '' : 's'}, deleted `
-      + `${triggersDropped} trigger${triggersDropped === 1 ? '' : 's'}.`;
+      `Cancelled ${cancelled} run${cancelled === 1 ? '' : 's'}`
+      + (triggersAtStake
+        ? `, switched off ${triggersDropped} trigger${triggersDropped === 1 ? '' : 's'}.`
+        : '.');
     if (failed.length > 0) {
       error =
         `${summary} Could not clear ${failed.join(', ')}: those runtimes did not `

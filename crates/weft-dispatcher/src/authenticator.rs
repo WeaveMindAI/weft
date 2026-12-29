@@ -106,7 +106,11 @@ impl Authenticator for OperatorKeyAuthenticator {
             .get_signal_token(&hash)
             .await
             .map_err(|e| AuthError::Invalid(format!("token lookup failed: {e}")))?
-            .ok_or_else(|| AuthError::Invalid("unknown token".into()))?;
+            .ok_or_else(|| {
+                // The one refusal that is a guess: no such key at all.
+                crate::entry_limits::note_unknown_token();
+                AuthError::Invalid("unknown token".into())
+            })?;
         check_operator(&row, &self.tenant, crate::lease::now_unix() as u64)?;
         Ok(Caller { tenant: self.tenant.clone() })
     }
@@ -140,17 +144,52 @@ fn bearer(headers: &HeaderMap) -> Result<&str, AuthError> {
         .ok_or_else(|| AuthError::Invalid("not a bearer credential".into()))
 }
 
+/// Whether a wrong key from `address` counts as a guess. One from this
+/// machine never does: the CLI and the editor of a local install all
+/// call from loopback, so a stale key in one of them would block the
+/// others, and whoever is on the machine can read the key's file anyway.
+/// Behind a proxy the address is the one the proxy saw
+/// (`crate::api::CallerAddress`), never loopback.
+fn counts_as_guess(address: std::net::IpAddr) -> bool {
+    !address.to_canonical().is_loopback()
+}
+
 /// The layer over the admin surface: authenticate, then hand the [`Caller`]
 /// to the handler through the request's extensions. A refused request never
 /// reaches a handler. Both refusals are the same generic 401, so the answer
 /// does not reveal whether a key was absent, unknown or of the wrong kind.
+///
+/// Keys cannot be guessed here: an address past the install's bound of
+/// keys no lookup knows is answered 429 until the minute ends, by the
+/// mechanism of the token doors (`crate::entry_limits::stopping_guesses`)
+/// under a count of its own. A key that works costs no query for it.
 pub async fn require_caller(
     State(state): State<DispatcherState>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
-    match state.authenticator.authenticate(request.headers(), &*state.tokens).await {
+    let (parts, body) = request.into_parts();
+    let check = state.authenticator.authenticate(&parts.headers, &*state.tokens);
+    let checked = if state.edge.invalid_tokens_per_minute.is_none() {
+        check.await
+    } else {
+        let address = match crate::api::CallerAddress::from_parts(&parts) {
+            Ok(a) => a.0,
+            Err(e) => return e.into_response(),
+        };
+        if counts_as_guess(address) {
+            let now = crate::lease::now_unix();
+            match crate::entry_limits::stopping_guesses(&state.pg_pool, &state.edge, &state.key_guessers, address, now, check).await {
+                Ok(checked) => checked,
+                Err(refused) => return crate::entry_limits::too_many(refused),
+            }
+        } else {
+            check.await
+        }
+    };
+    match checked {
         Ok(caller) => {
+            let mut request = Request::from_parts(parts, body);
             request.extensions_mut().insert(caller);
             next.run(request).await
         }
@@ -289,6 +328,7 @@ mod tests {
             created_at: 0,
             instance: None,
             connections: false,
+            triggers_off: false,
             expires_at: None,
         }
     }
@@ -332,6 +372,46 @@ mod tests {
         assert!(auth.authenticate(&bearing(&key), &tokens).await.is_ok());
         assert!(tokens.revoke_signal_token(minted.id, "local").await.unwrap());
         assert!(auth.authenticate(&bearing(&key), &tokens).await.is_err(), "revocation is immediate");
+    }
+
+    /// Of everything the authenticator refuses, only a key no lookup
+    /// knows is marked a guess: the install's own key, a minted key, a
+    /// frontend's token and a missing key are not.
+    #[tokio::test]
+    async fn only_a_key_no_lookup_knows_is_marked_a_guess() {
+        use crate::entry_limits::answer_noting_unknown_token as noting;
+        let tokens = crate::store::FakeStore::default();
+        let own = weft_core::signal_token::generate_token();
+        let auth = OperatorKeyAuthenticator::new(TenantId::local(), &own).unwrap();
+        let (minted_key, frontend_key) = (weft_core::signal_token::generate_token(), weft_core::signal_token::generate_token());
+        let mut minted = row(TokenKind::Operator, "local");
+        minted.token_hash = weft_core::signal_token::token_hash(&minted_key);
+        tokens.mint_signal_token(&minted).await.unwrap();
+        let mut frontend = row(TokenKind::Caller, "local");
+        (frontend.id, frontend.token_hash) = (uuid::Uuid::from_u128(2), weft_core::signal_token::token_hash(&frontend_key));
+        tokens.mint_signal_token(&frontend).await.unwrap();
+
+        let (refused, guess) = noting(auth.authenticate(&bearing("wft-not-it"), &tokens)).await;
+        assert!(refused.is_err() && guess, "a key nobody made");
+        let (accepted, guess) = noting(auth.authenticate(&bearing(&own), &tokens)).await;
+        assert!(accepted.is_ok() && !guess, "the install's own key");
+        let (accepted, guess) = noting(auth.authenticate(&bearing(&minted_key), &tokens)).await;
+        assert!(accepted.is_ok() && !guess, "a minted key");
+        let (refused, guess) = noting(auth.authenticate(&bearing(&frontend_key), &tokens)).await;
+        assert!(refused.is_err() && !guess, "a real token of the wrong kind");
+        let (refused, guess) = noting(auth.authenticate(&HeaderMap::new(), &tokens)).await;
+        assert!(refused.is_err() && !guess, "no key at all");
+    }
+
+    /// A wrong key from this machine is never counted, however its
+    /// loopback address is written; one from anywhere else is.
+    #[test]
+    fn a_wrong_key_from_this_machine_is_never_a_guess() {
+        for here in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert!(!counts_as_guess(here.parse().unwrap()), "{here}");
+        }
+        assert!(counts_as_guess("203.0.113.9".parse().unwrap()));
+        assert!(counts_as_guess("192.168.1.20".parse().unwrap()), "another machine of the network");
     }
 
     /// The install's own key is accepted with nothing in the store, and

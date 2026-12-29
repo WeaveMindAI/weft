@@ -75,6 +75,14 @@ if [ -z "${DATABASE_URL:-}" ]; then
   export DATABASE_URL="$THROWAWAY_DATABASE_URL"
 fi
 
+# The tests seal and open credential rows, and there is no key to fall
+# back on: a throwaway one for this run, unless the shell names one.
+# SYNC: CREDENTIAL_ENCRYPTION_KEY <-> crates/weft-access-store/src/crypt.rs (KEY_ENV)
+if [ -z "${CREDENTIAL_ENCRYPTION_KEY:-}" ]; then
+  CREDENTIAL_ENCRYPTION_KEY="$(head -c 32 /dev/urandom | base64)"
+  export CREDENTIAL_ENCRYPTION_KEY
+fi
+
 echo "running against $DATABASE_URL"
 # Every crate in ONE nextest run: cargo builds them all at once, and
 # nextest runs every test of every test binary side by side (cargo test

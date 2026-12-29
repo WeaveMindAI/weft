@@ -974,10 +974,20 @@ pub struct SignalToken {
     /// [`SignalToken::refused_at_caller_doors`]). It carries no instance,
     /// tag or display.
     pub connections: bool,
+    /// Whether it may switch triggers off: remove the signal of a trigger
+    /// it sees ([`SignalToken::may_switch_triggers_off`]). Chosen at the
+    /// mint, off unless asked for; only a token that sees whole projects
+    /// (no tag, no instance, no connections key) carries it.
+    pub triggers_off: bool,
     /// When it stops working (unix seconds); `None` never. An instance
     /// token always has one.
     pub expires_at: Option<u64>,
 }
+
+/// What a token made without the option is told when it asks to switch
+/// a trigger off.
+pub const TRIGGERS_OFF_REFUSED: &str = "this token may not switch triggers off: it was made without that option. \
+                                        Mint one with `weft token mint --triggers-off`, or take the trigger down with `weft deactivate`";
 
 impl SignalToken {
     /// Whether the token has stopped working at `now` (unix seconds).
@@ -1007,6 +1017,17 @@ impl SignalToken {
             (false, _) => Err("this door takes a connections key (`weft token mint --connections`, in the project's folder); \
                                this token is not one"
                 .to_string()),
+        }
+    }
+
+    /// Why this token may not switch a trigger off, or `Ok` when it may.
+    /// The one check both doors that remove a trigger's signal make:
+    /// `DELETE /signal/{token}` answers the refusal, and
+    /// `DELETE /signal-token/signals` leaves the triggers where they are.
+    pub fn may_switch_triggers_off(&self) -> Result<(), String> {
+        match self.triggers_off {
+            true => Ok(()),
+            false => Err(TRIGGERS_OFF_REFUSED.to_string()),
         }
     }
 

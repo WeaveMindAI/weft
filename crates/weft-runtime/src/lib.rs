@@ -81,6 +81,11 @@ const _: () = assert!(
     weft_task_store::stopping::GRACE.as_secs() + weft_task_store::stopping::GIVING_BACK.as_secs() < weft_platform_gcp::STOP_GRACE.as_secs()
 );
 
+/// What `weft-runtime forget-unreadable` exits with when it listed what it
+/// would forget and removed nothing, for want of the confirmation.
+// SYNC: FORGET_ASKS_EXIT <-> crates/weft-cli/src/commands/daemon.rs (forget_unreadable)
+pub const FORGET_ASKS_EXIT: i32 = 3;
+
 /// A required secret from the environment (`SECRET_ENV`).
 fn secret(name: &str) -> anyhow::Result<String> {
     optional_secret(name).ok_or_else(|| anyhow::anyhow!("{name} is required; the install puts it in this process's environment"))
@@ -175,6 +180,19 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
             .await
             .context("connect to the database")?;
         schema::apply(&pool).await?;
+        // The credential key must be the one this database was sealed
+        // under, checked before any role serves: a boot under another
+        // would seal new values nothing else opens.
+        if matches!(config.platform, PlatformConfig::Local(_)) {
+            // A local install's one process holds the key, and refuses to
+            // start without it, like its other secrets. An install from
+            // before it had one is carried to it first.
+            let own = weft_access_store::SealingKey::from_base64(&secret(weft_access_store::KEY_ENV)?)?;
+            schema::seal_under_own_key(&pool, &own).await?;
+        } else if let Some(key) = optional_secret(weft_access_store::KEY_ENV) {
+            // A cloud role that is handed the key (the ones that seal).
+            schema::sealing_key_opens_what_is_stored(&pool, &weft_access_store::SealingKey::from_base64(&key)?).await?;
+        }
         // A process of one role opens the database only for a role that
         // writes (a local install runs every role in its one process).
         let holder = match only {

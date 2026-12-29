@@ -124,6 +124,12 @@ pub struct DispatcherState {
     /// What the install allows at its public edge (trusted proxy hops,
     /// the token-guessing bound); see `entry_limits`.
     pub edge: crate::entry_limits::EdgeConfig,
+    /// The addresses this replica knows are blocked for guessing tokens
+    /// this minute (`entry_limits::Blocked`).
+    pub token_guessers: Arc<crate::entry_limits::Blocked>,
+    /// The same for wrong operator keys on the management API, counted
+    /// apart (`entry_limits::Door`).
+    pub key_guessers: Arc<crate::entry_limits::Blocked>,
     /// The broker's admin surface, which the dispatcher fronts for the
     /// CLI's `weft files` verbs (the broker owns the runtime-file bucket
     /// and its metadata; the dispatcher never touches bytes).

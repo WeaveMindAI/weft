@@ -297,6 +297,8 @@ pub async fn build_state(settings: DispatcherSettings<'_>, defaults: Defaults) -
             _ => None,
         },
         edge: config.edge,
+        token_guessers: Arc::default(),
+        key_guessers: Arc::new(crate::entry_limits::Blocked::at(crate::entry_limits::Door::Management)),
         broker: RoleClient::new(CoreRole::Broker, addresses.broker.clone(), tokens.clone(), http.clone()),
         broker_line: weft_broker_client::BrokerLink::new(
             addresses.broker.clone(),

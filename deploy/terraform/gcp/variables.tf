@@ -187,7 +187,7 @@ variable "build_machine" {
 }
 
 variable "invalid_tokens_per_minute" {
-  description = "Refused tokens one address may present per minute on the token doors before every token door refuses it for the rest of the minute. 0 turns the block off."
+  description = "Refused tokens one address may present per minute on the token doors before every token door refuses it for the rest of the minute. Unknown operator keys on the management API are bounded the same way, counted apart. 0 turns the block off."
   type        = number
   default     = 30
 }

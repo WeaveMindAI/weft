@@ -71,12 +71,24 @@ any kind: they list, fire, skip, cancel and link the same way whatever the
 Two more, for a [consumer] that manages [signal]s:
 `DELETE /signal/{signal token}` cancels the run behind a [signal] (answers
 204), and
-`DELETE /signal-token/signals` cancels every run the [api token] sees and
-drops its triggers (answers `{ runIdsCancelled, entrySignalsDropped }`).
+`DELETE /signal-token/signals` cancels every run the [api token] sees
+(answers `{ runIdsCancelled, entrySignalsDropped }`).
 Both need an [api token] with **no tag scope** and full project view; a
 narrowed token gets 403, because a cancel reaches sibling questions of the
-same run that the token may not see. `GET /signal-token/health` answers
-`{ "ok": true }` for a valid [api token].
+same run that the token may not see.
+
+**Neither switches a trigger off unless the token was minted for it.**
+`weft token mint --triggers-off` makes an [api token] that may: with it,
+`DELETE /signal/{signal token}` on a trigger's [signal] removes that
+trigger, and `DELETE /signal-token/signals` removes every trigger the token
+sees along with the runs. Without it the first answers 403 naming the flag,
+and the second leaves every trigger on and answers `entrySignalsDropped: 0`.
+A removed trigger stays off until its project is deactivated and activated
+again, so you mint with `--triggers-off` only when the user asks for a
+[consumer] that turns triggers off, and you say what it can do.
+`GET /signal-token/health` answers `{ "ok": true, "triggersOff": <bool> }`
+for a valid [api token], so a [consumer] offers that button only when its
+token can press it.
 
 ## Showing what a node is showing
 
