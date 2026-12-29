@@ -46,6 +46,12 @@ pub const ACCESS_REMADE_CHANNEL: &str = "weft_access_remade";
 
 pub(crate) static ON_ACCESS: &[WakeOn] = &[WakeOn::any(ACCESS_REMADE_CHANNEL)];
 
+/// Announced by a drain that made room in a held trigger's queue that had
+/// been full (`crate::parked_drain`), so a local install's one process,
+/// which hears its holders' news off its database, hears
+/// `HolderNote::RoomMade`.
+pub const ROOM_MADE_CHANNEL: &str = "weft_room_made";
+
 /// SQL: the signals a holder holds, as `s`, from `FROM` on: every held
 /// row whose governing activation is one a listener holds and that no
 /// holder gave up on, the same rows a holder claims from.

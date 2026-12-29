@@ -119,6 +119,12 @@ pub struct PollDelta {
     /// surface out of cursor order must use `set`, which remembers
     /// the recently seen ids instead of one high-water mark (a
     /// mailbox listing newest-first with opaque ids).
+    ///
+    /// `max` has no id to know an item by. An item offered again (its
+    /// trigger's queue was full, so the cursor stayed before it) is
+    /// known by its cursor value and everything it says: if the feed
+    /// changes anything in it between two polls, it is a new item and
+    /// runs again. Items that carry an id of their own belong in `set`.
     #[serde(default)]
     pub mode: DeltaMode,
     /// Feeds that must be TOLD the consumed cursor to drain their

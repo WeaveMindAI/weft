@@ -1,7 +1,7 @@
 {
   "type": "ReceiveEmail",
   "label": "Receive Email",
-  "description": "Fires when an email lands in a mailbox's inbox, watched over IMAP (no public address or provider app needed), optionally filtered by sender and subject.",
+  "description": "Fires once for each email that lands in a mailbox's inbox, watched over IMAP (no public address or provider app needed). Each mail starts its own run, carrying that one mail. It starts from the moment you activate it: mail already in the inbox does not fire. The trigger remembers the last mail it handed on, so mail that arrives while the connection is down still fires once it is back, and so does mail you already opened on another device. It leaves the inbox as it is: nothing is marked read unless you set `markRead`. A mail the filters reject ends its run at this node and is never raised again. A mail larger than 25 MB fails its own run saying so, stays in the inbox as it was, and the mails after it are not affected. The body is cut at `maxBodyChars` (50,000 by default), and shorter if it would still weigh more than the 100 KB a wire carries; `bodyTruncated` says when. Only the mail's text is read (its first plain-text part, or its HTML turned into text when it has none), attachments are not, and the whole mail stays in the mailbox, where its `messageId` finds it. Mail servers allow few connections per account (Gmail allows 15, counting every mail program signed in to it), so the runs of one worker share up to 3 signed-in connections, each given back as soon as its mail is read: during a burst a run waits a moment for one. If the mail server refuses the password, the trigger stops, showing what the server answered: fix the connection and activate it again. If the mail server numbers the inbox afresh (a new UIDVALIDITY: rare, it happens when a mailbox is rebuilt or moved), the trigger can no longer tell which mail it had handed on: it carries on with the mail that arrives from then, and its line in `weft status` says when that happened and that mail may have been missed. A mail announced under the old numbering fails its own run saying so. A server that numbers the inbox afresh at every connection gets that line each time it reconnects, and mail that lands while the connection is down is missed there.",
   "tags": [
     "email",
     "imap",
@@ -9,6 +9,10 @@
   ],
   "icon": "Mail",
   "color": "#0a84ff",
+  "firesWith": {
+    "numbering": "String",
+    "number": "Number"
+  },
   "features": {
     "isTrigger": true
   },
@@ -27,47 +31,66 @@
       "name": "fromContains",
       "type": "String",
       "label": "From contains",
-      "placeholder": "Only fire when the sender contains this",
-      "description": "Only fire when the From header contains this. Empty = any sender."
+      "placeholder": "Only go on when the sender contains this",
+      "description": "Only go on when the From header contains this. Empty = any sender."
     },
     {
       "name": "subjectContains",
       "type": "String",
       "label": "Subject contains",
-      "placeholder": "Only fire when the subject contains this",
-      "description": "Only fire when the subject contains this. Empty = any subject."
+      "placeholder": "Only go on when the subject contains this",
+      "description": "Only go on when the subject contains this. Empty = any subject."
+    },
+    {
+      "name": "markRead",
+      "type": "Boolean",
+      "default": false,
+      "label": "Mark as read",
+      "description": "Mark each mail that passes the filters as read in the mailbox, once this node has read it. Off: the mailbox is left exactly as it was."
+    },
+    {
+      "name": "maxBodyChars",
+      "type": "Number",
+      "default": 50000,
+      "widget": {
+        "kind": "number",
+        "min": 1,
+        "step": 1
+      },
+      "label": "Max body characters",
+      "description": "The most characters of the body to keep; the rest is cut off and `bodyTruncated` is true. Whatever you set, the body is also cut to fit the 100 KB a wire carries."
     }
   ],
   "outputs": [
     {
       "name": "from",
-      "type": "String"
+      "type": "String",
+      "description": "The From header, as `Name <box@host>`. `fromContains` reads the whole header; this port carries at most 20,000 characters of it."
     },
     {
       "name": "to",
-      "type": "String"
+      "type": "String",
+      "description": "The To header, as `Name <box@host>` per address, comma-separated. A mail to thousands of people is cut after the last whole address that fits in 20,000 characters, so the list can be shorter than the mail's own."
     },
     {
       "name": "subject",
-      "type": "String"
+      "type": "String",
+      "description": "The subject. `subjectContains` reads all of it; this port carries at most 20,000 characters."
     },
     {
       "name": "body",
-      "type": "String"
+      "type": "String",
+      "description": "The mail's text, cut at `maxBodyChars`: its first plain-text part, or, for a mail that has only HTML, that HTML turned into text."
+    },
+    {
+      "name": "bodyTruncated",
+      "type": "Boolean",
+      "description": "True when the body was longer than `maxBodyChars` or than a wire carries, so `body` holds only its start."
     },
     {
       "name": "messageId",
       "type": "String",
       "description": "Message-ID header; give it to SendEmail's replyToMessageId to reply in thread."
-    },
-    {
-      "name": "count",
-      "type": "Number"
-    },
-    {
-      "name": "messages",
-      "type": "List[JsonDict]",
-      "narrowable": true
     }
   ]
 }

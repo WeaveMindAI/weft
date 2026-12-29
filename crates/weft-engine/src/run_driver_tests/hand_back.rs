@@ -246,6 +246,105 @@
         assert_eq!(gate_starts, 1, "a node cut short is not run again");
     }
 
+    /// What a pool handed out, which says when it is thrown away.
+    struct Borrowed(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for Borrowed {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// How a [`Borrower`]'s body goes on once it holds its item.
+    #[derive(Clone, Copy)]
+    enum Then {
+        HoldsForGood,
+        Panics,
+        Ends,
+    }
+
+    /// Takes an item from a pool, says so, then goes on as told, the item
+    /// still in its hands. Registered as the project's `Gate`.
+    struct Borrower {
+        holds: Arc<tokio::sync::Notify>,
+        thrown_away: Arc<std::sync::atomic::AtomicBool>,
+        then: Then,
+    }
+    test_manifest!(Borrower, "Gate");
+    #[async_trait]
+    impl Node for Borrower {
+        async fn run(&self, ctx: RunContext) -> WeftResult<()> {
+            let thrown_away = self.thrown_away.clone();
+            let _item = ctx.pool("borrowed", |()| async move { Ok::<_, weft_core::error::WeftError>(Borrowed(thrown_away)) }).take().await?;
+            self.holds.notify_one();
+            match self.then {
+                Then::HoldsForGood => std::future::pending::<()>().await,
+                Then::Panics => {
+                    tokio::task::yield_now().await;
+                    panic!("the body fell over with a pooled item in its hands")
+                }
+                Then::Ends => {}
+            }
+            Ok(())
+        }
+    }
+
+    /// Run a [`Borrower`] to the point its run is over (cutting it short
+    /// when it holds for good), and say whether its item was thrown away
+    /// while the pool it came from was still there.
+    async fn item_thrown_away(then: Then) -> bool {
+        let project = project();
+        let run_id = weft_core::new_run_id();
+        let birth = birth(&project, run_id);
+        let (holds, thrown_away) = (Arc::new(tokio::sync::Notify::new()), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let nodes = catalog(vec![
+            ("Gate", Box::new(Borrower { holds: holds.clone(), thrown_away: thrown_away.clone(), then })),
+            ("Sink", Box::new(Sink)),
+        ]);
+        let run_clients = clients(Arc::new(MemJournal::default()));
+        // The worker's pools outlive the run, as they do on a worker.
+        let pools = run_clients.shared.clone();
+        let run = born(&run_clients, run_id, &birth).await;
+        let hand_back = HandBack::default();
+        let drive = {
+            let hand_back = hand_back.clone();
+            tokio::spawn(async move {
+                run_on(Arc::new(project), nodes, &run_clients, run_id, run, birth, CancellationFlag::new_arc(), None, Some(&hand_back))
+                    .await
+                    .map(|drove| drove.outcome)
+            })
+        };
+        holds.notified().await;
+        if matches!(then, Then::HoldsForGood) {
+            hand_back.asked.cancel();
+            hand_back.overdue.cancel();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), drive).await.expect("the drive hung").unwrap().unwrap();
+        let thrown_away = thrown_away.load(std::sync::atomic::Ordering::SeqCst);
+        drop(pools);
+        thrown_away
+    }
+
+    /// A pooled item goes back to its pool from a body that ran to its
+    /// end.
+    #[tokio::test]
+    async fn a_body_that_ran_to_its_end_gives_its_pooled_item_back() {
+        assert!(!item_thrown_away(Then::Ends).await);
+    }
+
+    /// A body stopped where it is (its run handed back overdue) may have
+    /// left its item part way through something: the item is thrown
+    /// away, whatever the node wrote.
+    #[tokio::test]
+    async fn a_body_stopped_where_it_is_never_gives_its_pooled_item_back() {
+        assert!(item_thrown_away(Then::HoldsForGood).await);
+    }
+
+    /// The same for a body that panicked with the item in its hands.
+    #[tokio::test]
+    async fn a_body_that_panicked_never_gives_its_pooled_item_back() {
+        assert!(item_thrown_away(Then::Panics).await);
+    }
+
     /// Says it started, sends once it is let through, then holds for good.
     struct Talker {
         started: Arc<tokio::sync::Notify>,

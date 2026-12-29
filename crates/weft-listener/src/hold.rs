@@ -178,33 +178,51 @@ pub async fn run(state: ListenerState, share: Share, stop: impl std::future::Fut
         }
     };
     tokio::pin!(fenced);
-    let mut owed = Some(0);
+    let mut owes = Owes::at_start(tokio::time::Instant::now());
     loop {
-        if let Some(tries) = owed {
-            owed = match look(&state, &[], StartMode::Restore).await {
+        if owes.look.is_due(tokio::time::Instant::now()) {
+            let looked = look(&state, &[], StartMode::Restore).await;
+            let now = tokio::time::Instant::now();
+            match looked {
                 Ok(looked) => {
                     if let Some(w) = &mut watching {
                         w.watch.looked(looked.moved, looked.load, looked.spare);
                     }
-                    None
+                    owes.looked(looked.room_owed, now);
                 }
-                Err(e) if tries < LOOK_RETRIES.len() => {
-                    tracing::warn!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder's look failed; trying again");
-                    Some(tries + 1)
-                }
-                Err(e) if pooled => {
-                    tracing::error!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder's looks keep failing; it lets go of everything and ends, and the copy started in its place looks again");
-                    break;
-                }
-                Err(e) => {
-                    tracing::error!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder's looks keep failing; it looks again at the next news");
-                    None
-                }
-            };
+                Err(e) => match owes.look_failed(now) {
+                    After::TriedAgain => tracing::warn!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder could not look at what it holds; trying again"),
+                    After::GaveUp if pooled => {
+                        tracing::error!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder's looks keep failing; it lets go of everything and ends, and the copy started in its place looks again");
+                        break;
+                    }
+                    After::GaveUp | After::Looks => {
+                        tracing::error!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder could not look at what it holds, again and again; it tries again at the next news");
+                    }
+                },
+            }
         }
+        if owes.room.is_due(tokio::time::Instant::now()) {
+            let asked = room_made(&state).await;
+            let now = tokio::time::Instant::now();
+            match asked {
+                Ok(()) => owes.asked_about_room(),
+                Err(e) => match owes.room_failed(now) {
+                    After::TriedAgain => tracing::warn!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder could not ask which queues have room again; trying again"),
+                    After::Looks => tracing::warn!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder could not ask which queues have room again, again and again; it looks at what it holds, and asks again once a look goes through"),
+                    After::GaveUp => tracing::error!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder could not ask which queues have room again, again and again; it asks again at the next news, or when it next looks"),
+                },
+            }
+        }
+        // A look due again at once (the room question just owed one) is
+        // made before anything else is heard.
+        if owes.look.is_due(tokio::time::Instant::now()) {
+            continue;
+        }
+        let next_try = owes.next_try();
         let retry = async {
-            match owed {
-                Some(tries) => tokio::time::sleep(LOOK_RETRIES[tries - 1]).await,
+            match next_try {
+                Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }
         };
@@ -220,15 +238,21 @@ pub async fn run(state: ListenerState, share: Share, stop: impl std::future::Fut
             () = retry => {}
             () = sample => {
                 if let Some(w) = &mut watching {
-                    owed = owed.or(sample_load(&state, w).await);
+                    if sample_load(&state, w).await.is_some() {
+                        owes.owe_look(tokio::time::Instant::now());
+                    }
                 }
             }
             news = heard.next() => match news {
-                Ok(HolderHeard::Note(HolderNote::HeldSetChanged)) => owed = owed.or(Some(0)),
+                Ok(HolderHeard::Note(HolderNote::HeldSetChanged)) => owes.owe_look(tokio::time::Instant::now()),
                 Ok(HolderHeard::Note(HolderNote::AccessChanged)) => state.reach.access_changed(),
+                Ok(HolderHeard::Note(HolderNote::RoomMade)) => owes.owe_room(tokio::time::Instant::now()),
                 Ok(HolderHeard::MissedSome) => {
                     state.reach.access_changed();
-                    owed = owed.or(Some(0));
+                    // The note saying room was made may be among what
+                    // was missed: the look says whether a source of this
+                    // holder's is owed an ask.
+                    owes.owe_look(tokio::time::Instant::now());
                 }
                 Err(e) => {
                     tracing::error!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder hears no news any more; it lets go of everything");
@@ -240,11 +264,14 @@ pub async fn run(state: ListenerState, share: Share, stop: impl std::future::Fut
                     if let Some(w) = &mut watching {
                         w.watch.looked(looked.moved, looked.load, looked.spare);
                     }
+                    if looked.room_owed {
+                        owes.owe_room(tokio::time::Instant::now());
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => {
                     tracing::warn!(target: "weft_listener::hold", error = %format!("{e:#}"), "a holder could not say what its connections are doing; it looks again to say it");
-                    owed = owed.or(Some(0));
+                    owes.owe_look(tokio::time::Instant::now());
                 }
             },
             () = &mut fenced => {
@@ -255,6 +282,176 @@ pub async fn run(state: ListenerState, share: Share, stop: impl std::future::Fut
         }
     }
     let_go(&state, check.as_ref().map(|(c, _)| c.lock().clone())).await;
+}
+
+/// One call the hold loop owes the broker, with its own tries: one that
+/// fails is made again after a pause ([`LOOK_RETRIES`]), which nothing
+/// else the loop hears cuts short, and what the other call does takes
+/// none of its tries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owed {
+    /// Nothing.
+    Not,
+    /// To make at `at`, after `failed` tries that failed.
+    Try { failed: usize, at: tokio::time::Instant },
+    /// Every try failed. Made again when the loop next hears news (or,
+    /// for the room question, when a look goes through), never on a
+    /// clock: an install nothing happens on is not woken for it.
+    Waits,
+}
+
+impl Owed {
+    /// It is owed from `now`. One being tried already keeps its pause.
+    fn owe(&mut self, now: tokio::time::Instant) {
+        if !matches!(self, Owed::Try { .. }) {
+            *self = Owed::Try { failed: 0, at: now };
+        }
+    }
+
+    /// News came: one that waited for it is tried again.
+    fn heard(&mut self, now: tokio::time::Instant) {
+        if *self == Owed::Waits {
+            self.owe(now);
+        }
+    }
+
+    fn is_due(&self, now: tokio::time::Instant) -> bool {
+        matches!(self, Owed::Try { at, .. } if *at <= now)
+    }
+
+    /// The try made at `now` failed. Whether another is to come.
+    fn failed(&mut self, now: tokio::time::Instant) -> bool {
+        *self = match *self {
+            Owed::Try { failed, .. } if failed < LOOK_RETRIES.len() => Owed::Try { failed: failed + 1, at: now + LOOK_RETRIES[failed] },
+            _ => Owed::Waits,
+        };
+        matches!(self, Owed::Try { .. })
+    }
+}
+
+/// What became of a call that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// It is tried again after a pause.
+    TriedAgain,
+    /// The room question is out of tries, and a look is owed in its
+    /// place ([`Owes::room_failed`]).
+    Looks,
+    /// It is out of tries, and waits for the next news.
+    GaveUp,
+}
+
+/// What a hold loop owes the broker: a look at what it holds, and asking
+/// which queues have room ([`room_made`]).
+///
+/// The room question is what writes a source as asked again
+/// (`parked_fires::with_room`), so one that never gets through leaves
+/// the source owed on its signal's row, and every look reads that
+/// (`SignalHoldResponse::room_owed`). So a room question out of tries
+/// owes a look, once: a look that goes through proves the broker answers
+/// and has the question asked again, and a holder in a pool whose looks
+/// fail too ends, for the copy started in its place to look as it
+/// starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Owes {
+    look: Owed,
+    room: Owed,
+    /// The room question ran out of tries and had its look
+    /// ([`After::Looks`]): it gets no second one until it goes through.
+    room_had_its_look: bool,
+}
+
+impl Owes {
+    /// A holder starting: it looks.
+    fn at_start(now: tokio::time::Instant) -> Self {
+        Self { look: Owed::Try { failed: 0, at: now }, room: Owed::Not, room_had_its_look: false }
+    }
+
+    /// News that owes a look. Any news has what waited for it tried
+    /// again.
+    fn owe_look(&mut self, now: tokio::time::Instant) {
+        self.look.owe(now);
+        self.room.heard(now);
+    }
+
+    /// News that room was made.
+    fn owe_room(&mut self, now: tokio::time::Instant) {
+        self.room.owe(now);
+        self.look.heard(now);
+    }
+
+    /// A look went through, and said whether a source of this holder's
+    /// is owed an ask: the room question is asked then, and one that had
+    /// run out of tries is asked again.
+    fn looked(&mut self, room_owed: bool, now: tokio::time::Instant) {
+        self.look = Owed::Not;
+        if room_owed {
+            self.room.owe(now);
+        }
+        self.room.heard(now);
+    }
+
+    fn look_failed(&mut self, now: tokio::time::Instant) -> After {
+        match self.look.failed(now) {
+            true => After::TriedAgain,
+            false => After::GaveUp,
+        }
+    }
+
+    fn asked_about_room(&mut self) {
+        self.room = Owed::Not;
+        self.room_had_its_look = false;
+    }
+
+    fn room_failed(&mut self, now: tokio::time::Instant) -> After {
+        if self.room.failed(now) {
+            return After::TriedAgain;
+        }
+        if std::mem::replace(&mut self.room_had_its_look, true) {
+            return After::GaveUp;
+        }
+        self.look.owe(now);
+        After::Looks
+    }
+
+    /// When the next try of either is due, if one is.
+    fn next_try(&self) -> Option<tokio::time::Instant> {
+        [self.look, self.room].into_iter().filter_map(|owed| match owed {
+            Owed::Try { at, .. } => Some(at),
+            _ => None,
+        }).min()
+    }
+}
+
+/// Room was made in some trigger's queue that had been full, or a look
+/// said a source of this holder's is owed an ask. One broker call says
+/// which of the connections held here whose source kept events back for
+/// want of room (each task says so, `crate::registry::RoomWait`) have
+/// room now, and each of those tasks is told to ask its source again.
+/// The call is made with none waiting too: it is what writes this
+/// holder's signals as asked (`parked_fires::with_room`). It answers
+/// every signal it wrote so as well as the waiting ones with room, and
+/// each one answered is told: a connection that waited for nothing when
+/// this looked may have been refused an event before the broker
+/// answered, and the broker has by then written its source as asked.
+/// Telling a task that neither offers nor waits does nothing
+/// (`RoomWait::make`). A call that fails is the loop's to make again
+/// ([`Owes`]).
+async fn room_made(state: &ListenerState) -> anyhow::Result<()> {
+    let waiting = state.registry.waiting_for_room();
+    let req = weft_broker_client::protocol::SignalRoomRequest {
+        replica: state.config.replica.clone(),
+        tokens: waiting.into_iter().map(|(token, _)| token).collect(),
+    };
+    for token in state.signals.with_room(&req).await? {
+        if let Some(held) = state.registry.get(&token) {
+            if held.room.waits() {
+                tracing::info!(target: "weft_listener::hold", %token, "its trigger's queue has room again; asking its source for what it kept");
+            }
+            held.room.make();
+        }
+    }
+    Ok(())
 }
 
 /// This holder's first check, pushed until it is set, each try
@@ -358,8 +555,12 @@ async fn say(state: &ListenerState) -> anyhow::Result<Option<Looked>> {
     look(state, &[], StartMode::Restore).await.map(Some)
 }
 
-/// What a look found, for the load a holder measures ([`Watch::looked`]).
+/// What a look found, for the load a holder measures ([`Watch::looked`])
+/// and for the hold loop.
 struct Looked {
+    /// A source of one of this holder's signals is owed an ask
+    /// (`SignalHoldResponse::room_owed`).
+    room_owed: bool,
     /// Whether what this process holds changed: it took something, or
     /// something it held is no longer its own.
     moved: bool,
@@ -466,6 +667,7 @@ async fn look(state: &ListenerState, want: &[String], mode: StartMode) -> anyhow
         .signals
         .hold(&SignalHoldRequest { replica: state.config.replica.clone(), holding: holding.clone(), room, want: want.to_vec() })
         .await?;
+    let room_owed = answer.room_owed;
     let kept: HashSet<&String> = answer.kept.iter().collect();
     let ended: HashSet<&String> = answer.ended.iter().collect();
     let moved = !answer.taken.is_empty() || holding.iter().any(|now| !kept.contains(&now.token));
@@ -502,7 +704,7 @@ async fn look(state: &ListenerState, want: &[String], mode: StartMode) -> anyhow
         }
     }
     anyhow::ensure!(refused.is_empty(), "{}", refused.join("; "));
-    Ok(Looked { moved, load: answer.load, spare: answer.spare })
+    Ok(Looked { room_owed, moved, load: answer.load, spare: answer.spare })
 }
 
 /// Bring a taken row up through the one path every held bring-up takes
@@ -666,5 +868,72 @@ mod tests {
         assert_eq!(renewed(strings(&["b", "a", "b"]), &[]), strings(&["a", "b"]), "up and down at once counts once");
         assert_eq!(renewed(strings(&["a", "b", "c"]), &strings(&["b"])), strings(&["a", "c"]));
         assert_eq!(renewed(strings(&["a"]), &strings(&["a", "z"])), Vec::<String>::new(), "a wanted token not held here adds nothing");
+    }
+    /// The look and the room question each have their own tries: a room
+    /// question that used all of its own leaves a look that then fails
+    /// every one of the look's, and the other way round.
+    #[tokio::test(start_paused = true)]
+    async fn each_call_owed_has_its_own_tries() {
+        let now = tokio::time::Instant::now();
+        let mut owes = Owes::at_start(now);
+        owes.looked(false, now);
+        owes.owe_room(now);
+        for pause in LOOK_RETRIES {
+            assert_eq!(owes.room_failed(now), After::TriedAgain);
+            assert_eq!(owes.next_try(), Some(now + pause), "each pause is the room question's own");
+        }
+        // Its tries are used up, and a look is owed in its place: that
+        // look has every try a look has.
+        assert_eq!(owes.room_failed(now), After::Looks);
+        assert!(owes.look.is_due(now));
+        for _ in LOOK_RETRIES {
+            assert_eq!(owes.look_failed(now), After::TriedAgain, "a look that fails after the room question did is tried again like any look");
+        }
+        assert_eq!(owes.look_failed(now), After::GaveUp);
+
+        // The other way round: looks that failed take no try from the
+        // room question.
+        let mut owes = Owes::at_start(now);
+        assert_eq!(owes.look_failed(now), After::TriedAgain);
+        assert_eq!(owes.look_failed(now), After::TriedAgain);
+        owes.owe_room(now);
+        assert_eq!(owes.room, Owed::Try { failed: 0, at: now });
+        assert_eq!(owes.look, Owed::Try { failed: 2, at: now + LOOK_RETRIES[1] }, "and news of room cuts no pause of the look short");
+    }
+
+    /// A room question out of tries is not dropped: the holder looks,
+    /// once, and a look that goes through has the question asked again,
+    /// whatever the look says is owed (the answer to the question may be
+    /// what was lost). Out of tries again, it waits for the next news,
+    /// and looks no second time until it went through.
+    #[tokio::test(start_paused = true)]
+    async fn a_room_question_out_of_tries_has_the_holder_look_once() {
+        let now = tokio::time::Instant::now();
+        let fail_every_try = |owes: &mut Owes| {
+            for _ in LOOK_RETRIES {
+                assert_eq!(owes.room_failed(now), After::TriedAgain);
+            }
+            owes.room_failed(now)
+        };
+        let mut owes = Owes::at_start(now);
+        owes.looked(false, now);
+        assert_eq!(owes.next_try(), None, "a look that says nothing is owed asks nothing");
+        owes.looked(true, now);
+        assert!(owes.room.is_due(now), "a look that says a source is owed has the question asked");
+
+        assert_eq!(fail_every_try(&mut owes), After::Looks);
+        assert_eq!((owes.look, owes.room), (Owed::Try { failed: 0, at: now }, Owed::Waits));
+        owes.looked(false, now);
+        assert_eq!(owes.room, Owed::Try { failed: 0, at: now }, "the look went through: asked again, with its tries back");
+        assert_eq!(fail_every_try(&mut owes), After::GaveUp, "no second look for the same question");
+        assert_eq!((owes.look, owes.room, owes.next_try()), (Owed::Not, Owed::Waits, None), "nothing is tried on a clock from here");
+
+        // The next news of any kind has it asked again.
+        owes.owe_look(now);
+        assert!(owes.room.is_due(now));
+        owes.asked_about_room();
+        assert_eq!(owes.room, Owed::Not);
+        owes.owe_room(now);
+        assert_eq!(fail_every_try(&mut owes), After::Looks, "once it went through, a later question has its look again");
     }
 }

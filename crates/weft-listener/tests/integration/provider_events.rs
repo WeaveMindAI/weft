@@ -134,7 +134,7 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
         // (`FakeDoors`).
         .route(
             "/v1/signal/fire_target",
-            post(|| async { axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": false, "address": "http://worker.test" })) }),
+            post(|| async { axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": false, "door": { "address": "http://worker.test", "waits_secs": 30 } })) }),
         )
         .route(
             "/v1/access/listener-resolve",
@@ -488,7 +488,7 @@ struct FakeDoors {
 
 #[async_trait::async_trait]
 impl weft_listener::fire_sink::WorkerDoors for FakeDoors {
-    async fn fire(&self, _: uuid::Uuid, address: &str, fire: &weft_core::door_fire::DoorFire) -> anyhow::Result<weft_core::door_fire::Fired> {
+    async fn fire(&self, _: uuid::Uuid, address: &str, fire: &weft_core::door_fire::DoorFire, _: std::time::Duration) -> anyhow::Result<weft_core::door_fire::Fired> {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("no worker answers at {address}");
         }

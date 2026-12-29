@@ -251,19 +251,11 @@ async fn apply(
 /// parked for the instance's next change or the trigger's next activation,
 /// and says so in the log.
 async fn route_waiting_fires(state: &DispatcherState, project_id: uuid::Uuid, instance: &InstanceId) {
-    let tokens = match crate::api::signal::instance_waiting_tokens(&state.pg_pool, project_id, instance).await {
-        Ok(tokens) => tokens,
-        Err(e) => {
-            tracing::error!(
-                target: "weft_dispatcher::instance_values",
-                %project_id, instance = %instance, error = %e,
-                "instance values changed, but the fires waiting on them could not be found; they stay parked \
-                 until the instance's next change or `weft activate --instance` drains them"
-            );
-            return;
-        }
-    };
-    if let Err(e) = crate::parked_drain::drain_tokens(state, &tokens).await {
+    // Through the one release: it also reaches the event a drain is
+    // handing over right now, whose wait on these values would otherwise
+    // be written after this looked, and the ones behind a held head.
+    let waited_on = weft_core::door_fire::UnclockedWait::Instance;
+    if let Err(e) = crate::parked_drain::drain_waiting_on_of(state, waited_on, Some(project_id), Some(instance)).await {
         tracing::error!(
             target: "weft_dispatcher::instance_values",
             %project_id, instance = %instance, error = %format!("{e:#}"),

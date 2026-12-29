@@ -102,6 +102,10 @@ pub struct BrokerState {
     /// neither a site nor the internet carries it (the network address
     /// when one is set): such a link says `public: false`.
     pub own_base_url: String,
+    /// The worker settings every project starts from, from the install's
+    /// config: what a project's own levers are resolved over
+    /// (`WorkerSettings::for_project`), as the dispatcher resolves them.
+    pub worker_defaults: weft_core::workers::WorkerSettings,
     /// See [`BrokerSettings::container_files_base`].
     pub container_files_base: Option<String>,
     /// True iff the object store's own presigned links are reachable from
@@ -141,6 +145,9 @@ pub struct BrokerSettings {
     /// is the address, read live.
     pub internet: weft_platform_traits::config::InternetAddress,
     pub own_base_url: String,
+    /// See [`BrokerState::worker_defaults`]
+    /// (`InstallConfig::worker_settings`).
+    pub worker_defaults: weft_core::workers::WorkerSettings,
     /// Where the project's own containers reach the install's files door
     /// (`InstallConfig::container_files_base`), when they do not reach the
     /// store at the workers' address: a link for them goes through it.
@@ -233,6 +240,7 @@ impl BrokerState {
             app_provider: settings.app_provider,
             address,
             own_base_url: settings.own_base_url.trim_end_matches('/').to_string(),
+            worker_defaults: settings.worker_defaults,
             container_files_base: settings.container_files_base.map(|base| base.trim_end_matches('/').to_string()),
             object_store_public_internet: settings.object_store_public_internet,
             install: settings.install,

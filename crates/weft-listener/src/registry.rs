@@ -34,6 +34,117 @@ pub struct ServingState {
     pub transport: Option<Transport>,
 }
 
+/// A held signal's source and the room in its trigger's queue. An event
+/// that finds the queue full is kept by its source, and the task holding
+/// the connection asks for it again once told there is room.
+///
+/// The task says it is offering BEFORE it offers ([`Self::offering`]),
+/// since the queue can be found full, drained and announced as having
+/// room again before the task learns its offer was refused: a telling
+/// that came during the offer is then already there when the task
+/// listens ([`Self::made`]). An offer that found room ends it
+/// ([`Self::asked`]). The process tells the task ([`Self::make`]) when it
+/// hears room was made and the broker said this signal's queue has some
+/// (`crate::hold`); a task that neither offers nor waits is never told,
+/// so it does nothing for another trigger's room.
+#[derive(Debug, Default)]
+pub struct RoomWait {
+    /// An offer is under way, or was refused for want of room.
+    waits: std::sync::atomic::AtomicBool,
+    /// How many times this signal was told there is room.
+    made: std::sync::atomic::AtomicU64,
+    /// Where `made` stood at the last offer, or at the last telling the
+    /// task took: a telling counts for the task only past this.
+    heard: std::sync::atomic::AtomicU64,
+    told: tokio::sync::Notify,
+}
+
+impl RoomWait {
+    const ORDER: std::sync::atomic::Ordering = std::sync::atomic::Ordering::SeqCst;
+
+    /// The task is about to offer an event of its source. A telling from
+    /// before this is not about what this offer finds.
+    pub fn offering(&self) {
+        self.heard.store(self.made.load(Self::ORDER), Self::ORDER);
+        self.waits.store(true, Self::ORDER);
+    }
+
+    /// The offer found room, or the source was asked again by other means
+    /// (a new connection, the source's own next look): nothing waits.
+    pub fn asked(&self) {
+        self.waits.store(false, Self::ORDER);
+        self.heard.store(self.made.load(Self::ORDER), Self::ORDER);
+    }
+
+    /// Whether an offer is under way or waits for room.
+    pub fn waits(&self) -> bool {
+        self.waits.load(Self::ORDER)
+    }
+
+    /// There is room: a task that offers or waits is told, once.
+    pub fn make(&self) {
+        if self.waits.swap(false, Self::ORDER) {
+            self.made.fetch_add(1, Self::ORDER);
+            self.told.notify_one();
+        }
+    }
+
+    /// Resolves when the task was told there is room since its last
+    /// offer began. Kept until read: a task busy elsewhere when it is
+    /// told (its offer still under way) finds it the next time it listens.
+    pub async fn made(&self) {
+        loop {
+            let told = self.told.notified();
+            let made = self.made.load(Self::ORDER);
+            if made > self.heard.load(Self::ORDER) {
+                self.heard.store(made, Self::ORDER);
+                return;
+            }
+            told.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::RoomWait;
+    use std::time::Duration;
+
+    async fn told(room: &RoomWait) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), room.made()).await.is_ok()
+    }
+
+    /// The queue can be found full, drained and announced as having room
+    /// before the task learns its offer was refused. That telling is the
+    /// one the task waits for, so it is there when the task listens. A
+    /// telling during an offer that found room is nobody's.
+    #[tokio::test]
+    async fn room_made_while_an_offer_is_under_way_is_heard_by_the_task_it_was_refused() {
+        let room = RoomWait::default();
+        assert!(!room.waits(), "a task that offers nothing is never told");
+        room.make();
+        assert!(!told(&room).await);
+
+        room.offering();
+        assert!(room.waits(), "the process sees the offer under way");
+        room.make();
+        // The offer comes back refused, and the task listens.
+        assert!(told(&room).await, "told of the room made during its offer");
+        assert!(!told(&room).await, "once");
+
+        room.offering();
+        room.make();
+        room.asked();
+        assert!(!told(&room).await, "an offer that found room has nothing to ask again");
+
+        room.offering();
+        assert!(!told(&room).await, "refused, and no room yet");
+        room.make();
+        assert!(told(&room).await);
+        assert!(!room.waits());
+    }
+}
+
 /// Which registrations of a token a stop reaches. A token can be
 /// registered again (a resume's token is fixed), so a stop sent for one
 /// registration can arrive after a newer one came up under the same
@@ -74,11 +185,8 @@ pub struct RegisteredSignal {
     /// tenant on the enqueued `FireSignal` task.
     pub tenant_id: String,
     /// True iff this is a mid-run resume (HumanQuery, etc).
-    /// Used by `process()` to decide which `ProcessTarget` to return
-    /// for dual-use kinds like Form.
     pub is_resume: bool,
-    /// Run of the suspended run to resume. Set iff
-    /// `is_resume`. Echoed back into `ProcessTarget::Resume`.
+    /// Run of the suspended run to resume. Set iff `is_resume`.
     pub run_id: Option<weft_core::RunId>,
     /// Background task for kinds that hold a connection
     /// (`BetweenFires::Holds`). Dropping the handle via `.abort()`
@@ -103,6 +211,9 @@ pub struct RegisteredSignal {
     /// status updates land where the kind's `live` reads them. Dies
     /// with the entry.
     pub serving: Arc<Mutex<ServingState>>,
+    /// Whether the source of a connection this process holds waits for
+    /// room in its trigger's queue, shared with the task holding it.
+    pub room: Arc<RoomWait>,
     /// Why the signal was given up on for good (`signal.held_failed`),
     /// shown on its node until it is registered again.
     pub gave_up: Option<String>,
@@ -202,6 +313,12 @@ impl Registry {
     /// Take `token`'s entry out, when it is one of `which`.
     pub fn remove(&self, token: &str, which: Registrations) -> Option<RegisteredSignal> {
         self.inner.remove_if(token, |_, sig| which.cover(sig.generation)).map(|(_, v)| v)
+    }
+
+    /// The connections held here whose source waits for room in its
+    /// trigger's queue, by token.
+    pub fn waiting_for_room(&self) -> Vec<(String, Arc<RoomWait>)> {
+        self.inner.iter().filter(|e| e.value().room.waits()).map(|e| (e.key().clone(), e.value().room.clone())).collect()
     }
 
     /// The registration newer than `generation` this process runs, counts
@@ -306,7 +423,7 @@ impl Registry {
 /// nothing here ever brings one up (its holder's claim does, see
 /// `crate::hold`). Nothing read from a row is cached: an unregister
 /// reaches one copy of the listener, and a sibling that had cached the
-/// signal would keep answering `/process` for it.
+/// signal would keep answering for it.
 pub async fn held(state: &crate::ListenerState, token: &str) -> anyhow::Result<Option<RegisteredSignal>> {
     held_in(&state.registry, &state.signals, token).await
 }
@@ -338,6 +455,7 @@ pub async fn held_in(registry: &Registry, signals: &weft_broker_client::BrokerSi
         kind_state: (!row.holds).then(|| row.kind_state.clone()),
         routing,
         serving: Arc::new(Mutex::new(serving)),
+        room: Arc::default(),
         gave_up: row.held_failed.clone(),
     }))
 }

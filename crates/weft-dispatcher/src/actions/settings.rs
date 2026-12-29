@@ -219,7 +219,7 @@ pub async fn workers_put(
     // A change starts the project's workers (and its front) again, which
     // maintenance holds everything back from.
     crate::maintenance::refuse_while_on(&state.pg_pool).await?;
-    state.worker_defaults.with(levers).validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    state.worker_defaults.for_project(levers).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     state.projects.set_worker_overrides(project, levers).await.map_err(failed("save the worker levers"))?;
     if let Some(program) = state.projects.running_program_identity(project).await.map_err(failed("the running program"))? {
         // Read from the rows just written: this process's held copy of the

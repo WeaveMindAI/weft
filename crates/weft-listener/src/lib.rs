@@ -14,7 +14,7 @@
 //! claiming the signals it holds through the broker ([`hold`]).
 //!
 //! Endpoints (internal, platform identity required):
-//!   POST /prepare, /start, /unregister, /process, /match_push,
+//!   POST /prepare, /start, /unregister, /match_push,
 //!   /wake_by_hand, /live, /cancel_call, /rehydrate, /wake; GET /signals,
 //!   /health.
 //! A fire the listener raises itself (a timer's tick, an event on a held

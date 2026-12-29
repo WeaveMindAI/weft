@@ -39,6 +39,89 @@ pub async fn signal_held(pool: &Pool, token: &str) -> anyhow::Result<Option<Sign
     row.map(decode).transpose().map_err(|e| anyhow::anyhow!("signal row decode: {e}"))
 }
 
+/// What [`fire_target`] reads of a signal: its project, `is_resume`,
+/// `run_id`, and of the project's row its `api_address` and its own
+/// worker levers (`worker_settings_json`), both as stored.
+pub type FireTargetRow = (uuid::Uuid, bool, Option<weft_core::RunId>, Option<String>, Option<String>);
+
+/// Where an event of signal `token` goes: its project, whether it answers
+/// a waiting run and which one, and the project's stored address and
+/// worker levers (as `project.api_address` and
+/// `project.worker_settings_json` keep them), read off the one row the
+/// statement already joins. `None` when the signal is gone.
+pub async fn fire_target(pool: &Pool, token: &str) -> anyhow::Result<Option<FireTargetRow>> {
+    Ok(pool
+        .opt(
+            "SELECT s.project_id, s.is_resume, s.run_id, p.api_address, p.worker_settings_json \
+             FROM signal s LEFT JOIN project p ON p.id = s.project_id WHERE s.token = $1",
+            &[&token],
+        )
+        .await?)
+}
+
+/// The door of `project`'s front, from what its row stores: the address
+/// when it serves one, with how long that door may wait for a free slot,
+/// which is the project's own levers resolved over the install's by the
+/// rule the dispatcher resolves its worker target with
+/// (`WorkerSettings::for_project`). `None` while nothing of the project
+/// takes work at an address. A stored value that does not read back is
+/// said, never guessed around.
+pub fn fire_door(
+    install: &weft_core::workers::WorkerSettings,
+    project: uuid::Uuid,
+    address: Option<&str>,
+    levers: Option<&str>,
+) -> Result<Option<weft_broker_client::protocol::FireDoor>, String> {
+    use weft_core::projects::ProjectAddress;
+    // Only an address that serves: one the project's front could not open
+    // says why instead.
+    let address = match address.map(serde_json::from_str::<ProjectAddress>).transpose() {
+        Ok(Some(ProjectAddress::Serving { url })) => url,
+        Ok(Some(ProjectAddress::Unavailable { .. }) | None) => return Ok(None),
+        Err(e) => return Err(format!("project {project}'s stored address does not read back: {e}")),
+    };
+    let levers = levers.ok_or_else(|| format!("project {project} serves an address and stores no worker settings"))?;
+    let levers: weft_core::workers::WorkerOverrides =
+        serde_json::from_str(levers).map_err(|e| format!("project {project}'s stored worker settings do not read back: {e}"))?;
+    let settings = install.for_project(&levers).map_err(|e| format!("project {project}'s worker settings cannot run: {e}"))?;
+    Ok(Some(weft_broker_client::protocol::FireDoor { address, waits_secs: settings.max_queue_wait_seconds }))
+}
+
+#[cfg(test)]
+mod fire_door_tests {
+    use super::fire_door;
+    use weft_core::workers::WorkerSettings;
+
+    const SERVING: &str = r#"{"state":"serving","url":"http://127.0.0.1:9100"}"#;
+
+    /// The listener is told how long the door it calls may wait: the
+    /// project's own lever where it set one, the install's where it did
+    /// not, by the rule its workers are started with.
+    #[test]
+    fn the_door_waits_as_long_as_the_projects_workers_were_told_to() {
+        let project = uuid::Uuid::nil();
+        let install = WorkerSettings { max_queue_wait_seconds: 45, ..Default::default() };
+        let waits = |levers: &str| fire_door(&install, project, Some(SERVING), Some(levers)).map(|door| door.map(|door| (door.address, door.waits_secs)));
+        assert_eq!(waits("{}"), Ok(Some(("http://127.0.0.1:9100".into(), 45))), "no lever of its own: the install's");
+        assert_eq!(waits(r#"{"max_queue_wait_seconds":600}"#), Ok(Some(("http://127.0.0.1:9100".into(), 600))), "its own lever wins");
+        assert_eq!(waits(r#"{"memory":"2Gi"}"#).unwrap().unwrap().1, 45, "another lever leaves this one the install's");
+
+        // Nothing takes work at an address: no door, whatever is stored.
+        assert_eq!(fire_door(&install, project, None, None), Ok(None));
+        let unavailable = r#"{"state":"unavailable","why":"its port is taken"}"#;
+        assert_eq!(fire_door(&install, project, Some(unavailable), Some("not json")), Ok(None));
+
+        // What does not read back is said.
+        let said = waits("not json").unwrap_err();
+        assert!(said.contains("stored worker settings do not read back"), "{said}");
+        let said = waits(r#"{"max_instances":0}"#).unwrap_err();
+        assert!(said.contains("cannot run") && said.contains("max_instances"), "{said}");
+        let said = fire_door(&install, project, Some(SERVING), None).unwrap_err();
+        assert!(said.contains("stores no worker settings"), "{said}");
+        assert!(fire_door(&install, project, Some("not json"), Some("{}")).unwrap_err().contains("stored address does not read back"));
+    }
+}
+
 /// Claim a signal kind's moment: write its durable state at version
 /// `from_seq + 1`, only while the row is still at `from_seq`. Of two
 /// listeners woken for the same moment exactly one wins, and only the
@@ -73,7 +156,10 @@ pub async fn write_kind_state(pool: &Pool, token: &str, kind_state: &serde_json:
 /// report was lost on its way back. The answer names the load weft then
 /// keeps for it, when that is measured on what it holds, and the most
 /// room a spare up has ([`spares_sql`]), which a holder over the target
-/// hands work to ([`report_load`]). Its own claims it did not say it keeps
+/// hands work to ([`report_load`]), and whether a source of one of its
+/// signals is owed an ask its queue has room for
+/// (`parked_fires::owed_with_room_sql`, read off the rows the look reads
+/// anyway): the holder then asks about room. Its own claims it did not say it keeps
 /// are always taken back, whatever its room: each is its responsibility
 /// (one it stopped for a hand-over the broker refused, one handed to it as
 /// a spare while it took free ones, a row registered again under it), and
@@ -96,20 +182,22 @@ pub async fn hold(
     // order a release takes them in too: what it says it holds and still
     // claims (kept), and what it claims without saying so (its own, taken
     // back below whatever its room, but never one given up on).
-    let claimed: Vec<(String, bool, bool)> = tx
+    let claimed: Vec<(String, bool, bool, bool)> = tx
         .all(
             &format!(
-                "SELECT r.token, r.token = ANY($1), r.held_failed IS NULL FROM signal r \
+                "SELECT r.token, r.token = ANY($1), r.held_failed IS NULL, {owed} FROM signal r \
                  WHERE r.holds AND r.held_by = $2 AND {held} \
                  ORDER BY r.token \
                  FOR UPDATE OF r",
                 held = activation_held("r"),
+                owed = weft_task_store::parked_fires::owed_with_room_sql("r"),
             ),
             &[&tokens, &replica],
         )
         .await?;
-    let kept: Vec<String> = claimed.iter().filter(|(_, listed, _)| *listed).map(|(token, ..)| token.clone()).collect();
-    let own: Vec<String> = claimed.iter().filter(|(_, listed, open)| !listed && *open).map(|(token, ..)| token.clone()).collect();
+    let kept: Vec<String> = claimed.iter().filter(|(_, listed, ..)| *listed).map(|(token, ..)| token.clone()).collect();
+    let own: Vec<String> = claimed.iter().filter(|(_, listed, open, _)| !listed && *open).map(|(token, ..)| token.clone()).collect();
+    let claimed_owed = claimed.iter().any(|(.., owed)| *owed);
     let said: Vec<&HeldNow> = holding.iter().filter(|h| h.serving.is_some() && kept.contains(&h.token)).collect();
     if !said.is_empty() {
         let said_tokens: Vec<&str> = said.iter().map(|h| h.token.as_str()).collect();
@@ -130,7 +218,7 @@ pub async fn hold(
     // whether a spare is up, in one statement: the rows read are the ones
     // from before the statement, the load row left behind here when the
     // take took something, and the looker never its own spare.
-    let (taken, load, spare): (Vec<String>, Option<i32>, Option<i64>) = tx
+    let (taken, load, spare, taken_owed): (Vec<String>, Option<i32>, Option<i64>, bool) = tx
         .one(
             &format!(
                 "WITH own AS (SELECT unnest($1::text[]) AS token), free AS ( \
@@ -142,7 +230,7 @@ pub async fn hold(
                  ), took AS ( \
                      UPDATE signal s SET held_by = $4, serving = NULL \
                      FROM (SELECT token FROM own UNION ALL SELECT token FROM free) t WHERE s.token = t.token \
-                     RETURNING s.token \
+                     RETURNING s.token, s.kept_back > s.asked_upto AS owed \
                  ), noted AS ( \
                      UPDATE holder_load \
                      SET settled = settled AND NOT EXISTS (SELECT 1 FROM took), \
@@ -152,7 +240,8 @@ pub async fn hold(
                  ) \
                  SELECT ARRAY(SELECT token FROM took), \
                         (SELECT cpu_percent FROM holder_load WHERE replica = $4 AND settled AND NOT EXISTS (SELECT 1 FROM took)), \
-                        (SELECT max(l.room) FROM {spares})",
+                        (SELECT max(l.room) FROM {spares}), \
+                        COALESCE((SELECT bool_or(owed) FROM took), FALSE)",
                 held = activation_held("r"),
                 spares = spares_sql("$4", "1"),
             ),
@@ -164,7 +253,9 @@ pub async fn hold(
     let taken = rows.into_iter().map(decode).collect::<anyhow::Result<Vec<_>>>().map_err(|e| anyhow::anyhow!("signal row decode: {e}"))?;
     let load = load.map(|percent| u16::try_from(percent).map_err(|_| anyhow::anyhow!("holder_load.cpu_percent {percent} is out of range"))).transpose()?;
     let spare = spare.map(|room| u32::try_from(room).map_err(|_| anyhow::anyhow!("holder_load.room {room} is out of range"))).transpose()?;
-    Ok(SignalHoldResponse { kept, ended, taken, load, spare })
+    // One it took just now is asked about whatever room its queue has:
+    // the question the holder then asks settles it.
+    Ok(SignalHoldResponse { kept, ended, taken, load, spare, room_owed: claimed_owed || taken_owed })
 }
 
 /// SQL: the spares a holder named `looker` could hand `handing` signals
@@ -375,6 +466,20 @@ pub async fn give_up(pool: &Pool, token: &str, generation: i64, reason: &str, ca
              WHERE token = $1 AND generation = $2 AND held_failed IS NULL \
                AND (NOT holds OR held_by IS NOT DISTINCT FROM $4::text)",
             &[&token, &generation, &reason, &caller_replica],
+        )
+        .await?;
+    Ok(written > 0)
+}
+
+/// Write down that `token`'s registration `generation` may have missed
+/// something, now, and why (`weft status` shows both on the trigger's
+/// line). A registration made since is left as it is. Whether it was
+/// written.
+pub async fn missed(pool: &Pool, token: &str, generation: i64, why: &str) -> anyhow::Result<bool> {
+    let written = pool
+        .execute(
+            "UPDATE signal SET missed_at_unix = extract(epoch FROM now())::bigint, missed_why = $3 WHERE token = $1 AND generation = $2",
+            &[&token, &generation, &why],
         )
         .await?;
     Ok(written > 0)

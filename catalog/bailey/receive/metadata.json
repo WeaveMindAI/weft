@@ -1,7 +1,7 @@
 {
   "type": "BaileyReceive",
   "label": "WhatsApp Receive (Baileys)",
-  "description": "Fires on each incoming WhatsApp message that passes the filters, from a BaileyBridge's `bridge` (it follows the bridge's `message.received` events).",
+  "description": "Fires on each incoming WhatsApp message that passes the filters, from a BaileyBridge's `bridge` (it follows the bridge's `message.received` events). If the connection to the bridge drops, the messages that arrived meanwhile fire once it is back: the bridge keeps its last 1000 events and sends the ones that were missed. Messages that arrive while weft itself restarts are missed.",
   "tags": [
     "whatsapp",
     "baileys",

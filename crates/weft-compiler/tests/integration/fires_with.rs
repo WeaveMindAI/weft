@@ -22,16 +22,14 @@ fn metadata_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The two triggers that deliberately declare nothing, and why. Both
-/// are checked by name so that REMOVING a declaration from any other
+/// The trigger that deliberately declares nothing, and why. It is
+/// checked by name so that REMOVING a declaration from any other
 /// trigger fails here instead of going unnoticed.
 ///
-/// `receive_email` never reads its wake payload at all: it opens its
-/// own IMAP session and reads the mail itself, so there is no field to
-/// declare. `human/trigger`'s payload keys are the form fields the
-/// author typed into the node, so they differ per instance and no
-/// static declaration can name them.
-const NOTHING_TO_DECLARE: [&str; 2] = ["ReceiveEmail", "HumanTrigger"];
+/// `human/trigger`'s payload keys are the form fields the author typed
+/// into the node, so they differ per instance and no static
+/// declaration can name them.
+const NOTHING_TO_DECLARE: [&str; 1] = ["HumanTrigger"];
 
 #[test]
 fn every_catalog_trigger_declares_a_fire_payload_that_parses() {
@@ -72,7 +70,7 @@ fn every_catalog_trigger_declares_a_fire_payload_that_parses() {
                 assert!(
                     NOTHING_TO_DECLARE.contains(&node_type),
                     "trigger {node_type} ({}) declares no firesWith; every trigger should say \
-                     what it wakes with, and the two that genuinely cannot are listed in \
+                     what it wakes with, and the one that genuinely cannot is listed in \
                      NOTHING_TO_DECLARE with the reason",
                     path.display()
                 );

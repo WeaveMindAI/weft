@@ -232,7 +232,10 @@ worker's runs share it instead. There are two calls for that:
 
 - if each run needs one to itself for a while (a database connection a run
   may hold a transaction on, a process that runs one script at a time), take
-  one from a pool with `ctx.pool`;
+  one from a pool with `ctx.pool`. If your node talks to a service that
+  allows few connections per account (a mail server allows about 15), this
+  is also how its runs stay under that: they borrow a signed-in connection
+  and give it back, and the pool's `max` is the most a worker ever holds;
 - if runs can all use the same one at once (a client, a cache, a pool library
   you already use), ask for it with `ctx.shared`.
 
@@ -279,9 +282,13 @@ call, the way the Postgres nodes do.
 If an item is no good for the next run (a process that stopped answering, a
 connection whose state your run cannot vouch for), call `lease.discard()`
 and weft lets it go instead of giving it back. weft does the same on its own
-for a lease dropped while its run is cancelled, since whatever the run was
-doing may still be under way on it. A make that fails takes no place under
-`max`.
+when your node stops part way with a lease in hand (its run is cancelled or
+moved to another worker, or your code panics), since whatever it was doing
+may still be under way on it. So a lease only goes back from code that ran
+on to the point where it dropped it, and you never write that check
+yourself. The one case weft cannot see is your own code giving up on a call
+part way (your own timeout around it): your body goes on, so call
+`lease.discard()` there. A make that fails takes no place under `max`.
 
 ### One for everybody
 

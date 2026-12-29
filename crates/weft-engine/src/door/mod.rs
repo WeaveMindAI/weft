@@ -818,6 +818,8 @@ pub(crate) mod fake {
         pub heard: Mutex<(Vec<weft_broker_client::protocol::DoorCount>, u32)>,
         /// The fires parked, in order, with their token.
         pub parked: Mutex<Vec<(String, weft_task_store::parked_fires::Waiting)>>,
+        /// The queues are full: nothing more is parked.
+        pub queue_full: std::sync::atomic::AtomicBool,
         /// The memory states kept, in order: a note while full, `None`
         /// once it had room.
         pub memory_states: Mutex<Vec<Option<weft_broker_client::protocol::MemoryNote>>>,
@@ -841,6 +843,7 @@ pub(crate) mod fake {
                 tick_fails: std::sync::atomic::AtomicBool::new(false),
                 heard: Mutex::new((Vec::new(), 1)),
                 parked: Mutex::new(Vec::new()),
+                queue_full: std::sync::atomic::AtomicBool::new(false),
                 memory_states: Mutex::new(Vec::new()),
             }
         }
@@ -894,6 +897,9 @@ pub(crate) mod fake {
             fire: &weft_task_store::parked_fires::Waiting,
             _held_by: Option<&str>,
         ) -> anyhow::Result<weft_broker_client::protocol::DoorParked> {
+            if self.queue_full.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(weft_broker_client::protocol::DoorParked::QueueFull);
+            }
             self.parked.lock().unwrap().push((token.to_string(), fire.clone()));
             Ok(weft_broker_client::protocol::DoorParked::Parked)
         }

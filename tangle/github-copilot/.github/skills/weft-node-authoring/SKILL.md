@@ -447,7 +447,7 @@ You emit only through `ctx.pulse_downstream(NodeOutput::new().set(port, value))`
 ports you did not emit are closed, which is the skip signal downstream. For
 user-added output ports use `ctx.fan_declared(...)`.
 
-**Share what is slow to build.** For many of a thing (connections, processes), `ctx.pool(&access, |opened| async move { dial(&opened).await }).max(20).idle_close(Duration::from_secs(5)).check(|c| !c.is_closed()).take().await?` hands a lease that derefs to the thing and goes back when dropped (`.reset(..)` clears what a run left on it; `ctx.pool("name", ..)` when nothing is built from a connection). For one thing (a client), `ctx.shared(&access, |opened| async move { .. })` builds it the first time a run asks and hands every later run on that worker the same one, built again when the connection's values change. `max` never keeps a database under its limit, because any number of workers run a node at once: keep `idle_close` a few seconds (the Postgres nodes use 5) and leave the waiting to what sits in front of the database, such as a PostgresDatabase's pooler. A connection kept idle on purpose (one that `LISTEN`s) lifts `idle_session_timeout` when it connects, the way PostgresWatchQuery does.
+**Share what is slow to build.** For many of a thing (connections, processes), `ctx.pool(&access, |opened| async move { dial(&opened).await }).max(20).idle_close(Duration::from_secs(5)).check(|c| !c.is_closed()).take().await?` hands a lease that derefs to the thing and goes back when your body ends normally or drops it (`.reset(..)` clears what a run left on it; `ctx.pool("name", ..)` when nothing is built from a connection). weft throws it away when the body is cut short or panics, and when your own code gives up on a call part way (your own timeout around it), call `lease.discard()`: the thing may still be busy with that call. For one thing (a client), `ctx.shared(&access, |opened| async move { .. })` builds it the first time a run asks and hands every later run on that worker the same one, built again when the connection's values change. `max` never keeps a database under its limit, because any number of workers run a node at once: keep `idle_close` a few seconds (the Postgres nodes use 5) and leave the waiting to what sits in front of the database, such as a PostgresDatabase's pooler. A connection kept idle on purpose (one that `LISTEN`s) lifts `idle_session_timeout` when it connects, the way PostgresWatchQuery does.
 
 If the worker dies while your body runs, a fast run (the default) ends cancelled, and a durable run fails the node: its start was on record before the body began, so the next worker knows it was running and fails it rather than start it again. With `_error` wired, that failure goes to `_error` like any other. Two bodies are the exception. A firing of a `pure` node that had sent nothing on and read no stream runs again, since it did nothing anyone could see. And a firing that saved a state (below) runs again from its last save, and is handed again the stream items it took since.
 
@@ -1061,6 +1061,32 @@ a firing can carry, so copy those names. Skip it only when there is truly no
 payload shape to name (a trigger that reads its own connection rather than
 the wake payload, or one whose fields are per-instance config the author
 typed in) and say why in the report.
+
+A held connection drops sooner or later, and what the service sent meanwhile
+comes back only if the service can be asked for it. `SseSubscribe`: weft
+remembers the `id:` of the last event it handed on, sends it as
+`Last-Event-ID` on every reconnect, and names each event by its `id:` with
+its event name and data, so one sent twice starts one durable run. A service
+you write that sends events (an infra node's container) therefore puts an
+`id:` on every event (never the same one twice, also after it restarts),
+keeps its recent events, and when a request carries `Last-Event-ID` sends the
+ones after it, in order and exactly as first sent, before anything new; an id
+it no longer holds is logged, never skipped in silence. As soon as a
+connection opens (after what it sends again) it also sends one block holding
+only `id: <its last event's id>`: weft can only ask from an id it was given,
+so without that block an event that arrives while the first connection is
+down is never asked for. weft keeps that id in memory, so events sent while weft itself restarts are
+missed: the node's description says so. `StreamListen` over a service that
+numbers its items in order (a mailbox's UIDs) takes
+`.keeping_place(StreamPlace { numbering, next, ask, ask_fails, item })`: weft
+keeps the last number on the trigger, asks for what came after it at every
+connect, and fires once per item with `{ "numbering", "number" }`, which the
+`run` body fetches itself; a service that numbers afresh keeps its trigger: weft goes on from the stream's place at that moment, hands on nothing older, and the trigger's `weft status` line says when it happened and that items may have been missed. Your `run` body, handed an item of a numbering that is gone, fails that run saying so, and never tells anybody to activate the trigger again. Each `ask` step's `until` matches only a success, and
+`ask_fails` matches the service's refusal (IMAP: `^a\d+ (NO|BAD)`), so a
+refused ask reconnects and asks again; an `until` that also matched a refusal
+would read as "nothing new". A service that limits connections per account (about 15 on a mail server) gets a `ctx.pool` with a small `.max`: every run borrows a signed-in connection from it and gives it back, and no run opens its own. A WebSocket (`SocketListen`) and a stream with no numbers have no way
+to ask again: what was sent while the connection was down is gone, and the
+description says that too.
 
 A trigger's display is NOT yours to write: the signal KIND serves it, inside
 weft. "The display" below says what that means for you.

@@ -533,6 +533,11 @@ pub struct TriggerCopy {
     /// before any run started, which nothing tries again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped: Option<Dropped>,
+    /// What it may have missed, and when: the place it kept in its source
+    /// stopped meaning anything, so it went on from what the source held
+    /// then. Said until the trigger is registered again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<Missed>,
 }
 
 /// [`TriggerCopy::state`] on the wire: `state`, and `on` beside it.
@@ -582,6 +587,30 @@ impl Dropped {
     pub fn describe(&self) -> String {
         let what = if self.count == 1 { "1 fire or call".to_string() } else { format!("{} fires or calls", self.count) };
         format!("{what} dropped in the last minute or two (refused before any run started), the last because: {}", self.last_reason)
+    }
+}
+
+/// What a trigger may have missed, and when (`signal.missed_at_unix`,
+/// `signal.missed_why`): the place it kept in its source (the last mail it
+/// handed on, a feed's cursor, a folder's snapshot) stopped meaning
+/// anything, so it went on from what the source held at that moment and
+/// handed on nothing older. The trigger kept running.
+// SYNC: Missed <-> packages/weft-graph/src/protocol.ts Missed
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Missed {
+    pub at_unix: i64,
+    /// Why, as the listener said it.
+    pub why: String,
+}
+
+impl Missed {
+    /// "may have missed events since 2026-12-29 14:05 UTC, and went on
+    /// from there: ...".
+    // SYNC: Missed::describe <-> packages/weft-graph/src/webview/lib/lifecycle.ts describeMissed
+    pub fn describe(&self) -> String {
+        let at = chrono::DateTime::from_timestamp(self.at_unix, 0).map_or_else(|| format!("unix time {}", self.at_unix), |at| at.format("%Y-%m-%d %H:%M UTC").to_string());
+        format!("may have missed events since {at}, and went on from there: {}", self.why)
     }
 }
 
@@ -765,6 +794,7 @@ mod tests {
             version: None,
             progress: Some(crate::infra::wire::ChangeProgress { since_unix: 10, as_of_unix: 250, waiting: Some("its setup run r1".into()) }),
             dropped: None,
+            missed: None,
         };
         let wire = serde_json::to_value(&copy).unwrap();
         assert_eq!(wire["progress"], serde_json::json!({ "sinceUnix": 10, "asOfUnix": 250, "waiting": "its setup run r1" }));
@@ -803,6 +833,7 @@ mod tests {
                 version: Some("v4".into()),
                 progress: None,
                 dropped: None,
+                missed: None,
             };
             let wire = serde_json::to_value(&copy).unwrap();
             assert_eq!(wire["state"], serde_json::json!(state.as_str()));
@@ -829,12 +860,19 @@ mod tests {
             waiting: None,
             version: None,
             progress: None,
+            missed: Some(Missed { at_unix: 1_767_000_000, why: "the service numbers its items afresh".into() }),
             dropped: Some(Dropped { count: 3, last_reason: "package 'relay' didn't compile".into() }),
         };
         let wire = serde_json::to_value(&copy).unwrap();
         assert_eq!(wire["dropped"], serde_json::json!({ "count": 3, "lastReason": "package 'relay' didn't compile" }));
         let read: TriggerCopy = serde_json::from_value(wire).unwrap();
         assert_eq!(read.dropped, copy.dropped);
+        assert_eq!(read.missed, copy.missed);
+        assert_eq!(serde_json::to_value(&copy).unwrap()["missed"], serde_json::json!({ "atUnix": 1_767_000_000, "why": "the service numbers its items afresh" }));
+        assert_eq!(
+            copy.missed.as_ref().unwrap().describe(),
+            "may have missed events since 2025-12-29 09:20 UTC, and went on from there: the service numbers its items afresh"
+        );
         assert!(serde_json::to_value(TriggerCopy { dropped: None, ..copy }).unwrap().get("dropped").is_none());
         let one = Dropped { count: 1, last_reason: "the trigger is gone".into() };
         assert_eq!(

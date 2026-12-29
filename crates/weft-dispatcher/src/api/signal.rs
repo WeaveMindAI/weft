@@ -11,9 +11,8 @@ use axum::{
     Json,
 };
 use serde_json::Value;
+use weft_core::door_fire::Fired;
 use weft_task_store::db::Client as _;
-
-use weft_core::signal::listener_protocol::ProcessTarget;
 
 use crate::authenticator::{authorize_project, CallerTenant};
 use crate::state::DispatcherState;
@@ -22,7 +21,7 @@ pub use weft_task_store::parked_fires::{park, park_backoff_secs, ParkAppend, Par
 
 /// What became of an entry's event handed to the worker's door.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Landed {
+pub enum Landed {
     /// It is dealt with: a run started (or had already), or it was dropped
     /// (and why is logged).
     Done,
@@ -32,22 +31,38 @@ pub(crate) enum Landed {
     Waits { reason: String, on: weft_core::door_fire::WaitsOn },
     /// A caller past the trigger's per-caller limit, and when to come back.
     Refused { reason: String, retry_after_secs: u64 },
+    /// Not taken: it had to wait (`reason`) and its trigger's queue of
+    /// waiting events is full. Whoever sent it is told to send it again.
+    NoRoom { reason: String },
+    /// Another hand-over of the same event is at its worker's door and has
+    /// not ended: this one knows nothing of what becomes of the event, and
+    /// the other may still fail to keep it. Whoever handed it over keeps
+    /// it (a queue offers it again), and a sender is never told it was
+    /// taken on this alone.
+    BeingTaken,
 }
 
-/// Every trigger's events in `project_id` waiting on something no clock
-/// brings (`parked_fire.waits_for`: an instance's value, infra, picks, or
-/// a hand-over that kept failing): how many, and what the one parked or
-/// stopped last waits on.
+/// Every trigger's events in `project_id` that stand in a queue whose
+/// head waits on something no clock brings (`parked_fire.waits_for`: an
+/// instance's value, infra, picks, or a hand-over that kept failing): how
+/// many (the head, and the events held up behind it), and what the head
+/// waits on (of the queue stopped last, for a trigger with several).
+///
+/// A wait is written by the hand-over of a head (`parked_fires::park`), so
+/// an event that just went in shows here once the sweep has offered it to
+/// its worker again, a moment later.
 pub async fn waiting_fires(
     pool: &weft_task_store::db::Pool,
     project_id: uuid::Uuid,
 ) -> anyhow::Result<std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::program::WaitingFires>> {
     let rows: Vec<(String, Option<String>, i64, String)> = pool
         .all(
-            "SELECT s.activation_trigger, s.instance_id, count(*)::bigint, \
+            "SELECT s.activation_trigger, s.instance_id, \
+                    sum((SELECT count(*) FROM parked_fire q WHERE q.token = p.token))::bigint, \
                     (array_agg(p.waits_for ORDER BY p.seq DESC))[1] \
              FROM parked_fire p JOIN signal s ON s.token = p.token \
              WHERE s.project_id = $1 AND s.activation_trigger IS NOT NULL AND p.waits_for IS NOT NULL \
+               AND p.seq = (SELECT min(h.seq) FROM parked_fire h WHERE h.token = p.token) \
              GROUP BY s.activation_trigger, s.instance_id",
             &[&project_id],
         )
@@ -63,25 +78,6 @@ pub async fn waiting_fires(
             Ok((key, weft_core::program::WaitingFires { fires: fires as u32, on: waits.on, reason: waits.reason }))
         })
         .collect()
-}
-
-/// The signals of `instance` in `project_id` whose queue holds an event
-/// waiting on that instance's values, and whose activation is Active: what
-/// a change of the instance's values routes again.
-pub async fn instance_waiting_tokens(
-    pool: &weft_task_store::db::Pool,
-    project_id: uuid::Uuid,
-    instance: &weft_core::instance::InstanceId,
-) -> anyhow::Result<Vec<String>> {
-    let sql = format!(
-        "SELECT s.token FROM signal s {} \
-         WHERE s.project_id = $1 AND s.instance_id = $2 \
-           AND COALESCE(a.status, 'active') = 'active' \
-           AND EXISTS (SELECT 1 FROM parked_fire p WHERE p.token = s.token AND {})",
-        weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
-        crate::parked_drain::waits_on_sql("p", weft_core::door_fire::UnclockedWait::Instance),
-    );
-    Ok(pool.scalars(&sql, &[&project_id, &instance.as_str()]).await?)
 }
 
 /// `POST /signal/{token}`. Dispatcher entry point for every
@@ -165,45 +161,168 @@ async fn fire_checked(
     if routing.surface_kind == "internal" {
         return Err((StatusCode::NOT_FOUND, "internal signal kind has no public surface".to_string()).into());
     }
-    // A resume answers a run that is already waiting; an entry gated by
-    // a connection starts one only after the caller is checked, which
-    // this door cannot do.
-    if !routing.is_resume {
-        refuse_gated_entry(&routing.auth_kind, "its /connect address")?;
-    }
     // The caller is counted against the entry's per-caller limit at the
     // worker's door.
-    take_event(state, token, routing, payload, Some(caller.key())).await
-}
-
-/// Refuse to start a run through an entry gated by a connection (its
-/// `auth_kind` is not `none`) from a door that does not check the caller:
-/// such an entry is a live route, gated at `/connect/...`, the address
-/// `at` names.
-fn refuse_gated_entry(auth_kind: &str, at: &str) -> Result<(), (StatusCode, String)> {
-    if auth_kind == "none" {
-        return Ok(());
-    }
-    Err((
-        StatusCode::UNAUTHORIZED,
-        format!("this entry is gated by a connection (auth '{auth_kind}'); call it at {at}"),
-    ))
+    // A call names no event of its own: each one is a new event.
+    take_event(state, token, routing, payload, Some(caller.key()), uuid::Uuid::new_v4()).await
 }
 
 /// Fire one registered signal through [`take_event`], looked up by
-/// token. What the public events receiver calls per matched
-/// subscription, so a provider push takes exactly the path every other
-/// external fire does.
+/// token, for an event weft itself brings with nobody to count as its
+/// caller: a wait woken by hand (`crate::actions::run_admin`, `weft
+/// wake`). It takes exactly the path every other event of the signal
+/// does.
 pub(crate) async fn fire_registered_signal(
     state: &DispatcherState,
     token: &str,
     payload: Value,
+    fire_id: uuid::Uuid,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let routing = lookup_signal_routing(state, token).await?;
-    // A provider's push has no caller to count: only the entry's own
-    // per-minute limit applies (at the worker's door), and a fire past it
-    // is dropped.
-    take_event(state, token, &routing, payload, None).await.map_err(Into::into)
+    // No caller to count: only the entry's own limits apply (at the
+    // worker's door), and an event past them waits in its trigger's queue
+    // for room.
+    take_event(state, token, &routing, payload, None, fire_id).await.map_err(Into::into)
+}
+
+/// [`fire_registered_signal`] for an event that has a name of its own
+/// (`fire_id` is the same each time it is brought) and whose sender must
+/// be answered by the moment `by`, whatever its worker does: a provider's
+/// push, which the provider sends again when the answer is late.
+///
+/// - An event still in its trigger's queue from the last time it was
+///   brought is not offered again: the queue has it. Read with the
+///   signal's row, in the one statement.
+/// - An entry's event is offered to its worker on a task of its own, so a
+///   sender that hangs up stops nothing. Answered in time, it costs what
+///   [`take_event`] costs.
+/// - Not answered by `by`, the event goes in its trigger's queue, held by
+///   this offer, and the sender is told it was taken: it is in the
+///   database. The same offer then goes on as the hand-over of that held
+///   event (`crate::parked_drain::offer_by`), so the worker's late answer
+///   and the queued event are one hand-over, and one run in either mode.
+///   Once the event left the queue that way, the offer hands over what
+///   stood behind it (`crate::parked_drain::after_offer`).
+/// - An event its worker says another hand-over is still bringing is told
+///   taken only once it is seen kept, and not taken otherwise
+///   ([`Landed::BeingTaken`]).
+///
+/// `by` bounds the wait for the worker alone. The gate read before it,
+/// and an answer to a waiting run (one transaction, no worker called),
+/// take the time they take.
+pub(crate) async fn fire_named_signal_by(
+    state: &DispatcherState,
+    token: &str,
+    payload: Value,
+    fire_id: uuid::Uuid,
+    by: tokio::time::Instant,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (row, queued) = named_gate(&state.pg_pool, token, fire_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal lookup: {e:#}")))?
+        .ok_or((StatusCode::NOT_FOUND, "unknown signal token".to_string()))?;
+    let routing = gate_info(&row)?;
+    if !matches!(EventRoad::of(&routing), EventRoad::Entry) {
+        return take_event(state, token, &routing, payload, None, fire_id).await.map_err(Into::into);
+    }
+    if queued {
+        tracing::info!(target: "weft_dispatcher::signal", %token, %fire_id, "an event brought again is still in its trigger's queue; it is not offered a second time");
+        return Ok(StatusCode::OK);
+    }
+    let why = "its worker had not said what became of it when its sender had to be answered";
+    let waiting = weft_task_store::parked_fires::waiting(fire_id, payload.clone(), None, 0, weft_core::door_fire::WaitsOn::Room, why);
+    let fire = entry_fire(token, payload, None, fire_id);
+    let (told, said) = tokio::sync::oneshot::channel();
+    let (state, token) = (state.clone(), token.to_string());
+    tokio::spawn(async move {
+        let handing = fire_entry(&state, &routing, fire);
+        let offered = match crate::parked_drain::offer_by(&state.pg_pool, &token, waiting, handing, by, told).await {
+            Ok(offered) => offered,
+            Err(e) => {
+                tracing::error!(target: "weft_dispatcher::signal", %token, %fire_id, error = %format!("{e:#}"), "an event queued while its worker was slow could not be settled; its hold runs out and the sweep hands it over again");
+                return;
+            }
+        };
+        let sources = crate::parked_drain::Sources::of(&state);
+        let due = match crate::parked_drain::after_offer(&state.pg_pool, &state, &sources, &token, routing.asked_by, offered).await {
+            Ok(due) => due,
+            Err(e) => {
+                tracing::error!(target: "weft_dispatcher::signal", %token, %fire_id, error = %format!("{e:#}"), "the events queued behind one whose worker was slow could not be handed over; the sweep's next look hands them over");
+                return;
+            }
+        };
+        if let Err(e) = crate::parked_drain::book(&state, due).await {
+            tracing::error!(target: "weft_dispatcher::signal", %token, %fire_id, error = %format!("{e:#}"), "the look at a queued event's next turn could not be booked");
+        }
+    });
+    let landed = said.await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "the offer of the event ended without saying what became of it".to_string()))?;
+    sender_answer(landed).map_err(Into::into)
+}
+
+/// The gate read of signal `token` for an event that has a name
+/// (`fire_id`), which also says whether that event is in a trigger's
+/// queue already: one probe of the queue's unique key on the event's id,
+/// in the statement every event's gate read makes. `None`: no such signal.
+pub async fn named_gate(
+    pool: &weft_task_store::db::Pool,
+    token: &str,
+    fire_id: uuid::Uuid,
+) -> anyhow::Result<Option<(weft_task_store::db::Row, bool)>> {
+    const QUEUED: &str = ", EXISTS (SELECT 1 FROM parked_fire p WHERE p.fire_id = $2) AS queued";
+    let Some(row) = pool.opt::<weft_task_store::db::Row>(&gate_select(QUEUED), &[&token, &fire_id]).await? else { return Ok(None) };
+    let queued = row.try_get("queued")?;
+    Ok(Some((row, queued)))
+}
+
+/// An entry's event as the install hands it to its worker's door.
+fn entry_fire(token: &str, payload: Value, caller: Option<String>, fire_id: uuid::Uuid) -> weft_core::door_fire::DoorFire {
+    weft_core::door_fire::DoorFire {
+        token: token.to_string(),
+        // The event's own id: the same when whoever brought it
+        // brings it again, so the run it starts and its place in
+        // the queue are found again (`weft_core::door_fire::fire_named`).
+        fire_id,
+        payload,
+        caller,
+        // A fire the install hands over is the trigger's: one a
+        // holder picked up was held to its holder when it was kept
+        // (`/v1/door/park_fire`), and none other names one.
+        held_by: None,
+        attempts: 0,
+        released: false,
+    }
+}
+
+/// What the sender of an entry's event is answered, by what became of it.
+fn sender_answer(landed: anyhow::Result<Landed>) -> Result<StatusCode, GateRefusal> {
+    match landed.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("hand the event to its worker: {e:#}")))? {
+        Landed::Done | Landed::Waits { .. } => Ok(StatusCode::OK),
+        // Said as it is, so a sender that tries again (most
+        // webhook senders do on a 503) keeps the event.
+        Landed::NoRoom { reason } => Err(GateRefusal {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: format!(
+                "the event was not taken: {reason}, and this trigger's queue of waiting events is full \
+                 ({} at most); send it again later",
+                weft_task_store::parked_fires::MAX_PARKED_ENTRY_FIRES
+            ),
+            retry_after_secs: None,
+        }),
+        Landed::Refused { reason, retry_after_secs } => Err(GateRefusal {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: format!("too many calls: {reason}; try again in {retry_after_secs}s"),
+            retry_after_secs: Some(retry_after_secs),
+        }),
+        // Nothing says the event is kept anywhere: the sender still has
+        // it, and is told to bring it again.
+        Landed::BeingTaken => Err(GateRefusal {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "the event was not taken: another delivery of it is still being handed to its worker, and it is not \
+                      kept yet; send it again"
+                .to_string(),
+            retry_after_secs: None,
+        }),
+    }
 }
 
 /// Why a fire was not taken, as its sender is answered: the status and
@@ -236,62 +355,63 @@ impl axum::response::IntoResponse for GateRefusal {
     }
 }
 
+/// Where an event that reached a signal through the install goes, read
+/// off the signal's own row ([`FireGateInfo`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EventRoad {
+    /// It answers the run that waits on the signal.
+    Answer,
+    /// It starts a run of the signal's trigger, at its worker's door.
+    Entry,
+    /// The signal is an address callers reach live (`/connect/...`),
+    /// where the worker answers them: no event starts a run of it.
+    ServedLive,
+}
+
+impl EventRoad {
+    /// The road of an event of the signal `routing` reads. A run's wait
+    /// is answered whatever its surface; an entry with an address of its
+    /// own (`surface_kind` `public_entry`) is served live.
+    pub(crate) fn of(routing: &FireGateInfo) -> Self {
+        match (routing.is_resume, routing.surface_kind.as_str()) {
+            (true, _) => Self::Answer,
+            (false, "public_entry") => Self::ServedLive,
+            (false, _) => Self::Entry,
+        }
+    }
+}
+
+/// What a caller is told who sent an event to an address that is served
+/// live, naming `at`, where to call it.
+fn served_live(at: &str) -> (StatusCode, String) {
+    (
+        StatusCode::NOT_FOUND,
+        format!("this is the address of a route or a socket, which answers its callers live: call it at {at}"),
+    )
+}
+
 /// One chokepoint for every event that reaches a signal through the
 /// install (a call at its doors, a provider's push, an answer to a waiting
-/// run): the listener's `/process` says what the event is (the dispatcher
-/// stays kind-unaware). An entry's event goes to the worker's door
-/// ([`fire_entry`]), which applies the trigger's standing and limits the
-/// way it does for a caller; an answer to a waiting run goes to
-/// [`answer_run`], which applies the standing here (an answer has no door).
+/// run). What the event is comes from the signal's row, already read
+/// ([`EventRoad`]): no kind is asked, and no kind is named here. An
+/// entry's event goes to the worker's door ([`fire_entry`]), which applies
+/// the trigger's standing and limits the way it does for a caller; an
+/// answer to a waiting run goes to [`answer_run`], which applies the
+/// standing here (an answer has no door). A signal removed since its row
+/// was read is found gone by either: the door drops the event, and the
+/// answer finds no wait.
 pub(crate) async fn take_event(
     state: &DispatcherState,
     token: &str,
     routing: &FireGateInfo,
     payload: Value,
     caller: Option<String>,
+    fire_id: uuid::Uuid,
 ) -> Result<StatusCode, GateRefusal> {
-    // The listener answers for any signal whose row exists, whether it
-    // has it in memory or not (it loads the row on a miss).
-    let outcome = state
-        .listener
-        .process(token, &payload)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("listener dispatch: {e:#}")))?;
-    let target = outcome
-        .target
-        .for_signal(token, routing.is_resume)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    match target {
-        ProcessTarget::Resume { .. } => Ok(answer_run(state, token, routing, weft_core::primitive::WaitAnswer::Given { value: outcome.value }).await?),
-        ProcessTarget::Entry => {
-            let fire = weft_core::door_fire::DoorFire {
-                token: token.to_string(),
-                fire_id: uuid::Uuid::new_v4(),
-                payload: outcome.value,
-                caller,
-                // A fire the install hands over is the trigger's: one a
-                // holder picked up was held to its holder when it was kept
-                // (`/v1/door/park_fire`), and none other names one.
-                held_by: None,
-                attempts: 0,
-                released: false,
-            };
-            match fire_entry(state, routing, fire)
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("hand the event to its worker: {e:#}")))?
-            {
-                Landed::Done | Landed::Waits { .. } => Ok(StatusCode::OK),
-                Landed::Refused { reason, retry_after_secs } => Err(GateRefusal {
-                    status: StatusCode::TOO_MANY_REQUESTS,
-                    message: format!("too many calls: {reason}; try again in {retry_after_secs}s"),
-                    retry_after_secs: Some(retry_after_secs),
-                }),
-            }
-        }
-        ProcessTarget::Drop { reason } => {
-            tracing::debug!(target: "weft_dispatcher::signal", %token, ?reason, "listener dropped fire");
-            Ok(StatusCode::OK)
-        }
+    match EventRoad::of(routing) {
+        EventRoad::Answer => Ok(answer_run(state, token, routing, weft_core::primitive::WaitAnswer::Given { value: payload }).await?),
+        EventRoad::ServedLive => Err(served_live("its /connect address").into()),
+        EventRoad::Entry => sender_answer(fire_entry(state, routing, entry_fire(token, payload, caller, fire_id)).await),
     }
 }
 
@@ -360,7 +480,7 @@ pub(crate) async fn answer_run(
 /// id needed for tenant routing. `fires_visible_to_consumers` is
 /// not on the fire path: it gates consumer enumeration in
 /// `visible_signals`, never decides whether to park / refuse / pass.
-pub(crate) struct FireGateInfo {
+pub struct FireGateInfo {
     pub project_id: uuid::Uuid,
     /// The signal's own owning tenant, frozen on the row at register time. The
     /// fire path stamps tasks/spawns with THIS, not a re-derivation through the
@@ -372,13 +492,14 @@ pub(crate) struct FireGateInfo {
     pub accepting_fires: bool,
     pub fires_deadline_unix: Option<i64>,
     pub surface_kind: String,
-    /// `signal.auth_kind`: `none` for an open entry.
-    pub auth_kind: String,
     /// A resume token answers one waiting run; an entry starts new ones.
     pub is_resume: bool,
     /// The binary of the program its trigger is armed on (an entry's),
     /// read off the same row: where its events are handed.
     pub binary_hash: Option<String>,
+    /// Who has its source asked again when its queue that had been full
+    /// has room (`signal.holds`, `signal.wakes_for_room`); `None`: nobody.
+    pub asked_by: Option<crate::parked_drain::AskedBy>,
 }
 
 impl FireGateInfo {
@@ -396,13 +517,16 @@ impl FireGateInfo {
 /// governs it (`signal.activation_trigger` + `signal.instance_id`, the one
 /// join `SIGNAL_ACTIVATION_JOIN`). No governing activation reads as
 /// live and accepting.
-fn gate_select() -> String {
+///
+/// `more` is appended to the columns read (`""`: nothing more), for a
+/// caller that reads something else of the event in the same statement.
+fn gate_select(more: &str) -> String {
     format!(
-        "SELECT s.token, s.project_id, s.tenant_id, s.surface_kind, s.auth_kind, \
-                s.is_resume, s.binary_hash, \
+        "SELECT s.token, s.project_id, s.tenant_id, s.surface_kind, \
+                s.is_resume, s.binary_hash, s.holds, s.wakes_for_room, \
                 COALESCE(a.status, 'active') AS status, \
                 COALESCE(a.accepting_fires, TRUE) AS accepting_fires, \
-                a.fires_deadline_unix \
+                a.fires_deadline_unix{more} \
          FROM signal s {} \
          WHERE s.token = $1",
         weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
@@ -422,9 +546,12 @@ fn gate_info(row: &weft_task_store::db::Row) -> Result<FireGateInfo, (StatusCode
         accepting_fires: row.try_get("accepting_fires").map_err(get_err)?,
         fires_deadline_unix: row.try_get("fires_deadline_unix").map_err(get_err)?,
         surface_kind: row.try_get("surface_kind").map_err(get_err)?,
-        auth_kind: row.try_get("auth_kind").map_err(get_err)?,
         is_resume: row.try_get("is_resume").map_err(get_err)?,
         binary_hash: row.try_get("binary_hash").map_err(get_err)?,
+        asked_by: crate::parked_drain::AskedBy::of(
+            row.try_get("holds").map_err(get_err)?,
+            row.try_get("wakes_for_room").map_err(get_err)?,
+        ),
     })
 }
 
@@ -432,9 +559,13 @@ pub(crate) async fn lookup_signal_routing(
     state: &DispatcherState,
     token: &str,
 ) -> Result<FireGateInfo, (StatusCode, String)> {
-    let row = state
-        .pg_pool
-        .opt::<weft_task_store::db::Row>(&gate_select(), &[&token])
+    lookup_routing(&state.pg_pool, token).await
+}
+
+/// [`lookup_signal_routing`], from the database alone.
+pub(crate) async fn lookup_routing(pool: &weft_task_store::db::Pool, token: &str) -> Result<FireGateInfo, (StatusCode, String)> {
+    let row = pool
+        .opt::<weft_task_store::db::Row>(&gate_select(""), &[&token])
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal lookup: {e}")))?
         .ok_or((StatusCode::NOT_FOUND, "unknown signal token".into()))?;
@@ -447,7 +578,6 @@ pub(crate) async fn lookup_signal_routing(
 /// the fire waits in its trigger's queue, and the drain hands it over
 /// again.
 pub(crate) async fn fire_entry(state: &DispatcherState, routing: &FireGateInfo, fire: weft_core::door_fire::DoorFire) -> anyhow::Result<Landed> {
-    use weft_core::door_fire::Fired;
     let project_id = routing.project_id;
     let Some(binary_hash) = &routing.binary_hash else {
         let reason = "its trigger has no armed program; activate it again";
@@ -463,18 +593,7 @@ pub(crate) async fn fire_entry(state: &DispatcherState, routing: &FireGateInfo, 
         return Ok(Landed::Done);
     };
     let reason = match crate::worker_fire::fire(state, &routing.tenant_id, project_id, binary_hash, &fire).await {
-        Ok(Fired::Started { .. } | Fired::AlreadyBorn) => return Ok(Landed::Done),
-        // The install hands over no fire under a holder's name, so a worker
-        // has nobody to refuse as no longer holding.
-        Ok(Fired::NotHeld) => anyhow::bail!("the worker answered that a fire's holder no longer holds the signal, for a fire handed over in no holder's name"),
-        // The worker's door counted it with its reason (`weft status`).
-        Ok(Fired::Dropped { reason }) => {
-            tracing::warn!(target: "weft_dispatcher::signal", token = %fire.token, %project_id, "fire dropped: {reason}");
-            return Ok(Landed::Done);
-        }
-        Ok(Fired::Refused { reason, retry_after_secs }) => return Ok(Landed::Refused { reason, retry_after_secs }),
-        // The worker put it in the queue itself.
-        Ok(Fired::Parked { reason, on }) => return Ok(Landed::Waits { reason, on }),
+        Ok(answer) => return answered(answer, &fire.token, project_id),
         Err(e) => format!("its worker could not take it: {e:#}"),
     };
     let on = weft_core::door_fire::WaitsOn::Failure;
@@ -484,8 +603,41 @@ pub(crate) async fn fire_entry(state: &DispatcherState, routing: &FireGateInfo, 
             tracing::warn!(target: "weft_dispatcher::signal", token = %fire.token, %project_id, "a fire waits in its trigger's queue: {reason}");
             Ok(Landed::Waits { reason, on })
         }
+        ParkAppend::Refused(ParkRefusal::QueueFull) => {
+            tracing::warn!(target: "weft_dispatcher::signal", token = %fire.token, %project_id, "an event is not taken: {reason}, and its trigger's queue is full");
+            Ok(Landed::NoRoom { reason })
+        }
         ParkAppend::Refused(refusal) => anyhow::bail!("{reason}, and it could not be queued ({refusal:?})"),
     }
+}
+
+/// What a worker's answer to a fire makes of it.
+fn answered(answer: Fired, token: &impl std::fmt::Display, project_id: impl std::fmt::Display) -> anyhow::Result<Landed> {
+    Ok(match answer {
+        Fired::Started { .. } | Fired::AlreadyBorn => Landed::Done,
+        // The install hands over no fire under a holder's name, so a worker
+        // has nobody to refuse as no longer holding.
+        Fired::NotHeld => anyhow::bail!("the worker answered that a fire's holder no longer holds the signal, for a fire handed over in no holder's name"),
+        // The worker's door counted it with its reason (`weft status`).
+        Fired::Dropped { reason } => {
+            tracing::warn!(target: "weft_dispatcher::signal", %token, %project_id, "fire dropped: {reason}");
+            Landed::Done
+        }
+        Fired::Refused { reason, retry_after_secs } => Landed::Refused { reason, retry_after_secs },
+        // It had to wait and its queue is full: it is not taken.
+        Fired::QueueFull { reason } => Landed::NoRoom { reason },
+        // Another hand-over of this event is at the worker's door: a
+        // queued event handed over twice, or a provider's push brought
+        // again while the offer of its first delivery is still there
+        // (a call's id is new each time). That hand-over may make a run
+        // of it, queue it, or fail to keep it at all (its queue full, the
+        // database away, its dispatcher gone), so this one says only
+        // that, and whoever brought the event decides on what it can see
+        // ([`Landed::BeingTaken`]).
+        Fired::BeingTaken => Landed::BeingTaken,
+        // The worker put it in the queue itself.
+        Fired::Parked { reason, on } => Landed::Waits { reason, on },
+    })
 }
 
 // ---------- Signal-deletion helpers ----------
@@ -1024,23 +1176,13 @@ pub async fn signals_visible_to(
 
 // ---------- PublicEntry catch-all + inspector display/action -----------
 
-/// `POST /<mount_path>` catch-all. External clients hit this for
-/// any signal whose `surface_kind = 'public_entry'` (Webhook,
-/// ApiPost, future public-form). Splits the tenant off the called
-/// path, MATCHES it against that tenant's registered patterns (a
-/// pattern like `cards/{id}` is not a string to compare), then reads
-/// the matched row and hands the event to [`take_event`]. Two calls it
-/// refuses rather than serves, both because the answer lives at
-/// `/connect`: a pattern that captured part of the path, and a row gated
-/// by a connection. So what fires here is always a bare, open address.
-/// Anything that matches nothing 404s.
-pub async fn fire_public_entry(
-    State(state): State<DispatcherState>,
-    headers: HeaderMap,
-    caller: crate::api::CallerAddress,
-    Path(mount_path): Path<String>,
-    body: Option<Json<Value>>,
-) -> axum::response::Response {
+/// `POST /<mount_path>` catch-all, the address of a route or a socket
+/// without `/connect` in front. Nothing starts a run here: every address a
+/// project registers is served live at `/connect/...`, where the worker
+/// answers its caller. So a call that matches one is refused, naming that
+/// address (it used to be answered 200 with nothing started), and
+/// anything that matches nothing 404s.
+pub async fn fire_public_entry(State(state): State<DispatcherState>, headers: HeaderMap, Path(mount_path): Path<String>) -> axum::response::Response {
     use axum::response::IntoResponse;
     // A bare fire runs for nobody: naming an instance here would be dropped
     // on the floor, so it is refused, pointing at the door that honours it.
@@ -1056,22 +1198,12 @@ pub async fn fire_public_entry(
                 .into_response();
         }
     }
-    let (token, routing, payload) = match public_entry_target(&state, &mount_path, body).await {
-        Ok(found) => found,
-        Err(e) => return e.into_response(),
-    };
-    // A bare-path fire is always an entry (a resume token has no mount);
-    // its caller is counted at the worker's door.
-    take_event(&state, &token, &routing, payload, Some(caller.key())).await.into_response()
+    bare_address_refusal(&state, &mount_path).await.into_response()
 }
 
-/// Which open entry a bare-path fire reaches, with its gate info and
-/// payload, or the refusal (the same vague words whatever went wrong).
-async fn public_entry_target(
-    state: &DispatcherState,
-    mount_path: &str,
-    body: Option<Json<Value>>,
-) -> Result<(String, FireGateInfo, Value), (StatusCode, String)> {
+/// What a call at a bare address is answered: where the route it matches
+/// is served, or the same vague words whatever else went wrong.
+async fn bare_address_refusal(state: &DispatcherState, mount_path: &str) -> (StatusCode, String) {
     // Normalize: catch-all gives us a path without the leading
     // slash. Convert to `/foo` form (or `/` for empty) to match
     // the row.
@@ -1093,44 +1225,22 @@ async fn public_entry_target(
     };
     // The stored address is `/<tenant>/<project>/<pattern>`, and a pattern is not
     // a string to compare: `cards/{id}` has to be MATCHED against
-    // `cards/7`. This used to be an equality lookup, so a registered
-    // address holding a capture could never be reached through here at
-    // all, whatever was called.
-    let (mount, called) = weft_core::route::SharedMount::split(&normalized).ok_or_else(refuse)?;
+    // `cards/7`.
+    let Some((mount, called)) = weft_core::route::SharedMount::split(&normalized) else { return refuse() };
     // Matched against the held routes, and against the rows themselves
     // before refusing: a route activated a moment ago may not have been
     // heard yet.
     let rows = match state.held.routes.held(&mount.tenant.to_string()).map(|held| rows_of(&held, mount.project)) {
         Some(held) if resolve_route(&held, mount, "POST", called).is_ok() => held,
-        _ => rows_of(&fresh_tenant_routes(state, mount.tenant).await?, mount.project),
+        _ => match fresh_tenant_routes(state, mount.tenant).await {
+            Ok(fresh) => rows_of(&fresh, mount.project),
+            Err(e) => return e,
+        },
     };
-    let (matched, params) = resolve_route(&rows, mount, "POST", called).map_err(|_| refuse())?;
-    // An address with a capture in it is a live route's shape, and a
-    // live route is served (and gated, and answered) at `/connect`.
-    // Reached here it would fire the program with the capture thrown
-    // away, so the program would run without the part of the address
-    // that said which thing it was about. Say so instead.
-    if !params.is_empty() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!(
-                "this address captures part of the path, which is a live route: call it at \
-                 /connect{normalized}"
-            ),
-        ));
+    match resolve_route(&rows, mount, "POST", called) {
+        Ok(_) => served_live(&format!("/connect{normalized}")),
+        Err(_) => refuse(),
     }
-    let token = matched.token.clone();
-    let routing = lookup_signal_routing(state, &token).await.map_err(|e| {
-        if e.0 == StatusCode::NOT_FOUND { refuse() } else { e }
-    })?;
-
-    // The bare-path fire is open or nothing: a connection-gated entry is
-    // a live route, served (and gated) at `/connect/...`; naming that here
-    // beats a silent drop at the listener.
-    refuse_gated_entry(&routing.auth_kind, &format!("/connect{normalized}"))?;
-
-    let payload = body.map(|Json(v)| v).unwrap_or(Value::Null);
-    Ok((token, routing, payload))
 }
 
 /// The rows of `project` among a tenant's held routes.
@@ -1603,6 +1713,7 @@ mod public_path_tests {
             kind_state: serde_json::Value::Object(Default::default()),
             kind_state_seq: 0,
             holds: false,
+            wakes_for_room: false,
             generation: 0,
         }
     }
@@ -1714,6 +1825,7 @@ mod can_cancel_tests {
             kind_state: serde_json::Value::Object(Default::default()),
             kind_state_seq: 0,
             holds: false,
+            wakes_for_room: false,
             generation: 0,
         }
     }
@@ -1802,12 +1914,72 @@ mod can_cancel_tests {
 mod gated_entry_tests {
     use super::*;
 
+    fn routing(surface_kind: &str, is_resume: bool) -> FireGateInfo {
+        FireGateInfo {
+            project_id: uuid::Uuid::nil(),
+            tenant_id: "t".into(),
+            status: crate::activation_store::ProjectStatus::Active,
+            accepting_fires: true,
+            fires_deadline_unix: None,
+            surface_kind: surface_kind.into(),
+            is_resume,
+            binary_hash: None,
+            asked_by: None,
+        }
+    }
+
+    /// The signal's row alone says where its event goes: a run's wait is
+    /// answered whatever its surface, an entry starts a run, and an entry
+    /// with an address of its own is served live, so no event starts a
+    /// run of it. There is no fourth road: a token is a wait's or an
+    /// entry's, never neither.
     #[test]
-    fn only_an_open_entry_fires_without_a_caller_check() {
-        assert!(refuse_gated_entry("none", "/connect/local/x").is_ok());
-        let (status, message) = refuse_gated_entry("connection", "/connect/local/x").unwrap_err();
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert!(message.contains("call it at /connect/local/x"), "{message}");
+    fn an_event_goes_where_its_signals_row_says() {
+        for surface in ["task_callback", "internal", "public_entry"] {
+            assert_eq!(EventRoad::of(&routing(surface, true)), EventRoad::Answer, "{surface}");
+        }
+        assert_eq!(EventRoad::of(&routing("task_callback", false)), EventRoad::Entry);
+        assert_eq!(EventRoad::of(&routing("internal", false)), EventRoad::Entry);
+        assert_eq!(EventRoad::of(&routing("public_entry", false)), EventRoad::ServedLive);
+    }
+
+    /// A worker that could not queue an event says so, and the event is
+    /// not counted as dealt with: whoever sent it is told to send it again.
+    #[test]
+    fn an_event_its_worker_had_no_room_for_is_not_taken() {
+        use weft_core::door_fire::WaitsOn;
+        let made = |answer| answered(answer, &"t1", "p1").unwrap();
+        assert_eq!(made(Fired::QueueFull { reason: "its runs at once are all going".into() }), Landed::NoRoom { reason: "its runs at once are all going".into() });
+        assert_eq!(made(Fired::AlreadyBorn), Landed::Done);
+        assert_eq!(made(Fired::Dropped { reason: "the trigger is gone".into() }), Landed::Done);
+        assert_eq!(made(Fired::Parked { reason: "full".into(), on: WaitsOn::Room }), Landed::Waits { reason: "full".into(), on: WaitsOn::Room });
+        // A second hand-over of an event still at the door leaves it in
+        // its queue: no run stands behind it yet.
+        assert_eq!(made(Fired::BeingTaken), Landed::BeingTaken);
+        assert!(answered(Fired::NotHeld, &"t1", "p1").is_err());
+    }
+
+    /// A sender is told its event was taken only when it is kept: a run,
+    /// or a place in a queue. "Another hand-over is bringing it" is
+    /// neither, and that hand-over may still lose it, so the sender is
+    /// told to send it again, where it used to be told 200.
+    #[test]
+    fn an_event_only_being_handed_over_elsewhere_is_not_said_taken() {
+        use weft_core::door_fire::WaitsOn;
+        assert_eq!(sender_answer(Ok(Landed::Done)).unwrap(), StatusCode::OK);
+        assert_eq!(sender_answer(Ok(Landed::Waits { reason: "full".into(), on: WaitsOn::Room })).unwrap(), StatusCode::OK);
+        let refused = sender_answer(Ok(Landed::BeingTaken)).unwrap_err();
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(refused.message.contains("send it again"), "{}", refused.message);
+    }
+
+    /// An event for an address served live is refused, naming where to
+    /// call it.
+    #[test]
+    fn an_address_served_live_is_refused_naming_where_to_call_it() {
+        let (status, message) = served_live("/connect/local/p/chat");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(message.contains("call it at /connect/local/p/chat"), "{message}");
     }
 
     /// Only a question a waiting run asked can be skipped at
@@ -1816,17 +1988,6 @@ mod gated_entry_tests {
     /// public surface with a 404.
     #[test]
     fn only_a_waiting_runs_question_can_be_skipped() {
-        let routing = |surface_kind: &str, is_resume: bool| FireGateInfo {
-            project_id: uuid::Uuid::nil(),
-            tenant_id: "t".into(),
-            status: crate::activation_store::ProjectStatus::Active,
-            accepting_fires: true,
-            fires_deadline_unix: None,
-            surface_kind: surface_kind.into(),
-            auth_kind: "none".into(),
-            is_resume,
-            binary_hash: None,
-        };
         assert_eq!(skippable(&routing("task_callback", true)), Ok(()));
         let (status, why) = skippable(&routing("public_entry", false)).unwrap_err();
         assert_eq!(status, StatusCode::CONFLICT);
@@ -1901,6 +2062,7 @@ mod db_tests {
                 access_id: None,
                 port_snapshot: None,
                 holds: false,
+                wakes_for_room: false,
                 generation: 0,
             })
             .await

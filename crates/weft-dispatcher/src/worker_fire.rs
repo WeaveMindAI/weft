@@ -40,7 +40,11 @@ pub(crate) async fn fire(state: &DispatcherState, tenant: &str, project: uuid::U
         }
         Ok(answer)
     };
+    // This worker's door may wait this long for a free slot before it
+    // decides (the settings it was started with): its answer is waited
+    // for longer than that.
+    let within = weft_core::door_fire::first_line_within(std::time::Duration::from_secs(target.settings.max_queue_wait_seconds));
     // The endpoint is held while the run the fire started goes: a platform
     // that stops idle workers never stops this one under it.
-    weft_core::door_fire::hand_over(send, &fire.token, endpoint).await
+    weft_core::door_fire::hand_over(send, &fire.token, endpoint, within).await
 }

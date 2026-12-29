@@ -1329,17 +1329,19 @@ pub(crate) struct TriggerTraffic {
     pub held: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::HeldWork>,
     pub waiting: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::program::WaitingFires>,
     pub dropped: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::Dropped>,
+    pub missed: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::Missed>,
 }
 
 impl TriggerTraffic {
     /// The project's, as the status answer shows it.
     pub(crate) async fn of(pool: &weft_task_store::db::Pool, project_id: uuid::Uuid, now_unix: i64) -> anyhow::Result<Self> {
-        let (held, waiting, dropped) = tokio::try_join!(
+        let (held, waiting, dropped, missed) = tokio::try_join!(
             crate::store::postgres::held_by_activation(pool, project_id),
             crate::api::signal::waiting_fires(pool, project_id),
             crate::entry_limits::dropped(pool, project_id, now_unix),
+            crate::store::postgres::missed_by_activation(pool, project_id),
         )?;
-        Ok(Self { held, waiting, dropped })
+        Ok(Self { held, waiting, dropped, missed })
     }
 }
 
@@ -1382,6 +1384,7 @@ pub(crate) fn trigger_entries(
             weft_core::infra::wire::ChangeProgress { since_unix: activating.since_unix, as_of_unix: now_unix, waiting: Some(activating.step.waiting(run)) }
         }),
         dropped: traffic.dropped.get(&activation.key).cloned(),
+        missed: traffic.missed.get(&activation.key).cloned(),
     };
     let never_on = || TriggerCopy {
         instance: None,
@@ -1394,6 +1397,7 @@ pub(crate) fn trigger_entries(
         version: None,
         progress: None,
         dropped: None,
+        missed: None,
     };
     // Each trigger place by the way its activation is keyed, kept with the
     // place itself.
@@ -3548,8 +3552,12 @@ async fn drop_held(
         let mut conn = state.pg_pool.get().await.map_err(|e| conflict(e.to_string()))?;
         let tx = conn.transaction().await.map_err(|e| conflict(e.to_string()))?;
         hold_activation(&tx, project_id, activation).await.map_err(|e| conflict(e.to_string()))?;
-        crate::store::postgres::drop_held_arrivals(&tx, project_id, keys).await.map_err(|e| internal("drop the held arrivals", e))?;
+        let dropped =
+            crate::store::postgres::drop_held_arrivals(&tx, project_id, keys).await.map_err(|e| internal("drop the held arrivals", e))?;
         tx.commit().await.map_err(|e| internal("drop the held arrivals", e.into()))?;
+        // The queues are empty and the triggers come back on: a source
+        // that had found one full is asked for what it kept.
+        crate::parked_drain::Sources::of(state).ask_again(dropped.room).await;
         // A run started by hand and another trigger's runs are not this
         // activation's to touch.
         let target = crate::take_down::TakeDownTarget::Activations(keys.to_vec());

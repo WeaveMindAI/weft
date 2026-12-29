@@ -148,6 +148,10 @@
           "routeBy": "subscription",
           "idPath": "header:X-Goog-Channel-ID",
           "tokenPath": "header:X-Goog-Channel-Token",
+          "eventId": [
+            "header:X-Goog-Channel-ID",
+            "header:X-Goog-Message-Number"
+          ],
           "subscribe": {
             "subscribe": {
               "url": "https://www.googleapis.com/drive/v3/files/{target}/watch?supportsAllDrives=true",

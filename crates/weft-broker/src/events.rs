@@ -477,6 +477,7 @@ async fn verify_and_route(
         lookup_path(&outer, &webhook.event_path).cloned().unwrap_or(Value::Null)
     };
     let named_event = topic.named_event(&event, &req.headers).map_err(|e| refused(&req.service, VerifyError::from(e)))?;
+    let event_id = webhook.event_id(&outer, &req.headers).map_err(|e| refused(&req.service, VerifyError::from(e)))?;
 
     // Routing follows the recipe's OWN declaration, never the
     // verification scheme: `routeBy` is the one switch (validation
@@ -499,6 +500,7 @@ async fn verify_and_route(
                 named_event,
                 targets: Vec::new(),
                 signal_token: Some(sub.signal_token),
+                event_id,
             }))
         }
         weft_core::access::events::RouteBy::Account => {
@@ -528,7 +530,7 @@ async fn verify_and_route(
                 .into_iter()
                 .map(|t| EventTargetWire { access_id: t.id.to_string(), tenant_id: t.tenant_id })
                 .collect();
-            Ok(Json(EventVerdict::Deliver { named_event, targets, signal_token: None }))
+            Ok(Json(EventVerdict::Deliver { named_event, targets, signal_token: None, event_id }))
         }
     }
 }

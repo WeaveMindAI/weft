@@ -101,6 +101,8 @@ async fn spawn_broker(rows: Rows, landing: Landing, get_held: Arc<GetHeld>, queu
     let get_rows = rows.clone();
     let writes = get_held.clone();
     let give_up_rows = rows.clone();
+    let missed_rows = rows.clone();
+    let room_rows = rows.clone();
     let list_rows = rows.clone();
     let hold_rows = rows.clone();
     let let_go_rows = rows.clone();
@@ -128,8 +130,9 @@ async fn spawn_broker(rows: Rows, landing: Landing, get_held: Arc<GetHeld>, queu
             post(move |axum::Json(req): axum::Json<Value>| {
                 let rows = target_rows.clone();
                 async move {
-                    let is_resume = rows.lock().unwrap().get(req["token"].as_str().unwrap()).is_some_and(|row| row["is_resume"] == true);
-                    axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": is_resume, "address": "http://worker.test" }))
+                    let row = rows.lock().unwrap().get(req["token"].as_str().unwrap()).cloned().unwrap_or(Value::Null);
+                    let (is_resume, run_id) = (row["is_resume"] == true, row["run_id"].clone());
+                    axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": is_resume, "run_id": run_id, "door": { "address": "http://worker.test", "waits_secs": 30 } }))
                 }
             }),
         )
@@ -273,7 +276,8 @@ async fn spawn_broker(rows: Rows, landing: Landing, get_held: Arc<GetHeld>, queu
                         Some((cpu_percent, true, _)) => cpu_percent.clone(),
                         _ => Value::Null,
                     };
-                    axum::Json(json!({ "kept": kept, "ended": ended, "taken": taken, "load": load, "spare": spare }))
+                    let room_owed = rows.values().any(|r| r["held_by"] == replica && r["room_owed"] == json!(true));
+                    axum::Json(json!({ "kept": kept, "ended": ended, "taken": taken, "load": load, "spare": spare, "room_owed": room_owed }))
                 }
             }),
         )
@@ -293,6 +297,74 @@ async fn spawn_broker(rows: Rows, landing: Landing, get_held: Arc<GetHeld>, queu
                         })
                         .collect();
                     axum::Json(json!({ "rows": rows }))
+                }
+            }),
+        )
+        // Which of a holder's waiting connections have room in their
+        // queue, as `parked_fires::with_room` answers: the asker's own,
+        // and here the rows a test marked `has_room`. Each row asked
+        // about counts it (`room_asked`), and a call that asks about a
+        // row a test marked `room_fails` fails, that many times. A call
+        // that goes through settles what the asker's rows were owed
+        // (`room_owed`), the ones it names and the ones it does not, and
+        // answers those too. While one of the asker's rows is marked
+        // `room_gate`, the call waits, and says it arrived
+        // (`room_entered`): what happens on a connection while the
+        // broker is answering.
+        .route(
+            "/v1/signal/room",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let rows = room_rows.clone();
+                async move {
+                    loop {
+                        {
+                            let mut rows = rows.lock().unwrap();
+                            let Some(gated) = rows.values_mut().find(|row| row["held_by"] == req["replica"] && row["room_gate"] == json!(true)) else { break };
+                            gated["room_entered"] = json!(true);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    let mut rows = rows.lock().unwrap();
+                    let mut with_room = Vec::new();
+                    let mut fails = false;
+                    for token in req["tokens"].as_array().unwrap() {
+                        let Some(row) = rows.get_mut(token.as_str().unwrap()) else { continue };
+                        row["room_asked"] = json!(row["room_asked"].as_i64().unwrap_or(0) + 1);
+                        let left = row["room_fails"].as_i64().unwrap_or(0);
+                        if left > 0 {
+                            row["room_fails"] = json!(left - 1);
+                            fails = true;
+                        }
+                        if row["held_by"] == req["replica"] && row["has_room"] == json!(true) {
+                            with_room.push(token.clone());
+                        }
+                    }
+                    if fails {
+                        return Err((axum::http::StatusCode::SERVICE_UNAVAILABLE, "the broker is restarting".to_string()));
+                    }
+                    for (token, row) in rows.iter_mut().filter(|(_, row)| row["held_by"] == req["replica"] && row["room_owed"] == json!(true)) {
+                        row["room_owed"] = json!(false);
+                        if !with_room.contains(&json!(token)) {
+                            with_room.push(json!(token));
+                        }
+                    }
+                    Ok(axum::Json(json!({ "tokens": with_room })))
+                }
+            }),
+        )
+        // What a trigger may have missed, as `held_signals::missed` writes
+        // it: on the registration it names.
+        .route(
+            "/v1/signal/missed",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let rows = missed_rows.clone();
+                async move {
+                    if let Some(row) = rows.lock().unwrap().get_mut(req["token"].as_str().unwrap()) {
+                        if row["generation"] == req["generation"] {
+                            row["missed_why"] = req["why"].clone();
+                        }
+                    }
+                    axum::Json(json!({}))
                 }
             }),
         )
@@ -1017,21 +1089,33 @@ async fn a_wait_on_a_job_already_done_resumes_at_once() {
         let fires = rig.tasks.answers.lock().unwrap();
         assert_eq!(fires.len(), 1);
         assert_eq!(fires[0].payload["value"]["url"], "https://cdn/x.mp4");
+        // The row says which run waits on it, and the answer goes to that one.
+        assert_eq!(fires[0].run_id.map(|run| run.to_string()).as_deref(), Some(WAITING_RUN), "the answer goes to the parked run");
+        assert_eq!(fires[0].payload["run_id"], WAITING_RUN);
     }
     assert_eq!(rig.alarm.wakes_for("signal:wait").len(), 1, "answered: no further poll is set");
     assert!(shown(&rig.state, "wait").await.contains("answered"));
-
-    let outcome = weft_listener::kinds::process(&rig.state, "wait", json!({ "status": "COMPLETED" })).await.unwrap();
-    assert!(
-        matches!(&outcome.target, weft_core::signal::listener_protocol::ProcessTarget::Resume { run_id } if run_id.to_string() == WAITING_RUN),
-        "the fire resumes the parked run: {:?}",
-        outcome.target
-    );
 
     // A wake that was already set when the answer went out polls nothing.
     wake(&rig.state, due("wait", now_ms())).await.unwrap();
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(rig.tasks.answers.lock().unwrap().len(), 1);
+}
+
+/// A wait whose row names no run has nobody to answer: its event is
+/// handed to no run and starts none, and the wait keeps polling.
+#[tokio::test]
+async fn a_wait_whose_row_names_no_run_answers_nobody() {
+    let rig = rig(false).await;
+    let (url, _hits) = spawn_status(vec![(200, json!({ "status": "COMPLETED" }))]).await;
+    let asked = now_ms();
+    register_wait(&rig, "wait", &job_wait(&url), asked).await.unwrap();
+    rig.rows.lock().unwrap().get_mut("wait").unwrap()["run_id"] = Value::Null;
+
+    wake(&rig.state, due("wait", asked)).await.unwrap();
+    assert!(rig.tasks.answers.lock().unwrap().is_empty(), "no run is named, so no answer is queued");
+    assert!(rig.doors.fired.lock().unwrap().is_empty(), "a wait's event never starts a run");
+    assert!(!shown(&rig.state, "wait").await.contains("answered"));
 }
 
 /// A job still running is not an answer: the filter drops it and the wait
@@ -1670,17 +1754,6 @@ impl weft_listener::kinds::KindHandler for RecordingHold {
     ) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
         record(spec, format!("spawn {}", spec.config["n"]));
         Ok(Some(tokio::spawn(std::future::pending())))
-    }
-
-    fn process_entry(
-        &self,
-        _sig: &weft_listener::registry::RegisteredSignal,
-        payload: Value,
-    ) -> weft_core::signal::listener_protocol::ProcessOutcome {
-        weft_core::signal::listener_protocol::ProcessOutcome {
-            value: payload,
-            target: weft_core::signal::listener_protocol::ProcessTarget::Entry,
-        }
     }
 
     fn render(&self, _token: &str, _sig: &weft_listener::registry::RegisteredSignal) -> anyhow::Result<Option<Value>> {
@@ -2412,15 +2485,18 @@ async fn a_readable_wake_that_fails_answers_424_for_a_retry_until_its_last_deliv
     assert!(unsaid.text().await.unwrap().contains(FakeAlarm::ANSWERED_HEADER));
 }
 
-/// A wake whose row can never be acted on (a state its kind cannot read)
-/// gives the signal up, written once on its row, and is answered 200
-/// "dropped", so the alarm stops; a wake for a registration the row no
-/// longer is does nothing.
+/// A wake whose row can never be acted on (a run's wait whose state its
+/// kind cannot read) gives the signal up, written once on its row, and is
+/// answered 200 "dropped", so the alarm stops; a wake for a registration
+/// the row no longer is does nothing.
 #[tokio::test]
 async fn a_wake_that_can_never_be_handled_gives_its_signal_up_and_is_dropped() {
     let rig = rig(false).await;
     let spec = job_wait("http://127.0.0.1:1/status");
-    rig.rows.lock().unwrap().insert("poll".into(), row("poll", &spec, json!({ "not_a_poll_state": true }), 1));
+    let mut waiting = row("poll", &spec, json!({ "not_a_poll_state": true }), 1);
+    waiting["is_resume"] = json!(true);
+    waiting["run_id"] = json!(WAITING_RUN);
+    rig.rows.lock().unwrap().insert("poll".into(), waiting);
     let base = serve(rig.state.clone()).await;
     let call = |generation: i64| json!({ "at_unix_ms": now_ms(), "body": { "token": "poll", "due_at_ms": now_ms(), "generation": generation } });
 
@@ -2438,6 +2514,239 @@ async fn a_wake_that_can_never_be_handled_gives_its_signal_up_and_is_dropped() {
     let live = weft_core::net::http_client().build().unwrap().post(format!("{base}/live")).json(&json!({ "token": "poll" })).send().await.unwrap();
     let shown = live.text().await.unwrap();
     assert!(shown.contains("stopped:"), "its node says why: {shown}");
+}
+
+/// A trigger's poll whose cursor cannot be read never stops: it primes
+/// again from what the feed holds now, firing nothing older, writes a
+/// state that reads, and says on its row what it may have missed.
+#[tokio::test]
+async fn a_poll_whose_cursor_cannot_be_read_goes_on_from_now_and_says_so() {
+    let rig = rig(false).await;
+    register(&rig, "poll", &delta_poll(&spawn_steady_feed().await), now_ms()).await.unwrap();
+    let unreadable = json!({ "delta": { "cursor": 3, "taken": { "same": {} } } });
+    rig.rows.lock().unwrap().get_mut("poll").unwrap()["kind_state"] = unreadable.clone();
+    let mut due = last_wake(&rig, "poll");
+    due.row.as_mut().expect("a poll's wake carries its row").kind_state = unreadable;
+
+    wake(&fresh_listener(&rig), due).await.unwrap();
+    let row = rig.rows.lock().unwrap()["poll"].clone();
+    assert!(row["held_failed"].is_null(), "the trigger is not given up on: {row}");
+    assert_eq!(row["kind_state"], json!({ "delta": { "cursor": 7 } }), "primed again from what the feed holds now");
+    assert!(rig.doors.fired.lock().unwrap().is_empty(), "nothing older is handed on");
+    let said = row["missed_why"].as_str().unwrap_or_default();
+    assert!(said.contains("its feed cannot be read") && said.contains("goes on from what arrives from now"), "{row}");
+    assert!(!rig.alarm.wakes_for("signal:poll").is_empty(), "and it polls on");
+}
+
+/// A polled feed whose trigger's queue had been full is polled as soon
+/// as it is told the queue has room: one more wake, set for now, which
+/// polls like any other. A kind whose event is gone once refused (a
+/// timer's tick) is left as it is, and its registration says so, so the
+/// dispatcher calls the listener about room only for the feed.
+#[tokio::test]
+async fn a_polled_feed_is_woken_at_once_when_its_full_queue_has_room() {
+    let rig = rig(false).await;
+    let feed = delta_poll(&spawn_steady_feed().await);
+    let tick = to_spec(Timer { spec: TimerSpec::After { duration_ms: 3_600_000 } });
+    let wakes_for_room = |spec: &weft_core::primitive::SignalSpec| {
+        let (state, who) = (rig.state.clone(), identity("asked", spec.clone()));
+        async move { prepare_signal(&state, who, None, None, now_ms()).await.unwrap().wakes_for_room }
+    };
+    assert!(wakes_for_room(&feed).await, "a polled feed is woken when its queue has room");
+    assert!(!wakes_for_room(&tick).await, "a timer is not");
+    register(&rig, "poll", &feed, now_ms()).await.unwrap();
+    register(&rig, "tick", &tick, now_ms()).await.unwrap();
+    let wakes = |token: &str| rig.alarm.wakes_for(&format!("signal:{token}"));
+    let (polls, ticks) = (wakes("poll").len(), wakes("tick").len());
+
+    let before = now_ms();
+    weft_listener::kinds::room_made(&rig.state, "poll").await.unwrap();
+    weft_listener::kinds::room_made(&rig.state, "tick").await.unwrap();
+    weft_listener::kinds::room_made(&rig.state, "gone").await.unwrap();
+    assert_eq!(wakes("tick").len(), ticks, "a timer has nothing to ask for");
+    assert_eq!(wakes("poll").len(), polls + 1, "one more wake for the poll");
+    let now: WakeBody = serde_json::from_value(wakes("poll").last().unwrap().body.clone()).unwrap();
+    assert!((before..=now_ms()).contains(&now.due_at_ms), "set for now, not for its next moment: {now:?}");
+
+    wake(&rig.state, now).await.unwrap();
+    assert_eq!(rig.rows.lock().unwrap()["poll"]["kind_state"], json!({ "delta": { "cursor": 7 } }), "and it polls");
+}
+
+/// A feed that answers the items it was given so far.
+async fn spawn_growing_feed(items: Arc<Mutex<Vec<i64>>>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().route(
+        "/feed",
+        axum::routing::get(move || {
+            let items = items.clone();
+            async move { axum::Json(json!({ "items": items.lock().unwrap().iter().map(|id| json!({ "id": id })).collect::<Vec<_>>() })) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/feed")
+}
+
+/// A poll's wakes cannot stop. The extra wake a polled feed gets when its
+/// full queue has room moves the row, and the wake its schedule had set
+/// before still carries the row as it was: at its moment it loses its
+/// claim. A wake that loses reads the row and sets the next wake from
+/// it, so the poll after it polls from where the row stands and fires.
+#[tokio::test]
+async fn a_poll_wake_that_loses_its_claim_still_sets_the_next_poll() {
+    let items = Arc::new(Mutex::new(vec![7]));
+    let rig = rig(false).await;
+    register(&rig, "poll", &delta_poll(&spawn_growing_feed(items.clone()).await), now_ms()).await.unwrap();
+    wake(&rig.state, last_wake(&rig, "poll")).await.unwrap();
+    let cursor = || rig.rows.lock().unwrap()["poll"]["kind_state"]["delta"]["cursor"].clone();
+    assert_eq!(cursor(), json!(7), "the first poll primed");
+    // The wake the schedule set, carrying the row as the first poll left it.
+    let scheduled = last_wake(&rig, "poll");
+    assert_eq!(scheduled.row.as_ref().expect("it carries its row").kind_state["delta"]["cursor"], json!(7));
+    let fired = || rig.doors.fired.lock().unwrap().iter().map(|f| f.payload["item"]["id"].as_i64().unwrap()).collect::<Vec<_>>();
+
+    // The queue had been full and has room: one more wake, which polls,
+    // hands on the new item and moves the row.
+    items.lock().unwrap().push(8);
+    weft_listener::kinds::room_made(&rig.state, "poll").await.unwrap();
+    wake(&rig.state, last_wake(&rig, "poll")).await.unwrap();
+    assert_eq!((fired(), cursor()), (vec![8], json!(8)));
+
+    // THEN the scheduled wake goes off with the older row. Its write is
+    // refused, and it sets the next poll from the row all the same.
+    items.lock().unwrap().push(9);
+    let set = rig.alarm.wakes_for("signal:poll").len();
+    wake(&rig.state, scheduled).await.unwrap();
+    assert_eq!(cursor(), json!(8), "the row is the extra wake's: this one lost its claim");
+    assert_eq!(rig.alarm.wakes_for("signal:poll").len(), set + 1, "and it set the next poll");
+    let next = last_wake(&rig, "poll");
+    assert_eq!(next.row.as_ref().expect("from the row it read").kind_state["delta"]["cursor"], json!(8));
+
+    // The poll after it goes on from where the row stands.
+    items.lock().unwrap().push(10);
+    wake(&rig.state, next).await.unwrap();
+    assert_eq!(cursor(), json!(10), "it polled and moved the row");
+    assert!(fired().ends_with(&[9, 10]), "and fired what was new: {:?}", fired());
+}
+
+/// A holder told that room was made asks the broker about the connections
+/// of its own whose source waits for room, and tells only the ones whose
+/// queue has some. A holder with none waiting asks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_told_of_room_asks_again_only_where_its_own_queue_has_some() {
+    let rig = rig(true).await;
+    for t in ["r1", "r2", "r3"] {
+        rig.rows.lock().unwrap().insert(t.into(), row(t, &recording_spec("room_made", 1), json!({}), 1));
+    }
+    let holder = pool_holder(&rig, "holder-a", 0.1);
+    until(|| held_by(&rig, "holder-a").len() == 3, "the holder takes every signal").await;
+    until(|| ["r1", "r2", "r3"].iter().all(|t| holder.state.registry.get(t).is_some()), "each one is up here").await;
+    let room = |token: &str| holder.state.registry.get(token).expect("held here").room.clone();
+    let asked = |token: &str| rig.rows.lock().unwrap()[token]["room_asked"].as_i64().unwrap_or(0);
+    let told = || holder.news.heard.send(weft_platform_traits::HolderHeard::Note(weft_platform_traits::HolderNote::RoomMade)).unwrap();
+
+    told();
+    holder.look(&rig).await;
+    assert_eq!(asked("r1") + asked("r2") + asked("r3"), 0, "nothing waits for room: the broker is not asked");
+
+    room("r1").offering();
+    room("r2").offering();
+    rig.rows.lock().unwrap().get_mut("r1").unwrap()["has_room"] = json!(true);
+    told();
+    until(|| !room("r1").waits(), "the one whose queue has room is told").await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), room("r1").made()).await.expect("its task hears it");
+    assert!(room("r2").waits(), "the one whose queue is still full waits on");
+    assert_eq!((asked("r1"), asked("r2"), asked("r3")), (1, 1, 0), "only the waiting ones were asked about");
+    holder.stop().await;
+}
+
+/// A source a holder keeps connected is written as asked by its holder's
+/// question about room, so a signal can stay owed after the note went
+/// out: the holder was down, or its question never got through. Every
+/// look says so, and the holder then asks, with nothing waiting here
+/// too: its question is what settles it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_look_that_says_a_source_is_owed_has_the_holder_ask_about_room() {
+    let rig = rig(true).await;
+    rig.rows.lock().unwrap().insert("r1".into(), row("r1", &recording_spec("room_made", 1), json!({}), 1));
+    let holder = pool_holder(&rig, "holder-a", 0.1);
+    until(|| held_by(&rig, "holder-a").len() == 1, "the holder takes the signal").await;
+    holder.look(&rig).await;
+    let owed = || rig.rows.lock().unwrap()["r1"]["room_owed"] == json!(true);
+
+    rig.rows.lock().unwrap().get_mut("r1").unwrap()["room_owed"] = json!(true);
+    assert!(owed(), "no note was heard: nothing asks yet");
+    holder.look(&rig).await;
+    until(|| !owed(), "the look said it, and the holder asked about room").await;
+    holder.stop().await;
+}
+
+/// The holder names the connections it saw waiting before it called,
+/// and the broker writes every owed signal of its own as asked, named or
+/// not. So a connection that was idle when the holder looked, and was
+/// refused an event while the broker answered, is answered by the broker
+/// and told by the holder: it would otherwise read as asked everywhere
+/// with its task still waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_refused_while_the_holder_asks_about_room_is_told_too() {
+    let rig = rig(true).await;
+    rig.rows.lock().unwrap().insert("r1".into(), row("r1", &recording_spec("room_made", 1), json!({}), 1));
+    let holder = pool_holder(&rig, "holder-a", 0.1);
+    until(|| held_by(&rig, "holder-a").len() == 1, "the holder takes the signal").await;
+    until(|| holder.state.registry.get("r1").is_some(), "the signal is up here").await;
+    holder.look(&rig).await;
+    let room = holder.state.registry.get("r1").expect("held here").room.clone();
+    let marked = |mark: &str| rig.rows.lock().unwrap()["r1"][mark] == json!(true);
+
+    // Room was made somewhere, and this connection waits for nothing: the
+    // holder names nobody. The broker holds its answer.
+    rig.rows.lock().unwrap().get_mut("r1").unwrap()["room_gate"] = json!(true);
+    holder.news.heard.send(weft_platform_traits::HolderHeard::Note(weft_platform_traits::HolderNote::RoomMade)).unwrap();
+    until(|| marked("room_entered"), "the holder asks about room").await;
+    // Meanwhile it offers an event, which the full queue refuses: the
+    // broker writes its source as asked, and answers it.
+    room.offering();
+    {
+        let mut rows = rig.rows.lock().unwrap();
+        let row = rows.get_mut("r1").unwrap();
+        row["room_owed"] = json!(true);
+        row["room_gate"] = json!(false);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), room.made()).await.expect("the task the holder did not name is told");
+    assert!(!marked("room_owed"));
+    holder.stop().await;
+}
+
+/// A holder whose question about room fails keeps it owed and asks
+/// again after a pause, until it goes through: the task waiting for room
+/// is told then, where it would otherwise wait for its source's next
+/// look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_whose_question_about_room_fails_asks_it_again() {
+    let rig = rig(true).await;
+    rig.rows.lock().unwrap().insert("r1".into(), row("r1", &recording_spec("room_made", 1), json!({}), 1));
+    let holder = pool_holder(&rig, "holder-a", 0.1);
+    until(|| held_by(&rig, "holder-a").len() == 1, "the holder takes the signal").await;
+    until(|| holder.state.registry.get("r1").is_some(), "the signal is up here").await;
+    // The look that brought it up has ended once another one has: the
+    // signal's task is the one the registry keeps from here on.
+    holder.look(&rig).await;
+    let room = holder.state.registry.get("r1").expect("held here").room.clone();
+    let asked = || rig.rows.lock().unwrap()["r1"]["room_asked"].as_i64().unwrap_or(0);
+
+    room.offering();
+    {
+        let mut rows = rig.rows.lock().unwrap();
+        let row = rows.get_mut("r1").unwrap();
+        row["has_room"] = json!(true);
+        row["room_fails"] = json!(1);
+    }
+    holder.news.heard.send(weft_platform_traits::HolderHeard::Note(weft_platform_traits::HolderNote::RoomMade)).unwrap();
+    until(|| asked() == 1, "the holder asks, and the broker fails").await;
+    assert!(room.waits(), "nothing was learned: the task still waits");
+    tokio::time::timeout(std::time::Duration::from_secs(10), room.made()).await.expect("asked again after a pause, its task hears of the room");
+    assert_eq!(asked(), 2, "one failed question, one that went through, and no more");
+    holder.stop().await;
 }
 
 /// A feed that answers the same page every time.
@@ -2626,7 +2935,7 @@ struct FakeDoors {
 
 #[async_trait::async_trait]
 impl weft_listener::fire_sink::WorkerDoors for FakeDoors {
-    async fn fire(&self, _: uuid::Uuid, address: &str, fire: &weft_core::door_fire::DoorFire) -> anyhow::Result<weft_core::door_fire::Fired> {
+    async fn fire(&self, _: uuid::Uuid, address: &str, fire: &weft_core::door_fire::DoorFire, _: std::time::Duration) -> anyhow::Result<weft_core::door_fire::Fired> {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("no worker answers at {address}");
         }

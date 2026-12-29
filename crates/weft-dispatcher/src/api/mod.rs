@@ -568,12 +568,10 @@ fn outside_caller_routes(state: DispatcherState) -> Router<DispatcherState> {
             post(provider_events::receive_event)
                 .layer(DefaultBodyLimit::max(PUBLIC_FIRE_BODY_LIMIT)),
         )
-        // Catch-all PublicEntry route: external HTTP fires land
-        // here when no more-specific route matches. The handler
-        // looks up the signal row by `mount_path` (an open entry
-        // only; a connection-gated one is a live route served at
-        // `/connect/...`), then hands the event to `signal::take_event`.
-        // Public-entry signals fire via this route. Any other method is
+        // Catch-all: a POST no more specific route matches. A route's
+        // or a socket's address called without `/connect` lands here
+        // and is refused, naming the address that serves it; nothing
+        // starts a run through it. Any other method is
         // answered 404, like a path nothing serves: this route matches
         // every path, so a 405 would tell a caller asking for an endpoint
         // the install does not have (a CLI asking an older weft) that it

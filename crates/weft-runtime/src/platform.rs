@@ -279,6 +279,7 @@ pub fn holder_news(
             signals.context("a local install's process listens to its database")?.clone(),
             weft_dispatcher::holders::HELD_SIGNALS_CHANNEL,
             weft_dispatcher::holders::ACCESS_REMADE_CHANNEL,
+            weft_dispatcher::holders::ROOM_MADE_CHANNEL,
         )),
         PlatformConfig::Gcp(gcp) => {
             let google = parts.google.clone().context("a process on Google Cloud holds its Google client")?;

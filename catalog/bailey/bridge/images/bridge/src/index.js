@@ -11,7 +11,7 @@ const AUTH_DIR = process.env.AUTH_DIR || '/data/auth';
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 
-const eventHub = new EventHub();
+const eventHub = new EventHub(AUTH_DIR);
 const messageStore = new MessageStore(500, AUTH_DIR);
 const bridge = await createBridge(AUTH_DIR, eventHub, messageStore);
 
@@ -84,6 +84,10 @@ app.get('/live', (_req, res) => {
 // SSE event stream, clients connect and receive events in real time.
 // This avoids the bridge needing to POST back to a callback URL (which
 // fails from inside the container when the API is on the host).
+// A client that connects again says the last event it got
+// (`Last-Event-ID`) and is first sent what came after it. Every
+// connection is then told the id of the last event given, so it has one
+// to ask from even before it gets an event.
 app.get('/events', (req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -96,7 +100,7 @@ app.get('/events', (req, res) => {
     ? req.query.events.split(',')
     : ['message.received'];
 
-  eventHub.addSseClient(res, events);
+  eventHub.addSseClient(res, events, req.get('Last-Event-ID'));
 });
 
 // Media download endpoint, serves media from stored Baileys WAMessage protobufs.

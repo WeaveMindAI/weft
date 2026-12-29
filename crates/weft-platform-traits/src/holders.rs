@@ -28,7 +28,7 @@ use crate::{Alarm, HolderPool, Wake, WakeQueue};
 
 /// What holders are told. A platform that carries a note as a word
 /// writes and reads it through serde (`held_set_changed`,
-/// `access_changed`), so every note reads back as itself.
+/// `access_changed`, `room_made`), so every note reads back as itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HolderNote {
@@ -40,6 +40,12 @@ pub enum HolderNote {
     /// refresh is not told: what a holder keeps carries the moment the
     /// broker said it stops being good, and is fetched again before it.
     AccessChanged,
+    /// A trigger's queue that had been full has room again, and a holder
+    /// keeps that trigger's connection: the holder whose source kept
+    /// events back for want of room asks for them again. It names no
+    /// trigger: a holder with a source waiting asks the broker which of
+    /// its own have room, and the others do nothing.
+    RoomMade,
 }
 
 /// What a holder hears.

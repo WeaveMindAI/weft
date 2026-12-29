@@ -20,7 +20,6 @@ use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, Sig
 use weft_core::signal::socket_listen::interpolate_frame;
 use weft_core::signal::{Signal, SocketFrame, SocketListen};
 
-use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget};
 use crate::registry::RegisteredSignal;
 use crate::socket_engine::{self, CyclePlan, PrepareError};
 
@@ -81,10 +80,6 @@ impl KindHandler for SocketListenHandler {
             .boxed()
         });
         Ok(Some(socket_engine::spawn(prepare, on_event, "socket_listen", super::serving_sink(&ctx))))
-    }
-
-    fn process_entry(&self, _sig: &RegisteredSignal, payload: Value) -> ProcessOutcome {
-        ProcessOutcome { value: payload, target: ProcessTarget::Entry }
     }
 
     /// Nothing calls in, so there is no address to show: the display

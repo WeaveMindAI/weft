@@ -4,6 +4,106 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What breaks after this update:**
+
+**`ReceiveEmail` now fires once for each mail, and its `count` and `messages`
+outputs are gone.** It used to fire when the server said "something arrived"
+and hand the run a list. Now each mail starts its own run and comes out on
+`from`, `to`, `subject`, `body` and `messageId`. If a program reads `count` or
+`messages`, change it to read those, then run `weft resync`.
+
+**`ReceiveEmail` cuts a long body, like the Gmail nodes.** One wire carries
+100 KB, so a long mail used to fail its run. `body` is now cut at
+`maxBodyChars` (50,000 by default) and the new `bodyTruncated` output says
+when. `from`, `to` and `subject` carry at most 20,000 characters, and `to` is
+cut after a whole address. The filters still read the whole header, and the
+whole mail stays in the mailbox. If a program needs more of the body, raise
+`maxBodyChars`.
+
+**A route's path called without `/connect` in front starts no run any more.**
+The call is refused with a message naming the `/connect` address to use.
+
+**What gets better:**
+
+**An event that finds its trigger's queue full is no longer dropped in
+silence.** A trigger's queue holds 1000 events. Past that, whoever handed the
+event over is told. A webhook's sender and a provider get a `503` asking them
+to send it again. A polled feed, a watched folder, a mailbox and an event
+stream whose events carry an `id` stay where they were, and are asked for
+the event again as soon as the queue has room, once each time room appears.
+When the source cannot be asked again (a WebSocket message, a stream event
+with no `id`), the listener's log says the event is lost.
+
+**A provider's push no longer waits for a worker that is asleep.** Slack
+gives up on a push after 3 seconds and sends it again, and a worker takes
+longer than that to start. weft now waits at most 2 seconds for the workers
+before it answers. Every trigger the push feeds is offered it at the same
+time, and an event whose worker has not answered in time waits in the
+trigger's queue while the same offer carries on. One slow trigger no longer
+holds back the others.
+
+**A push the provider sends twice starts one run on a `durable` trigger.**
+Slack and Google pushes are told apart by the provider's own event id
+(`eventId` in the events recipe). A service that declares no id is told by
+what the push says, for five minutes.
+
+**A trigger on an event stream gets back what it missed while its connection
+was down**, if the source keeps its events: weft sends `Last-Event-ID` when it
+connects again. The WhatsApp bridge now keeps its last 1000 events for this;
+a project that uses it gets that once its bridge runs the new image.
+
+**`ReceiveEmail` remembers the last mail it handed on.** Mail that arrives
+while the connection is down fires once it is back, and so does mail you
+opened on another device first. It leaves the inbox as it is unless you set
+`markRead`.
+
+**`ReceiveEmail` and `SendEmail` no longer sign in once per run.** Mail
+servers allow few connections per account (Gmail allows 15 over IMAP), and a
+burst of mail used to open one for every run. The runs of a worker now share
+up to 3 signed-in connections per mailbox and give each back as soon as they
+are done with it. `SendEmail` asks a connection that sat unused whether it is
+still there before it hands a mail over, and never hands one over twice: if
+the connection breaks while a mail is going out, the run fails and says the
+mail may have been sent.
+
+**`ReceiveEmail` tells a refusal from a mail that is gone.** When the mail
+server refused to send a mail, or closed the connection, the run used to say
+the mail was "no longer in the inbox". It now says what the server answered.
+A `markRead` the server refuses no longer passes in silence either: the mail
+is still handed on, and the run logs a warning saying it is still unread and
+why.
+
+**A trigger whose saved place stops meaning anything keeps running.** When a
+mail server numbers the inbox afresh, or the place a trigger kept can no
+longer be read, the trigger used to stop until somebody activated it again.
+It now goes on from what arrives from that moment, hands on nothing older,
+and `weft status` says on its line when that happened and that events may
+have been missed. This holds for a mailbox, a polled feed, a watched folder
+and an event stream. A refused password still stops the trigger, since only
+you can fix that.
+
+**A mailbox that refuses the password stops the trigger and says why.** It
+used to show "connected", then "pipe closed", and sign in again with the same
+password for ever. Now the node shows what the server answered. Fix the
+connection and activate the trigger again.
+
+**Queued events are no longer left waiting after what they waited on came
+back.** When infra came back, or a trigger was activated again, while a
+dispatcher was handing over the first event of a queue, the events behind it
+could stay stopped until the next such change.
+
+**For node authors:** a `StreamListen` can keep its place in a stream that
+numbers its items (`keeping_place`), and say what a refused sign-in looks
+like (`refused_by`). For both, and for what a trigger does when its place
+stops meaning anything, go and read `docs/src/nodes/triggers.md`. A node whose
+service allows few connections per account borrows them from a pool: go and
+read "Sharing something between runs" in `docs/src/nodes/ctx.md`. A pooled
+item now goes back to its pool only from a body that ran to its end or
+dropped it itself: a body stopped part way, or one that panicked, may have
+left it half used, so weft lets it go. There is nothing to change in a node.
+
 ## 2026-12-28 (0.2.294)
 
 **What gets better:**

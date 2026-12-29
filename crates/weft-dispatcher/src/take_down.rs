@@ -328,7 +328,13 @@ pub async fn take_down(
             .await
             .map_err(|e| internal("set lifecycle", e))?
         {
-            LifecycleWrite::Applied { keys: taken, tokens, unlisten, held, commands } => break (taken, tokens, unlisten, held, commands, rows_stay),
+            LifecycleWrite::Applied { keys: taken, tokens, unlisten, held, commands, room } => {
+                // Queues emptied behind a door that goes on taking: the
+                // sources that had found them full are asked for what
+                // they kept.
+                crate::parked_drain::Sources::of(state).ask_again(room).await;
+                break (taken, tokens, unlisten, held, commands, rows_stay);
+            }
             LifecycleWrite::StateMoved if round < ROUNDS => continue,
             LifecycleWrite::StateMoved => {
                 return Err(internal(

@@ -9,5 +9,10 @@ async-imap = { version = "0.12", default-features = false, features = ["runtime-
 futures = "0.3"
 # The send node speaks SMTP; rustls, like everything else in weft.
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "pool", "tokio1", "tokio1-rustls-tls", "ring"] }
+# The receive node's own IMAP session is written over any pipe, so its
+# tests run it against a scripted mailbox in memory.
+tokio = "1"
+# Its tests read the item pattern it registers.
+regex = "1"
 # Decoding a fetched message (headers, quoted-printable, multipart).
 mail-parser = "1"

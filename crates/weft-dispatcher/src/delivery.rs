@@ -417,9 +417,9 @@ fn worker_settings(
     overrides: &weft_platform_traits::WorkerOverrides,
     project: uuid::Uuid,
 ) -> Result<weft_platform_traits::WorkerSettings, Refusal> {
-    let settings = install.with(overrides);
-    settings.validate().map_err(|e| Refusal { by: RefusedBy::Settings, why: format!("project {project}'s worker settings cannot run: {e}") })?;
-    Ok(settings)
+    install
+        .for_project(overrides)
+        .map_err(|e| Refusal { by: RefusedBy::Settings, why: format!("project {project}'s worker settings cannot run: {e}") })
 }
 
 async fn deliver(state: &DispatcherState, delivery: Delivery) {

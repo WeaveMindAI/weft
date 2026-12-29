@@ -85,6 +85,11 @@ pub enum Fired {
     Started { run_id: crate::RunId },
     /// Born already: the same event was handed over before.
     AlreadyBorn,
+    /// Another hand-over of the same event is at this worker's door now
+    /// and no run is born of it yet: it may still park or fail, so this
+    /// one says nothing of what became of the event. Whoever handed it
+    /// over keeps it and offers it again.
+    BeingTaken,
     /// Put in the trigger's queue (`parked_fire`) to run later, and
     /// what it waits on there ([`WaitsOn`]): the trigger is parked, its
     /// runs at once are all going, what the run reads is not ready, it is
@@ -96,9 +101,14 @@ pub enum Fired {
         #[serde(default)]
         on: WaitsOn,
     },
-    /// Not taken, and why: the trigger takes no work, the event is past
-    /// its per-minute limit, the signal is gone.
+    /// Not taken, and why: the trigger takes no work, the signal is gone.
+    /// Nothing brings the event back.
     Dropped { reason: String },
+    /// Not taken: the event had to wait (`reason`) and its trigger's
+    /// queue of waiting events is full. Whoever handed it over still has
+    /// it: a trigger that keeps its place stays at it and offers the
+    /// event again, a caller is told to come back.
+    QueueFull { reason: String },
     /// Not taken: the holder that picked the event up no longer holds the
     /// signal (another took it), which serves its own events.
     NotHeld,
@@ -228,23 +238,32 @@ where
 }
 
 /// How long a worker has to say what it made of a fire (the first line of
-/// its answer), the call included: it decides at once, so one that says
-/// nothing in this long is not answering, and the fire waits in its
-/// trigger's queue instead.
+/// its answer), the call included, once a slot for the run is free: it
+/// decides at once then, so one that says nothing in this long is not
+/// answering, and the fire waits in its trigger's queue instead.
 pub const FIRST_LINE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long whoever hands a fire to a worker waits for its first line,
+/// when that worker's door may wait `door_waits` for a free slot first
+/// (its project's `max_queue_wait_seconds`): that long, then
+/// [`FIRST_LINE_WITHIN`]. Always longer than the door's own wait, so the
+/// firer never gives up, and queues the event, at the moment the door
+/// gets its slot and starts the run.
+pub fn first_line_within(door_waits: std::time::Duration) -> std::time::Duration {
+    door_waits + crate::time_scale::scaled(FIRST_LINE_WITHIN)
+}
 
 /// Hand a fire to a worker (`POST /_weft/fire`, made by `send`) and read
 /// what it made of it: the [`Fired`] on its answer's first line, or its
-/// refusal, within [`FIRST_LINE_WITHIN`]. The rest of the answer stays open
+/// refusal, within `within` ([`first_line_within`]). The rest of the answer stays open
 /// while a run it started goes: it is read to its end on a task of its own,
 /// which holds `hold` (whatever keeps the worker up) until then.
 // SYNC: the fire call <-> crates/weft-engine/src/worker.rs (fire_handler)
 #[cfg(feature = "runtime")]
-pub async fn hand_over<F>(send: F, token: &str, hold: impl Send + 'static) -> anyhow::Result<Fired>
+pub async fn hand_over<F>(send: F, token: &str, hold: impl Send + 'static, within: std::time::Duration) -> anyhow::Result<Fired>
 where
     F: std::future::Future<Output = anyhow::Result<reqwest::Response>>,
 {
-    let within = crate::time_scale::scaled(FIRST_LINE_WITHIN);
     let first_line = async {
         let answer = send.await?;
         let status = answer.status();
@@ -275,6 +294,21 @@ where
     Ok(fired)
 }
 
+/// The id of the fire the event `name` makes of the signal `token`: the
+/// same each time that event is handed over, so the run it starts
+/// ([`run_of_fire`]) and its place in the trigger's queue are found again
+/// when whoever brings it brings it twice.
+pub fn fire_named(token: &str, name: &str) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+    /// Namespace of named events' ids: generated once and frozen.
+    const NAMED: uuid::Uuid = uuid::Uuid::from_u128(0x6f1d_2a77_93b4_4c0e_8a52_3e1f_9d0c_b7a4);
+    let mut h = Sha256::new();
+    h.update(token.as_bytes());
+    h.update(b"\0name\0");
+    h.update(name.as_bytes());
+    uuid::Uuid::new_v5(&NAMED, &h.finalize())
+}
+
 /// Namespace of the runs fires start: generated once and frozen.
 const FIRE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x9c4a_e6a4_0b3f_4e8e_a0f1_1d3d_9b2c_5a47);
 
@@ -287,6 +321,18 @@ pub fn run_of_fire(fire_id: uuid::Uuid) -> crate::RunId {
 #[cfg(test)]
 mod wire_tests {
     use super::*;
+
+    /// Whoever hands a fire over waits longer for the worker's first line
+    /// than that worker's door may wait for a free slot, whatever the
+    /// project set: at the door's own limit the firer would give up, and
+    /// queue the event, at the moment the door starts its run.
+    #[test]
+    fn the_firer_always_outwaits_the_door() {
+        for door_waits in [0, 1, 30, 31, 600, 86_400] {
+            let door_waits = std::time::Duration::from_secs(door_waits);
+            assert!(first_line_within(door_waits) > door_waits, "{door_waits:?}");
+        }
+    }
 
     #[test]
     fn a_fire_and_its_answers_round_trip() {
@@ -304,8 +350,10 @@ mod wire_tests {
         for answer in [
             Fired::Started { run_id: uuid::Uuid::nil() },
             Fired::AlreadyBorn,
+            Fired::BeingTaken,
             Fired::Parked { reason: "parked".into(), on: WaitsOn::Instance },
             Fired::Dropped { reason: "gone".into() },
+            Fired::QueueFull { reason: "its trigger is parked".into() },
             Fired::NotHeld,
             Fired::Refused { reason: "too many".into(), retry_after_secs: 5 },
         ] {

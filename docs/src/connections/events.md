@@ -38,6 +38,11 @@ provider's path.
 
 ## Receiving a push
 
+weft waits at most 2 seconds for the workers of the triggers a push feeds,
+whatever they are doing, then answers the provider. For what happens to an event
+whose worker was not ready in time, go and read
+[a provider's push](../running/architecture.md#a-providers-push).
+
 A `webhook` topic declares how the provider's pushes are handled:
 
 | Key | What it is |
@@ -48,6 +53,7 @@ A `webhook` topic declares how the provider's pushes are handled:
 | `routeBy` | `account` (the default: the event names the provider account) or `subscription` (it names an id weft minted when it subscribed) |
 | `idPath` | Where a push carries the subscription id weft minted. Needed with `routeBy: subscription`, and with `token_echo` |
 | `tokenPath` | Where a push carries the token weft minted. Needed with `token_echo` |
+| `eventId` | A list of the places where a push carries the provider's own id for the event, such as `["event_id"]`, or a channel and its message number in two headers. If you want a push the provider sends again to start no second run on a `durable` trigger, declare it. Without it, two pushes count as the same event only when they say exactly the same and arrive in the same five minutes of the clock |
 | `decode` | For an event wrapped in base64 or a form encoding |
 | `subscribe` | The calls that create, renew and cancel the subscription |
 

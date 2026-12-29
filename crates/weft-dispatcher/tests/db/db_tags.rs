@@ -475,6 +475,7 @@ fn resume_signal(token: &str, project_id: Uuid, run_id: weft_core::RunId) -> Sig
         access_id: None,
         port_snapshot: None,
         holds: false,
+        wakes_for_room: false,
         generation: 0,
     }
 }

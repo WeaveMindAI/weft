@@ -302,6 +302,7 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
                 service_url: config.public_url.clone(),
                 internet: config.internet_address(),
                 own_base_url: config.own_base_url().to_string(),
+                worker_defaults: config.worker_settings(),
                 container_files_base: config.container_files_base(),
                 object_store_public_internet: config.object_store.public_internet(),
                 install: match config.platform {

@@ -1189,6 +1189,11 @@ impl Bodies {
     ) -> Option<Ended> {
         let at = loc.clone();
         let mut body: futures::future::BoxFuture<'static, Ended> = Box::pin(async move {
+            // Run whole, so what the body borrowed from a pool goes back
+            // only if it dropped it as it ran: a body dropped part way
+            // (`cut_short`) or one that panicked leaves nothing half
+            // used behind (`weft_core::shared::pool::Lease`).
+            let body = weft_core::shared::pool::whole(body);
             let panicked = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(body)).await.err();
             Ended { loc: Some(at), runner: Some(runner), panicked: panicked.map(|panic| panic_message(panic.as_ref())) }
         });
