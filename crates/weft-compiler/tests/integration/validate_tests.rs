@@ -1132,9 +1132,9 @@ a.value = l.seed
 "#
         )
     };
-    let waits = validate(&parse_enrich(&looped("a.value")), &catalog());
+    let waits = validate(&parse_enrich(&looped("a.value")), stdlib());
     assert!(codes(&waits).contains(&"graph-cycle"), "{waits:?}");
-    let chain = validate(&parse_enrich(&looped("list.value")), &catalog());
+    let chain = validate(&parse_enrich(&looped("list.value")), stdlib());
     assert!(!codes(&chain).contains(&"graph-cycle"), "{chain:?}");
 }
 
