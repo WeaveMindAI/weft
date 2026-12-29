@@ -17,12 +17,23 @@ on:
   # pushes get their run through the call (a second trigger would
   # double it), and PRs into main get theirs through `pull_request`.
   workflow_call:
+  # Every night, on main. Only main saves the Rust build cache, GitHub
+  # drops a cache nobody read for seven days, and a merge whose checks
+  # release.yml found already passed runs no suite and so saves none: this
+  # run is what keeps a warm copy there whatever the week was like. It
+  # pushes nothing, so it starts no release (release.yml runs on a push to
+  # main and on nothing else).
+  schedule:
+    - cron: "17 3 * * *"
 
 env:
   CARGO_TERM_COLOR: always
   # The cargo-nextest the test jobs download, prebuilt, from the project's
   # own install script. scripts/check-pins.sh reads it from here.
   NEXTEST_VERSION: 0.9.154
+  # The cargo-hakari the workspace-hack job downloads, prebuilt, from the
+  # project's own release. scripts/check-pins.sh reads it from here.
+  HAKARI_VERSION: 0.9.39
 
 # Read-only token for every job: nothing here writes to the repo.
 permissions:
@@ -51,33 +62,55 @@ jobs:
           fetch-depth: 0
       - run: scripts/check-extension-bump.sh "origin/${{ github.base_ref }}"
 
+  # Whether this run needs the Rust checks at all. A pull request whose
+  # every changed path is one no Rust check reads does not
+  # (scripts/ci-rust-checks-needed.sh holds the list); every other event
+  # runs them, and so does a pull request this job could not read: each
+  # Rust job below runs unless this one answered `false`.
+  changes:
+    name: what changed
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.decide.outputs.rust }}
+    steps:
+      # A pull request is checked out as its merge into the base, whose
+      # first parent is the base: two commits deep reaches both.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          rust=true
+          # --no-renames: a file moved out of the code into docs/ shows
+          # the path it left, too.
+          if [ "$EVENT" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2' >/dev/null \
+             && paths="$(git diff --no-renames --name-only 'HEAD^1' HEAD)"; then
+            rust="$(scripts/ci-rust-checks-needed.sh <<< "$paths")" || rust=true
+          fi
+          echo "the Rust checks are needed: $rust"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
   # The Rust checks, each on its own runner so they run side by side:
   # the wall time is the slowest one instead of their sum. Each builds
-  # what it needs from the tests job's cache (`shared-key`), which only
-  # that job saves, on main: one warm copy in the repo's cache space
-  # instead of one per job. The `rust` job below gathers them under the
-  # one name the main ruleset requires.
+  # what it needs from one cache (`shared-key`), which only the sweep job
+  # saves, on main: one warm copy in the repo's cache space instead of
+  # one per job. The `rust` job below gathers them under the one name the
+  # main ruleset requires.
+  #
+  # Every one of them sets Rust up through ./.github/actions/setup-rust:
+  # the toolchain rust-toolchain.toml pins and no other, then the cache.
   test:
     name: cargo nextest
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # Bare `rustup toolchain install` reads rust-toolchain.toml, the
-      # single source of truth for the version AND the components
-      # (clippy for the gate below). No third-party toolchain action:
-      # pinned to a commit it demands an explicit toolchain input,
-      # which would fork the version out of the toml.
-      - run: rustup toolchain install
-      # Restores everywhere, saves only on main (release.yml's call of
-      # this file): a PR reads main's copy and leaves nothing behind, and
-      # release.yml's prune-caches keeps one copy per cache. It saves even
-      # when a test fails: the compiled build is just as good, and without
-      # it every run after a red main starts from nothing again.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup-rust
         with:
           shared-key: workspace
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
       # No compile-time query macros anywhere, so the workspace suite needs no
       # database. The tests that do want one compile here too, and nextest's
       # default profile leaves them out (`.config/nextest.toml`); the `db`
@@ -85,43 +118,75 @@ jobs:
       # Under cargo-nextest, as developers run it: each test in its own
       # process, which tests that set the process's env vars rely on.
       - run: curl -LsSf "https://get.nexte.st/${NEXTEST_VERSION}/linux" | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
-      - run: cargo nextest run --workspace --locked
+      # Everything but the node test sweep, which is a build of a second
+      # workspace inside one test: the `sweep` job runs it beside this one.
+      # SYNC: the sweep's name <-> the sweep job below, crates/weft-compiler/tests/integration/node_test_sweep.rs
+      - run: cargo nextest run --workspace --locked -E 'not test(=node_test_sweep::every_stdlib_node_test_passes)'
 
-  doc:
-    name: cargo doc tests
+  # The node test sweep: every standard-library package's test binary,
+  # built (a second workspace, into the same target dir) and run. On its
+  # own runner it no longer shares four cores with five thousand other
+  # tests, and they no longer wait for it.
+  #
+  # This is the job that saves the cache, on main (release.yml's call of
+  # this file, and the nightly run): it builds what the tests job builds
+  # and the packages' dependencies on top, so its copy serves every job.
+  # A PR reads main's copy and leaves nothing behind, and release.yml's
+  # prune-caches keeps one copy per cache. It saves even when the sweep
+  # fails: the compiled build is just as good, and without it every run
+  # after a red main starts from nothing again.
+  sweep:
+    name: node test sweep
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup-rust
         with:
           shared-key: workspace
-          save-if: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - run: curl -LsSf "https://get.nexte.st/${NEXTEST_VERSION}/linux" | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+      # nextest fails a run that matched no test, so a renamed sweep is a
+      # red job, never a green one that ran nothing.
+      - run: cargo nextest run --workspace --locked -E 'test(=node_test_sweep::every_stdlib_node_test_passes)'
+
+  doc:
+    name: cargo doc tests
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: workspace
       # Doc tests are the one kind nextest does not run.
       - run: cargo test --workspace --locked --doc
 
   clippy:
     name: cargo clippy
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup-rust
         with:
           shared-key: workspace
-          save-if: false
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   parse-only:
     name: parse-only build
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup-rust
         with:
           shared-key: workspace
-          save-if: false
       # The parse-only build (weft-core without its `runtime` layer, what a
       # WASM parser links). A workspace build always turns `runtime` on, so
       # nothing else compiles this shape.
@@ -129,14 +194,14 @@ jobs:
 
   examples:
     name: examples compile
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/setup-rust
         with:
           shared-key: workspace
-          save-if: false
       # The examples are the first thing a new user copies, and nothing
       # else compiles them. The script tolerates only the
       # connect-a-credential diagnostics a fresh checkout produces.
@@ -147,11 +212,15 @@ jobs:
   # builds go back to compiling their own copy of each dependency.
   workspace-hack:
     name: workspace-hack up to date
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # hakari reads the dependency graph through cargo and compiles
+      # nothing, so the toolchain is all it needs: no build cache.
       - run: rustup toolchain install
-      - run: cargo install cargo-hakari --version 0.9.39 --locked
+      - run: curl -LsSf "https://github.com/guppy-rs/guppy/releases/download/cargo-hakari-${HAKARI_VERSION}/cargo-hakari-${HAKARI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
       - run: cargo hakari generate --diff
       - run: cargo hakari manage-deps --dry-run
       - run: cargo hakari verify
@@ -181,56 +250,69 @@ jobs:
       # Where a deploy finds its CLI: the install, then weft's release,
       # then a build, with a fake web standing in for both.
       - run: scripts/release-cli.test.sh
+      # Which changes need no Rust check (the `changes` job above).
+      - run: scripts/ci-rust-checks-needed.test.sh
+      # When release.yml may take a pull request's checks as its own,
+      # with a fake GitHub.
+      - run: scripts/release-gate.test.sh
+      # The database tests run from names of their own for the binaries
+      # their build made, whatever builds beside them.
+      - run: scripts/lib/frozen-binaries.test.sh
+      # A throwaway Postgres that ran out of room says so, with a fake
+      # docker.
+      - run: scripts/lib/throwaway-postgres.test.sh
 
   # The name the main ruleset requires: green only when every Rust check
   # above is, and the Terraform the install runs validates. It runs whatever happened above (unless the run was
   # cancelled), so a failure there shows here as a failure, never as a
   # skip the ruleset would wait on.
+  #
+  # A Rust check that did not run counts as green in one case only: the
+  # `changes` job went through and answered that nothing a Rust check
+  # reads changed.
   rust:
     name: cargo test + clippy
-    needs: [test, doc, clippy, parse-only, examples, workspace-hack, terraform]
+    needs: [changes, test, sweep, doc, clippy, parse-only, examples, workspace-hack, terraform]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     env:
       NEEDS: ${{ toJSON(needs) }}
     steps:
+      # SYNC: the jobs named here <-> the jobs above whose `if` reads `needs.changes.outputs.rust`
       - run: |
-          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" >/dev/null \
+          jq -e '
+            (.changes.result == "success" and .changes.outputs.rust == "false") as $no_rust
+            | to_entries
+            | all(.[];
+                .value.result == "success"
+                or ($no_rust and .value.result == "skipped"
+                    and (.key | IN("test", "sweep", "doc", "clippy", "parse-only", "examples", "workspace-hack"))))
+          ' <<< "$NEEDS" >/dev/null \
             || { jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"; exit 1; }
 
   # The job's name is one the main ruleset requires, so it stays as it is
   # although the tests are now picked by nextest's `db` profile, not by a
-  # cargo feature.
+  # cargo feature. Skipped (which the ruleset takes as passed) only when
+  # the `changes` job answered that nothing a Rust check reads changed.
   db:
     name: cargo test --features db-tests
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_PASSWORD: postgres
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports: ["5432:5432"]
-    env:
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v7
-      # rustup reads rust-toolchain.toml (see the rust job's comment).
-      - run: rustup toolchain install
-      # Saves only on main, even after a failed test, like the rust job's.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The cache the `sweep` job saves: the script builds the same
+      # workspace test build, so a second cache would hold a second copy
+      # of it.
+      - uses: ./.github/actions/setup-rust
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          shared-key: workspace
       # The script runs the suites under cargo-nextest (every test side by
       # side), the version NEXTEST_VERSION names at the top of this file.
       - run: curl -LsSf "https://get.nexte.st/${NEXTEST_VERSION}/linux" | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
-      # The same script developers run locally, pointed at the service
-      # container, so the crate list lives in exactly one place.
+      # The same script developers run locally, starting the same
+      # throwaway Postgres (no fsync, its data in memory), so the crate
+      # list and the server's settings live in exactly one place.
       - run: scripts/run-db-tests.sh
 
   # The JS checks, side by side like the Rust ones, gathered under the

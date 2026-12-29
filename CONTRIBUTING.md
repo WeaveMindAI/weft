@@ -518,10 +518,21 @@ scripts/run-db-tests.sh weft-broker        # just one
 
 It starts a throwaway Postgres in Docker, runs every crate whose tests need
 one, and takes the container away afterwards. If an earlier run was killed
-before it could clean up, the next run removes that run's container too. Point it at a server of your own
-by setting `DATABASE_URL`, which is what CI does. Not the one your weft runs
-on, though: these tests create and drop databases on whatever server they are
-given.
+before it could clean up, the next run removes that run's container too. CI
+runs the same script. That Postgres never waits for a disk (no fsync), and when
+your machine has 6 GB of memory free it keeps its data in memory, up to 3 GB.
+If you want the tests on a server of your own, set `DATABASE_URL`. Not the
+one your weft runs on, though: these tests create and drop databases on
+whatever server they are given.
+
+If you write a test that only needs tables to work on, start it with
+`weft_task_store::db::testing::with_groups(&pool, &[...])`. The first test of
+a run to ask for a list of groups builds a template database from it, with
+the same `apply_groups` the boot runs, and every other test starts as a copy
+of that template. Call it once, with every group the test needs: the copy
+replaces the test's database, so a second call is refused. If your test is
+about the schema guard or a migration, call `apply_groups` yourself, so it
+builds what it is testing.
 
 If a migration is wrong, `schema_agreement` in `weft-runtime` is the test that
 tells you. It builds one database from every table group's `CREATE TABLE`s

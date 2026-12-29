@@ -305,7 +305,7 @@ async fn full_consent(
 /// through an app.
 #[weft_db_macros::test]
 async fn paste_connect_on_a_consent_service_stores_the_static_variant(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let mut spec = oauth_spec(&base, "coexisting");
@@ -378,7 +378,7 @@ async fn paste_connect_on_a_consent_service_stores_the_static_variant(pool: Pool
 
 #[weft_db_macros::test]
 async fn static_connect_runs_the_test_call_and_stores_identity(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
 
@@ -433,7 +433,7 @@ async fn static_connect_runs_the_test_call_and_stores_identity(pool: Pool) {
 
 #[weft_db_macros::test]
 async fn the_tenant_wall_holds_on_every_surface(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let done = connect_direct(
@@ -487,7 +487,7 @@ async fn the_tenant_wall_holds_on_every_surface(pool: Pool) {
 /// and another tenant's open consent, both answer gone.
 #[weft_db_macros::test]
 async fn a_poll_on_a_state_with_nothing_live_answers_gone(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let started = begin_oauth(
@@ -549,7 +549,7 @@ async fn a_refused_sign_in_ends_its_consent_with_the_reason(pool: Pool) {
 /// provider's echo like a ticked one.
 #[weft_db_macros::test]
 async fn a_consent_asks_for_what_the_service_always_needs(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let mut spec = oauth_spec(&base, "coexisting");
@@ -567,7 +567,7 @@ async fn a_consent_asks_for_what_the_service_always_needs(pool: Pool) {
 
 #[weft_db_macros::test]
 async fn oauth_consent_records_granted_scopes_and_enforces_the_echo(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "coexisting");
@@ -636,7 +636,7 @@ async fn oauth_consent_records_granted_scopes_and_enforces_the_echo(pool: Pool) 
 
 #[weft_db_macros::test]
 async fn an_exclusive_grant_rotates_in_place_and_upgrades_by_union(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "exclusive");
@@ -730,7 +730,7 @@ async fn an_exclusive_grant_rotates_in_place_and_upgrades_by_union(pool: Pool) {
 
 #[weft_db_macros::test]
 async fn refresh_is_lazy_single_flight_and_writes_back_rotated_tokens(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "coexisting");
@@ -804,7 +804,7 @@ async fn due_for_renewal(pool: &Pool, fake: &FakeProvider, base: &str) -> GrantS
 /// that same renewal. The provider still sees one renewal.
 #[weft_db_macros::test]
 async fn a_renewal_holds_no_database_connection_while_the_provider_answers(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let grant = due_for_renewal(&pool, &fake, &base).await;
@@ -838,7 +838,7 @@ async fn a_renewal_holds_no_database_connection_while_the_provider_answers(pool:
 /// the next renewal sends it.
 #[weft_db_macros::test]
 async fn a_renewed_token_is_written_once_a_connection_can_be_had(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let grant = due_for_renewal(&pool, &fake, &base).await;
@@ -870,7 +870,7 @@ async fn a_renewed_token_is_written_once_a_connection_can_be_had(pool: Pool) {
 /// statement that writes the sign-in, never from a read before it.
 #[weft_db_macros::test]
 async fn two_upgrades_landing_at_once_both_keep_their_permissions(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "exclusive");
@@ -909,7 +909,7 @@ async fn two_upgrades_landing_at_once_both_keep_their_permissions(pool: Pool) {
 /// kept), never beside it.
 #[weft_db_macros::test]
 async fn two_first_sign_ins_landing_at_once_make_one_connection(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "exclusive");
@@ -949,7 +949,7 @@ async fn two_first_sign_ins_landing_at_once_make_one_connection(pool: Pool) {
 /// token back, and the answer's expires_in sets the next expiry.
 #[weft_db_macros::test]
 async fn a_declared_renewal_call_replaces_the_standard_refresh(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let mut spec = oauth_spec(&base, "coexisting");
@@ -1005,7 +1005,7 @@ async fn a_declared_renewal_call_replaces_the_standard_refresh(pool: Pool) {
 /// renews once the provider is back.
 #[weft_db_macros::test]
 async fn a_declared_renewal_the_provider_could_not_answer_is_tried_again_not_a_reconnect(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let mut spec = oauth_spec(&base, "coexisting");
@@ -1043,7 +1043,7 @@ async fn a_declared_renewal_the_provider_could_not_answer_is_tried_again_not_a_r
 
 #[weft_db_macros::test]
 async fn a_revoked_refresh_fails_loud_with_the_reconnect_affordance(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "coexisting");
@@ -1067,7 +1067,7 @@ async fn a_revoked_refresh_fails_loud_with_the_reconnect_affordance(pool: Pool) 
 /// reconnect, and the grant still renews once the provider is back.
 #[weft_db_macros::test]
 async fn a_refresh_the_provider_could_not_answer_is_tried_again_not_a_reconnect(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "coexisting");
@@ -1095,7 +1095,7 @@ async fn a_refresh_the_provider_could_not_answer_is_tried_again_not_a_reconnect(
 
 #[weft_db_macros::test]
 async fn lookups_run_authed_substitute_and_paginate(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let done = connect_direct(
@@ -1179,7 +1179,7 @@ async fn lookups_run_authed_substitute_and_paginate(pool: Pool) {
 /// `ours` owner every cost record will carry.
 #[weft_db_macros::test]
 async fn a_shared_key_connect_stores_a_runtime_owned_row(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let mut spec = static_spec(&base);
@@ -1243,7 +1243,7 @@ async fn a_shared_key_connect_stores_a_runtime_owned_row(pool: Pool) {
 /// A VERIFIED set short of what the consumer requires is refused.
 #[weft_db_macros::test]
 async fn a_claimed_shortfall_is_let_through_at_resolution(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let done = connect_direct(
@@ -1312,7 +1312,7 @@ async fn a_claimed_shortfall_is_let_through_at_resolution(pool: Pool) {
 /// (the worker-handoff filter would drop a captured list).
 #[weft_db_macros::test]
 async fn granted_items_read_the_stored_list_behind_the_wall(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let mut spec = static_spec(&base);
@@ -1434,7 +1434,7 @@ fn events_spec(base: &str) -> AccessSpec {
 /// through the app that made it (the client_id containment pin).
 #[weft_db_macros::test]
 async fn a_connect_records_the_provider_account_for_event_routing(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = events_spec(&base);
@@ -1484,7 +1484,7 @@ async fn a_connect_records_the_provider_account_for_event_routing(pool: Pool) {
 /// one spec records can never answer for another spec's connections.
 #[weft_db_macros::test]
 async fn a_push_routes_only_to_connections_carrying_the_verifying_recipe(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
 
@@ -1541,7 +1541,7 @@ async fn a_push_routes_only_to_connections_carrying_the_verifying_recipe(pool: P
 /// at the provider and forgets the row.
 #[weft_db_macros::test]
 async fn subscriptions_subscribe_once_and_stop_at_the_provider(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = events_spec(&base);
@@ -1644,7 +1644,7 @@ async fn subscriptions_subscribe_once_and_stop_at_the_provider(pool: Pool) {
 /// deliver.
 #[weft_db_macros::test]
 async fn a_subscribe_topic_without_a_public_address_teaches_the_fix(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = events_spec(&base);
@@ -1682,7 +1682,7 @@ async fn a_subscribe_topic_without_a_public_address_teaches_the_fix(pool: Pool) 
 /// reaches the provider and no row is written either way.
 #[weft_db_macros::test]
 async fn a_subscription_is_checked_without_being_made(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = events_spec(&base);
@@ -1720,7 +1720,7 @@ async fn a_subscription_is_checked_without_being_made(pool: Pool) {
 /// topic is refused by its own topic lookup, not here.
 #[weft_db_macros::test]
 async fn an_eventless_service_resolves_with_an_empty_recipe_map(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let done = connect_direct(
@@ -1760,7 +1760,7 @@ async fn an_eventless_service_resolves_with_an_empty_recipe_map(pool: Pool) {
 /// APP-WIDE socket and hear every other install's events.
 #[weft_db_macros::test]
 async fn a_shared_door_grant_never_serves_events_with_the_operators_app_values(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
 
@@ -1840,7 +1840,7 @@ async fn a_shared_door_grant_never_serves_events_with_the_operators_app_values(p
 /// resolution hands over, and the door split on app values.
 #[weft_db_macros::test]
 async fn a_shared_app_connection_never_carries_the_operators_app_secret(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "coexisting");
@@ -1910,7 +1910,7 @@ async fn a_shared_app_connection_never_carries_the_operators_app_secret(pool: Po
 /// refused at resolution naming the missing value.
 #[weft_db_macros::test]
 async fn optional_field_groups_gate_what_a_connection_can_do(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec: AccessSpec = serde_json::from_value(json!({
@@ -2042,7 +2042,7 @@ async fn optional_field_groups_gate_what_a_connection_can_do(pool: Pool) {
 /// shortfall check (which reads the summary's scopes) sees them.
 #[weft_db_macros::test]
 async fn a_finished_pick_lands_its_grants_on_the_row(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
 
@@ -2117,7 +2117,7 @@ async fn a_finished_pick_lands_its_grants_on_the_row(pool: Pool) {
 /// pick can ever widen the author's row.
 #[weft_db_macros::test]
 async fn a_instance_cannot_open_a_picker_on_the_authors_connection(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let done = connect_direct(
@@ -2193,7 +2193,7 @@ fn publish(values: &[(&str, &str)]) -> weft_access_store::PublishAccess {
 /// answering on a new address never leaves a second connection behind.
 #[weft_db_macros::test]
 async fn publishing_twice_updates_one_connection(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let first = weft_access_store::publish_grant(
         &pool,
         TENANT_A,
@@ -2236,7 +2236,7 @@ async fn publishing_twice_updates_one_connection(pool: Pool) {
 /// tenant.
 #[weft_db_macros::test]
 async fn only_a_publish_that_changes_the_connection_announces_it(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     static CHANNELS: &[&str] = &["weft_access"];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
@@ -2270,7 +2270,7 @@ async fn only_a_publish_that_changes_the_connection_announces_it(pool: Pool) {
 /// third party, and the values arrive from a worker.
 #[weft_db_macros::test]
 async fn a_published_recipe_describes_something_the_project_runs(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let refused = |spec: serde_json::Value| {
         let mut req = publish(&[("host", "db"), ("password", "p")]);
         req.spec = serde_json::from_value(spec).unwrap();
@@ -2360,7 +2360,7 @@ async fn a_published_recipe_describes_something_the_project_runs(pool: Pool) {
 /// whether one node goes or the whole project does.
 #[weft_db_macros::test]
 async fn cleanup_removes_what_a_node_published_and_nothing_else(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     weft_access_store::publish_grant(
         &pool,
         TENANT_A,
@@ -2430,7 +2430,7 @@ async fn a_instances_connection_and_values_stay_theirs(pool: Pool) {
         GrantOwnerScope, InstanceValueWrite,
     };
     use weft_core::instance::InstanceId;
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let ada = InstanceId::new("ada").unwrap();
@@ -2547,7 +2547,7 @@ async fn a_instances_connection_and_values_stay_theirs(pool: Pool) {
 #[weft_db_macros::test]
 async fn a_instances_consent_stays_in_their_project(pool: Pool) {
     use weft_core::instance::InstanceId;
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     const PROJECT_2: uuid::Uuid = uuid::Uuid::from_u128(0xc0df);
     let fake = FakeProvider::new();
     let base = fake.serve().await;
@@ -2613,7 +2613,7 @@ async fn a_instances_consent_stays_in_their_project(pool: Pool) {
 async fn the_install_keeps_the_authors_picks(pool: Pool) {
     use weft_access_store::{change_install_picks, install_picks, PickWrite};
     use weft_core::instance::InstanceId;
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let connect = |instance: Option<InstanceId>, token: &str| ConnectDirect {
@@ -2674,7 +2674,7 @@ async fn the_install_keeps_the_authors_picks(pool: Pool) {
 async fn a_connection_is_forgotten_only_once_nothing_picks_it(pool: Pool) {
     use weft_access_store::{change_install_picks, forget_if_unused, picked_grants, PickWrite};
     use weft_core::instance::InstanceId;
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let connect = |instance: Option<InstanceId>| ConnectDirect {
@@ -2722,7 +2722,7 @@ async fn a_move_carries_a_places_picks_and_every_instances_values(pool: Pool) {
         change_install_picks, change_instance_values, move_stored, stored_fields, ConnectionValue, InstanceValueWrite, PickWrite,
     };
     use weft_core::instance::InstanceId;
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let connect = |instance: Option<InstanceId>, token: &str| ConnectDirect {
@@ -2782,7 +2782,7 @@ async fn a_move_carries_a_places_picks_and_every_instances_values(pool: Pool) {
 /// the page loading it finds it expired and deletes it.
 #[weft_db_macros::test]
 async fn a_picker_past_its_life_cannot_finish(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let done = connect_direct(
@@ -2838,7 +2838,7 @@ async fn a_picker_past_its_life_cannot_finish(pool: Pool) {
 /// of their kind is made, and when a poll finds them gone.
 #[weft_db_macros::test]
 async fn an_abandoned_connect_goes_when_the_next_is_made_or_a_poll_finds_it_gone(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let begin = || {
@@ -2898,7 +2898,7 @@ fn last_call(fake: &FakeProvider, prefix: &str) -> String {
 /// app's values.
 #[weft_db_macros::test]
 async fn a_provider_naming_the_client_differently_gets_that_name_everywhere(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec_with(&base, json!({
@@ -2963,7 +2963,7 @@ async fn a_provider_naming_the_client_differently_gets_that_name_everywhere(pool
 /// the exchange.
 #[weft_db_macros::test]
 async fn a_short_lived_token_is_swapped_after_the_exchange_and_renewed_by_a_get(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec_with(&base, json!({
@@ -3007,7 +3007,7 @@ async fn a_short_lived_token_is_swapped_after_the_exchange_and_renewed_by_a_get(
 /// keep what a slimmer refresh answer leaves out.
 #[weft_db_macros::test]
 async fn a_nested_answer_is_read_through_its_paths_on_the_exchange_and_the_refresh(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec_with(&base, json!({
@@ -3045,7 +3045,7 @@ async fn a_nested_answer_is_read_through_its_paths_on_the_exchange_and_the_refre
 /// an OAuth code string) fails the connect with the provider's words.
 #[weft_db_macros::test]
 async fn a_refusal_answered_200_with_an_error_object_fails_the_connect(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "coexisting");
@@ -3064,7 +3064,7 @@ async fn a_refusal_answered_200_with_an_error_object_fails_the_connect(pool: Poo
 /// renew anyway connects as it always did.
 #[weft_db_macros::test]
 async fn a_renewable_token_with_no_expiry_is_refused_at_connect(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     *fake.next_refresh.lock().unwrap() = Some("refresh-1".into());
@@ -3094,7 +3094,7 @@ async fn a_renewable_token_with_no_expiry_is_refused_at_connect(pool: Pool) {
 /// Without the flag declared, `ok` is just data.
 #[weft_db_macros::test]
 async fn a_success_flag_refuses_only_where_the_recipe_declares_it(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     *fake.token_answer.lock().unwrap() = Some(json!({ "ok": false, "error": "invalid_code" }));
@@ -3146,7 +3146,7 @@ async fn a_success_flag_refuses_only_where_the_recipe_declares_it(pool: Pool) {
 /// conventional `error` field says.
 #[weft_db_macros::test]
 async fn a_refusal_at_a_declared_error_path_is_classified_by_its_code(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec_with(&base, json!({ "errorPath": "error_type" }));
@@ -3178,7 +3178,7 @@ async fn expire_now(pool: &Pool, id: uuid::Uuid) {
 /// refresh token.
 #[weft_db_macros::test]
 async fn a_renewal_naming_no_expiry_lasts_the_connections_lifetime(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "coexisting");
@@ -3214,7 +3214,7 @@ async fn a_renewal_naming_no_expiry_lasts_the_connections_lifetime(pool: Pool) {
 /// open.
 #[weft_db_macros::test]
 async fn an_unusable_renewal_expiry_lasts_the_connections_lifetime(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "coexisting");
@@ -3245,7 +3245,7 @@ async fn an_unusable_renewal_expiry_lasts_the_connections_lifetime(pool: Pool) {
 /// (it is not judged renewable off the stale refresh token).
 #[weft_db_macros::test]
 async fn after_exchange_drops_the_exchanges_refresh_token(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec_with(&base, json!({
@@ -3281,7 +3281,7 @@ async fn a_database_with_duplicate_exclusive_rows_folds_them_before_the_index(po
         .find(|m| m.group == "access_grant" && m.sql.contains("CREATE UNIQUE INDEX access_grant_one_exclusive"))
         .expect("a released migration builds access_grant_one_exclusive")
         .id;
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     // The database as it was before the contract part: no index, the
     // columns it drops still there, the contract still to run.
     pool.batch_execute(
@@ -3439,7 +3439,7 @@ async fn a_database_with_duplicate_exclusive_rows_folds_them_before_the_index(po
 /// upgrade instead, and leaves both rows as they were.
 #[weft_db_macros::test]
 async fn an_upgrade_signed_in_as_an_account_with_its_own_connection_is_refused(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = oauth_spec(&base, "exclusive");
@@ -3464,7 +3464,7 @@ async fn an_upgrade_signed_in_as_an_account_with_its_own_connection_is_refused(p
 /// the row unchanged.
 #[weft_db_macros::test]
 async fn a_published_spec_holding_a_nul_is_kept_exactly(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let mut spec = published_spec();
     spec.label = Some("self\u{0}run".into());
     let with_nul = || weft_access_store::PublishAccess { spec: spec.clone(), ..publish(&[("host", "db"), ("password", "p")]) };
@@ -3542,7 +3542,7 @@ fn invalid(e: anyhow::Error) -> String {
 /// a local install, every time it is opened, naming the ways that work.
 #[weft_db_macros::test]
 async fn a_connection_records_its_way_and_a_cloud_refuses_a_local_only_one(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     use InstallKind::{Cloud, Local};
     let grant = agent_connect(&pool, Local, Door::Own, Some("subscription"), &[("authJson", "{\"v\":1}")]).await.unwrap();
     assert_eq!(grant.way.as_deref(), Some("subscription"));
@@ -3666,7 +3666,7 @@ async fn renew_agent(pool: &Pool, id: uuid::Uuid, stale: &str) -> anyhow::Result
 /// the rotated refresh token is what the next renewal sends.
 #[weft_db_macros::test]
 async fn a_pasted_login_is_renewed_once_for_every_node_holding_it(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = renewed_login_spec(&base);
@@ -3714,7 +3714,7 @@ async fn a_pasted_login_is_renewed_once_for_every_node_holding_it(pool: Pool) {
 /// node relies on.
 #[weft_db_macros::test]
 async fn a_renewal_of_values_since_renewed_hands_the_new_ones(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = renewed_login_spec(&base);
@@ -3758,7 +3758,7 @@ async fn a_renewal_of_values_since_renewed_hands_the_new_ones(pool: Pool) {
 /// not work from is refused at the paste.
 #[weft_db_macros::test]
 async fn a_renewal_that_cannot_happen_says_to_reconnect(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let spec = renewed_login_spec(&base);

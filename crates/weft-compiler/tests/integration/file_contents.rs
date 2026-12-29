@@ -3,6 +3,7 @@
 //! (`weft_compiler::parse_only`), with the real compiler and the standard
 //! catalog. The build's program names the file's content
 //! (`weft_core::content`); the editor's holds the text.
+use crate::rig::stdlib;
 use weft_compiler::CompileFs;
 use weft_core::content::ContentRef;
 
@@ -11,20 +12,16 @@ a = Format(p: String) { template: @file(\"prompts/t.txt\"), p: tick.scheduledTim
 d = Debug { data: a.text }
 ";
 
-fn catalog() -> weft_catalog::FsCatalog {
-    weft_catalog::FsCatalog::discover(&weft_catalog::stdlib_root().unwrap()).unwrap()
-}
-
 /// The program a build of `MAIN` makes with `template` as the file.
 fn built(template: &str) -> weft_core::ProjectDefinition {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("prompts")).unwrap();
     std::fs::write(dir.path().join("prompts/t.txt"), template).unwrap();
-    let catalog = catalog();
+    let catalog = stdlib();
     let compiled =
-        weft_compiler::compile_program_with_contents(MAIN, uuid::Uuid::nil(), CompileFs::disk(dir.path()), &catalog, None).expect("compiles");
+        weft_compiler::compile_program_with_contents(MAIN, uuid::Uuid::nil(), CompileFs::disk(dir.path()), catalog, None).expect("compiles");
     // The build's own gate reads the program with its contents put back.
-    let left = weft_compiler::unsettled(&compiled, &catalog, CompileFs::disk(dir.path()));
+    let left = weft_compiler::unsettled(&compiled, catalog, CompileFs::disk(dir.path()));
     assert!(left.is_empty(), "{left:?}");
     compiled.definition
 }
@@ -38,18 +35,18 @@ fn the_builds_gate_reads_the_value_a_file_holds() {
     let main = "a = Text { value: \"hi\" }\noff = Debug\noff.data = a.value\noff._should_flow = @file(\"on.txt\", Boolean)\n";
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("on.txt"), "false").unwrap();
-    let catalog = catalog();
+    let catalog = stdlib();
     let compiled =
-        weft_compiler::compile_program_with_contents(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), &catalog, None).expect("compiles");
+        weft_compiler::compile_program_with_contents(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), catalog, None).expect("compiles");
     let program = &compiled.definition;
     assert!(program.broken.is_empty(), "{:?}", program.broken);
     let gate = program.nodes.iter().find(|node| node.id == "off").unwrap().port_literals["_should_flow"].clone();
     assert!(ContentRef::from_value(&gate).is_some(), "the built gate names the file's content: {gate}");
-    let left = weft_compiler::unsettled(&compiled, &catalog, CompileFs::disk(dir.path()));
+    let left = weft_compiler::unsettled(&compiled, catalog, CompileFs::disk(dir.path()));
     assert!(left.is_empty(), "{left:?}");
     let mut unread = compiled.clone();
     unread.contents.clear();
-    let unread = weft_compiler::unsettled(&unread, &catalog, CompileFs::disk(dir.path()));
+    let unread = weft_compiler::unsettled(&unread, catalog, CompileFs::disk(dir.path()));
     assert!(unread.iter().any(|d| d.message.contains("'on.txt'")), "{unread:?}");
 }
 
@@ -65,7 +62,7 @@ fn each_file_is_named_where_it_was_read() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("one.txt"), "same {{p}}").unwrap();
     std::fs::write(dir.path().join("two.txt"), "same {{p}}").unwrap();
-    let program = weft_compiler::compile_program(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), &catalog()).expect("compiles");
+    let program = weft_compiler::compile_program(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), stdlib()).expect("compiles");
     let path_of = |id: &str| {
         let node = program.nodes.iter().find(|node| node.id == id).unwrap();
         ContentRef::from_value(node.written_value("template").unwrap()).map(|content| content.path().to_string())
@@ -107,7 +104,7 @@ fn the_editor_reads_a_files_text() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("prompts")).unwrap();
     std::fs::write(dir.path().join("prompts/t.txt"), "hello {{p}}").unwrap();
-    let (program, _) = weft_compiler::parse_only(MAIN, uuid::Uuid::nil(), CompileFs::disk(dir.path()), &catalog(), None);
+    let (program, _) = weft_compiler::parse_only(MAIN, uuid::Uuid::nil(), CompileFs::disk(dir.path()), stdlib(), None);
     assert_eq!(template_of(&program), &serde_json::json!("hello {{p}}"));
     let node = program.nodes.iter().find(|node| node.id == "a").unwrap();
     assert_eq!(node.file_refs["template"].path, "prompts/t.txt", "the field is recorded as the file's");
@@ -122,7 +119,7 @@ fn a_content_marker_written_by_hand_is_refused() {
         "tick = Cron {{ cron: \"0 0 * * * *\" }}\na = Format(p: String) {{ template: {{\"__weft_content__\": {{\"sha256\": \"{hash}\", \"type\": \"String\", \"path\": \"x\"}}}}, p: tick.scheduledTime }}\n"
     );
     let dir = tempfile::tempdir().unwrap();
-    let program = weft_compiler::compile_program(&main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), &catalog()).expect("compiles around it");
+    let program = weft_compiler::compile_program(&main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), stdlib()).expect("compiles around it");
     assert!(
         program.broken.iter().any(|part| part.parts == ["a"] && part.why.contains("only a build writes")),
         "{:?}",
@@ -148,7 +145,7 @@ each.prefix = @file(\"prefix.txt\")
 ";
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("prefix.txt"), "hello").unwrap();
-    let catalog = catalog();
+    let catalog = stdlib();
     let loop_in = |program: &weft_core::ProjectDefinition| program.nodes.iter().find(|node| node.id == "each__in").expect("the loop's LoopIn").clone();
     let no_copy = |program: &weft_core::ProjectDefinition| {
         let each = program.groups.iter().find(|group| group.id == "each").expect("the loop");
@@ -158,17 +155,17 @@ each.prefix = @file(\"prefix.txt\")
     };
 
     let compiled =
-        weft_compiler::compile_program_with_contents(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), &catalog, None).expect("compiles");
+        weft_compiler::compile_program_with_contents(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), catalog, None).expect("compiles");
     let (program, contents) = (&compiled.definition, &compiled.contents);
     assert!(program.broken.is_empty(), "{:?}", program.broken);
     let content = ContentRef::from_value(&loop_in(program).port_literals["prefix"]).expect("the loop's input is named by its content");
     assert_eq!(content.path(), "prefix.txt");
     assert_eq!(contents.get(&content.id()).map(|value| (**value).clone()), Some(serde_json::json!("hello")));
     no_copy(program);
-    let left = weft_compiler::unsettled(&compiled, &catalog, CompileFs::disk(dir.path()));
+    let left = weft_compiler::unsettled(&compiled, catalog, CompileFs::disk(dir.path()));
     assert!(left.is_empty(), "{left:?}");
 
-    let (parsed, _) = weft_compiler::parse_only(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), &catalog, None);
+    let (parsed, _) = weft_compiler::parse_only(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), catalog, None);
     let loop_in = loop_in(&parsed);
     assert_eq!(loop_in.port_literals["prefix"], serde_json::json!("hello"));
     assert_eq!(loop_in.file_refs["prefix"].path, "prefix.txt", "the field is recorded as the file's");

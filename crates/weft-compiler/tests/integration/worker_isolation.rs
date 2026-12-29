@@ -8,18 +8,7 @@
 use weft_catalog::FsCatalog;
 use weft_compiler::build_plan::{plan_build_from, ImageKind, TagPolicy};
 
-fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
-    std::fs::create_dir_all(dst).expect("mkdir");
-    for entry in std::fs::read_dir(src).expect("read dir") {
-        let entry = entry.expect("dir entry");
-        let to = dst.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_dir(&entry.path(), &to);
-        } else {
-            std::fs::copy(entry.path(), &to).expect("copy file");
-        }
-    }
-}
+use crate::rig::copy_dir;
 
 fn empty_definition() -> weft_core::project::ProjectDefinition {
     weft_core::project::ProjectDefinition {

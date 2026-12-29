@@ -17,18 +17,15 @@
 # `cp -a`: cargo decides a compiled unit is fresh by comparing mtimes,
 # so the artifacts must reach the image with the ones cargo gave them.
 #
-# Ownership is read off the file name, which is how cargo names things:
-# a unit of crate `c` is `libc-<hash>.rlib` in `deps/` and `c-<hash>` in
-# `.fingerprint/` and `build/`. Weft's own are the ones called `weft*`
-# or `pkg_*`; nothing on crates.io is.
+# Ownership is read off the folder cargo keeps a package's compiled
+# units in, `release/build/<package>/` (cargo from 1.101, the one
+# `rust-toolchain.toml` pins): the artifacts, the fingerprints and the
+# build script output of every unit of the package are under it. Weft's
+# own are the ones called `weft*` or `pkg_*`; nothing on crates.io is.
 #
-# BOTH spellings are matched because cargo uses both: `deps/` names a
-# unit by its CRATE name, where the hyphens are underscores
-# (`libweft_core-<hash>.rlib`), while `.fingerprint/` and `build/` name
-# it by its PACKAGE name, hyphens intact (`weft-core-<hash>/`). Matching
-# only the underscore form left every weft fingerprint in the big half,
-# where its contents moved on every engine edit and cost that layer its
-# cache, which is the whole point of the split.
+# BOTH spellings are matched because a package may use either: the engine
+# crates have hyphens (`weft-core`), the stdlib package crates an
+# underscore (`pkg_basic`).
 #
 # An unknown name goes to the big half, which is the safe side: being
 # wrong there costs one slow build the first time that file appears,
@@ -54,18 +51,14 @@ for entry in "$target"/* "$target"/.[!.]*; do
   cp -a "$entry" "$out/weft/"
 done
 
-# The three directories cargo fills per compiled unit, split by owner.
-for dir in deps build .fingerprint; do
-  [ -d "$release/$dir" ] || continue
-  mkdir -p "$out/vendor/release/$dir" "$out/weft/release/$dir"
-  for entry in "$release/$dir"/* "$release/$dir"/.[!.]*; do
-    [ -e "$entry" ] || continue
-    name="${entry##*/}"
-    case "${name#lib}" in
-      weft_*|weft-*|pkg_*|pkg-*) cp -a "$entry" "$out/weft/release/$dir/" ;;
-      *)            cp -a "$entry" "$out/vendor/release/$dir/" ;;
-    esac
-  done
+# The folder per package, split by owner.
+mkdir -p "$out/vendor/release/build" "$out/weft/release/build"
+for entry in "$release/build"/* "$release/build"/.[!.]*; do
+  [ -e "$entry" ] || continue
+  case "${entry##*/}" in
+    weft_*|weft-*|pkg_*|pkg-*) cp -a "$entry" "$out/weft/release/build/" ;;
+    *)            cp -a "$entry" "$out/vendor/release/build/" ;;
+  esac
 done
 
 # What is left directly under `release/`: the linked stock binary and
@@ -74,9 +67,7 @@ done
 # the small half.
 for entry in "$release"/* "$release"/.[!.]*; do
   [ -e "$entry" ] || continue
-  case "${entry##*/}" in
-    deps|build|.fingerprint) continue ;;
-  esac
+  [ "${entry##*/}" = "build" ] && continue
   cp -a "$entry" "$out/weft/release/"
 done
 

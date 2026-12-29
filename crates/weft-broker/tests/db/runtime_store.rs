@@ -82,9 +82,7 @@ fn big() -> TestEntitlements {
 }
 
 async fn store(pool: &Pool) -> (Arc<RuntimeStore>, Arc<FakeObjectStore>, Arc<FakeClock>) {
-    weft_task_store::apply_groups(pool, &[&weft_broker::runtime_store::GROUP, &weft_task_store::unanswered::GROUP])
-        .await
-        .unwrap();
+    weft_task_store::db::testing::with_groups(pool, &[&weft_broker::runtime_store::GROUP, &weft_task_store::unanswered::GROUP]).await;
     // Every write of a failure (a reap the bucket refused) reads these.
     weft_task_store::unanswered::judged_run_columns(pool).await.unwrap();
     let clock = FakeClock::new();

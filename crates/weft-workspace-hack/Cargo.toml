@@ -240,3 +240,10 @@ tokio-util = { version = "0.7", features = ["codec", "io"] }
 tower = { version = "0.5", default-features = false, features = ["retry", "timeout"] }
 
 ### END HAKARI SECTION
+
+# Not the workspace's lints: there is no code here. And none of the
+# dependencies above is used, on purpose (each is listed so cargo turns
+# its features on once for the whole workspace), which cargo would
+# otherwise warn about on every build.
+[lints.cargo]
+unused_dependencies = "allow"

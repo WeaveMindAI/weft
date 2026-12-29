@@ -3,12 +3,8 @@
 
 use weft_catalog::{stdlib_root, FsCatalog};
 use weft_compiler::validate::validate;
-use crate::rig::{compile, enrich};
+use crate::rig::{compile, enrich, stdlib};
 use weft_compiler::{CompileFs, Diagnostic, Severity};
-
-fn catalog() -> FsCatalog {
-    FsCatalog::discover(&stdlib_root().expect("stdlib root")).expect("stdlib catalog")
-}
 
 /// The sources here are validated as a COMPONENT file (parsed under a
 /// source name), so the ones written as one anonymous top-level group,
@@ -21,7 +17,7 @@ fn parse_enrich(source: &str) -> weft_core::ProjectDefinition {
     use weft_compiler::weft_compiler::IncludeMode;
     let mut project = compile_with_mode(source, uuid::Uuid::new_v4(), CompileFs::none(), IncludeMode::Full, COMPONENT)
         .expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     project
 }
 
@@ -68,7 +64,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
         .remove("parallel")
         .expect("parallel was materialized by flatten");
 
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"loop-config-missing-parallel"),
         "expected loud missing-parallel invariant error, got: {:?}",
@@ -86,7 +82,7 @@ out = Debug
 out.data = hi.value
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "unexpected errors: {:?}", d);
 }
 
@@ -104,7 +100,7 @@ out = Debug
 out.data = f.file
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hits: Vec<_> =
         d.iter().filter(|e| e.code.as_deref() == Some("double-driven-port")).collect();
     assert_eq!(hits.len(), 1, "expected one double-driven-port error, got {d:?}");
@@ -118,7 +114,7 @@ out = Debug
 out.data = f.file
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         !codes(&d).contains(&"double-driven-port"),
         "body-only config must not trip the rule: {d:?}"
@@ -137,7 +133,7 @@ out = Debug
 out.data = n.response
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hit = d.iter().find(|e| e.code.as_deref() == Some("input-accepts"));
     assert!(hit.is_some_and(|e| e.message.contains("`params` accepts: wire")), "braces literal on a wire-only port must error: {d:?}");
 
@@ -151,7 +147,7 @@ out = Debug
 out.data = n.response
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hit = d.iter().find(|e| e.code.as_deref() == Some("input-accepts"));
     assert!(hit.is_some_and(|e| e.message.contains("`params` accepts: wire")), "statement literal on a wire-only port must error: {d:?}");
 
@@ -162,7 +158,7 @@ out.data = n.response
 n = MediaDisplay { media: @asset("a.png", Image) }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"input-accepts") && !codes(&d).contains(&"config-type-mismatch"), "{d:?}");
     let node = project.nodes.iter().find(|n| n.id == "n").unwrap();
     assert!(node.port_literals.contains_key("media"), "{:?}", node.port_literals);
@@ -175,7 +171,7 @@ n = MediaDisplay { media: @asset("a.png", Image) }
 n = MediaDisplay { media: "not-a-file" }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"config-type-mismatch"), "{d:?}");
     assert!(!codes(&d).contains(&"input-accepts"), "{d:?}");
     let project = parse_enrich(
@@ -183,7 +179,7 @@ n = MediaDisplay { media: "not-a-file" }
 n = FalUpscaleImage { image: @asset("a.mp4", Video) }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"config-type-mismatch"), "a Video marker on an Image port: {d:?}");
 
     // A wire-only port that is BOTH wired and written is one mistake,
@@ -200,7 +196,7 @@ out = Debug
 out.data = n.response
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"double-driven-port"), "{d:?}");
     assert!(!codes(&d).contains(&"input-accepts"), "double-driven-port owns the wired-and-written case: {d:?}");
 }
@@ -215,7 +211,7 @@ fn a_value_on_an_output_of_a_fixed_node_is_refused() {
 r = Range { to: 3, values: [1] }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hit = d.iter().find(|e| e.code.as_deref() == Some("value-on-output")).unwrap_or_else(|| panic!("{d:?}"));
     assert!(hit.message.contains("'values' is an output port") && hit.message.contains("`r.values`"), "{}", hit.message);
     assert!(!codes(&d).contains(&"undeclared-port-no-custom"), "one finding, the precise one: {d:?}");
@@ -237,7 +233,7 @@ fn a_written_gate_must_be_a_boolean() {
         // the ones that reach the gate check.
         for value in ["\"yes\"", "1", "[true]"] {
             let project = parse_enrich(&format!("t = Text {{ value: \"x\", {gate}: {value} }}"));
-            let d = validate(&project, &catalog());
+            let d = validate(&project, stdlib());
             let hit = d
                 .iter()
                 .find(|e| e.code.as_deref() == Some("gate-not-boolean"))
@@ -249,9 +245,9 @@ fn a_written_gate_must_be_a_boolean() {
         // A boolean written either way passes, as does a wire, whose
         // value nobody can know before the run.
         let project = parse_enrich(&format!("t = Text {{ value: \"x\", {gate}: true }}"));
-        assert!(!codes(&validate(&project, &catalog())).contains(&"gate-not-boolean"));
+        assert!(!codes(&validate(&project, stdlib())).contains(&"gate-not-boolean"));
         let project = parse_enrich(&format!("t = Text {{ value: \"x\" }}\nt.{gate} = false"));
-        assert!(!codes(&validate(&project, &catalog())).contains(&"gate-not-boolean"));
+        assert!(!codes(&validate(&project, stdlib())).contains(&"gate-not-boolean"));
     }
 }
 
@@ -261,7 +257,7 @@ fn node_named_after_a_type_is_flagged() {
     // `Debug.port` reference would parse as an inline Debug node. Flagged as a
     // reserved-name error on the declaration line (line 1 here).
     let project = parse_enrich("Debug = Debug {}\n");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let reserved: Vec<_> = d.iter().filter(|e| e.code.as_deref() == Some("reserved-name")).collect();
     assert_eq!(reserved.len(), 1, "expected one reserved-name error, got {d:?}");
     assert_eq!(reserved[0].line, 1, "must point at the declaration line");
@@ -274,7 +270,7 @@ fn node_named_after_a_type_inside_a_group_is_flagged() {
     // scoped id `grp.Debug`, but the source reference is still local `Debug.port`.
     // The check must compare the local segment, not the scoped id.
     let project = parse_enrich("grp = Group() -> () {\n  Debug = Debug {}\n}\n");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let reserved: Vec<_> = d.iter().filter(|e| e.code.as_deref() == Some("reserved-name")).collect();
     assert_eq!(reserved.len(), 1, "nested type-named node must be flagged, got {d:?}");
     assert!(reserved[0].message.contains("'Debug'"), "message names the local id: {:?}", reserved[0].message);
@@ -292,7 +288,7 @@ two = Text { value: "b" }
 "#,
     );
     project.nodes[1].id = "one".into();
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"duplicate-node-id"), "{d:?}");
 }
 
@@ -307,7 +303,7 @@ out.data = hello.value
     );
     // Corrupt the edge to a typo'd input port name.
     project.edges[0].target_handle = Some("dat".into());
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hit = d
         .iter()
         .find(|x| x.code.as_deref() == Some("unknown-target-port"))
@@ -342,7 +338,7 @@ out.data = a.value
         source_file: None,
     };
     project.edges.push(dup);
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"duplicate-input-port"), "{d:?}");
 }
 
@@ -360,7 +356,7 @@ out.data = one.value
     one.outputs[0].port_type = WeftType::primitive(WeftPrimitive::Number);
     let out = project.nodes.iter_mut().find(|n| n.id == "out").unwrap();
     out.inputs[0].port_type = WeftType::primitive(WeftPrimitive::String);
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"type-mismatch"), "{d:?}");
 }
 
@@ -398,7 +394,7 @@ t = Text
         keeps_blank: false,
     });
     t.port_literals.insert("value".into(), serde_json::json!({"not": "a string"}));
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"config-type-mismatch"), "{d:?}");
 }
 
@@ -432,7 +428,7 @@ t = Text { value: "ok" }
         requires_values: None,
         keeps_blank: false,
     });
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"required-port-unmet"), "{d:?}");
 }
 
@@ -446,7 +442,7 @@ out.data = a.value
 "#,
     );
     project.edges[0].source = "ghost".into();
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"unknown-source-node"), "{d:?}");
 }
 
@@ -465,13 +461,13 @@ fn top_level_include_does_not_make_project_look_like_a_component() {
 
     let src = "c = @include(\"comp.weft\")\nc.raw = Text { value: \"hi\" }.value\n";
     let mut p = compile(src, uuid::Uuid::new_v4(), CompileFs::disk(dir.path())).expect("compile");
-    enrich(&mut p, &catalog()).expect("enrich");
+    enrich(&mut p, stdlib()).expect("enrich");
     let included = p.groups.iter().find(|g| g.id == "c").expect("the include is a group of the project");
     assert!(
         !included.anonymous,
         "an included group is a node of the project, not a component's own root: {included:?}"
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(d.is_empty(), "the include compiles clean: {d:?}");
 }
 
@@ -486,7 +482,7 @@ fn top_level_include_does_not_make_project_look_like_a_component() {
 fn a_value_matches_rule_fires_only_when_the_pattern_matches() {
     // path starts with `/` -> the rule fires (warning).
     let with_slash = parse_enrich("t = Route { path: \"/hook\", auth: \"none\" }\n");
-    let d = validate(&with_slash, &catalog());
+    let d = validate(&with_slash, stdlib());
     assert!(
         d.iter().any(|x| x.message.contains("path starts with '/'")),
         "the `matches` rule must fire for a leading slash: {d:?}"
@@ -494,7 +490,7 @@ fn a_value_matches_rule_fires_only_when_the_pattern_matches() {
 
     // path without a leading slash -> no rule.
     let no_slash = parse_enrich("t = Route { path: \"hook\", auth: \"none\" }\n");
-    let d2 = validate(&no_slash, &catalog());
+    let d2 = validate(&no_slash, stdlib());
     assert!(
         !d2.iter().any(|x| x.message.contains("path starts with '/'")),
         "the `matches` rule must NOT fire without a leading slash: {d2:?}"
@@ -504,7 +500,7 @@ fn a_value_matches_rule_fires_only_when_the_pattern_matches() {
     // match, matching every sibling ConfigX condition; the old `unwrap_or(true)`
     // wrongly fired this).
     let absent = parse_enrich("t = Route { auth: \"none\" }\n");
-    let d3 = validate(&absent, &catalog());
+    let d3 = validate(&absent, stdlib());
     assert!(
         !d3.iter().any(|x| x.message.contains("path starts with '/'")),
         "the `matches` rule must NOT fire when the field is absent: {d3:?}"
@@ -517,7 +513,7 @@ fn a_value_matches_rule_fires_only_when_the_pattern_matches() {
 #[test]
 fn an_unrecorded_route_that_outlives_its_caller_is_refused() {
     let both = parse_enrich("t = Route { path: \"status\", recorded: false, outlivesCaller: true, auth: \"none\" }\n");
-    let d = validate(&both, &catalog());
+    let d = validate(&both, stdlib());
     let hit = errors(&d).into_iter().find(|x| x.code.as_deref() == Some("run-settings")).unwrap_or_else(|| panic!("{d:?}"));
     assert!(hit.message.contains("outlivesCaller") && hit.message.contains("recorded"), "{}", hit.message);
 }
@@ -531,12 +527,12 @@ fn a_durable_trigger_that_is_not_recorded_is_refused() {
         "t = Route { path: \"pay\", durable: true, recorded: false, auth: \"none\" }\n",
         "t = Cron { cron: \"0 * * * *\", durable: true, recorded: false }\n",
     ] {
-        let d = validate(&parse_enrich(source), &catalog());
+        let d = validate(&parse_enrich(source), stdlib());
         let hit = errors(&d).into_iter().find(|x| x.code.as_deref() == Some("run-settings")).unwrap_or_else(|| panic!("{source}: {d:?}"));
         assert!(hit.message.contains("durable") && hit.message.contains("recorded"), "{}", hit.message);
     }
     let fine = parse_enrich("t = Route { path: \"pay\", durable: true, auth: \"none\" }\n");
-    assert!(!validate(&fine, &catalog()).iter().any(|x| x.code.as_deref() == Some("run-settings")));
+    assert!(!validate(&fine, stdlib()).iter().any(|x| x.code.as_deref() == Some("run-settings")));
 }
 
 /// `LlmInference` answers text on `response` and takes no added output
@@ -554,7 +550,7 @@ fn llm_inference_takes_no_added_output_ports() {
         COMPONENT,
     )
     .expect("compile ok");
-    let err = enrich(&mut project, &catalog()).expect_err("an added output is refused");
+    let err = enrich(&mut project, stdlib()).expect_err("an added output is refused");
     assert!(format!("{err:?}").contains("does not support custom output ports"), "{err:?}");
 
     let json = parse_enrich("n = LlmInferenceJson -> (response: { verdict: String, score: Number }) { prompt: \"judge\" }\n");
@@ -568,7 +564,7 @@ fn parse_enrich_lenient(source: &str) -> (weft_core::ProjectDefinition, Vec<weft
     use weft_compiler::weft_compiler::{compile_lenient, IncludeMode};
     let (mut project, errs) = compile_lenient(source, uuid::Uuid::new_v4(), CompileFs::none(), IncludeMode::Interface, COMPONENT);
     // Use lenient enrich so an unknown type doesn't bail before validate runs.
-    let _ = weft_compiler::enrich::enrich_collecting(&mut project, &catalog(), weft_compiler::enrich::EnrichPolicy::Lenient);
+    let _ = weft_compiler::enrich::enrich_collecting(&mut project, stdlib(), weft_compiler::enrich::EnrichPolicy::Lenient);
     (project, errs)
 }
 
@@ -587,7 +583,7 @@ self.results = p.value
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let cs = codes(&d);
     assert!(!cs.contains(&"loop-parallel-not-boolean"), "no parallel diagnostic: {cs:?}");
     assert!(!cs.contains(&"parallel-without-over"), "no parallel-without-over: {cs:?}");
@@ -625,7 +621,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let cs = codes(&d);
     assert!(cs.contains(&"loop-parallel-not-boolean"), "{cs:?}");
 }
@@ -645,7 +641,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let cs = codes(&d);
     assert!(cs.contains(&"loop-unknown-config-field"), "{cs:?}");
 }
@@ -668,7 +664,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hits: Vec<_> = d.iter().filter(|e| e.code.as_deref() == Some("loop-unknown-config-field")).collect();
     assert_eq!(hits.len(), 2, "{d:?}");
     for key in ["'max_iters'", "'trim_on_mismatch'"] {
@@ -693,7 +689,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let cs = codes(&d);
     assert!(cs.contains(&"loop-max-iters-not-integer"), "{cs:?}");
     assert!(cs.contains(&"loop-trim-not-boolean"), "{cs:?}");
@@ -713,7 +709,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null], acc: String) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"parallel-with-carry"), "expected parallel-with-carry, got {:?}", codes(&d));
 }
 
@@ -726,7 +722,7 @@ my = Loop() -> () {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"parallel-without-over"), "expected parallel-without-over, got {:?}", codes(&d));
 }
 
@@ -743,7 +739,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"parallel-with-done"), "expected parallel-with-done, got {:?}", codes(&d));
 }
 
@@ -759,7 +755,7 @@ my = Loop() -> () {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"loop-unbounded-no-termination"),
         "expected loop-unbounded-no-termination, got {:?}", codes(&d));
 }
@@ -777,7 +773,7 @@ my = Loop() -> () {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"loop-unbounded-no-termination"),
         "done-wired loop must not be flagged unbounded, got {:?}", codes(&d));
 }
@@ -793,7 +789,7 @@ my = Loop() -> () {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"loop-unbounded-no-termination"),
         "maxIters-capped loop must not be flagged unbounded, got {:?}", codes(&d));
 }
@@ -809,7 +805,7 @@ my = Loop(items: List[String]) -> (items: String) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"over-and-carry-overlap"), "expected over-and-carry-overlap, got {:?}", codes(&d));
 }
 
@@ -825,7 +821,7 @@ my = Loop(items: List[String]) -> (results: List[String]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"gather-output-must-be-nullable"),
         "expected gather-output-must-be-nullable, got {:?}", codes(&d));
 }
@@ -842,7 +838,7 @@ my = Loop(index: Number, items: List[String]) -> (results: List[String | Null]) 
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"reserved-port-name"),
         "expected reserved-port-name for 'index' input, got {:?}", codes(&d));
 }
@@ -860,7 +856,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null], done: Boolean) 
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"reserved-port-name"),
         "expected reserved-port-name for 'done' output, got {:?}", codes(&d));
 }
@@ -877,7 +873,7 @@ my = Loop(threshold: Number) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"over-not-a-list"),
         "expected over-not-a-list, got {:?}", codes(&d));
 }
@@ -894,7 +890,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"loop-over-unknown-port"),
         "expected loop-over-unknown-port, got {:?}", codes(&d));
 }
@@ -912,7 +908,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"loop-carry-unknown-port"),
         "expected loop-carry-unknown-port, got {:?}", codes(&d));
 }
@@ -930,7 +926,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let only_loop_errors: Vec<&str> = d.iter()
         .filter(|x| x.severity == Severity::Error)
         .filter_map(|x| x.code.as_deref())
@@ -954,7 +950,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null], acc: String) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let only_loop_errors: Vec<&str> = d.iter()
         .filter(|x| x.severity == Severity::Error)
         .filter_map(|x| x.code.as_deref())
@@ -985,7 +981,7 @@ my_loop = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let loop_errs: Vec<&str> = d.iter()
         .filter(|x| x.severity == Severity::Error)
         .filter_map(|x| x.code.as_deref())
@@ -1056,7 +1052,7 @@ kept = KeepFile { ttlDays: 30 }
 kept.file = fetch.file
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "storage chain should validate clean: {:?}", d);
 }
 
@@ -1074,7 +1070,7 @@ fetch = FetchToStorage -> (file: Number)
         CompileFs::none(),
     )
     .expect("compile ok");
-    let err = enrich(&mut project, &catalog());
+    let err = enrich(&mut project, stdlib());
     assert!(err.is_err(), "narrowing File to Number must be rejected");
     let msg = format!("{:?}", err.unwrap_err());
     assert!(
@@ -1109,7 +1105,7 @@ out.data = b.value
         span: None,
         source_file: None,
     });
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"graph-cycle"), "{d:?}");
 }
 
@@ -1136,9 +1132,9 @@ a.value = l.seed
 "#
         )
     };
-    let waits = validate(&parse_enrich(&looped("a.value")), &catalog());
+    let waits = validate(&parse_enrich(&looped("a.value")), stdlib());
     assert!(codes(&waits).contains(&"graph-cycle"), "{waits:?}");
-    let chain = validate(&parse_enrich(&looped("list.value")), &catalog());
+    let chain = validate(&parse_enrich(&looped("list.value")), stdlib());
     assert!(!codes(&chain).contains(&"graph-cycle"), "{chain:?}");
 }
 
@@ -1156,7 +1152,7 @@ out = Debug
 out.data = t2.submitted
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"trigger-into-trigger"), "{d:?}");
 }
 
@@ -1173,7 +1169,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"trigger-in-loop"), "{d:?}");
 }
 
@@ -1191,13 +1187,13 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::disk(dir.path())).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
-    let d = validate(&project, &catalog());
+    enrich(&mut project, stdlib()).expect("enrich ok");
+    let d = validate(&project, stdlib());
     let found = d.iter().find(|d| d.code.as_deref() == Some("trigger-in-loop")).unwrap_or_else(|| panic!("{d:?}"));
     assert!(found.message.contains("'t' is in an included file that 'my.c' includes from inside the Loop 'my'"), "{}", found.message);
     let mut project = compile("c = @include(\"timer.weft\")\n", uuid::Uuid::new_v4(), CompileFs::disk(dir.path())).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
-    assert!(!codes(&validate(&project, &catalog())).contains(&"trigger-in-loop"));
+    enrich(&mut project, stdlib()).expect("enrich ok");
+    assert!(!codes(&validate(&project, stdlib())).contains(&"trigger-in-loop"));
 }
 
 #[test]
@@ -1220,7 +1216,7 @@ my = Loop(items: List[String]) -> (results: List[String]) {
         .find(|n| n.id == "my.p")
         .expect("the body's node is present")
         .requires_infra = true;
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"infra-in-loop"), "{d:?}");
 }
 
@@ -1244,7 +1240,7 @@ sink.data = mid.data
         .find(|n| n.id == "sink")
         .expect("sink present")
         .requires_infra = true;
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"trigger-into-infra"), "{d:?}");
 }
 
@@ -1263,7 +1259,7 @@ out = Debug
 out.data = req.body
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"input-accepts"), "a setting is wireable by default: {d:?}");
 
     // HumanQuery's `fields` is the list its ports come from: the
@@ -1275,7 +1271,7 @@ q = HumanQuery { title: "t" }
 q.fields = src.fields
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hit = d.iter().find(|e| e.code.as_deref() == Some("input-accepts"));
     assert!(hit.is_some_and(|e| e.message.contains("read by the compiler")), "{d:?}");
 
@@ -1284,7 +1280,7 @@ q.fields = src.fields
 q = HumanQuery { title: "t", fields: @asset("https://x/fields.json", List[JsonDict]) }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hit = d.iter().find(|e| e.code.as_deref() == Some("input-accepts"));
     assert!(hit.is_some_and(|e| e.message.contains("no @file, no @asset")), "{d:?}");
 }
@@ -1301,7 +1297,7 @@ q = HumanQuery { title: "t" }
 q.fields = n.values
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let cs = codes(&d);
     assert!(cs.contains(&"input-accepts"), "{d:?}");
     assert!(!cs.contains(&"type-mismatch"), "one mistake, one diagnostic: {d:?}");
@@ -1356,7 +1352,7 @@ send = SlackSendMessage { channel: {"id": "C42", "label": "#general"}, text: "hi
 send.account = ws.access
 "##,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         !codes(&d).contains(&"config-type-mismatch"),
         "the {{id, label}} pick form is legal on a remote_select: {d:?}"
@@ -1373,7 +1369,7 @@ out = Debug
 out.data = cfg.params
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"literal-out-of-range"), "{:?}", d);
 
     let project = parse_enrich(
@@ -1383,7 +1379,7 @@ out = Debug
 out.data = cfg.params
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"literal-out-of-range"), "{:?}", d);
 }
 
@@ -1397,7 +1393,7 @@ out = Debug
 out.data = req.body
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let refusal = d.iter().find(|d| d.code.as_deref() == Some("literal-not-an-option")).unwrap_or_else(|| panic!("{d:?}"));
     assert!(refusal.message.contains("'FETCH' is not one of the options"), "{}", refusal.message);
     assert!(refusal.message.contains("'GET', 'POST'"), "{}", refusal.message);
@@ -1409,7 +1405,7 @@ out = Debug
 out.data = req.body
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"literal-not-an-option"), "{:?}", d);
 }
 
@@ -1424,7 +1420,7 @@ out = Debug
 out.data = cfg.params
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"literal-not-an-option"), "{:?}", d);
 }
 
@@ -1440,7 +1436,7 @@ out = Debug
 out.data = req.body
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         !codes(&d).contains(&"required-port-unmet"),
         "a defaulted required input needs no driver: {:?}",
@@ -1458,7 +1454,7 @@ q = HumanQuery(fields: List[JsonDict]) { title: "t" }
         CompileFs::none(),
     )
     .expect("compile ok");
-    let err = enrich(&mut project, &catalog()).expect_err("a compiler-read input as a port must fail enrich");
+    let err = enrich(&mut project, stdlib()).expect_err("a compiler-read input as a port must fail enrich");
     let msg = err;
     assert!(msg.contains("read by the compiler"), "{msg}");
 }
@@ -1475,7 +1471,7 @@ out = Debug
 out.data = cfg.params
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"config-type-mismatch"), "{:?}", d);
     let cfg = project.nodes.iter().find(|n| n.id == "cfg").unwrap();
     assert_eq!(
@@ -1492,7 +1488,7 @@ out = Debug
 out.data = cfg.params
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"literal-out-of-range"), "{:?}", d);
 
     // A genuinely uncastable literal still fails loudly.
@@ -1503,7 +1499,7 @@ out = Debug
 out.data = cfg.params
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"config-type-mismatch"), "{:?}", d);
 }
 
@@ -1522,7 +1518,7 @@ out = Debug
 out.data = c.value
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "String -> Number cast must be clean: {:?}", errors(&d));
 
     // A structured dict into a Number: nonsense, refused at compile time.
@@ -1537,7 +1533,7 @@ out = Debug
 out.data = c.value
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"cast-not-allowed"),
         "JsonDict -> Number must die at compile time: {:?}",
@@ -1565,7 +1561,7 @@ sink.data = count.n
             source,
             uuid::Uuid::new_v4(),
             CompileFs::none(),
-            &catalog(),
+            stdlib(),
             weft_compiler::validate::ValidationMode::Structural,
             None,
         );
@@ -1601,7 +1597,7 @@ out = Debug
 out.data = c.value
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"unresolved-typevar"),
         "a Cast output nothing pins must be refused: {:?}",
@@ -1624,7 +1620,7 @@ use.n = c.value
     );
     let c = project.nodes.iter().find(|n| n.id == "c").expect("cast");
     assert_eq!(c.outputs[0].port_type.to_string(), "Number");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"unresolved-typevar") && !codes(&d).contains(&"cast-not-allowed"), "{d:?}");
 }
 
@@ -1655,7 +1651,7 @@ bye.code = 1000
     let sock = project.nodes.iter().find(|n| n.id == "sock").expect("the socket node");
     let inbound = sock.outputs.iter().find(|p| p.name == "inbound").expect("inbound port");
     assert_eq!(inbound.port_type.to_string(), "Generator[JsonDict]", "the declaration resolves the element");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "expected a clean socket loop, got {:?}", errors(&d));
 }
 
@@ -1675,11 +1671,11 @@ turn = Loop(msg: Generator[JsonDict]) -> (results: List[Boolean | Null]) {
 turn.msg = sock.inbound
 "#;
     let (project, _) = parse_enrich_lenient(&format!("sock = Socket {{ path: \"chat\", auth: \"none\" }}\n{loop_over}"));
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"unresolved-typevar") && !codes(&d).contains(&"type-mismatch"), "{:?}", errors(&d));
 
     let (project, _) = parse_enrich_lenient("sock = Socket { path: \"chat\", dataType: \"text\", auth: \"none\" }\n");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         errors(&d).iter().any(|x| x.message.contains("text messages")),
         "a text socket left at JsonDict is refused, got {:?}",
@@ -1700,7 +1696,7 @@ answer.body = hello.body.name
 "#,
     );
     assert!(errs.is_empty(), "compiles: {errs:?}");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "a typed body's field wires clean, got {:?}", errors(&d));
 
     let (project, errs) = parse_enrich_lenient(
@@ -1711,7 +1707,7 @@ answer.body = ping.path
 "#,
     );
     assert!(errs.is_empty(), "compiles: {errs:?}");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "a bodiless route wires clean, got {:?}", errors(&d));
 }
 
@@ -1733,7 +1729,7 @@ out.bus = live.stream
 "#,
     );
     assert!(errs.is_empty(), "compiles: {errs:?}");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "a bus into Stream wires clean, got {:?}", errors(&d));
 }
 
@@ -1756,7 +1752,7 @@ out = Debug
 out.data = my.results
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "expected a clean stream loop, got {:?}", errors(&d));
 }
 
@@ -1779,7 +1775,7 @@ out = Debug
 out.data = my.results
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "expected a clean parallel stream loop, got {:?}", errors(&d));
 }
 
@@ -1800,7 +1796,7 @@ out = Debug
 out.data = my.results
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"over-stream-not-alone"),
         "expected over-stream-not-alone, got {:?}",
@@ -1825,7 +1821,7 @@ out = Debug
 out.data = my.results
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-not-iterated"),
         "expected generator-not-iterated, got {:?}",
@@ -1846,7 +1842,7 @@ out = Debug
 out.data = a.done
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-multiple-consumers"),
         "expected generator-multiple-consumers, got {:?}",
@@ -1869,7 +1865,7 @@ out = Debug
 out.data = grp.done
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-through-group"),
         "expected generator-through-group, got {:?}",
@@ -1901,7 +1897,7 @@ Group(rows: Generator[Number]) -> (done: Boolean) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-through-group"),
         "expected generator-through-group on the project input boundary, got {:?}",
@@ -1918,7 +1914,7 @@ out = Debug
 out.data = p.done
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-in-container"),
         "expected generator-in-container, got {:?}",
@@ -1942,7 +1938,7 @@ out = Debug
 out.data = my.results
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-not-carriable"),
         "expected generator-not-carriable, got {:?}",
@@ -1964,7 +1960,7 @@ out = Debug
 out.data = nums.values
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-into-generic-port"),
         "expected generator-into-generic-port, got {:?}",
@@ -1997,7 +1993,7 @@ out = Debug
 out.data = my.results
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-input-must-be-required"),
         "expected generator-input-must-be-required on the loop's over port, got {:?}",
@@ -2019,7 +2015,7 @@ out = Debug
 out.data = p.done
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-into-generic-port"),
         "expected generator-into-generic-port on the generic source, got {:?}",
@@ -2059,7 +2055,7 @@ out.data = p.done
         "Generator[Number]",
         "the element binds from the source"
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "a bound generic stream port is clean: {:?}", errors(&d));
 }
 
@@ -2079,7 +2075,7 @@ out = Debug
 out.data = p.done
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert_eq!(
         codes(&d).iter().filter(|c| **c == "generator-into-generic-port").count(),
         1,
@@ -2110,7 +2106,7 @@ out = Debug
 out.data = p.done
 "#
         ));
-        let d = validate(&project, &catalog());
+        let d = validate(&project, stdlib());
         assert!(
             codes(&d).contains(&"generator-into-generic-port"),
             "{target}: expected generator-into-generic-port, got {:?}",
@@ -2132,7 +2128,7 @@ out = Debug
 out.data = p.done
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"type-mismatch"),
         "expected type-mismatch, got {:?}",
@@ -2149,7 +2145,7 @@ out = Debug
 out.data = p.done
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-in-container"),
         "expected generator-in-container for Generator[Generator[..]], got {:?}",
@@ -2166,7 +2162,7 @@ out = Debug
 out.data = p.xs
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-in-container"),
         "expected generator-in-container on the OUTPUT side, got {:?}",
@@ -2187,7 +2183,7 @@ out = Debug
 out.data = p.done
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-input-must-be-required"),
         "expected generator-input-must-be-required, got {:?}",
@@ -2214,7 +2210,7 @@ out = Debug
 out.data = my.results
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"generator-through-group"),
         "expected generator-through-group on the LoopOut edge, got {:?}",
@@ -2241,7 +2237,7 @@ out = Debug
 out.data = my.results
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"over-stream-not-alone"),
         "expected over-stream-not-alone for two streams, got {:?}",
@@ -2262,7 +2258,7 @@ out = Debug
 out.data = p.done
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"type-mismatch"),
         "expected type-mismatch, got {:?}",
@@ -2302,7 +2298,7 @@ b.data = a.value
         .and_then(|n| n.inputs.first_mut())
         .expect("b.data present")
         .port_type = named("Generator[String]");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"named-type-conflict"),
         "expected named-type-conflict, got {:?}",
@@ -2317,7 +2313,7 @@ b.data = a.value
 #[test]
 fn a_restatement_contradicting_the_declared_type_is_rejected() {
     struct DeclaringCatalog {
-        inner: FsCatalog,
+        inner: &'static FsCatalog,
         registry: std::sync::Arc<weft_core::weft_type::TypeRegistry>,
     }
     impl weft_core::node::MetadataCatalog for DeclaringCatalog {
@@ -2332,7 +2328,7 @@ fn a_restatement_contradicting_the_declared_type_is_rejected() {
         }
     }
     let declaring = DeclaringCatalog {
-        inner: catalog(),
+        inner: stdlib(),
         registry: std::sync::Arc::new(
             weft_core::weft_type::TypeRegistry::build(&[(
                 "Feed".to_string(),
@@ -2389,7 +2385,7 @@ out = Debug {{ data: route.taken }}
 "#
         );
         let project = parse_enrich(&source);
-        let diagnostics = validate(&project, &catalog());
+        let diagnostics = validate(&project, stdlib());
         codes(&diagnostics).iter().map(|c| c.to_string()).collect::<Vec<_>>()
     };
 
@@ -2493,7 +2489,7 @@ ask.question = q.value
 out = Debug { data: ask.sendApproved }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     // A cleared label must trip NO entry diagnostic: `label` is a
     // declared optional field, and null is how the editor clears it.
     let entry_codes: Vec<&str> = codes(&d)
@@ -2525,7 +2521,7 @@ ask.question = q.value
 out = Debug { data: ask.sendApproved }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"unknown-config-entry-key"),
         "a null-valued typo'd key must still be flagged: {d:?}"
@@ -2547,7 +2543,7 @@ ask = HumanQuery {
 out = Debug { data: ask.choice }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         codes(&d).contains(&"config-entry-bad-value"),
         "an empty required choice set must be refused: {d:?}"
@@ -2572,7 +2568,7 @@ a = Debug { data: sw.empty }
 b = Debug { data: sw.rest }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let entry_codes: Vec<&str> = codes(&d)
         .into_iter()
         .filter(|c| c.starts_with("config-entry"))
@@ -2598,7 +2594,7 @@ loose.value = t.value
 out = Debug { data: loose.out }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let asked: Vec<&str> = d
         .iter()
         .filter(|x| x.code.as_deref() == Some("run-undecided"))
@@ -2624,7 +2620,7 @@ loose = Cast(value: String) -> (value: String) {}
 loose.value = t.value
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(d.is_empty(), "a leaf carries no diagnostic of its own: {d:?}");
 }
 
@@ -2646,7 +2642,7 @@ sink.value = g.out
 "#,
         uuid::Uuid::new_v4(),
         CompileFs::none(),
-        &catalog(),
+        stdlib(),
         None,
     );
     assert!(
@@ -2666,7 +2662,7 @@ fn an_access_nodes_connection_is_picked_on_the_install() {
     let project = parse_enrich("ws = SlackAccess\n");
     let node = &project.nodes.iter().find(|n| n.id == "ws").unwrap();
     assert!(weft_core::picks::is_install_picked(&node.port_literals["account"]));
-    let runtime = validate_with_mode(&project, &catalog(), ValidationMode::Runtime);
+    let runtime = validate_with_mode(&project, stdlib(), ValidationMode::Runtime);
     assert!(!codes(&runtime).contains(&"rule-runtime"), "{runtime:?}");
     let optional = parse_enrich("p = CustomProvider { baseUrl: \"http://localhost:1\", model: \"m\" }\n");
     let provider = optional.nodes.iter().find(|n| n.id == "p").unwrap();
@@ -2692,7 +2688,7 @@ fn a_connection_written_in_the_source_is_refused() {
         COMPONENT,
     )
     .unwrap();
-    let e = enrich(&mut project, &catalog()).unwrap_err().to_string();
+    let e = enrich(&mut project, stdlib()).unwrap_err().to_string();
     assert!(e.contains("old way") && e.contains("weft connect ws"), "{e}");
     assert!(e.contains(weft_core::picks::PICKS_DOC), "{e}");
 }
@@ -2709,7 +2705,7 @@ fn an_instances_fallback_connection_is_refused() {
         COMPONENT,
     )
     .unwrap();
-    let e = enrich(&mut project, &catalog()).unwrap_err().to_string();
+    let e = enrich(&mut project, stdlib()).unwrap_err().to_string();
     assert!(e.contains("falls back to a connection") && e.contains("`@instance_filled` alone"), "{e}");
 }
 
@@ -3000,8 +2996,8 @@ fn diagnostics_carry_the_included_file() {
         CompileFs::disk(dir.path()),
     )
     .expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
-    let diags = validate_with_mode(&project, &catalog(), ValidationMode::Runtime);
+    enrich(&mut project, stdlib()).expect("enrich");
+    let diags = validate_with_mode(&project, stdlib(), ValidationMode::Runtime);
     let hit = diags
         .iter()
         .find(|d| d.code.as_deref() == Some("config-type-mismatch"))
@@ -3030,7 +3026,7 @@ act = ExecPython(a?: String, b?: String, @require_one_of(a, b)) -> (out: String)
     );
     let act = project.nodes.iter().find(|n| n.id == "act").expect("act");
     assert_eq!(act.features.one_of_required, vec![vec!["a".to_string(), "b".to_string()]]);
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"run-undecided"), "the group counts as a requirement: {d:?}");
     assert!(!codes(&d).contains(&"require-one-of-unmet"), "a is wired: {d:?}");
 
@@ -3043,7 +3039,7 @@ look = Debug(@require_one_of(data, bogus))
 look.data = seed.value
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let unknown = d
         .iter()
         .find(|e| e.code.as_deref() == Some("require-one-of-unknown-port"))
@@ -3063,7 +3059,7 @@ act = ExecPython(@require_one_of(a, b)) -> (out: String) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let unknown = d
         .iter()
         .find(|e| e.code.as_deref() == Some("require-one-of-unknown-port"))
@@ -3079,7 +3075,7 @@ act = ExecPython(b?: String, @require_one_of(a, b)) -> (out: String) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(
         !codes(&d).contains(&"require-one-of-unknown-port"),
         "declared in the header, `b` exists even unwired: {d:?}"
@@ -3105,7 +3101,7 @@ show = Debug { data: route.go }
 ghost = NoSuchNodeType { x: seed.value }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let typevars: Vec<&Diagnostic> = d
         .iter()
         .filter(|e| e.code.as_deref() == Some("unresolved-typevar"))
@@ -3136,7 +3132,7 @@ outer = Group(db: String, items: List[String]) -> (done: List[String | Null]) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hint = d
         .iter()
         .find(|e| e.code.as_deref() == Some("unknown-source-port"))
@@ -3167,7 +3163,7 @@ outer = Group(db: String) -> (done: String) {
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hints: Vec<_> = d.iter().filter(|e| e.code.as_deref() == Some("unknown-source-port")).collect();
     assert_eq!(hints.len(), 1, "{d:?}");
     assert!(hints[0].message.contains("inside the group 'outer.inner'"), "{}", hints[0].message);
@@ -3192,7 +3188,7 @@ b = Debug
 b.data = g.yy
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let unknown: Vec<_> = d.iter().filter(|e| e.code.as_deref() == Some("unknown-source-port")).collect();
     assert_eq!(unknown.len(), 1, "{d:?}");
     assert!(unknown[0].message.contains("group 'g' has no output 'yy'. Did you mean 'y'?"), "{}", unknown[0].message);
@@ -3208,7 +3204,7 @@ b = Debug
 b.data = g.y
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let unknown: Vec<_> = d.iter().filter(|e| e.code.as_deref() == Some("unknown-source-port")).collect();
     assert_eq!(unknown.len(), 1, "{d:?}");
     assert!(unknown[0].message.contains("group 'g' has no input 'xx'. Did you mean 'x'?"), "{}", unknown[0].message);
@@ -3249,7 +3245,7 @@ sink = Debug
 sink.data = g.out
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let mismatches: Vec<_> = d.iter().filter(|e| e.code.as_deref() == Some("type-mismatch")).collect();
     assert_eq!(mismatches.len(), 1, "{d:?}");
     assert_eq!(mismatches[0].line, 8, "on `g.x = a.value`: {:?}", mismatches[0]);
@@ -3268,7 +3264,7 @@ out.data = b.value
 out.data = a.value
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let dup: Vec<_> = d.iter().filter(|e| e.code.as_deref() == Some("duplicate-input-port")).collect();
     assert_eq!(dup.len(), 1, "{d:?}");
     assert_eq!(dup[0].line, 6, "{:?}", dup[0]);
@@ -3297,7 +3293,7 @@ my.items = seed.items
 out = Debug { data: my.results }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let on_boundaries: Vec<&Diagnostic> = d
         .iter()
         .filter(|e| e.message.contains("__out") || e.message.contains("__in"))
@@ -3321,7 +3317,7 @@ my.items = seed.items
 out = Debug { data: seed.items }
 "#,
     );
-    let d = validate(&unread, &catalog());
+    let d = validate(&unread, stdlib());
     assert!(
         !d.iter().any(|e| e.message.contains("__out") || e.message.contains("__in")),
         "no diagnostic names a boundary node: {d:?}"
@@ -3342,7 +3338,7 @@ my.itmes = seed.items
 out = Debug { data: my.results }
 "#,
     );
-    let d = validate(&typo, &catalog());
+    let d = validate(&typo, stdlib());
     assert!(
         d.iter().any(|e| e.code.as_deref() == Some("unknown-target-port") && e.message.contains("loop 'my' has no input 'itmes'")),
         "the typo is refused under the loop's name: {d:?}"
@@ -3368,7 +3364,7 @@ my.items = seed.n
 out = Debug { data: my.results }
 "#,
     );
-    let d = validate(&driven_twice, &catalog());
+    let d = validate(&driven_twice, stdlib());
     assert!(
         d.iter().any(|e| e.code.as_deref() == Some("duplicate-input-port") && e.message.contains("'my.items'")),
         "{d:?}"
@@ -3389,7 +3385,7 @@ Group(raw: String) -> (cleaned: String) {
 }
 "#,
     );
-    let d = validate(&component, &catalog());
+    let d = validate(&component, stdlib());
     assert!(
         !d.iter().any(|e| e.code.as_deref() == Some("run-undecided")),
         "a component's input is the includer's to connect: {d:?}"
@@ -3410,7 +3406,7 @@ s = ExecPython() -> (out: { profile: { wpm: Number, name?: String } }) { code: "
 t = ExecPython(n: Number) -> (r: Number) { code: "x" }
 t.n = s.out.profile.wpm
 "#);
-    let d = validate(&clean, &catalog());
+    let d = validate(&clean, stdlib());
     assert!(!codes(&d).contains(&"type-mismatch") && !codes(&d).contains(&"deref-path"), "{d:?}");
 
     let wrong = parse_enrich(r#"
@@ -3418,7 +3414,7 @@ s = ExecPython() -> (out: { profile: { wpm: Number, name?: String } }) { code: "
 t = ExecPython(n: Number) -> (r: Number) { code: "x" }
 t.n = s.out.profile.name
 "#);
-    let d = validate(&wrong, &catalog());
+    let d = validate(&wrong, stdlib());
     let m = d.iter().find(|x| x.code.as_deref() == Some("type-mismatch")).expect("type-mismatch");
     assert!(m.message.contains("'s.out.profile.name: String'"), "{}", m.message);
 }
@@ -3433,7 +3429,7 @@ s = ExecPython() -> (out: { profile: { wpm: Number } }) { code: "x" }
 t = ExecPython(n: Number) -> (r: Number) { code: "x" }
 t.n = s.out.profile.speed
 "#);
-    let d = validate(&missing, &catalog());
+    let d = validate(&missing, stdlib());
     let m = d.iter().find(|x| x.code.as_deref() == Some("deref-path")).expect("deref-path");
     assert!(m.message.contains("cannot read 's.out.profile.speed'") && m.message.contains("Available: wpm"), "{}", m.message);
 
@@ -3442,7 +3438,7 @@ s = ExecPython() -> (out: JsonDict) { code: "x" }
 t = ExecPython(n: Number) -> (r: Number) { code: "x" }
 t.n = s.out.wpm
 "#);
-    let d = validate(&dict, &catalog());
+    let d = validate(&dict, stdlib());
     let m = d.iter().find(|x| x.code.as_deref() == Some("deref-path")).expect("deref-path");
     assert!(m.message.contains("declare the type on the source port or Cast first"), "{}", m.message);
     assert!(!codes(&d).contains(&"type-mismatch"), "one error for one wire: {d:?}");
@@ -3462,7 +3458,7 @@ t = ExecPython -> (r: Number) {
     let t = project.nodes.iter().find(|n| n.id == "t").unwrap();
     let speed = t.inputs.iter().find(|p| p.name == "speed").expect("created port");
     assert_eq!(speed.port_type, weft_core::weft_type::WeftType::parse("Number").unwrap());
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"unresolved-typevar"), "{d:?}");
 }
 
@@ -3472,7 +3468,7 @@ t = ExecPython -> (r: Number) {
 /// about what one LEVEL holds, not node count.
 #[test]
 fn a_level_past_fifteen_warns_and_a_grouped_one_does_not() {
-    let d = validate(&parse_enrich(&chain("t", 16, None)), &catalog());
+    let d = validate(&parse_enrich(&chain("t", 16, None)), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "one warning for the one crowded level: {d:?}");
     assert!(
@@ -3490,7 +3486,7 @@ fn a_level_past_fifteen_warns_and_a_grouped_one_does_not() {
         }
         grouped.push_str("  last = Text { value: \"end\" }\n  self.out = last.value\n}\n");
     }
-    let d2 = validate(&parse_enrich(&grouped), &catalog());
+    let d2 = validate(&parse_enrich(&grouped), stdlib());
     assert!(
         !codes(&d2).contains(&"level-too-large"),
         "three groups of six is the shape the rule asks for: {d2:?}"
@@ -3503,7 +3499,7 @@ fn a_level_past_fifteen_warns_and_a_grouped_one_does_not() {
 #[test]
 fn two_unconnected_branches_answer_for_their_own_width() {
     let src = format!("{}{}", chain("a", 8, None), chain("b", 8, None).trim_start_matches('\n'));
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     assert!(!codes(&d).contains(&"level-too-large"), "{d:?}");
 }
 
@@ -3519,7 +3515,7 @@ fn an_infra_node_links_the_chains_that_read_it() {
     );
     let mut project = parse_enrich(&src);
     mark_infra(&mut project, "db");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert!(warned[0].message.contains("one connected part of the top level holds 16 items"), "{}", warned[0].message);
@@ -3537,7 +3533,7 @@ fn chains_sharing_an_infra_node_warn_once_as_one_part() {
     );
     let mut project = parse_enrich(&src);
     mark_infra(&mut project, "db");
-    assert_eq!(level_warnings(&validate(&project, &catalog())).len(), 1);
+    assert_eq!(level_warnings(&validate(&project, stdlib())).len(), 1);
 }
 
 /// The flattened node list puts a scope's plain nodes before its
@@ -3549,7 +3545,7 @@ fn a_branch_starting_with_a_group_anchors_on_the_group() {
         "\nfirst = Group(x: String) -> (out: String) {\n  q = Text { value: self.x }\n  self.out = q.value\n}\nfirst.x = \"seed\"\n",
     );
     src.push_str(chain("t", 16, Some("first.out")).trim_start_matches('\n'));
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "17 connected items: {d:?}");
     assert!(warned[0].message.contains("holds 17 items"), "{}", warned[0].message);
@@ -3563,7 +3559,7 @@ fn a_branch_starting_with_a_group_anchors_on_the_group() {
 fn an_inline_expression_node_never_anchors_the_warning() {
     let mut src = chain("t", 15, None);
     src.push_str("last = Debug { data: Text { value: t14.data }.value }\n");
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert!(warned[0].message.contains("holds 17 items"), "{}", warned[0].message);
@@ -3590,7 +3586,7 @@ fn an_anonymous_group_beside_loose_nodes_is_an_ordinary_item() {
     let into = project.edges.iter_mut().find(|edge| edge.source == root).expect("the group's own input reaches q");
     into.source = "z15".into();
     into.source_handle = Some("data".into());
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert!(warned[0].message.contains("holds 17 items"), "{}", warned[0].message);
@@ -3608,7 +3604,7 @@ fn an_infra_node_inside_a_group_does_not_end_the_walk() {
     );
     let mut project = parse_enrich(&src);
     mark_infra(&mut project, "wrap.db");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "one branch of 17 through the group: {d:?}");
     assert!(warned[0].message.contains("holds 17 items"), "{}", warned[0].message);
@@ -3624,7 +3620,7 @@ fn a_wire_into_a_group_joins_the_group_to_the_branch() {
     src.push_str(
         "one = Group -> (out: String) {\n  inner = Text { value: t14.data }\n  self.out = inner.value\n}\n",
     );
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "16 connected items at the top level: {d:?}");
     assert!(
@@ -3649,7 +3645,7 @@ fn a_wire_through_an_include_site_joins_the_branch() {
         &main,
         &[("sub.weft", "Group(x: String) -> (y: String) {\n  t = Text { value: self.x }\n  self.y = t.value\n}\n")],
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert!(warned[0].message.contains("one connected part of the top level holds 17 items"), "{}", warned[0].message);
@@ -3666,7 +3662,7 @@ fn a_component_files_top_level_is_measured_per_branch() {
         "\nGroup(raw: String) -> (out: String) {{\n{}  self.out = t15.data\n}}\n",
         chain("t", 16, Some("self.raw")).trim_start_matches('\n')
     );
-    let d = validate(&parse_enrich(&crowded), &catalog());
+    let d = validate(&parse_enrich(&crowded), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert!(
@@ -3681,7 +3677,7 @@ fn a_component_files_top_level_is_measured_per_branch() {
         chain("a", 8, Some("self.raw")).trim_start_matches('\n'),
         chain("b", 8, Some("self.raw")).trim_start_matches('\n')
     );
-    let d = validate(&parse_enrich(&split), &catalog());
+    let d = validate(&parse_enrich(&split), stdlib());
     assert!(!codes(&d).contains(&"level-too-large"), "two branches of eight: {d:?}");
 }
 
@@ -3695,7 +3691,7 @@ fn a_group_counts_as_one_item_and_its_two_halves_dedupe() {
     src.push_str(
         "one = Group(x: String) -> (out: String) {\n  inner = Text { value: self.x }\n  self.out = inner.value\n}\none.x = t14.data\n",
     );
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "16 items at the top level: {d:?}");
     assert!(
@@ -3717,7 +3713,7 @@ fn a_group_inside_past_fifteen_warns_naming_the_group() {
         src.push_str(&format!("  d{i} = Debug {{ data: \"{i}\" }}\n"));
     }
     src.push_str("  last = Text { value: self.x }\n  self.out = last.value\n}\nbig.x = \"seed\"\n");
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert!(
@@ -3741,7 +3737,7 @@ fn a_top_level_of_only_groups_warns_too() {
         let feed = if g == 0 { "\"seed\"".to_string() } else { format!("g{}.out", g - 1) };
         src.push_str(&format!("g{g}.x = {feed}\n"));
     }
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "each group holds one node; only the top level is crowded: {d:?}");
     assert!(
@@ -3773,7 +3769,7 @@ fn crowded_levels_warn_each_on_its_own_line() {
     lines.push("wrap.x = a14.data".to_string());
     let src = lines.join("\n");
 
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 2, "two crowded levels, two warnings: {d:?}");
     let top = warned
@@ -3799,7 +3795,7 @@ fn a_loop_body_past_fifteen_warns_naming_the_loop() {
         src.push_str(&format!("  d{i} = Debug {{ data: \"{i}\" }}\n"));
     }
     src.push_str("  last = Text { value: \"x\" }\n  self.results = last.value\n}\nl.items = [\"a\"]\n");
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert!(
@@ -3856,7 +3852,7 @@ act = ExecPython(a: String | Null, b?: String, @require_one_of(a, b)) -> (out: S
 "#,
     );
     project.nodes[0].port_literals.insert("a".into(), serde_json::Value::Null);
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(!codes(&d).contains(&"required-port-unmet"), "null is data on `String | Null`: {d:?}");
     assert!(!codes(&d).contains(&"require-one-of-unmet"), "{d:?}");
 
@@ -3868,7 +3864,7 @@ act = ExecPython(a: String, b?: String, @require_one_of(a, b)) -> (out: String) 
 "#,
     );
     project.nodes[0].port_literals.insert("a".into(), serde_json::Value::Null);
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"required-port-unmet"), "null on a plain String is no value: {d:?}");
     assert!(codes(&d).contains(&"require-one-of-unmet"), "{d:?}");
 }
@@ -3886,9 +3882,9 @@ fn a_text_marker_on_a_compiler_read_port_is_refused_after_it_resolved() {
         CompileFs::disk(dir.path()),
     )
     .expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     assert_eq!(project.nodes[0].port_literals["fields"], serde_json::json!([]), "the marker resolved");
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hit = d.iter().find(|e| e.code.as_deref() == Some("input-accepts"));
     assert!(hit.is_some_and(|e| e.message.contains("no @file, no @asset")), "{d:?}");
 }
@@ -3905,7 +3901,7 @@ send = SlackSendMessage { channel: {"label": "#general"}, text: "hi" }
 send.account = ws.access
 "##,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hit = d.iter().find(|e| e.code.as_deref() == Some("config-type-mismatch"));
     assert!(hit.is_some_and(|e| e.message.contains("string `id`")), "{d:?}");
 
@@ -3927,11 +3923,11 @@ send.account = ws.access
 #[test]
 fn a_route_whose_run_answers_nobody_is_flagged_and_a_gated_group_counts() {
     let answers = |source: &str| -> bool {
-        let d = validate(&parse_enrich(source), &catalog());
+        let d = validate(&parse_enrich(source), stdlib());
         !d.iter().any(|x| x.message.contains("never answers its caller"))
     };
     let orphaned = |source: &str| -> bool {
-        let d = validate(&parse_enrich(source), &catalog());
+        let d = validate(&parse_enrich(source), stdlib());
         d.iter().any(|x| x.message.contains("answers nobody"))
     };
     // Wired by data: fine both ways.
@@ -3939,17 +3935,17 @@ fn a_route_whose_run_answers_nobody_is_flagged_and_a_gated_group_counts() {
     assert!(answers(wired) && !orphaned(wired));
     // Nothing behind the route, and a reply nothing reaches.
     let alone = "t = Route { path: \"hook\", auth: \"none\" }\nr = Reply { body: \"x\" }\n";
-    assert!(!answers(alone) && orphaned(alone), "{:?}", validate(&parse_enrich(alone), &catalog()));
+    assert!(!answers(alone) && orphaned(alone), "{:?}", validate(&parse_enrich(alone), stdlib()));
     // The reply inside a group the route runs through `_should_flow`.
     let gated = "t = Route { path: \"hook\", auth: \"none\" }\nwork = Group() {\n  r = Reply { body: \"x\" }\n}\nwork._should_flow = t.method\n";
-    assert!(answers(gated) && !orphaned(gated), "{:?}", validate(&parse_enrich(gated), &catalog()));
+    assert!(answers(gated) && !orphaned(gated), "{:?}", validate(&parse_enrich(gated), stdlib()));
     // A route whose only connection is to a group's door, with nothing inside.
     let empty = "t = Route { path: \"hook\", auth: \"none\" }\nwork = Group() {\n  n = ExecPython() -> (out: String) { code: \"return {'out': 'x'}\" }\n}\nwork._should_flow = t.method\n";
     assert!(!answers(empty));
 }
 
 fn messages(source: &str) -> Vec<String> {
-    validate(&parse_enrich(source), &catalog()).into_iter().map(|d| d.message).collect()
+    validate(&parse_enrich(source), stdlib()).into_iter().map(|d| d.message).collect()
 }
 
 /// `custom_inputs_declared`: a decision node judges only the inputs the
@@ -4157,7 +4153,7 @@ t = Route { path: "hook", auth: "none" }
 t._should_flow = gate.access
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let warned: Vec<&Diagnostic> = d.iter().filter(|x| x.code.as_deref() == Some("run-undecided")).collect();
     assert!(warned.is_empty(), "a trigger's inputs are settings, not what fires it: {warned:?}");
 }
@@ -4169,7 +4165,7 @@ t._should_flow = gate.access
 #[test]
 fn a_wired_gate_decides_when_an_all_optional_node_runs() {
     let undecided = |source: &str| -> bool {
-        validate(&parse_enrich(source), &catalog()).iter().any(|d| d.code.as_deref() == Some("run-undecided"))
+        validate(&parse_enrich(source), stdlib()).iter().any(|d| d.code.as_deref() == Some("run-undecided"))
     };
     let base = "t = Route -> (body: { why?: String }) { path: \"gone\", method: \"DELETE\", auth: \"none\" }\n\
                 obj = JsonObject { why?: t.body.why }\n";
@@ -4183,7 +4179,7 @@ fn a_wired_gate_decides_when_an_all_optional_node_runs() {
 #[test]
 fn close_says_at_edit_time_which_wire_its_fields_belong_to() {
     let says = |source: &str, needle: &str| -> bool {
-        validate(&parse_enrich(source), &catalog()).iter().any(|d| d.message.contains(needle))
+        validate(&parse_enrich(source), stdlib()).iter().any(|d| d.message.contains(needle))
     };
     let route = "t = Route { path: \"gone\", method: \"DELETE\", auth: \"none\" }\nstep = ExecPython(method: String) -> (n: Number) { code: \"return {'n': 1}\" }\nstep.method = t.method\nbye = Close ";
     // A reason under a 204 cannot reach the caller.
@@ -4218,7 +4214,7 @@ out = Debug
 out.data = many.n
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let codes = codes(&d);
     assert!(
         codes.contains(&"type-mismatch"),
@@ -4245,7 +4241,7 @@ out = Debug
 out.data = read.n
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "{:?}", errors(&d));
 }
 
@@ -4286,7 +4282,7 @@ out.data = src.a
 #[test]
 fn both_gates_written_on_one_node_are_refused() {
     let p = parse_enrich("t = Text { value: \"x\", _should_flow: true, _should_not_flow: false }\n");
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     let found: Vec<&Diagnostic> =
         d.iter().filter(|x| x.code.as_deref() == Some("two-gates")).collect();
     assert_eq!(found.len(), 1, "one node, one finding: {d:?}");
@@ -4311,7 +4307,7 @@ fn both_gates_arriving_as_wires_are_refused() {
          t._should_flow = yes.value\n\
          t._should_not_flow = no.value\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert_eq!(
         d.iter().filter(|x| x.code.as_deref() == Some("two-gates")).count(),
         1,
@@ -4330,7 +4326,7 @@ fn one_gate_alone_is_fine_in_either_spelling() {
         "t = Text { value: \"x\", _should_not_flow: false }\n",
     ] {
         let p = parse_enrich(source);
-        let d = validate(&p, &catalog());
+        let d = validate(&p, stdlib());
         assert!(
             !d.iter().any(|x| x.code.as_deref() == Some("two-gates")),
             "one gate is the whole point of the port: {source} -> {d:?}"
@@ -4351,7 +4347,7 @@ fn both_gates_on_a_group_are_refused() {
          }\n\
          g._should_not_flow = false\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         d.iter().any(|x| x.code.as_deref() == Some("two-gates")),
         "a group has one gate like any node: {d:?}"
@@ -4371,7 +4367,7 @@ fn a_group_gate_written_and_wired_is_double_driven() {
          }\n\
          g._should_flow = a.value\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         d.iter().any(|x| x.code.as_deref() == Some("double-driven-port") && x.message.contains("'_should_flow'")),
         "{d:?}"
@@ -4392,8 +4388,8 @@ fn both_gates_on_an_included_file_are_refused() {
     let source = "c = @include(\"lib.weft\")\nc._should_flow = false\nc._should_not_flow = false\n";
     let mut project =
         compile(source, uuid::Uuid::new_v4(), CompileFs::disk(dir.path())).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
-    let d = validate(&project, &catalog());
+    enrich(&mut project, stdlib()).expect("enrich ok");
+    let d = validate(&project, stdlib());
     assert!(
         d.iter().any(|x| x.code.as_deref() == Some("two-gates")),
         "the include's boundary node has one gate too: {d:?}"
@@ -4418,7 +4414,7 @@ fn a_literal_route_lives_beside_the_capture_that_would_swallow_it() {
         "count = Route { path: \"cards/count\", method: \"GET\", auth: \"none\" }\n\
          one = Route { path: \"cards/{id}\", method: \"GET\", auth: \"none\" }\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         !d.iter().any(|x| x.code.as_deref() == Some("route-overlap")),
         "the literal is the more specific, so it serves that call: {d:?}"
@@ -4433,7 +4429,7 @@ fn two_captures_on_one_shape_are_refused() {
         "by_id = Route { path: \"cards/{id}\", method: \"GET\", auth: \"none\" }\n\
          by_slug = Route { path: \"cards/{slug}\", method: \"GET\", auth: \"none\" }\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     let found: Vec<&Diagnostic> =
         d.iter().filter(|x| x.code.as_deref() == Some("route-overlap")).collect();
     assert_eq!(found.len(), 1, "one pair, one finding: {d:?}");
@@ -4456,7 +4452,7 @@ fn two_routes_that_each_win_a_position_are_refused() {
         "mid = Route { path: \"a/{x}/c\", method: \"GET\", auth: \"none\" }\n\
          last = Route { path: \"a/b/{y}\", method: \"GET\", auth: \"none\" }\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         d.iter().any(|x| x.code.as_deref() == Some("route-overlap")),
         "neither is the more specific, so the call has no answer: {d:?}"
@@ -4471,7 +4467,7 @@ fn one_path_under_two_methods_is_fine() {
         "read = Route { path: \"cards/{id}\", method: \"GET\", auth: \"none\" }\n\
          drop = Route { path: \"cards/{id}\", method: \"DELETE\", auth: \"none\" }\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         !d.iter().any(|x| x.code.as_deref() == Some("route-overlap")),
         "two methods on one path serve different calls: {d:?}"
@@ -4486,7 +4482,7 @@ fn a_route_serving_every_method_collides_with_a_named_one() {
         "any = Route { path: \"cards\", auth: \"none\" }\n\
          post = Route { path: \"cards\", method: \"POST\", auth: \"none\" }\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         d.iter().any(|x| x.code.as_deref() == Some("route-overlap")),
         "an unset method is every method: {d:?}"
@@ -4502,7 +4498,7 @@ fn routes_that_cannot_take_the_same_call_are_left_alone() {
          b = Route { path: \"cards/{id}\", method: \"GET\", auth: \"none\" }\n\
          c = Route { path: \"decks/{id}\", method: \"GET\", auth: \"none\" }\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         !d.iter().any(|x| x.code.as_deref() == Some("route-overlap")),
         "different lengths and different literals never meet: {d:?}"
@@ -4516,7 +4512,7 @@ fn routes_that_cannot_take_the_same_call_are_left_alone() {
 fn a_path_that_is_not_a_pattern_is_refused() {
     for path in ["cards/{id", "a//b", "/cards"] {
         let p = parse_enrich(&format!("r = Route {{ path: \"{path}\", method: \"GET\", auth: \"none\" }}\n"));
-        let d = validate(&p, &catalog());
+        let d = validate(&p, stdlib());
         let found = d
             .iter()
             .find(|x| x.code.as_deref() == Some("route-path-invalid"))
@@ -4539,7 +4535,7 @@ fn a_route_with_no_address_is_refused() {
         "s = Socket { auth: \"none\" }\n",
     ] {
         let p = parse_enrich(source);
-        let d = validate(&p, &catalog());
+        let d = validate(&p, stdlib());
         let found = d
             .iter()
             .find(|x| x.code.as_deref() == Some("route-path-missing"))
@@ -4564,7 +4560,7 @@ fn a_route_or_socket_without_auth_is_refused_naming_the_choices() {
         ("r = Route { path: \"cards\", method: \"GET\" }\n", "'r.auth'"),
         ("s = Socket { path: \"chat\" }\n", "'s.auth'"),
     ] {
-        let d = validate(&parse_enrich(source), &catalog());
+        let d = validate(&parse_enrich(source), stdlib());
         let unmet: Vec<&Diagnostic> = d.iter().filter(|x| x.code.as_deref() == Some("required-port-unmet")).collect();
         assert_eq!(unmet.len(), 1, "{source}: {d:?}");
         let message = &unmet[0].message;
@@ -4584,7 +4580,7 @@ fn a_route_or_socket_without_auth_is_refused_naming_the_choices() {
 fn a_route_with_auth_written_builds() {
     for auth in ["\"none\"", "\"api_keys\""] {
         let source = format!("r = Route {{ path: \"cards\", method: \"GET\", auth: {auth} }}\nok = Reply {{ body: \"x\" }}\nok._should_flow = r.method\n");
-        let d = validate(&parse_enrich(&source), &catalog());
+        let d = validate(&parse_enrich(&source), stdlib());
         assert!(!d.iter().any(|x| x.severity == Severity::Error), "{auth}: {d:?}");
     }
 }
@@ -4597,7 +4593,7 @@ fn two_addressless_routes_do_not_compile() {
         "a = Route { method: \"GET\", auth: \"none\" }\n\
          b = Route { method: \"GET\", auth: \"none\" }\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert_eq!(
         d.iter().filter(|x| x.code.as_deref() == Some("route-path-missing")).count(),
         2,
@@ -4614,7 +4610,7 @@ fn a_wired_path_is_not_called_missing() {
          r = Route { method: \"GET\", auth: \"none\" }\n\
          r.path = src.out\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         !d.iter().any(|x| x.code.as_deref() == Some("route-path-missing")),
         "a wired path is computed at setup, not missing: {d:?}"
@@ -4627,7 +4623,7 @@ fn a_wired_path_is_not_called_missing() {
 #[test]
 fn a_method_that_is_not_an_http_method_is_refused() {
     let p = parse_enrich("r = Route { path: \"cards\", method: \"GTE\", auth: \"none\" }\n");
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     let found = d
         .iter()
         .find(|x| x.code.as_deref() == Some("literal-not-an-option"))
@@ -4647,7 +4643,7 @@ fn a_method_that_is_not_an_http_method_is_refused() {
         "bad = Route { path: \"cards\", method: \"GTE\", auth: \"none\" }\n\
          ok = Route { path: \"cards\", method: \"GET\", auth: \"none\" }\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         !d.iter().any(|x| x.code.as_deref() == Some("route-overlap")),
         "a claim that does not parse claims nothing: {d:?}"
@@ -4662,7 +4658,7 @@ fn a_socket_and_a_route_claiming_one_path_collide() {
         "live = Socket { path: \"chat/{room}\", auth: \"none\" }\n\
          http = Route { path: \"chat/{room}\", method: \"GET\", auth: \"none\" }\n",
     );
-    let d = validate(&p, &catalog());
+    let d = validate(&p, stdlib());
     assert!(
         d.iter().any(|x| x.code.as_deref() == Some("route-overlap")),
         "one address, one node, whatever kind of node it is: {d:?}"
@@ -4672,7 +4668,7 @@ fn a_socket_and_a_route_claiming_one_path_collide() {
 /// `main` compiled as the program of a fresh project directory that
 /// holds `files` (name, contents), then enriched and validated.
 fn validate_with_files(main: &str, files: &[(&str, &str)]) -> Vec<Diagnostic> {
-    validate(&compile_with_files(main, files), &catalog())
+    validate(&compile_with_files(main, files), stdlib())
 }
 
 /// `main` compiled as the program of a fresh project directory that
@@ -4683,7 +4679,7 @@ fn compile_with_files(main: &str, files: &[(&str, &str)]) -> weft_core::ProjectD
         std::fs::write(dir.path().join(name), body).unwrap();
     }
     let mut project = compile(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path())).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     project
 }
 
@@ -4825,7 +4821,7 @@ fn a_route_in_a_body_nothing_calls_claims_nothing_but_is_still_checked() {
     );
     // Drop the only site, leaving its body uncalled.
     project.groups.retain(|group| !matches!(group.kind, weft_core::project::GroupKind::Call { .. }));
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(overlaps(&d).is_empty(), "an uncalled body claims nothing: {d:?}");
     let invalid = d
         .iter()
@@ -4855,7 +4851,7 @@ seen = Debug
 seen.data = mark.count
 "#,
     );
-    let said = format!("{:?}", errors(&validate(&wired, &catalog())));
+    let said = format!("{:?}", errors(&validate(&wired, stdlib())));
     assert!(said.contains("RETURNING"), "it names the fix: {said}");
     assert!(said.contains("came BACK"), "it says what count actually counts: {said}");
 
@@ -4868,7 +4864,7 @@ mark = PostgresExecuteQuery { query: "update cards set judged = true where judge
 mark.account = db.access
 "#,
     );
-    assert!(errors(&validate(&ignored, &catalog())).is_empty());
+    assert!(errors(&validate(&ignored, stdlib())).is_empty());
 
     // And with RETURNING the number means what the reader thinks.
     let returning = parse_enrich(
@@ -4880,15 +4876,15 @@ seen = Debug
 seen.data = mark.count
 "#,
     );
-    assert!(errors(&validate(&returning, &catalog())).is_empty());
+    assert!(errors(&validate(&returning, stdlib())).is_empty());
 }
 
 // ── container inputs that a node inside needs ────────────────────────────────
 
 fn entry_program(src: &str, dir: &std::path::Path) -> Vec<Diagnostic> {
     let mut p = compile(src, uuid::Uuid::new_v4(), CompileFs::disk(dir)).expect("compile");
-    enrich(&mut p, &catalog()).expect("enrich");
-    validate(&p, &catalog())
+    enrich(&mut p, stdlib()).expect("enrich");
+    validate(&p, stdlib())
 }
 
 fn unmet(d: &[Diagnostic]) -> Vec<&str> {
@@ -4997,11 +4993,11 @@ fn an_include_input_a_required_node_needs_must_be_connected() {
 #[test]
 fn a_component_root_input_is_the_include_sites_to_connect() {
     let busy = "Group(chat: String) -> (out: String) {\n  f = Format(y: String) { template: \"{{y}}\", y: self.chat }\n  self.out = f.text\n}\n";
-    let d = validate(&parse_enrich(busy), &catalog());
+    let d = validate(&parse_enrich(busy), stdlib());
     assert!(unmet_is_empty(&d), "{d:?}");
 
     let inner = "Group(chat: String) -> (out: String) {\n  g = Group(b: String) -> (out: String) {\n    f = Format(y: String) { template: \"{{y}}\", y: self.b }\n    self.out = f.text\n  }\n  self.out = g.out\n}\n";
-    let d = validate(&parse_enrich(inner), &catalog());
+    let d = validate(&parse_enrich(inner), stdlib());
     let unmet = unmet(&d);
     assert_eq!(unmet.len(), 1, "{d:?}");
     assert!(unmet[0].contains(".g.b'"), "{}", unmet[0]);
@@ -5015,8 +5011,8 @@ fn a_component_root_input_is_the_include_sites_to_connect() {
     let nesting = "Group(chat: String) -> (out: String) {\n  e = @include(\"echo.weft\")\n  f = Format(y: String) { template: \"{{y}}\", y: self.chat }\n  e.v = f.text\n  self.out = e.out\n}\n";
     let mut p = compile_with_mode(nesting, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), IncludeMode::Full, COMPONENT)
         .expect("compile ok");
-    enrich(&mut p, &catalog()).expect("enrich ok");
-    let d = validate(&p, &catalog());
+    enrich(&mut p, stdlib()).expect("enrich ok");
+    let d = validate(&p, stdlib());
     assert!(unmet_is_empty(&d), "{d:?}");
 }
 
@@ -5089,7 +5085,7 @@ fn a_connection_node_links_the_chains_it_gates() {
         chain("a", 8, Some("gate.access")).trim_start_matches('\n'),
         chain("b", 7, Some("gate.access")).trim_start_matches('\n')
     );
-    let d = validate(&parse_enrich(&src), &catalog());
+    let d = validate(&parse_enrich(&src), stdlib());
     assert_eq!(level_warnings(&d).len(), 1, "one part of 16 with the connection node: {d:?}");
 }
 
@@ -5099,7 +5095,7 @@ fn a_connection_node_links_the_chains_it_gates() {
 fn a_wired_model_is_a_model() {
     use weft_compiler::validate::{validate_with_mode, ValidationMode};
     let no_model = |src: &str| {
-        validate_with_mode(&parse_enrich(src), &catalog(), ValidationMode::Runtime)
+        validate_with_mode(&parse_enrich(src), stdlib(), ValidationMode::Runtime)
             .into_iter()
             .any(|d| d.message.contains("has no model"))
     };
@@ -5114,7 +5110,7 @@ fn a_wired_model_is_a_model() {
 #[test]
 fn a_five_field_cron_is_refused_as_it_is_typed() {
     let refused = |cron: &str| {
-        validate(&parse_enrich(&format!("c = Cron {{ cron: \"{cron}\" }}\n")), &catalog())
+        validate(&parse_enrich(&format!("c = Cron {{ cron: \"{cron}\" }}\n")), stdlib())
             .into_iter()
             .any(|d| d.message.contains("needs six fields"))
     };
@@ -5143,8 +5139,8 @@ fn a_crowded_included_file_warns_on_its_first_item() {
         CompileFs::disk(dir.path()),
     )
     .expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
-    let d = validate(&project, &catalog());
+    enrich(&mut project, stdlib()).expect("enrich ok");
+    let d = validate(&project, stdlib());
     let warned = level_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert!(warned[0].message.contains("this included file holds 16 items"), "{}", warned[0].message);
@@ -5163,7 +5159,7 @@ send = BaileySend { to: "49151", message: "hi" }
 send.bridge = whatsapp.bridge
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(errors(&d).is_empty(), "the bridge's handle wires clean, got {:?}", errors(&d));
 
     let project = parse_enrich(
@@ -5173,7 +5169,7 @@ send = BaileySend { to: "49151", message: "hi" }
 send.bridge = url.value
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"type-mismatch"), "a String into an Infra input must be refused: {d:?}");
 
     let project = parse_enrich(
@@ -5181,7 +5177,7 @@ send.bridge = url.value
 send = BaileySend { bridge: "http://bridge:8090", to: "49151", message: "hi" }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let hit = d.iter().find(|e| e.code.as_deref() == Some("input-accepts"));
     assert!(hit.is_some_and(|e| e.message.contains("`bridge` accepts: wire")), "a written URL must be refused: {d:?}");
 }
@@ -5192,17 +5188,17 @@ send = BaileySend { bridge: "http://bridge:8090", to: "49151", message: "hi" }
 #[test]
 fn an_optional_input_is_optional_unwired_and_required_wired() {
     let unwired = parse_enrich("\nsvc = Text { value: \"x\" }\ns = StartInfra { node: \"svc\" }\n");
-    let d = validate(&unwired, &catalog());
+    let d = validate(&unwired, stdlib());
     assert!(!codes(&d).contains(&"required-port-unmet"), "{d:?}");
 
     let wired = parse_enrich("\nid = Text { value: \"ada\" }\ns = StartInfra { node: \"svc\" }\ns.instance = id.value\n");
-    let d = validate(&wired, &catalog());
+    let d = validate(&wired, stdlib());
     assert!(!codes(&d).contains(&"required-port-unmet"), "{d:?}");
     assert!(!codes(&d).contains(&"run-undecided"), "a closed wire on `instance` skips the node: {d:?}");
 
     // Written `?`, the wire no longer decides when it runs.
     let written_optional = parse_enrich("\nid = Text { value: \"ada\" }\ns = StartInfra(instance?: String) { node: \"svc\" }\ns.instance = id.value\n");
-    let d = validate(&written_optional, &catalog());
+    let d = validate(&written_optional, stdlib());
     assert!(codes(&d).contains(&"run-undecided"), "{d:?}");
 }
 
@@ -5216,7 +5212,7 @@ fn casing_warnings(d: &[Diagnostic]) -> Vec<&Diagnostic> {
 /// spelling that fits; the program still builds.
 #[test]
 fn a_snake_case_node_name_warns_with_the_fix() {
-    let d = validate(&parse_enrich("\nhit_body = Text { value: \"x\" }\nout = Debug { data: hit_body.value }\n"), &catalog());
+    let d = validate(&parse_enrich("\nhit_body = Text { value: \"x\" }\nout = Debug { data: hit_body.value }\n"), stdlib());
     let warned = casing_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert_eq!(warned[0].severity, Severity::Warning);
@@ -5240,7 +5236,7 @@ work_stage = Group(raw_text: String) -> (out: String) {
 work_stage.raw_text = "hi"
 "#,
         ),
-        &catalog(),
+        stdlib(),
     );
     let mut messages: Vec<&str> = casing_warnings(&d).iter().map(|x| x.message.as_str()).collect();
     messages.sort();
@@ -5265,7 +5261,7 @@ each_item = Loop(the_items: List[String]) -> (results: List[String | Null]) {
 each_item.the_items = ["a"]
 "#,
         ),
-        &catalog(),
+        stdlib(),
     );
     let mut loop_messages: Vec<&str> = casing_warnings(&loop_d).iter().map(|x| x.message.as_str()).collect();
     loop_messages.sort();
@@ -5304,7 +5300,7 @@ each = Loop(items: List[String]) -> (results: List[String | Null]) {
 each.items = ["a"]
 "#,
         ),
-        &catalog(),
+        stdlib(),
     );
     assert!(casing_warnings(&d).is_empty(), "{d:?}");
 }
@@ -5366,8 +5362,8 @@ fn an_included_file_is_checked_once_on_its_own_lines() {
         CompileFs::disk(dir.path()),
     )
     .expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
-    let d = validate(&project, &catalog());
+    enrich(&mut project, stdlib()).expect("enrich ok");
+    let d = validate(&project, stdlib());
     let warned = casing_warnings(&d);
     assert_eq!(warned.len(), 1, "{d:?}");
     assert_eq!(warned[0].message, "port 'raw_text' is not camelCase: write 'rawText'");
@@ -5385,7 +5381,7 @@ fn an_included_file_is_checked_once_on_its_own_lines() {
 fn ports_named_after_outside_data_do_not_warn() {
     let d = validate(
         &parse_enrich("\nbody_out = JsonObject(user_id: String) { user_id: \"42\" }\nout = Debug { data: body_out.object }\n"),
-        &catalog(),
+        stdlib(),
     );
     let messages: Vec<&str> = casing_warnings(&d).iter().map(|x| x.message.as_str()).collect();
     assert_eq!(messages, vec!["node 'body_out' is not camelCase: write 'bodyOut'"], "{d:?}");
@@ -5396,7 +5392,7 @@ fn ports_named_after_outside_data_do_not_warn() {
 /// body (`code`) is the node type's and does not.
 #[test]
 fn a_snake_case_input_made_by_a_body_key_warns() {
-    let d = validate(&parse_enrich("\npy = ExecPython { code: \"return {}\", user_id: 3 }\n"), &catalog());
+    let d = validate(&parse_enrich("\npy = ExecPython { code: \"return {}\", user_id: 3 }\n"), stdlib());
     let messages: Vec<&str> = casing_warnings(&d).iter().map(|x| x.message.as_str()).collect();
     assert_eq!(messages, vec!["port 'user_id' is not camelCase: write 'userId'"], "{d:?}");
 }
@@ -5435,13 +5431,13 @@ fn every_error_names_the_parts_it_is_about() {
 
     // A node: a written gate that is not a Boolean.
     let project = parse_enrich("\nt = Text { value: \"ok\", _should_flow: 3 }\n");
-    assert_eq!(subjects_of(&validate(&project, &catalog()), "gate-not-boolean"), vec!["t"]);
+    assert_eq!(subjects_of(&validate(&project, stdlib()), "gate-not-boolean"), vec!["t"]);
 
     // A wire: a cut keeping only one end does not carry it.
     let mut project = parse_enrich("\none = Text { value: \"x\" }\nout = Debug\nout.data = one.value\n");
     project.nodes.iter_mut().find(|n| n.id == "one").unwrap().outputs[0].port_type = WeftType::primitive(WeftPrimitive::Number);
     project.nodes.iter_mut().find(|n| n.id == "out").unwrap().inputs[0].port_type = WeftType::primitive(WeftPrimitive::String);
-    assert_eq!(subjects_of(&validate(&project, &catalog()), "type-mismatch"), vec!["one", "out"]);
+    assert_eq!(subjects_of(&validate(&project, stdlib()), "type-mismatch"), vec!["one", "out"]);
 
     // A loop: its config sits on its `LoopIn`, and the finding names the loop.
     let (project, _) = parse_enrich_lenient("\nmy = Loop() -> () {\n    parallel: false\n    p = Text { value: \"x\" }\n}\n");
@@ -5452,13 +5448,13 @@ fn every_error_names_the_parts_it_is_about() {
         .expect("the loop")
         .id
         .clone();
-    assert_eq!(subjects_of(&validate(&project, &catalog()), "loop-unbounded-no-termination"), vec![loop_id]);
+    assert_eq!(subjects_of(&validate(&project, stdlib()), "loop-unbounded-no-termination"), vec![loop_id]);
 
     // A cycle: wrong only with every node on it kept, and `c`, which only
     // reads from the cycle, is not on it.
     let mut project = parse_enrich("\na = Text { value: \"x\" }\nb = Text\nb.value = a.value\nc = Debug\nc.data = b.value\n");
     wire_back(&mut project, "b", "a");
-    assert_eq!(subjects_of(&validate(&project, &catalog()), "graph-cycle"), vec!["a", "b"]);
+    assert_eq!(subjects_of(&validate(&project, stdlib()), "graph-cycle"), vec!["a", "b"]);
 }
 
 /// No validate check is about the program as a whole: in a program broken
@@ -5484,7 +5480,7 @@ sink.data = f.file
     wire_back(&mut project, "b", "a");
     project.nodes.iter_mut().find(|n| n.id == "one").unwrap().outputs[0].port_type = WeftType::primitive(WeftPrimitive::Number);
     project.nodes.iter_mut().find(|n| n.id == "out").unwrap().inputs[0].port_type = WeftType::primitive(WeftPrimitive::String);
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     for code in ["graph-cycle", "type-mismatch", "gate-not-boolean", "double-driven-port"] {
         assert!(codes(&d).contains(&code), "{code} expected: {d:?}");
     }
@@ -5514,7 +5510,7 @@ each = Loop(items?: List[String], prefix?: String) -> (results: List[String | Nu
 }
 "#,
     );
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let refused: Vec<&str> = d.iter()
         .filter(|e| e.code.as_deref() == Some("optional-pass-through-port"))
         .map(|e| e.message.as_str())
@@ -5575,7 +5571,7 @@ each.items = ["a"]
 each.acc = ""
 "#, "acc"),
     ] {
-        let d = validate(&parse_enrich(source), &catalog());
+        let d = validate(&parse_enrich(source), stdlib());
         let found: Vec<&str> = errors(&d).iter().map(|e| e.message.as_str()).collect();
         assert_eq!(found.len(), 1, "{source}\n{d:#?}");
         assert!(found[0].contains(&format!("'self.{port}' is an output of")), "{source}\n{d:#?}");
@@ -5595,7 +5591,7 @@ s = ExecPython() -> (token: Secret[String]) { code: "x" }
 t = ExecPython(n: String) -> (r: String) { code: "x" }
 t.n = s.token
 "#);
-    let d = validate(&refused, &catalog());
+    let d = validate(&refused, stdlib());
     let m = d.iter().find(|x| x.code.as_deref() == Some("type-mismatch")).expect("type-mismatch");
     assert!(m.message.contains("must take Secret[String]") && m.message.contains("reveal it"), "{}", m.message);
 
@@ -5604,7 +5600,7 @@ s = ExecPython() -> (token: Secret[String]) { code: "x" }
 t = ExecPython(n: String | Secret[String]) -> (r: String) { code: "x" }
 t.n = s.token
 "#);
-    assert!(!codes(&validate(&clean, &catalog())).contains(&"type-mismatch"));
+    assert!(!codes(&validate(&clean, stdlib())).contains(&"type-mismatch"));
 }
 
 /// A wire's key path never steps into a secret: what flows is its marker.
@@ -5615,7 +5611,7 @@ s = ExecPython() -> (out: { session: Secret[{ token: String }] }) { code: "x" }
 t = ExecPython(n: String) -> (r: String) { code: "x" }
 t.n = s.out.session.token
 "#);
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     let m = d.iter().find(|x| x.code.as_deref() == Some("deref-path")).expect("deref-path");
     assert!(m.message.contains("stays sealed on its way"), "{}", m.message);
 }
@@ -5628,13 +5624,13 @@ fn a_program_never_writes_a_secret() {
     let plain = parse_enrich(r#"
 t = ExecPython(n: Secret[String]) -> (r: String) { code: "x", n: "hunter2" }
 "#);
-    let d = validate(&plain, &catalog());
+    let d = validate(&plain, stdlib());
     assert!(d.iter().any(|x| x.message.contains("ctx.secret")), "{d:?}");
 
     let marker = parse_enrich(r#"
 t = ExecPython(n: JsonDict) -> (r: String) { code: "x", n: { "__weft_secret__": { "secretId": "00000000-0000-0000-0000-000000000001" } } }
 "#);
-    let d = validate(&marker, &catalog());
+    let d = validate(&marker, stdlib());
     let m = d.iter().find(|x| x.code.as_deref() == Some("secret-literal")).expect("secret-literal");
     assert!(m.message.contains("ctx.secret"), "{}", m.message);
 
@@ -5645,7 +5641,7 @@ c.value = src.value
 t = ExecPython(n: Secret[String]) -> (r: String) { code: "x" }
 t.n = c.value
 "#);
-    let d = validate(&cast, &catalog());
+    let d = validate(&cast, stdlib());
     let m = d.iter().find(|x| x.code.as_deref() == Some("cast-not-allowed")).expect("cast-not-allowed");
     assert!(m.message.contains("ctx.secret"), "{}", m.message);
 }
@@ -5657,7 +5653,7 @@ fn an_instance_filled_secret_is_refused() {
     let project = parse_enrich(r#"
 t = ExecPython(n: Secret[String]) -> (r: String) { code: "x", n: @instance_filled }
 "#);
-    let d = validate(&project, &catalog());
+    let d = validate(&project, stdlib());
     assert!(codes(&d).contains(&"instance-filled-secret"), "{d:?}");
 }
 
@@ -5676,8 +5672,8 @@ fn a_loop_output_nothing_inside_writes_is_refused() {
             CompileFs::none(),
         )
         .expect("compile ok");
-        enrich(&mut project, &catalog()).expect("enrich ok");
-        validate(&project, &catalog())
+        enrich(&mut project, stdlib()).expect("enrich ok");
+        validate(&project, stdlib())
     };
     let unwritten = build("d = Debug\n  d.data = self.items");
     let refusal = unwritten

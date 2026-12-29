@@ -1611,13 +1611,62 @@ pub struct TestCrate {
 ///     rebuilds it. Nobody edits an emission (it is regenerated from
 ///     scratch every run), so every byte of it was dead weight.
 ///
+///   - line tables only for the crates somebody here edits: every test
+///     binary links the whole dependency graph again. The members get
+///     them from `[profile.dev]`; `"*"` is every other crate, and
+///     [`dev_profile`] names weft's own among those back in.
+///
+/// It is the workspace's own setting, and it has to be the same: these
+/// builds share the weft workspace's target folder, and a third-party
+/// crate compiled under another `debug` is a second copy of it there.
+///
 /// SYNC: test-build dev profile <-> the weft workspace root's
-/// [profile.dev] in Cargo.toml, which an emission cannot inherit
-/// because it is not a member of that workspace.
+/// [profile.dev] and [profile.dev.package."*"] in Cargo.toml, which an
+/// emission cannot inherit because it is not a member of that workspace.
 const DEV_PROFILE_BLOCK: &str = r#"[profile.dev]
 debug = "line-tables-only"
 incremental = false
+
+[profile.dev.package."*"]
+debug = false
 "#;
+
+/// The weft crates a node-test crate and its package crates name
+/// (`emit_test_crate`, `package_crate_deps`): the seeds of the weft crates
+/// a test build compiles.
+const TEST_ENGINE_CRATES: [&str; 3] = ["weft-core", "weft-engine", "weft-providers"];
+
+/// [`DEV_PROFILE_BLOCK`], then line tables for the crates of a test
+/// workspace that are weft's or the project's own and are not members:
+/// the weft crates it compiles and the package crates in
+/// `package_crates`. In the weft workspace those are members and get
+/// their line tables from `[profile.dev]`; here they are path
+/// dependencies, which `"*"` would strip, and a failing node test's
+/// backtrace is read by them.
+fn dev_profile(weft_root: &Path, package_crates: &Path) -> BuildResult<String> {
+    let seeds: Vec<String> = TEST_ENGINE_CRATES.iter().map(|name| (*name).to_string()).collect();
+    let mut own = workspace_crate_closure(weft_root, &seeds)?;
+    // No code in it, and an untouched project's test build may not link it.
+    own.retain(|name| name != WORKSPACE_HACK_CRATE);
+    let mut dirs: Vec<PathBuf> = match std::fs::read_dir(package_crates) {
+        Ok(entries) => entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).filter(|dir| dir.join("Cargo.toml").is_file()).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(BuildError::Io(e)),
+    };
+    dirs.sort();
+    for dir in dirs {
+        let manifest = parse_manifest(&dir.join("Cargo.toml"))?;
+        let name = manifest.get("package").and_then(|package| package.get("name")).and_then(|name| name.as_str()).ok_or_else(|| {
+            BuildError::Build(format!("{} names no package", dir.join("Cargo.toml").display()))
+        })?;
+        own.push(name.to_string());
+    }
+    let mut block = DEV_PROFILE_BLOCK.to_string();
+    for name in own {
+        block.push_str(&format!("\n[profile.dev.package.{name}]\ndebug = \"line-tables-only\"\n"));
+    }
+    Ok(block)
+}
 
 /// What a STANDALONE emission (the worker crate, and a host test
 /// server's crate: one crate per build) puts above its `[package]`:
@@ -1646,9 +1695,10 @@ const STANDALONE_WORKSPACE_HEADER: &str = "\
 /// `members` is what THIS run emitted, not every package in the
 /// project, which is what keeps a broken sibling harmless: a package
 /// nobody targeted is not a member, so it cannot fail the resolve.
-pub fn emit_test_workspace(root: &Path, members: &[String]) -> BuildResult<()> {
+pub fn emit_test_workspace(root: &Path, members: &[String], package_crates: &Path) -> BuildResult<()> {
     std::fs::create_dir_all(root).map_err(BuildError::Io)?;
     let weft_root = crate::build::resolve_weft_root()?;
+    let dev_profile = dev_profile(&weft_root, package_crates)?;
     write_rust_toolchain(root, &weft_root)?;
     // Seed the Cargo.lock so the build resolves the versions the weft
     // workspace already pins for every dep the lock covers (a node dep
@@ -1676,7 +1726,7 @@ pub fn emit_test_workspace(root: &Path, members: &[String]) -> BuildResult<()> {
          resolver = \"2\"\n\
          members = [\n{member_list}]\n\
          \n\
-         {DEV_PROFILE_BLOCK}"
+         {dev_profile}"
     );
     std::fs::write(root.join("Cargo.toml"), contents).map_err(BuildError::Io)?;
     Ok(())

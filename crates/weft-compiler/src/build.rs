@@ -1304,7 +1304,7 @@ pub fn prepare_test_workspace(
     if package_crates.exists() {
         std::fs::remove_dir_all(&package_crates).map_err(BuildError::Io)?;
     }
-    let paths = codegen::EmitPaths::Local { weft_root: weft_root.clone(), package_crates };
+    let paths = codegen::EmitPaths::Local { weft_root: weft_root.clone(), package_crates: package_crates.clone() };
     let mut crates = BTreeMap::new();
     let mut members = Vec::new();
     for package in packages {
@@ -1315,7 +1315,7 @@ pub fn prepare_test_workspace(
         crates.insert(package.clone(), test_crate);
         members.push(member);
     }
-    codegen::emit_test_workspace(&dirs.crates_root, &members)?;
+    codegen::emit_test_workspace(&dirs.crates_root, &members, &package_crates)?;
     let node_types: BTreeSet<String> = crates.values().flat_map(|c| c.compiled_node_types.iter().cloned()).collect();
     let build_env = worker_image::collect_build_env(catalog, &node_types, &|_, source_dir| Ok(source_dir.display().to_string()))?;
     Ok(TestWorkspace {
@@ -1325,6 +1325,20 @@ pub fn prepare_test_workspace(
         build_env: build_env.vars,
         _turn: turn,
     })
+}
+
+/// Whether the environment variable `name` is one cargo sets for the
+/// package it compiles or runs (`CARGO_PKG_NAME`, `CARGO_MANIFEST_DIR`,
+/// `OUT_DIR`, ...). A process cargo started carries them (a test under
+/// `cargo test` or nextest, `cargo run`), and a cargo started from it
+/// must not: a build script may watch one (`rerun-if-env-changed`, as
+/// ring's does), and cargo compares it as found in its OWN environment.
+/// So the same crate reads as changed between a build from a shell and
+/// one from such a process, and it and everything above it compile again
+/// on every switch, in a target folder the two share.
+fn names_the_callers_package(name: &str) -> bool {
+    ["CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_BIN_"].iter().any(|prefix| name.starts_with(prefix))
+        || ["CARGO_CRATE_NAME", "CARGO_PRIMARY_PACKAGE", "CARGO_TARGET_TMPDIR", "OUT_DIR"].contains(&name)
 }
 
 /// Build EVERY prepared package in one cargo invocation and return
@@ -1353,7 +1367,13 @@ pub fn build_node_test_binaries(
         return Ok(BTreeMap::new());
     }
     eprintln!("building tests for {} package(s)...", workspace.crates.len());
-    let out = std::process::Command::new("cargo")
+    let mut cargo = std::process::Command::new("cargo");
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(names_the_callers_package) {
+            cargo.env_remove(name);
+        }
+    }
+    let out = cargo
         .args(["build", "--workspace", "--message-format=json-render-diagnostics"])
         .current_dir(&workspace.root)
         .envs(&workspace.build_env)
@@ -1419,32 +1439,17 @@ pub fn build_node_test_binaries(
 /// nothing. What makes the next run fast is the dependency cache
 /// beside it, which stays, so rebuilding this is a link step.
 ///
-/// BOTH names have to go. Cargo writes the artifact into `deps/` as
-/// `<name>-<hash>` and hardlinks `<name>` beside it, so removing only
-/// the one cargo reported frees no space at all: the bytes are still
-/// there under the other name.
+/// BOTH names have to go. Cargo compiles the binary inside its unit's
+/// folder (`build/<package>/<hash>/out/`; `deps/` before cargo 1.101)
+/// and hard links it where it reports it, so removing only the one cargo
+/// reported frees no space at all: the bytes are still there under the
+/// other name.
 ///
 /// A failure to remove is not worth failing a green test run over, so
 /// it says so and carries on; the size cap is the backstop.
 pub fn drop_built_binary(binary: &Path) {
-    let mut paths = vec![binary.to_path_buf()];
-    // `deps/<stem>-<16 hex>`, matched exactly so a package whose name
-    // merely starts with another's cannot take its neighbour's
-    // artifact with it.
-    if let (Some(stem), Some(deps)) =
-        (binary.file_stem().and_then(|s| s.to_str()), binary.parent().map(|p| p.join("deps")))
-    {
-        if let Ok(entries) = std::fs::read_dir(&deps) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let Some(hash) = name.strip_prefix(&format!("{stem}-")) else { continue };
-                if hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-                    paths.push(entry.path());
-                }
-            }
-        }
-    }
+    let mut paths = other_names(binary);
+    paths.push(binary.to_path_buf());
     for path in paths {
         if let Err(e) = std::fs::remove_file(&path) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -1452,6 +1457,22 @@ pub fn drop_built_binary(binary: &Path) {
             }
         }
     }
+}
+
+/// The other names of the file `binary`, which cargo reported at the top
+/// of a profile folder, among what the units of that folder compiled.
+/// Told by being the same file, so no neighbour with a like name is taken.
+fn other_names(binary: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+    let (Some(wanted), Some(profile_dir)) = (id(binary), binary.parent()) else { return Vec::new() };
+    let list = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path());
+    list(profile_dir.join("build"))
+        .flat_map(list)
+        .flat_map(|unit| list(unit.join("out")))
+        .chain(list(profile_dir.join("deps")))
+        .filter(|path| path != binary && id(path) == Some(wanted))
+        .collect()
 }
 
 /// Build the catalog for a project: discover every node under its
@@ -1470,6 +1491,18 @@ pub fn build_project_catalog(project_root: &Path) -> BuildResult<FsCatalog> {
 #[cfg(test)]
 mod tests {
     use super::sanitize_crate_name;
+
+    /// What cargo sets for the package of the process that starts a build
+    /// is kept out of that build; what configures cargo itself stays.
+    #[test]
+    fn a_build_started_from_a_cargo_run_process_drops_that_processes_package() {
+        for gone in ["CARGO_PKG_NAME", "CARGO_PKG_VERSION_MAJOR", "CARGO_MANIFEST_DIR", "CARGO_MANIFEST_LINKS", "CARGO_BIN_EXE_weft", "CARGO_CRATE_NAME", "CARGO_TARGET_TMPDIR", "OUT_DIR"] {
+            assert!(super::names_the_callers_package(gone), "{gone}");
+        }
+        for kept in ["CARGO", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "CARGO_PROFILE_DEV_DEBUG", "RUSTFLAGS", "PATH", "PKG_CONFIG_PATH"] {
+            assert!(!super::names_the_callers_package(kept), "{kept}");
+        }
+    }
 
     /// Two installs on the same toolchain never share a compile cache, and
     /// each key says whose it is; an install keeps its cache across source

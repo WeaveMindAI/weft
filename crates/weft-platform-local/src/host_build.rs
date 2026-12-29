@@ -268,14 +268,18 @@ pub struct Used {
 
 impl Used {
     /// Everything the programs on `machine` were built from. A program from
-    /// before builds kept this record keeps nothing.
+    /// before builds kept this record keeps nothing, and neither does a
+    /// worker the machine spared (`images::spared_workers`): no install
+    /// uses it, and a later build of it takes it whole and compiles
+    /// nothing, so what it was built from would only grow the caches.
     pub fn of_programs(machine: &MachineLayout) -> anyhow::Result<Self> {
         let mut used = Self::default();
+        let spared = crate::images::spared_workers(&machine.workers())?;
         for programs in [machine.workers(), machine.node_test_servers()] {
             let Ok(entries) = std::fs::read_dir(&programs) else { continue };
             for entry in entries {
                 let dir = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", programs.display()))?.path();
-                if !dir.is_dir() {
+                if !dir.is_dir() || (programs == machine.workers() && dir.file_name().is_some_and(|name| spared.contains(&*name.to_string_lossy()))) {
                     continue;
                 }
                 let file = dir.join(USED_FILE);

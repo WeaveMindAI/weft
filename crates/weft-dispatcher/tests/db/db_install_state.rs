@@ -11,7 +11,7 @@ use weft_dispatcher::ProjectStoreOps as _;
 use weft_task_store::db::{Client as _, Pool};
 
 async fn project(pool: &Pool) -> Uuid {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let store = weft_dispatcher::PostgresProjectStore::new(pool.clone());
     let id = Uuid::new_v4();
     let definition = serde_json::from_value(serde_json::json!({ "id": id, "nodes": [], "edges": [] })).expect("a definition");

@@ -1,0 +1,55 @@
+# The Rust toolchain rust-toolchain.toml pins, as the only toolchain on the
+# runner, and the build cache keyed on it.
+name: setup-rust
+description: install the pinned Rust toolchain, remove every other one, and restore the build cache
+inputs:
+  shared-key:
+    description: >-
+      One cache shared by every job that names the same key. Empty: a cache
+      of this job's own.
+    default: ""
+  save-if:
+    description: Whether this job saves the cache when it ends. Every job restores.
+    default: "false"
+  cache-on-failure:
+    description: Save even when a later step failed (the compiled build is just as good).
+    default: "false"
+  cache-directories:
+    description: Folders outside the workspace to keep in the same cache, one per line.
+    default: ""
+runs:
+  using: composite
+  steps:
+    # Bare `rustup toolchain install` reads rust-toolchain.toml, the single
+    # source of truth for the version AND the components. No third-party
+    # toolchain action: pinned to a commit it demands an explicit toolchain
+    # input, which would fork the version out of the toml.
+    #
+    # Then every other toolchain goes. The runner image ships its own
+    # stable Rust, and the cache action below hashes every toolchain
+    # rustup lists into its key (`rustup toolchain list`, then `rustc -vV`
+    # of each): with the runner's left in place, each runner image update
+    # renamed the cache although the compiler weft builds with had not
+    # moved, and every run compiled from nothing until main saved again.
+    # The pinned one becomes the default first, so a cargo started outside
+    # the checkout still finds a toolchain, and the same one.
+    - shell: bash
+      run: |
+        set -euo pipefail
+        rustup toolchain install
+        pinned="$(rustup show active-toolchain | cut -d' ' -f1)"
+        rustup default "$pinned"
+        rustup toolchain list --quiet | while IFS= read -r toolchain; do
+          [ "$toolchain" = "$pinned" ] || rustup toolchain uninstall "$toolchain"
+        done
+        left="$(rustup toolchain list --quiet)"
+        [ "$left" = "$pinned" ] || {
+          echo "::error::expected only $pinned to be installed, rustup lists: $left"
+          exit 1
+        }
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.shared-key }}
+        save-if: ${{ inputs.save-if }}
+        cache-on-failure: ${{ inputs.cache-on-failure }}
+        cache-directories: ${{ inputs.cache-directories }}

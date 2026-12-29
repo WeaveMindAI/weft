@@ -19,7 +19,7 @@ pub(crate) async fn queued(pool: &Pool) -> weft_core::RunId {
 /// [`queued`], running the program `definition_hash` on the build
 /// `binary_hash` (`None` both for a run of no program, a node test's).
 async fn queued_running(pool: &Pool, definition_hash: Option<&str>, binary_hash: Option<&str>) -> weft_core::RunId {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     pool.execute(
         "INSERT INTO project (id, name, tenant_id, status, project_json, updated_at, project_json_version, resync_version, running_build_inputs_version) \
          VALUES ($1, 'p', $2, 'registered', '{}', 0, $3, 1, 1)",

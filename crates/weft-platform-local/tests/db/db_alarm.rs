@@ -36,7 +36,7 @@ impl Deliver for Recorder {
 }
 
 async fn schema(pool: &Pool) {
-    weft_task_store::apply_groups(pool, &[&weft_task_store::alarm::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(pool, &[&weft_task_store::alarm::GROUP]).await;
 }
 
 fn wake(at: i64) -> Wake {

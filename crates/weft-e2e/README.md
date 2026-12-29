@@ -59,7 +59,8 @@ connections by the ledger every test writes them into while they live
 (`e2e/kept/` in the install's folder), so a run on one branch never removes
 what a run on another kept. The `weft clean` step reaches past the suite: it removes
 every worker and infra image no project of the install references (yours too,
-once nothing runs them), the worker programs no install on the machine holds,
+once nothing runs them), the worker programs no install on the machine holds
+(except the ones kept for the next run, below),
 and the shared build crates no program on the machine was built from, and it drops every
 runtime image, and every builder base, node-test image, standard worker image
 and image compile cache an older weft left, that no install on the machine
@@ -76,9 +77,25 @@ machine at a time, from any checkout: a second one says which run it is
 waiting for, then starts when that one ends.
 
 Every run ends with the same `weft clean --images --all`, pass or fail. When a
-whole run passes, nothing is left behind: every test removed its own projects,
-cells and connections. When some failed, what they kept stays (the reclaim
-keeps every worker and image a project still points at) and the rest goes.
+whole run passes, every test removed its own projects, cells and connections.
+When some failed, what they kept stays (the reclaim keeps every worker and
+image a project still points at) and the rest goes.
+
+One thing is kept on purpose: the worker programs the tests' projects
+compiled. A worker's name is a hash of everything it is built from, so if
+neither the fixture nor the code a worker links changed since the last run, a
+test finds its worker already built and compiles nothing. The runner sets
+`WEFT_KEEP_WORKERS_GB` to 10 for every `weft clean` it starts, and the first
+of them writes that size down on the machine
+(`~/.local/share/weft/workers/spare-room`). From then on, when a project is
+removed, the runtime leaves its worker in `~/.local/share/weft/workers/` with
+the time in a `last-used` file beside it, and removes the least recently used
+of those workers once together they take more than the size.
+
+If you want a different size, set `WEFT_KEEP_WORKERS_GB` yourself before the
+run. If you want the disk back, run `weft clean --images --all` by hand: with
+the variable unset it removes every kept worker and the size, so the machine
+keeps none until the next e2e run. `./setup.sh` leaves them alone.
 
 ## Credentials, and what the runner provides for you
 

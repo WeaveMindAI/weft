@@ -1,12 +1,8 @@
 //! End-to-end compile + enrich tests against the stdlib catalog.
 
 use weft_catalog::{stdlib_root, FsCatalog};
-use crate::rig::{compile, enrich};
+use crate::rig::{compile, enrich, stdlib};
 use weft_compiler::CompileFs;
-
-fn catalog() -> FsCatalog {
-    FsCatalog::discover(&stdlib_root().expect("stdlib root")).expect("stdlib")
-}
 
 #[test]
 fn enrich_text_debug_chain() {
@@ -18,7 +14,7 @@ out = Debug
 out.data = greeting.value
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
 
     let text = project.nodes.iter().find(|n| n.id == "greeting").unwrap();
     assert_eq!(text.node_type, "Text");
@@ -47,7 +43,7 @@ fn enrich_marks_spec_inputs_and_not_instance_ports() {
 py = ExecPython(a: Number) -> (b: Number) { code: "return {'b': a}" }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     let py = project.nodes.iter().find(|n| n.id == "py").unwrap();
     let code = py.inputs.iter().find(|i| i.name == "code").expect("spec input");
     let a = py.inputs.iter().find(|i| i.name == "a").expect("instance port");
@@ -65,7 +61,7 @@ sink = Debug
 sink.data = hello.value
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
 
     let sink = project.nodes.iter().find(|n| n.id == "sink").unwrap();
     let value_port = sink.inputs.iter().find(|p| p.name == "data").unwrap();
@@ -97,7 +93,7 @@ g.x = a.out
     );
     let out_type = |source: &str| {
         let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-        enrich(&mut project, &catalog()).expect("enrich");
+        enrich(&mut project, stdlib()).expect("enrich");
         let a = project.nodes.iter().find(|n| n.id == "a").unwrap();
         a.outputs.iter().find(|p| p.name == "out").unwrap().port_type.clone()
     };
@@ -115,7 +111,7 @@ fn enrich_rejects_unknown_node_type() {
 bad = NotARealNode
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    let err = enrich(&mut project, &catalog()).unwrap_err();
+    let err = enrich(&mut project, stdlib()).unwrap_err();
     let msg = err;
     assert!(msg.contains("NotARealNode"), "expected NotARealNode in error, got: {msg}");
 }
@@ -129,7 +125,7 @@ fn enrich_rejects_custom_port_on_node_that_disallows_it() {
 t = Text() -> (bogus: String) { value: "hi" }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    let err = enrich(&mut project, &catalog()).unwrap_err();
+    let err = enrich(&mut project, stdlib()).unwrap_err();
     let msg = err;
     assert!(
         msg.contains("does not support custom") && msg.contains("bogus"),
@@ -153,7 +149,7 @@ fn enrich_rejects_an_error_port_declared_on_any_node() {
     for (node, declared, config) in cases {
         let source = format!("\nq = {node}() -> (_error: {declared}) {{ {config} }}\n");
         let mut project = compile(&source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-        let errors = weft_compiler::enrich::enrich_collecting(&mut project, &catalog(), weft_compiler::enrich::EnrichPolicy::Strict);
+        let errors = weft_compiler::enrich::enrich_collecting(&mut project, stdlib(), weft_compiler::enrich::EnrichPolicy::Strict);
         assert_eq!(errors.len(), 1, "{node} {declared}: {:?}", errors.iter().map(|e| &e.message).collect::<Vec<_>>());
         assert!(
             errors[0].message.contains("'_error' is the output every node already has for its failures"),
@@ -167,7 +163,7 @@ fn enrich_rejects_an_error_port_declared_on_any_node() {
         CompileFs::none(),
     )
     .expect("compile");
-    enrich(&mut project, &catalog()).expect("`error` is a name a program may give its own port");
+    enrich(&mut project, stdlib()).expect("`error` is a name a program may give its own port");
     let q = project.nodes.iter().find(|n| n.id == "q").unwrap();
     let names: Vec<&str> = q.outputs.iter().map(|p| p.name.as_str()).collect();
     assert!(names.contains(&"error") && names.contains(&weft_core::node::ERROR_PORT), "{names:?}");
@@ -186,7 +182,7 @@ fn a_value_on_an_output_port_is_refused_instead_of_creating_an_input() {
     ];
     for (name, src) in cases {
         let mut project = compile(src, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-        let err = enrich(&mut project, &catalog()).expect_err(name);
+        let err = enrich(&mut project, stdlib()).expect_err(name);
         let msg = err;
         assert!(
             msg.contains("'o' is an output port") && msg.contains("takes no value") && msg.contains("`t.o`"),
@@ -196,7 +192,7 @@ fn a_value_on_an_output_port_is_refused_instead_of_creating_an_input() {
     // The same name on both sides (a passthrough's `value`/`value`)
     // is an input first: the value lands there.
     let mut project = compile("t = Text { value: \"x\" }\n", uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("an input that shares its output's name takes the value");
+    enrich(&mut project, stdlib()).expect("an input that shares its output's name takes the value");
     // The opt-in on a custom node: declare the input in the signature and
     // every spelling drives it again.
     let declared = [
@@ -206,7 +202,7 @@ fn a_value_on_an_output_port_is_refused_instead_of_creating_an_input() {
     ];
     for (name, src) in declared {
         let mut project = compile(src, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-        enrich(&mut project, &catalog()).unwrap_or_else(|e| panic!("{name}: a declared input takes the value: {e}"));
+        enrich(&mut project, stdlib()).unwrap_or_else(|e| panic!("{name}: a declared input takes the value: {e}"));
         let t = project.nodes.iter().find(|n| n.id == "t").unwrap();
         assert!(t.inputs.iter().any(|p| p.name == "o") && t.outputs.iter().any(|p| p.name == "o"), "{name}");
     }
@@ -230,7 +226,7 @@ my = Loop(items: List[String], threshold: Number) -> (results: List[String | Nul
 }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
 
     // Round-trip the full project through serde to pin the wire shape.
     let v = serde_json::to_value(&project).expect("serialize");
@@ -291,7 +287,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     let in_node = project.nodes.iter().find(|n| n.node_type == "LoopIn").expect("LoopIn");
     // outer-in items: List[String].
     let outer_items = in_node.inputs.iter().find(|p| p.name == "items").expect("items input");
@@ -318,7 +314,7 @@ my = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     let in_node = project.nodes.iter().find(|n| n.node_type == "LoopIn").expect("LoopIn");
     assert!(in_node.config.get("maxIters").is_none(), "unset maxIters absent from wire");
     assert!(in_node.config.get("trimOnMismatch").is_none(), "unset trimOnMismatch absent from wire");
@@ -345,7 +341,7 @@ outer = Group() {
 }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     // The inner Loop lowers to a LoopIn/LoopOut pair scoped under `outer`.
     let loop_in_id = "outer.inner__in";
     let loop_out_id = "outer.inner__out";
@@ -379,7 +375,7 @@ outer = Loop(rows: List[String]) -> (results: List[String | Null]) {
 }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     assert!(project.nodes.iter().any(|n| n.id == "outer__in" && n.node_type == "LoopIn"));
     assert!(project.nodes.iter().any(|n| n.id == "outer__out" && n.node_type == "LoopOut"));
     assert!(project.nodes.iter().any(|n| n.id == "outer.inner__in" && n.node_type == "LoopIn"));
@@ -399,7 +395,7 @@ outer = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     // A group is no node: it stays a group, inside the loop, around its
     // member.
     assert!(!project.nodes.iter().any(|n| n.id.starts_with("outer.inner__")), "a group lowers to no boundary node");
@@ -436,7 +432,7 @@ l1 = Loop(items: List[String]) -> (results: List[String | Null]) {
 }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     let want_ids = [
         ("l1__in", "LoopIn"),
         ("l1__out", "LoopOut"),
@@ -482,7 +478,7 @@ out = Debug
 out.data = human.answer
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
 
     let human = project.nodes.iter().find(|n| n.id == "human").unwrap();
     let out_names: Vec<&str> = human.outputs.iter().map(|p| p.name.as_str()).collect();
@@ -515,7 +511,7 @@ out = Debug
 out.data = human.testApproved
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("a matching header must enrich cleanly");
+    enrich(&mut project, stdlib()).expect("a matching header must enrich cleanly");
 
     let human = project.nodes.iter().find(|n| n.id == "human").unwrap();
     let out_names: Vec<&str> = human.outputs.iter().map(|p| p.name.as_str()).collect();
@@ -543,7 +539,7 @@ out = Debug
 out.data = human.testRejected
 "#;
     let mut project = compile(wrong_type, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    let err = enrich(&mut project, &catalog()).unwrap_err();
+    let err = enrich(&mut project, stdlib()).unwrap_err();
     assert!(err.contains("always gives it Boolean"), "type mismatch must error: {err}");
 
     let unknown_port = r#"
@@ -555,7 +551,7 @@ out = Debug
 out.data = human.testApproved
 "#;
     let mut project = compile(unknown_port, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    let err = enrich(&mut project, &catalog()).unwrap_err();
+    let err = enrich(&mut project, stdlib()).unwrap_err();
     assert!(
         err.contains("custom") && err.contains("not_a_field"),
         "a header port matching no derived port must be a custom-port error: {err}"
@@ -578,7 +574,7 @@ out = Debug
 out.data = q.rows
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     let db = project.nodes.iter().find(|n| n.id == "db").unwrap();
     let spec = db
         .published_service
@@ -612,7 +608,7 @@ out = Debug
 out.data = pick.value
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     let pick = project.nodes.iter().find(|n| n.id == "pick").unwrap();
     let created: Vec<&str> = pick
         .inputs
@@ -648,7 +644,7 @@ out = Debug
 out.data = py.out
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     let py = project.nodes.iter().find(|n| n.id == "py").unwrap();
     let port_type = |name: &str| {
         py.inputs.iter().find(|p| p.name == name).map(|p| p.port_type.to_string()).unwrap()
@@ -675,8 +671,8 @@ out = Debug
 out.data = pick.value
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich binds T to the first branch");
-    let diagnostics = weft_compiler::validate::validate(&project, &catalog());
+    enrich(&mut project, stdlib()).expect("enrich binds T to the first branch");
+    let diagnostics = weft_compiler::validate::validate(&project, stdlib());
     assert!(
         diagnostics
             .iter()
@@ -702,7 +698,7 @@ out = Debug
 out.data = py.out
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     let py = project.nodes.iter().find(|n| n.id == "py").unwrap();
     let text = py.inputs.iter().find(|p| p.name == "text").unwrap();
     assert!(!text.required, "`text?:` created an optional port");
@@ -716,7 +712,7 @@ out.data = py.out
 "#;
     let mut project =
         compile(on_a_declared_key, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    let err = enrich(&mut project, &catalog()).expect_err("`code` is a declared config input");
+    let err = enrich(&mut project, stdlib()).expect_err("`code` is a declared config input");
     assert!(
         err.contains("not a port this node creates"),
         "the marker is refused where it cannot apply: {err}"
@@ -745,7 +741,7 @@ off._should_flow = false
 "#,
     ] {
         let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-        enrich(&mut project, &catalog()).expect("enrich");
+        enrich(&mut project, stdlib()).expect("enrich");
         let off = project.nodes.iter().find(|n| n.id == "off").unwrap();
         assert_eq!(
             off.port_literals.get("_should_flow"),
@@ -778,7 +774,7 @@ g._should_flow = gate.value
 out = Debug { data: g.y }
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     let has_flow = |id: &str| {
         project
             .nodes
@@ -860,7 +856,7 @@ fn enrich_settles_what_an_include_holds() {
         None,
     )
     .expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
 
     let f = project.nodes.iter().find(|n| n.id == "f").unwrap();
     let fc = f.include_contents.as_ref().expect("contents");
@@ -902,7 +898,7 @@ fn an_include_carries_the_gate_ports_in_the_editors_parse() {
         source,
         uuid::Uuid::new_v4(),
         CompileFs::disk(dir.path()),
-        &catalog(),
+        stdlib(),
         None,
     );
     let f = parsed.nodes.iter().find(|n| n.id == "f").expect("the include node");
@@ -933,7 +929,7 @@ fn a_value_on_an_include_port_is_a_port_literal_in_the_editors_parse() {
         source,
         uuid::Uuid::new_v4(),
         CompileFs::disk(dir.path()),
-        &catalog(),
+        stdlib(),
         None,
     );
     assert!(diags.is_empty(), "{diags:?}");
@@ -954,7 +950,7 @@ fn a_value_on_an_include_port_is_a_port_literal_in_the_editors_parse() {
         "keep = @include(\"store.weft\")\nkeep.bogus = 1\n",
         uuid::Uuid::new_v4(),
         CompileFs::disk(dir.path()),
-        &catalog(),
+        stdlib(),
         None,
     );
     assert!(
@@ -972,7 +968,6 @@ fn a_value_on_an_include_port_is_a_port_literal_in_the_editors_parse() {
 /// file included twice has two aliases and one body).
 #[test]
 fn a_navigated_into_include_parses_under_the_ids_the_build_uses() {
-    use weft_catalog::stdlib_root;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("weft.toml"), "[project]\nname = \"p\"\n").unwrap();
     std::fs::create_dir(dir.path().join("lib")).unwrap();
@@ -998,7 +993,7 @@ fn a_navigated_into_include_parses_under_the_ids_the_build_uses() {
 
     // What the EDITOR parses when a person clicks into the file. Same id,
     // because the file's path is its identity at parse and at build alike.
-    let cat = FsCatalog::discover(&stdlib_root().expect("stdlib root")).expect("stdlib");
+    let cat = stdlib();
     let lib = dir.path().join("lib");
     let source_id = weft_compiler::source_name::file_id(
         Some(dir.path()),
@@ -1009,7 +1004,7 @@ fn a_navigated_into_include_parses_under_the_ids_the_build_uses() {
         front,
         uuid::Uuid::new_v4(),
         CompileFs::disk(dir.path()).anchored_at(Some(&lib)),
-        &cat,
+        cat,
         source_id.as_deref(),
     );
     assert!(
@@ -1027,7 +1022,7 @@ fn enrich_refuses_making_a_required_input_optional() {
     let errors_for = |node: &str, header: &str| {
         let source = format!("\nn = {node}({header}) {{}}\n");
         let mut project = compile(&source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-        let errors: Vec<String> = weft_compiler::enrich::enrich_collecting(&mut project, &catalog(), weft_compiler::enrich::EnrichPolicy::Strict)
+        let errors: Vec<String> = weft_compiler::enrich::enrich_collecting(&mut project, stdlib(), weft_compiler::enrich::EnrichPolicy::Strict)
             .into_iter()
             .map(|e| e.message)
             .collect();
@@ -1057,7 +1052,7 @@ fn enrich_refuses_making_a_required_input_optional() {
 fn enrich_errors_name_the_node_they_are_about() {
     let source = "\nok = Text { value: \"x\" }\nbad = NoSuchNodeType\n";
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    let errors = weft_compiler::enrich::enrich_collecting(&mut project, &catalog(), weft_compiler::enrich::EnrichPolicy::Strict);
+    let errors = weft_compiler::enrich::enrich_collecting(&mut project, stdlib(), weft_compiler::enrich::EnrichPolicy::Strict);
     assert_eq!(errors.len(), 1, "{:?}", errors.iter().map(|e| &e.message).collect::<Vec<_>>());
     assert_eq!(errors[0].subjects, vec!["bad".to_string()]);
     assert_eq!(errors[0].diagnostic().subjects, vec!["bad".to_string()]);
@@ -1089,7 +1084,7 @@ each.items = ["a"]
 each.failed = false
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     let widget = |group: &str, port: &str| {
         let group = project.groups.iter().find(|g| g.id == group).expect("group");
         let input = group.in_ports.iter().find(|p| p.name == port).expect("port");
@@ -1123,7 +1118,7 @@ each.items = ["a"]
 each.prefix = "p"
 "#;
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile");
-    enrich(&mut project, &catalog()).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     let group = project.groups.iter().find(|g| g.id == "g").unwrap();
     let port = |name: &str| group.in_ports.iter().find(|p| p.name == name).unwrap();
     assert!(port("maybe").passes_through && port("sure").passes_through);

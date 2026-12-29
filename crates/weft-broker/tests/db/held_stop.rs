@@ -32,7 +32,7 @@ fn held_claim() -> Request<Body> {
 
 #[weft_db_macros::test]
 async fn a_held_call_answers_at_once_when_its_copy_starts_stopping(pool: Pool) {
-    weft_task_store::apply_groups(&pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(&pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let state = broker_state_on(pool, Arc::new(FakeObjectStore::new())).await;
     let router = weft_broker::router(state.clone());
     let held = tokio::spawn(async move { answer(&router, held_claim()).await });

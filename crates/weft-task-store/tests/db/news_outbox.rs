@@ -18,8 +18,7 @@ use weft_platform_traits::{Listening, News, NewsHeard, NewsKind, RunNews};
 /// The crate's schema, and where a refusal of the news is written down
 /// (with the run columns every write of a failure reads).
 async fn setup(pool: &Pool) {
-    support::setup(pool).await;
-    weft_task_store::apply_groups(pool, &[&weft_task_store::unanswered::GROUP]).await.expect("unanswered schema");
+    support::setup_with(pool, &[&weft_task_store::unanswered::GROUP]).await;
     weft_task_store::unanswered::judged_run_columns(pool).await.expect("the run columns");
 }
 

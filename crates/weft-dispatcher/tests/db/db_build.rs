@@ -23,7 +23,7 @@ use weft_task_store::db::{Client as _, Pool, Session};
 const TENANT: &str = "local";
 
 async fn setup(pool: &Pool) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
 }
 
 fn builder(pool: &Pool, images: Arc<FakeImageBuilder>) -> VersionBuilder {

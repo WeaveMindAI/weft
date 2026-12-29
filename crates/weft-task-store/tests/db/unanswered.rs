@@ -10,7 +10,7 @@ use weft_task_store::unanswered::{self, Callee, Failed};
 /// The schema these read, with the few columns of the journal's `run`
 /// table a project's workers' failures are judged by.
 async fn schema(pool: &Pool) {
-    weft_task_store::apply_groups(pool, &[&unanswered::GROUP]).await.expect("schema");
+    weft_task_store::db::testing::with_groups(pool, &[&unanswered::GROUP]).await;
     unanswered::judged_run_columns(pool).await.expect("the run columns");
 }
 

@@ -27,12 +27,22 @@ weft_vscode_link_borrowers() { # ext_dir
   done
 }
 
+# Install the extension's dependencies. `run` is how the step is shown:
+# called as `run <label> <cmd...>`.
+weft_vscode_install() { # ext_dir run
+  "$2" "pnpm install" pnpm -C "$1" install --prefer-offline
+}
+
 # Install the extension's dependencies and compile everything it runs:
 # the extension host code, the graph webview and the markdown preview.
-# `run` is how each step is shown: called as `run <label> <cmd...>`.
+# For running it from source. Packaging it does not call this:
+# `vsce package` runs the same three steps itself (package.json's
+# `vscode:prepublish`), so a caller that compiled first would compile
+# everything twice.
+# SYNC: the three steps <-> extension-vscode/package.json (vscode:prepublish)
 weft_vscode_compile() { # ext_dir run
   local ext_dir="$1" run="$2"
-  "${run}" "pnpm install" pnpm -C "${ext_dir}" install --prefer-offline
+  weft_vscode_install "${ext_dir}" "${run}"
   "${run}" "tsc compile" pnpm -C "${ext_dir}" run compile
   "${run}" "vite bundle webview" pnpm -C "${ext_dir}" run bundle:webview
   "${run}" "vite bundle markdown preview" pnpm -C "${ext_dir}" run bundle:markdown-preview

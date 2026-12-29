@@ -25,7 +25,7 @@ const TENANT_A: &str = "tenant-a";
 const TENANT_B: &str = "tenant-b";
 
 async fn setup(pool: &Pool) -> (PostgresStore, weft_dispatcher::ProjectStore) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let store = PostgresStore::from_pool(pool.clone());
     let projects: weft_dispatcher::ProjectStore =
         std::sync::Arc::new(weft_dispatcher::PostgresProjectStore::new(pool.clone()));
