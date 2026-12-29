@@ -13,8 +13,6 @@
     navFileName = '',
     interactive = true,
     onNavigateBack,
-    leading,
-    trailing,
     below,
   }: {
     mode: FollowMode;
@@ -37,15 +35,6 @@
     /// no run is shown, and a pill says where to go for one.
     interactive?: boolean;
     onNavigateBack?: () => void;
-    /// Host-injected controls placed at the START of the toolbar, before the
-    /// editor's own buttons. A web host can put a "back to projects" button
-    /// here so it sits inline with Live instead of floating separately;
-    /// VS Code injects nothing (its native chrome owns navigation). Absent =
-    /// nothing rendered.
-    leading?: Snippet;
-    /// Host-injected controls placed at the END of the toolbar, after the
-    /// editor's own buttons. Symmetric with `leading`. Absent = nothing.
-    trailing?: Snippet;
     /// Controls for the RUN itself, on their own row under the toolbar.
     ///
     /// The row above is about the view (which run is followed, whether the
@@ -92,7 +81,6 @@
 
 <div class="absolute top-3 left-3 z-30 flex flex-col items-start gap-2 pointer-events-auto">
 <div class="flex items-center gap-2">
-  {#if leading}{@render leading()}{/if}
   {#if navDepth > 0}
     <button
       type="button"
@@ -178,7 +166,6 @@
   {/if}
   {/if}
 
-  {#if trailing}{@render trailing()}{/if}
 </div>
 {#if below}
   <div class="flex items-center gap-2">{@render below()}</div>

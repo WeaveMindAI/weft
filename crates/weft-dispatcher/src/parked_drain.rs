@@ -9,7 +9,7 @@
 //! (`parked_fire.held_until`, one small write per queued event), hands it
 //! over with no transaction open (an entry's event to the worker's door,
 //! an answer to its run), and removes it, or stamps it with what it waits
-//! on next (`weft_task_store::parked_fires::Turn`) and stops: one
+//! on next (`weft_task_wire::parked_fires::Turn`) and stops: one
 //! trigger's events never overtake each other. Several queues are drained
 //! side by side ([`QUEUES_AT_ONCE`]), by any number of dispatchers: two
 //! drains never hold one head at once. A drain that dies mid-way leaves
@@ -27,9 +27,14 @@
 //!   head waits on ([`drain_activations`]);
 //! - a change of an instance's values, for the events waiting on them
 //!   (`crate::instance_values`), and infra coming back, for those waiting
-//!   on it ([`drain_waiting_on`]);
+//!   on it ([`drain_waiting_on_infra`]);
 //! - a new version registered or the project's worker settings changing,
-//!   for a queue a failing hand-over stopped ([`retry_stopped`]).
+//!   for a queue a failing hand-over stopped ([`retry_stopped`]);
+//! - a worker of the project coming alive after the stop, for the same
+//!   queues ([`worker_back_tokens`], on the sweep): a worker that was out
+//!   of reach and came back takes them again, the way it takes queued
+//!   runs whose tries stopped (`crate::delivery::take`), a few times in a
+//!   row at most.
 //!
 //! Taking events off a queue that had been full makes room its source is
 //! owed an ask for ([`Room`], [`Sources`]). The signal's row says so
@@ -49,9 +54,10 @@ use futures::StreamExt as _;
 use weft_core::door_fire::{UnclockedWait, WaitsOn};
 use weft_task_store::db::{self, Client as _};
 use weft_task_store::drain::DrainStep;
-use weft_task_store::parked_fires::{head_hold_secs, take_head, take_head_now, Head, Turn};
+use weft_task_store::parked_fires::{head_hold_secs, take_head, take_head_now, Head};
+use weft_task_wire::parked_fires::Turn;
 
-use crate::api::signal::{FireGateInfo, Landed};
+use crate::api::signal::{FireGateInfo, Landed, NotDone};
 use crate::state::DispatcherState;
 
 /// The sweep's loop, by name (`crate::reaper`).
@@ -74,7 +80,7 @@ pub enum Due {
 /// SQL true for a row `alias` of `parked_fire` that waits on `on`
 /// (`parked_fire.waits_for`).
 pub(crate) fn waits_on_sql(alias: &str, on: UnclockedWait) -> String {
-    // SYNC: the spelling <-> weft_task_store::parked_fires::WaitsFor (`<kind>: <reason>`)
+    // SYNC: the spelling <-> weft_task_wire::parked_fires::WaitsFor (`<kind>: <reason>`)
     format!("{alias}.waits_for LIKE '{}: %'", on.as_str())
 }
 
@@ -117,6 +123,55 @@ pub(crate) async fn drain_waiting_on_of(
     drain_tokens(state, &tokens).await
 }
 
+/// Hand over again the events that waited on infra, now that a copy
+/// changed somewhere in the install: only in a project where a copy runs.
+/// An event waits on a copy its run reads, so in a project with no copy
+/// running none of them came back, and its worker is not called (on a
+/// cloud that call would start it only to hear "still waiting"). Read
+/// from the copies this process holds (`crate::held`); a project that
+/// reads as having none running is confirmed on the rows first, since a
+/// copy that came up a moment ago may not have been heard yet.
+pub(crate) async fn drain_waiting_on_infra(state: &DispatcherState) -> anyhow::Result<()> {
+    let mut tokens = Vec::new();
+    for project in projects_waiting_on(&state.pg_pool, UnclockedWait::Infra).await? {
+        let statuses = || crate::infra_node::statuses(&state.pg_pool, project);
+        let runs = match state.held.infra_status.held(&project) {
+            Some(held) if a_copy_runs(&held) => true,
+            _ => a_copy_runs(&state.held.infra_status.load_fresh(project, statuses).await?),
+        };
+        if runs {
+            tokens.extend(release_waiting_on(&state.pg_pool, UnclockedWait::Infra, Some(project), None).await?);
+        }
+    }
+    drain_tokens(state, &tokens).await
+}
+
+/// Whether one of a project's infra `copies` runs.
+fn a_copy_runs(copies: &[crate::infra_node::CopyStatus]) -> bool {
+    copies.iter().any(|copy| copy.status == weft_core::infra::InfraNodeStatus::Running)
+}
+
+/// The projects with an event [`release_waiting_on`] would reach for `on`.
+pub async fn projects_waiting_on(pool: &db::Pool, on: UnclockedWait) -> anyhow::Result<Vec<uuid::Uuid>> {
+    Ok(pool
+        .scalars(
+            &format!(
+                "SELECT DISTINCT s.project_id FROM signal s {} WHERE COALESCE(a.status, 'active') = 'active' AND {}",
+                weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
+                may_wait_sql(&waits_on_sql("p", on)),
+            ),
+            &[],
+        )
+        .await?)
+}
+
+/// SQL true for a signal `s` with a queued event the wait `waits` (SQL
+/// over the row `p`) holds, or a held one, whose hand-over may still come
+/// back with that wait.
+fn may_wait_sql(waits: &str) -> String {
+    format!("EXISTS (SELECT 1 FROM parked_fire p WHERE p.token = s.token AND p.run_id IS NULL AND ({waits} OR p.held_until IS NOT NULL))")
+}
+
 /// What the queued events of Active triggers (of `project`, or of every
 /// project; of `instance` alone, or of every owner) wait on with `on`
 /// happened: they wait on it no more, wherever they are in their queue
@@ -140,8 +195,9 @@ pub async fn release_waiting_on(
                 "SELECT s.token FROM signal s {} \
                  WHERE ($1::uuid IS NULL OR s.project_id = $1) AND ($2::text IS NULL OR s.instance_id = $2) \
                    AND COALESCE(a.status, 'active') = 'active' \
-                   AND EXISTS (SELECT 1 FROM parked_fire p WHERE p.token = s.token AND p.run_id IS NULL AND ({waits} OR p.held_until IS NOT NULL))",
+                   AND {}",
                 weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
+                may_wait_sql(&waits),
             ),
             &[&project, &instance.map(|i| i.as_str())],
         )
@@ -238,7 +294,7 @@ const TURN_STAMPED: &str = "stamped";
 /// event does (`parked_fires::PARKED_FIRE_CHANNEL`): one row in the
 /// outbox, sent with the next flush.
 pub async fn wake_sweep(pool: &db::Pool) -> anyhow::Result<()> {
-    pool.execute("SELECT weft_announce($1, $2)", &[&weft_task_store::parked_fires::PARKED_FIRE_CHANNEL, &TURN_STAMPED])
+    pool.execute("SELECT weft_announce($1, $2)", &[&weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL, &TURN_STAMPED])
         .await
         .map_err(|e| anyhow::Error::from(e).context("wake the sweep of queued trigger events"))?;
     weft_task_store::announce::committed(pool);
@@ -246,14 +302,18 @@ pub async fn wake_sweep(pool: &db::Pool) -> anyhow::Result<()> {
 }
 
 /// The sweep: every queue of an Active trigger whose head came due gets
-/// drained, [`QUEUES_AT_ONCE`] side by side, then it looks again when the
-/// next head comes due, however far away. A queue that could not be
-/// drained (the database) fails the pass, after the others went.
+/// drained, and every queue a failing hand-over stopped whose project's
+/// worker came alive since ([`worker_back_tokens`]), [`QUEUES_AT_ONCE`]
+/// side by side; then it looks again when the next head comes due, however
+/// far away. A queue that could not be drained (the database) fails the
+/// pass, after the others went.
 pub(crate) async fn drain_due(state: &DispatcherState) -> anyhow::Result<DrainStep> {
     let now = crate::lease::now_unix();
     let tokens = due_tokens(&state.pg_pool, now).await?;
-    let failed: Vec<String> = drain_side_by_side(state, &tokens, Due::WhenDue)
-        .await
+    let back = worker_back_tokens(&state.pg_pool).await?;
+    let mut drained = drain_side_by_side(state, &tokens, Due::WhenDue).await;
+    drained.extend(drain_side_by_side(state, &back, Due::Now).await);
+    let failed: Vec<String> = drained
         .into_iter()
         .filter_map(|(token, drained)| drained.err().map(|e| format!("{token}: {e:#}")))
         .collect();
@@ -355,6 +415,38 @@ pub async fn due_tokens(pool: &db::Pool, now: i64) -> anyhow::Result<Vec<String>
                 head_due_in_sql(),
             ),
             &[&now],
+        )
+        .await?)
+}
+
+/// The queues of an Active trigger that a failing hand-over stopped, and
+/// whose project has a worker that came alive after the stop
+/// (`worker_lease.alive_since`, against the moment the head was stamped):
+/// the rule `crate::delivery::take` has for queued runs whose tries
+/// stopped. A head that fails again is stamped again, after that worker
+/// came alive, so it waits for the next one. Strictly after: both moments
+/// are whole seconds, and a worker the failing hand-over started itself
+/// can come alive in the very second the head is stamped. A head that
+/// failed through this road
+/// [`weft_task_wire::parked_fires::WORKER_BACK_RESTARTS`] times in a row
+/// is no longer taken by it: a worker that comes alive after the stamp
+/// and cannot serve (one slower to start than the hand-over waits, which
+/// dies before it takes anything) would otherwise start the queue, and
+/// with it the program, again and again on an install nobody uses.
+pub async fn worker_back_tokens(pool: &db::Pool) -> anyhow::Result<Vec<String>> {
+    Ok(pool
+        .scalars(
+            &format!(
+                "SELECT p.token FROM parked_fire p JOIN signal s ON s.token = p.token {} \
+                 WHERE COALESCE(a.status, 'active') = 'active' \
+                   AND p.seq = (SELECT min(q.seq) FROM parked_fire q WHERE q.token = p.token) \
+                   AND {} \
+                   AND p.failures < $1 \
+                   AND EXISTS (SELECT 1 FROM worker_lease l WHERE l.project_id = s.project_id AND l.alive_since > p.not_before)",
+                weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
+                waits_on_sql("p", UnclockedWait::Failure),
+            ),
+            &[&i32::try_from(weft_task_wire::parked_fires::STOPPED_FOR_GOOD_AT).unwrap_or(i32::MAX)],
         )
         .await?)
 }
@@ -604,8 +696,9 @@ async fn drain_heads(pool: &db::Pool, hands: &dyn Hands, token: &str, due: Due, 
             Ok(routing) => routing,
             // The signal went with its queue (`parked_fire_drop_with_signal`),
             // between the take and here.
-            Err((StatusCode::NOT_FOUND, _)) => return Ok(None),
-            Err((code, msg)) => anyhow::bail!("signal {token} {code}: {msg}"),
+            Err(NotDone::Refused(StatusCode::NOT_FOUND, _)) => return Ok(None),
+            Err(NotDone::Refused(code, msg)) => anyhow::bail!("signal {token} {code}: {msg}"),
+            Err(NotDone::Failed(e)) => return Err(e.context(format!("signal {token}"))),
         };
         if head.is_resume {
             if !hands.answer(&head, &routing).await? {
@@ -718,8 +811,9 @@ pub async fn hand_over_held(
         tracing::error!(
             target: "weft_dispatcher::parked_drain",
             %token, fire_id = %waiting.fire_id, failures = turn.failures, error = %stopped.reason,
-            "a queued event failed to become a run again and again; its trigger's queue stops here until the trigger \
-             is activated again, a new version registers or the project's worker settings change (`weft status` shows it)"
+            "a queued event failed to become a run again and again; its trigger's queue stops here until a worker of \
+             the project comes back, the trigger is activated again, a new version registers or the project's worker \
+             settings change (`weft status` shows it)"
         );
     }
     Ok(Settled::Waits(turn.waits_for.is_none().then_some(turn.not_before)))
@@ -767,7 +861,7 @@ pub async fn hand_over_held(
 pub async fn offer_by(
     pool: &db::Pool,
     token: &str,
-    waiting: weft_task_store::parked_fires::Waiting,
+    waiting: weft_task_wire::parked_fires::Waiting,
     handing: impl std::future::Future<Output = anyhow::Result<Landed>>,
     by: tokio::time::Instant,
     told: tokio::sync::oneshot::Sender<anyhow::Result<Landed>>,
@@ -959,5 +1053,21 @@ mod sweep_tests {
         assert_eq!(sweep_step(Some(40), Ok(())).unwrap(), DrainStep::RetryIn(Duration::from_secs(40)));
         assert!(sweep_step(None, failed()).is_err(), "nothing else brings the sweep back: the loop tries again");
         assert_eq!(sweep_step(Some(40), failed()).unwrap(), DrainStep::RetryIn(Duration::from_secs(40)));
+    }
+}
+
+#[cfg(test)]
+mod infra_back_tests {
+    use super::a_copy_runs;
+    use weft_core::infra::InfraNodeStatus;
+
+    /// Events waiting on infra are handed to their worker again only in a
+    /// project where a copy runs: with none running, none came back.
+    #[test]
+    fn a_project_with_no_copy_running_has_no_infra_back() {
+        let copy = |status| crate::infra_node::CopyStatus { node_id: "db".into(), instance: None, status, applied_at_unix: None, baked: Default::default() };
+        assert!(!a_copy_runs(&[]));
+        assert!(!a_copy_runs(&[copy(InfraNodeStatus::Stopped), copy(InfraNodeStatus::Failed)]));
+        assert!(a_copy_runs(&[copy(InfraNodeStatus::Stopped), copy(InfraNodeStatus::Running)]));
     }
 }

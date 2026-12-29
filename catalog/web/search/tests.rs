@@ -17,6 +17,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("builds_the_search_and_shapes_the_results", canned_search),
         NodeTest::fake("settings_past_a_wire_refuse_before_searching", settings_past_the_wire),
         NodeTest::fake("texts_heavier_than_their_characters_are_cut_to_fit", heavy_texts),
+        NodeTest::fake("a_text_as_long_as_the_cap_says_truncated", capped_text),
         NodeTest::live("one_real_single_result_search", "exa", live_search),
     ]
 }
@@ -43,6 +44,7 @@ async fn canned_search(rig: FakeRig) -> WeftResult<()> {
         .await
         .ok()?;
     assert_eq!(outcome.outputs["count"], json!(1.0));
+    assert_eq!(outcome.outputs["truncated"], json!(false), "a text shorter than the cap is the whole page");
     assert_eq!(
         outcome.outputs["results"][0],
         json!({ "title": "Weft", "url": "https://weft.dev",
@@ -74,23 +76,41 @@ async fn settings_past_the_wire(rig: FakeRig) -> WeftResult<()> {
 }
 
 /// Ten texts of 4000 characters three bytes each weigh about 120 KB:
-/// within `maxTextChars`, past the wire, so the node shortens them.
+/// under a `maxTextChars` of 5000, past the wire, so the node shortens
+/// them and says so.
 async fn heavy_texts(rig: FakeRig) -> WeftResult<()> {
     let results: Vec<_> = (0..10)
         .map(|i| json!({ "title": format!("r{i}"), "url": format!("https://ex.com/{i}"), "text": "日".repeat(4000) }))
         .collect();
     rig.respond("POST", "/search", json!({ "results": results }));
     let outcome = rig
-        .run(&WebSearchNode, json!({ "account": rig.access("exa"), "query": "q" }))
+        .run(&WebSearchNode, json!({ "account": rig.access("exa"), "query": "q", "maxTextChars": 5000 }))
         .await
         .ok()?;
     let results = outcome.output("results")?;
     assert!(wire_weight(results) <= MAX_WIRE_VALUE_BYTES, "the results fit a wire");
     assert_eq!(outcome.outputs["count"], json!(10.0), "every result is kept");
+    assert_eq!(outcome.outputs["truncated"], json!(true), "no text reached the cap, and the fit still cut them");
     for r in results.as_array().expect("a list") {
         let chars = r["text"].as_str().expect("text").chars().count();
         assert!(chars > 3000 && chars < 4000, "each text is shortened evenly, not dropped: {chars}");
     }
+    Ok(())
+}
+
+/// Exa cuts a text at `maxTextChars` without saying so, so a text that
+/// long is reported as cut; with the text left out nothing is.
+async fn capped_text(rig: FakeRig) -> WeftResult<()> {
+    let answer = json!({ "results": [{ "title": "Long", "url": "https://ex.com/long", "text": "x".repeat(10) }] });
+    rig.respond("POST", "/search", answer);
+    let search = |include_text: bool| {
+        rig.run(
+            &WebSearchNode,
+            json!({ "account": rig.access("exa"), "query": "q", "maxTextChars": 10, "includeText": include_text }),
+        )
+    };
+    assert_eq!(search(true).await.ok()?.outputs["truncated"], json!(true));
+    assert_eq!(search(false).await.ok()?.outputs["truncated"], json!(false));
     Ok(())
 }
 

@@ -2652,6 +2652,11 @@ export interface InstallView {
 export const LOCAL_INSTALL = 'local';
 
 export type HostMessage =
+  /// Several messages in the order they were sent, delivered one after
+  /// the other within one task (`host.ts fanOut`), so no listener ever
+  /// sees this kind. A run's history arrives this way: the graph redraws
+  /// once for the lot.
+  | { kind: 'batch'; messages: HostMessage[] }
   | { kind: 'parseResult'; response: ParseResponse; source: string; layoutCode: string; freshMount?: boolean }
   | { kind: 'parseError'; error: string }
   /// Reply to `applyEdits` / `applyTextEdit`. Success carries the inverse text
@@ -2906,16 +2911,6 @@ export type WebviewMessage =
   /// Ask the host for its current truth (fresh parse of the open doc).
   /// Sent after a rejected edit; answered with `sourceResynced`.
   | { kind: 'resyncSource'; requestId: number }
-  /// The user edited the ACTIVE file's `.weft` source DIRECTLY (a code-view text
-  /// edit from a host's editable code panel). The host adopts `source` as the
-  /// active file's new text, re-parses it, and answers with a NON-fresh
-  /// `parseResult` so the editor adopts it as external truth (the canvas updates,
-  /// pending ops re-apply) instead of rebuilding. The inverse of a graph gesture:
-  /// graph edit writes the source, this is the source writing the graph. Mirrors
-  /// the VS Code text-tab -> parse-server -> parseResult flow, where the code
-  /// panel IS the text surface. `requestId` is unused (no reply correlation; the
-  /// host's parseResult is the truth), kept absent.
-  | { kind: 'editActiveSource'; source: string }
   // `requestId` is acked by `layoutSaved` once the layout is durably on the
   // host's disk. The editor holds off adopting any layout echoed back by a
   // parse while a save is still un-acked: that echo was read from a disk
@@ -2971,13 +2966,6 @@ export type WebviewMessage =
   /// The person picked a follow mode on the toolbar toggle (or the
   /// "new runs" chip, which picks `following`).
   | { kind: 'followSetMode'; mode: FollowMode }
-  /// Replay a PAST run onto the canvas: the host loads that run's
-  /// recorded events and feeds them as the editor's run state (so the
-  /// graph shows that run's final node statuses + outputs). `runId` is the
-  /// run to replay, or `null` to drop the replay and return to live
-  /// follow. A host that surfaces past runs another way (the VS Code
-  /// extension has its own history) leaves this unhandled.
-  | { kind: 'replayRun'; runId: string | null }
   /// User clicked a diagnostic's file:line:column in the error details
   /// modal. Host opens that file as a text tab beside the graph with the
   /// cursor on the position; a tab already showing the file is revealed

@@ -2,7 +2,7 @@
 //! `run_tag` rows the broker writes on a worker's behalf, the
 //! live-tagged read the dispatcher's `stop_tagged` task selects on, and
 //! the cancel terminals a tag stop writes. The selection RULE itself is
-//! pure (`weft_journal::tags::select_stop_targets`, layer-1 tested in
+//! pure (`weft_journal_store::tags::select_stop_targets`, layer-1 tested in
 //! its own crate); what this rig proves is the SQL underneath it: the
 //! BIGSERIAL order, the (run, tag) idempotency, the live filter, the
 //! project wall, the row's life ending with the journal's, and the
@@ -19,15 +19,15 @@ use weft_core::run::CancelCause;
 use weft_core::{ProjectDefinition, StopSelf};
 use weft_dispatcher::store::postgres::PostgresStore;
 use weft_dispatcher::store::{RunStore, SignalRegistration, SignalStore, TokenStore};
-use weft_journal::tags::{live_tagged_runs, max_tag_seq, select_stop_targets, tag_run_in, tag_seq};
-use weft_journal::record::{Queued, Then};
+use weft_journal_store::tags::{live_tagged_runs, max_tag_seq, select_stop_targets, tag_run_in, tag_seq};
+use weft_journal_store::record::{Queued, Then};
 use weft_journal::RunEvent;
 use weft_task_store::db::{Client as _, Pool};
 
 const TENANT: &str = "tenant-1";
 
 async fn setup(pool: &Pool) -> (PostgresStore, weft_dispatcher::ProjectStore) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let store = PostgresStore::from_pool(pool.clone());
     let projects: weft_dispatcher::ProjectStore =
         std::sync::Arc::new(weft_dispatcher::PostgresProjectStore::new(pool.clone()));
@@ -91,7 +91,7 @@ async fn start_run(
 /// Write `events` into the record of a run nobody drives.
 async fn write(store: &PostgresStore, run_id: weft_core::RunId, events: &[RunEvent]) {
     let written = store.append(run_id, events, Then::Stays).await.expect("write the run's record");
-    assert!(matches!(written, weft_journal::record::Appended::At(_)), "{written:?}");
+    assert!(matches!(written, weft_journal_store::record::Appended::At(_)), "{written:?}");
 }
 
 /// Mark run `run_id` parked on a wait, as its worker's letting go
@@ -230,7 +230,7 @@ async fn worker_writes_unrecorded(pool: &Pool, project: Uuid, then: impl FnOnce(
         events_version: weft_journal::stored::STORED_EVENTS.version(),
     };
     let batch = Batch { head, rows: rows.iter().map(Vec::as_slice).collect() };
-    let answers = weft_journal::record::record_batch(&pool.get().await.unwrap(), "w1", TENANT, "w1:0", &batch, &weft_access_store::seal_json)
+    let answers = weft_journal_store::record::record_batch(&pool.get().await.unwrap(), "w1", TENANT, "w1:0", &batch, &weft_access_store::seal_json)
         .await
         .unwrap();
     assert_eq!(answers[0].fate, Fate::Accepted);
@@ -502,6 +502,7 @@ async fn an_instance_token_is_one_project_and_expires(pool: Pool) {
         created_at: 0,
         instance: instance.cloned(),
         connections: false,
+        triggers_off: false,
         expires_at,
         kind: weft_core::signal_token::TokenKind::Caller,
     };
@@ -557,6 +558,7 @@ async fn a_connections_key_is_one_program_and_nothing_else(pool: Pool) {
         created_at: 0,
         instance: None,
         connections: true,
+        triggers_off: false,
         expires_at: None,
         kind: weft_core::signal_token::TokenKind::Caller,
     };

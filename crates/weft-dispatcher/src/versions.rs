@@ -445,7 +445,6 @@ impl VersionStoreOps for PostgresVersionStore {
 /// under a version that does not exist, a head on an unknown project),
 /// because a fake looser than its constraints is how a violation
 /// reaches production with the tests green.
-#[cfg(any(test, feature = "test-helpers"))]
 #[derive(Default)]
 pub struct FakeVersionStore {
     versions: std::sync::Mutex<Vec<VersionRow>>,
@@ -467,7 +466,6 @@ pub struct FakeVersionStore {
     in_use: std::sync::Mutex<BTreeSet<String>>,
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 impl FakeVersionStore {
     pub fn new() -> Self {
         Self::default()
@@ -529,7 +527,6 @@ impl FakeVersionStore {
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 #[async_trait]
 impl VersionStoreOps for FakeVersionStore {
     async fn upsert_version(&self, version: &VersionRow) -> anyhow::Result<bool> {

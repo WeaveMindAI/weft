@@ -15,11 +15,11 @@ use weft_listener::{ListenerConfig, ListenerState};
 struct FakeTasks;
 
 #[async_trait::async_trait]
-impl weft_task_store::TaskStoreClient for FakeTasks {
-    async fn enqueue_dedup(&self, _: weft_task_store::tasks::NewTask) -> anyhow::Result<weft_task_store::tasks::DedupOutcome> {
+impl weft_task_wire::TaskStoreClient for FakeTasks {
+    async fn enqueue_dedup(&self, _: weft_task_wire::tasks::NewTask) -> anyhow::Result<weft_task_wire::tasks::DedupOutcome> {
         unreachable!("an entry's event never becomes a task")
     }
-    async fn wait_for_terminal(&self, _: uuid::Uuid, _: std::time::Duration) -> anyhow::Result<weft_task_store::tasks::TaskOutcome> {
+    async fn wait_for_terminal(&self, _: uuid::Uuid, _: std::time::Duration) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
         unreachable!("not used by the serving side")
     }
 }
@@ -40,7 +40,7 @@ struct FakeDoors {
 
 #[async_trait::async_trait]
 impl weft_listener::fire_sink::WorkerDoors for FakeDoors {
-    async fn fire(&self, _: uuid::Uuid, _: &str, fire: &weft_core::door_fire::DoorFire, _: std::time::Duration) -> anyhow::Result<weft_core::door_fire::Fired> {
+    async fn fire(&self, _: uuid::Uuid, _: &str, fire: &weft_core::door_fire::DoorFire) -> anyhow::Result<weft_core::door_fire::Fired> {
         if self.no_room_for.lock().unwrap().as_ref() == Some(&fire.payload) {
             self.refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Ok(weft_core::door_fire::Fired::QueueFull { reason: "its trigger is parked".into() });
@@ -57,7 +57,7 @@ async fn spawn_broker() -> String {
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new().route(
         "/v1/signal/fire_target",
-        post(|| async { axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": false, "door": { "address": "http://worker.test", "waits_secs": 30 } })) }),
+        post(|| async { axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": false, "address": "http://worker.test" })) }),
     );
     tokio::spawn(async move { axum::serve(listener, weft_broker_client::line::server::with_line(app)).await.unwrap() });
     format!("http://{addr}")
@@ -328,9 +328,9 @@ async fn listener_state(doors: Arc<FakeDoors>) -> ListenerState {
         weft_broker_client::BrokerLink::new(
             spawn_broker().await,
             weft_broker_client::TokenSource::role(
-                Arc::new(weft_platform_traits::FixedToken("test-token".into())),
+                Arc::new(weft_process::FixedToken("test-token".into())),
                 "test-listener".to_string(),
-                weft_platform_traits::CoreRole::Listener,
+                weft_process::CoreRole::Listener,
             ),
         ),
         Arc::new(weft_platform_traits::FakeAlarm::new()),

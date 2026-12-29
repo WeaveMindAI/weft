@@ -183,7 +183,7 @@ impl WaitsOn {
 /// room and its trigger): only that changing, or the trigger activated
 /// again, hands it over. What `weft status` and the editor show per
 /// trigger.
-// SYNC: the kinds <-> weft_task_store::parked_fires::WaitsFor (parked_fire.waits_for), packages/weft-graph/src/protocol.ts (WaitingFires.on), crates/weft-core/src/program.rs (WaitingFires.on)
+// SYNC: the kinds <-> weft_task_wire::parked_fires::WaitsFor (parked_fire.waits_for), packages/weft-graph/src/protocol.ts (WaitingFires.on), crates/weft-core/src/program.rs (WaitingFires.on)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnclockedWait {
@@ -238,43 +238,34 @@ where
 }
 
 /// How long a worker has to say what it made of a fire (the first line of
-/// its answer), the call included, once a slot for the run is free: it
-/// decides at once then, so one that says nothing in this long is not
-/// answering, and the fire waits in its trigger's queue instead.
+/// its answer), the call included: one that says nothing in this long is
+/// not answering, and the fire waits in its trigger's queue instead. The
+/// one thing a worker waits on before it answers is a run permit, for
+/// [`EVENT_PERMIT_WAIT_MOST`] at most, so its answer always comes first.
 pub const FIRST_LINE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How long whoever hands a fire to a worker waits for its first line,
-/// when that worker's door may wait `door_waits` for a free slot first
-/// (its project's `max_queue_wait_seconds`): that long, then
-/// [`FIRST_LINE_WITHIN`]. Always longer than the door's own wait, so the
-/// firer never gives up, and queues the event, at the moment the door
-/// gets its slot and starts the run.
-pub fn first_line_within(door_waits: std::time::Duration) -> std::time::Duration {
-    door_waits + crate::time_scale::scaled(FIRST_LINE_WITHIN)
-}
+/// The longest a worker lets an event wait for a run permit before it
+/// puts it in its trigger's queue itself: half of [`FIRST_LINE_WITHIN`],
+/// whatever the project's `max_queue_wait_seconds` (a caller's wait). Past
+/// the firer's limit the firer would queue the event as a failed
+/// hand-over while the worker still held it.
+pub const EVENT_PERMIT_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Hand a fire to a worker (`POST /_weft/fire`, made by `send`) and read
-/// what it made of it: the [`Fired`] on its answer's first line, or its
-/// refusal, within `within` ([`first_line_within`]). The rest of the answer stays open
+/// Hand a fire to a worker (`POST /_weft/fire`, made by `send`, which
+/// answers the worker's success or says why it was not taken:
+/// `weft_platform_traits::taken`) and read what it made of it: the
+/// [`Fired`] on its answer's first line, within [`FIRST_LINE_WITHIN`]. The rest of the answer stays open
 /// while a run it started goes: it is read to its end on a task of its own,
 /// which holds `hold` (whatever keeps the worker up) until then.
 // SYNC: the fire call <-> crates/weft-engine/src/worker.rs (fire_handler)
 #[cfg(feature = "runtime")]
-pub async fn hand_over<F>(send: F, token: &str, hold: impl Send + 'static, within: std::time::Duration) -> anyhow::Result<Fired>
+pub async fn hand_over<F>(send: F, token: &str, hold: impl Send + 'static) -> anyhow::Result<Fired>
 where
     F: std::future::Future<Output = anyhow::Result<reqwest::Response>>,
 {
+    let within = crate::time_scale::scaled(FIRST_LINE_WITHIN);
     let first_line = async {
-        let answer = send.await?;
-        let status = answer.status();
-        if !status.is_success() {
-            let body = match answer.text().await {
-                Ok(body) => body,
-                Err(e) => format!("(its body could not be read: {e})"),
-            };
-            anyhow::bail!("the worker answered {status}: {body}");
-        }
-        read_fired(answer.bytes_stream()).await
+        read_fired(send.await?.bytes_stream()).await
     };
     let (fired, mut rest) = tokio::time::timeout(within, first_line)
         .await
@@ -321,18 +312,6 @@ pub fn run_of_fire(fire_id: uuid::Uuid) -> crate::RunId {
 #[cfg(test)]
 mod wire_tests {
     use super::*;
-
-    /// Whoever hands a fire over waits longer for the worker's first line
-    /// than that worker's door may wait for a free slot, whatever the
-    /// project set: at the door's own limit the firer would give up, and
-    /// queue the event, at the moment the door starts its run.
-    #[test]
-    fn the_firer_always_outwaits_the_door() {
-        for door_waits in [0, 1, 30, 31, 600, 86_400] {
-            let door_waits = std::time::Duration::from_secs(door_waits);
-            assert!(first_line_within(door_waits) > door_waits, "{door_waits:?}");
-        }
-    }
 
     #[test]
     fn a_fire_and_its_answers_round_trip() {

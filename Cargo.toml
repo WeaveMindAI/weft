@@ -12,6 +12,10 @@ members = [
     "crates/weft-journal",
     "crates/weft-listener",
     "crates/weft-task-store",
+    "crates/weft-task-wire",
+    "crates/weft-journal-store",
+    "crates/weft-process",
+    "crates/weft-jwt",
     "crates/weft-access-store",
     "crates/weft-broker",
     "crates/weft-broker-client",
@@ -25,6 +29,13 @@ members = [
     "crates/weft-e2e",
     "crates/weft-workspace-hack",
 ]
+
+[workspace.lints.cargo]
+# Every crate depends on `weft-workspace-hack` for the features it turns
+# on and uses nothing from it, and a dependency only a feature's code uses
+# reads as unused in a build without that feature. Cargo has no way to
+# say so for one dependency, so its warning is wrong on every build here.
+unused_dependencies = "allow"
 
 [workspace.lints.clippy]
 # CI runs clippy with -D warnings, so what is allowed is POLICY and it
@@ -55,6 +66,14 @@ result_large_err = "allow"
 [profile.dev]
 debug = "line-tables-only"
 
+# And only weft's own crates carry them. Every test binary links the
+# whole dependency graph again, so the line tables of crates nobody here
+# edits were most of each binary's size and of its link. A backtrace
+# still names every frame; inside a third-party crate it gives the
+# function without the line.
+[profile.dev.package."*"]
+debug = false
+
 # The runtime (`deploy/docker/runtime.Dockerfile`, and the host binary
 # `setup.sh` installs) and the CLI build `--release`, locally after every
 # runtime edit. By default a
@@ -79,11 +98,11 @@ repository = "https://github.com/WeaveMindAI/weft"
 # caller auth, Google's identity tokens). It carries no crypto of its own,
 # and both of its backend features are left off: RustCrypto's pulls the
 # `rsa` crate (an advisory with no fix), aws-lc-rs compiles a C library
-# into the build. `weft_core::jwt` hands it ring instead, and is the only
+# into the build. `weft_jwt` hands it ring instead, and is the only
 # crate that names it.
 jsonwebtoken = { version = "12", default-features = false, features = ["use_pem"] }
 # The crypto every TLS client here already runs on, used directly where a
-# library takes its crypto from its caller (`weft_core::jwt`).
+# library takes its crypto from its caller (`weft_jwt`).
 ring = "0.17"
 # async + runtime
 tokio = { version = "1", features = ["full"] }
@@ -214,7 +233,11 @@ weft-core = { path = "crates/weft-core" }
 weft-compiler = { path = "crates/weft-compiler" }
 weft-catalog = { path = "crates/weft-catalog" }
 weft-journal = { path = "crates/weft-journal" }
+weft-journal-store = { path = "crates/weft-journal-store" }
 weft-task-store = { path = "crates/weft-task-store" }
+weft-task-wire = { path = "crates/weft-task-wire" }
+weft-process = { path = "crates/weft-process" }
+weft-jwt = { path = "crates/weft-jwt" }
 weft-db-macros = { path = "crates/weft-db-macros" }
 weft-access-store = { path = "crates/weft-access-store" }
 weft-platform-traits = { path = "crates/weft-platform-traits" }

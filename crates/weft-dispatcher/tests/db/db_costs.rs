@@ -1,6 +1,6 @@
 //! Layer-3 tests for a run's cost rows (`run_cost`) against a REAL
 //! Postgres: what the dispatcher's writers of a record put there, what
-//! `ctx.costs()` reads back (`weft_journal::costs::list`, every filter in
+//! `ctx.costs()` reads back (`weft_journal_store::costs::list`, every filter in
 //! its query) measured against filtering the records themselves, the boot's
 //! data step that fills the table from the records an older weft left, and
 //! the rows going with their run.
@@ -17,14 +17,14 @@ use weft_core::program::{CostFilter, CostRecord, PaidBy};
 use weft_core::{CredentialOwner, ProjectDefinition, RunId};
 use weft_dispatcher::store::postgres::PostgresStore;
 use weft_dispatcher::store::RunStore;
-use weft_journal::record::{Queued, Then};
+use weft_journal_store::record::{Queued, Then};
 use weft_journal::RunEvent;
 use weft_task_store::db::{Client as _, Pool};
 
 const TENANT: &str = "tenant-1";
 
 async fn setup(pool: &Pool) -> (PostgresStore, weft_dispatcher::ProjectStore) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let store = PostgresStore::from_pool(pool.clone());
     let projects: weft_dispatcher::ProjectStore = std::sync::Arc::new(weft_dispatcher::PostgresProjectStore::new(pool.clone()));
     (store, projects)
@@ -118,7 +118,7 @@ async fn run_with(
     let later = later(run_id);
     if !later.is_empty() {
         let written = store.append(run_id, &later, Then::Stays).await.expect("write the run's record");
-        assert!(matches!(written, weft_journal::record::Appended::At(_)), "{written:?}");
+        assert!(matches!(written, weft_journal_store::record::Appended::At(_)), "{written:?}");
     }
     run_id
 }
@@ -227,16 +227,16 @@ async fn costs_answer_what_the_records_report(pool: Pool) {
         },
     ];
     for filter in &filters {
-        let listed = weft_journal::costs::list(&pool, project_id, Some(&project), filter).await.unwrap();
+        let listed = weft_journal_store::costs::list(&pool, project_id, Some(&project), filter).await.unwrap();
         assert_eq!(listed, read_off_the_records(&pool, &project, filter).await, "{filter:?}");
     }
-    let everything = weft_journal::costs::list(&pool, project_id, Some(&project), &CostFilter::default()).await.unwrap();
+    let everything = weft_journal_store::costs::list(&pool, project_id, Some(&project), &CostFilter::default()).await.unwrap();
     assert_eq!(
         everything.iter().map(|record| (record.run, record.amount_usd)).collect::<Vec<_>>(),
         [(first, Some(0.25)), (first, None), (first, Some(1e-7)), (second, Some(2.5))],
         "every cost of every run, in order, each figure exactly as reported"
     );
-    let elsewhere = weft_journal::costs::list(&pool, Uuid::new_v4(), None, &CostFilter::default()).await.unwrap();
+    let elsewhere = weft_journal_store::costs::list(&pool, Uuid::new_v4(), None, &CostFilter::default()).await.unwrap();
     assert!(elsewhere.is_empty(), "another project's costs are not these: {elsewhere:?}");
 }
 
@@ -258,7 +258,7 @@ async fn the_data_step_fills_the_table_from_the_records(pool: Pool) {
     for _ in 0..2 {
         let mut conn = pool.get().await.unwrap();
         let tx = conn.transaction().await.unwrap();
-        weft_journal::costs::carry_from_records(&tx).await.expect("the data step");
+        weft_journal_store::costs::carry_from_records(&tx).await.expect("the data step");
         tx.commit().await.unwrap();
         assert_eq!(pool.one::<(i64, Option<String>)>(every_row, &[]).await.unwrap(), written);
     }

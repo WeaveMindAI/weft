@@ -14,7 +14,7 @@ use weft_broker::held_signals::{
 use weft_broker_client::protocol::{HeldNow, HeldServing, ProjectStatus};
 
 async fn schema(pool: &Pool) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
 }
 
 async fn project(pool: &Pool, id: uuid::Uuid) {
@@ -126,15 +126,8 @@ async fn a_held_wait_names_its_run(pool: Pool) {
     assert_eq!(signals_held(&pool, Some(ACTIVE)).await.expect("query")[0].run_id, Some(run));
     // And an event for it is told the same run, which is where its answer
     // goes.
-    let (project, is_resume, answers, address, levers) = fire_target(&pool, "wait").await.expect("query").expect("the wait's row");
-    assert_eq!((project, is_resume, answers), (ACTIVE, true, Some(run)));
-    // With, off the same row, what the project stores of its front's door:
-    // no address yet, and its own worker levers as they are kept.
-    assert_eq!((address, levers.as_deref()), (None, Some("{}")));
-    pool.execute("UPDATE project SET worker_settings_json = '{\"max_queue_wait_seconds\":600}' WHERE id = $1", &[&ACTIVE]).await.expect("set a lever");
-    let (.., levers) = fire_target(&pool, "wait").await.expect("query").expect("the wait's row");
-    let door = weft_broker::held_signals::fire_door(&Default::default(), ACTIVE, Some(r#"{"state":"serving","url":"http://w"}"#), levers.as_deref());
-    assert_eq!(door.unwrap().map(|door| door.waits_secs), Some(600), "the lever the project set is the one its door is said to wait");
+    let (project, is_resume, answers, address) = fire_target(&pool, "wait").await.expect("query").expect("the wait's row");
+    assert_eq!((project, is_resume, answers, address), (ACTIVE, true, Some(run), None));
     assert!(fire_target(&pool, "gone").await.expect("query").is_none());
 }
 
@@ -240,7 +233,7 @@ async fn a_claim_lives_until_let_go_or_the_check(pool: Pool) {
     assert_eq!(tokens(&hold(&pool, "h2", &[], None, &[]).await.unwrap().taken), vec!["sse"]);
     let lost = hold(&pool, "h1", &holding(&["sse"]), None, &[]).await.unwrap();
     assert!(lost.kept.is_empty() && lost.ended.is_empty(), "lost to another holder, not ended: {lost:?}");
-    let fire = |held_by: Option<&str>| weft_task_store::kinds::FireSignalPayload {
+    let fire = |held_by: Option<&str>| weft_task_wire::kinds::FireSignalPayload {
         token: "sse".into(),
         run_id: weft_core::RunId::from_u128(1),
         value: serde_json::json!({}),
@@ -643,8 +636,8 @@ async fn a_holder_asks_about_room_only_in_its_own_name(pool: Pool) {
     let ask = |named: &str| {
         Request::post("/v1/signal/room")
             .header("authorization", format!("Bearer {}", crate::old_shapes::CORE_TOKEN))
-            .header(weft_platform_traits::identity::REPLICA_HEADER, "holder-a")
-            .header(weft_platform_traits::identity::ROLE_HEADER, weft_platform_traits::CoreRole::Listener.as_str())
+            .header(weft_process::identity::REPLICA_HEADER, "holder-a")
+            .header(weft_process::identity::ROLE_HEADER, weft_process::CoreRole::Listener.as_str())
             .header("content-type", "application/json")
             .body(Body::from(serde_json::json!({ "replica": named, "tokens": ["tok"] }).to_string()))
             .unwrap()

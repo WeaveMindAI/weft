@@ -32,7 +32,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Notify};
-use weft_task_store::pg_signal::{Heard, PgSignalWatch, Subscription};
+use weft_task_store::pg_signal::PgSignalWatch;
+use weft_task_wire::pg_signal::{Heard, Subscription};
 
 /// The channel a press announces "look at this display now" on, to every
 /// process. The payload is the [`DisplayKey`] as JSON.

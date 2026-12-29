@@ -22,9 +22,6 @@ cut after a whole address. The filters still read the whole header, and the
 whole mail stays in the mailbox. If a program needs more of the body, raise
 `maxBodyChars`.
 
-**A route's path called without `/connect` in front starts no run any more.**
-The call is refused with a message naming the `/connect` address to use.
-
 **What gets better:**
 
 **An event that finds its trigger's queue full is no longer dropped in
@@ -89,6 +86,11 @@ used to show "connected", then "pipe closed", and sign in again with the same
 password for ever. Now the node shows what the server answered. Fix the
 connection and activate the trigger again.
 
+**An event from a shared socket starts one run, even when handing it over is
+cut short.** When several triggers listen on one connection (Slack's socket,
+for example) and the handing over of an event was interrupted, the next try
+counted as a new event and could start a second run.
+
 **Queued events are no longer left waiting after what they waited on came
 back.** When infra came back, or a trigger was activated again, while a
 dispatcher was handing over the first event of a queue, the events behind it
@@ -103,6 +105,232 @@ read "Sharing something between runs" in `docs/src/nodes/ctx.md`. A pooled
 item now goes back to its pool only from a body that ran to its end or
 dropped it itself: a body stopped part way, or one that panicked, may have
 left it half used, so weft lets it go. There is nothing to change in a node.
+
+## 2026-12-29 (0.2.296)
+
+**What you need to do:**
+
+**Back up `secrets.env` together with your database.** A local install used
+to seal saved connections under a key written in weft's public source, so a
+copy of the database was enough to read them. Each install now makes its own
+key at its next `./setup.sh` and seals what it already holds again under it.
+The key is the `CREDENTIAL_ENCRYPTION_KEY` line of the install's `secrets.env`
+(`~/.local/share/weft/secrets.env` for the default install, and
+`weft daemon which` prints the path of any other). A database backup opens
+nothing without that file. If the file is lost for good, the install no
+longer starts on a new key by itself: `weft daemon forget-unreadable` lists
+what the new key does not open, asks you to confirm, and forgets exactly
+that, and then you connect every service again. An install that already had its own `CREDENTIAL_ENCRYPTION_KEY` keeps
+it and nothing is sealed again, and cloud installs, which always had one, do
+not change.
+
+**A different key in your shell or `.env` now stops the start.** It used to
+replace the key the install kept, which made every saved connection
+unreadable. The start now changes nothing and tells you where the kept key
+is. An install also refuses to start under a key that does not open what its
+database holds, naming the file and what to put back. And a start whose
+runtime keeps ending now says why after half a minute of new tries, where it
+used to wait three minutes and name the log.
+
+**A token made before this update can no longer switch a trigger off.** A
+token covering a whole project could remove that project's triggers, and the
+browser extension's "Clear all" did so. That is now an option chosen when the
+token is made, and it is off unless you ask: `weft token mint --triggers-off`.
+Tokens you already handed out keep working for everything else. Asked to
+remove a trigger, they are refused with a message naming the option, and
+"Clear all" cancels the waiting runs and leaves your triggers on. If a site or
+an extension of yours relied on removing triggers, make it a new token with
+the option.
+
+**What breaks after this update:**
+
+**Resetting a cloud install's database now takes two runs of the install
+workflow.** A run with `reset_database` on used to wipe at once, and
+everything weft had started for your projects (their workers, their infra
+nodes' machines and disks) kept running and being billed with nothing left
+that knew them. Now the first run only lists them from Google Cloud, by
+project, with the disks that hold data marked, and prints a code. The second
+run, with `reset_code` set to that code and `reset_leftovers` set to `remove`
+or `keep`, does it. `remove` deletes what was listed, then wipes. `keep`
+leaves it all running: the infra nodes' machines, addresses and disks get the
+label `weft-kept`, weft never deletes them afterwards, and the log ends with
+the `gcloud` command that deletes each one. A later reset lists what an
+earlier one kept and leaves it alone. For the whole walk, go and read the
+reset part of [Running weft in the cloud](docs/src/running/cloud.md).
+
+**`weft-runtime database-history --wipe-older` needs the install config**
+(`--config`, or `WEFT_CONFIG`), and takes the decision as `--leftovers
+remove|keep` with `--seen <code>`. With no terminal and no decision it lists
+and wipes nothing. On a local install it sends you to `./setup.sh`, which
+already does this.
+
+**One Google project takes one weft install.** Two in one Google project
+delete each other's machines and disks, because both label them the same
+way. On a first install, the workflow now stops before creating anything if
+the Google project already holds a weft install, and names the account it
+found. An install you update is never stopped.
+
+**`./setup.sh` and `weft daemon start` no longer look for the Kubernetes
+cluster an older weft ran,** and `./setup.sh --uninstall --purge` no longer
+takes `--kind`. If a machine still has that cluster, remove its container
+yourself with `docker rm -f -v weft-local-control-plane`.
+
+**What gets better:**
+
+**The graph editor writes to `layouts/` only for what you do.** A drag, a
+resize, a fold, a group you delete, Auto Organize and the Simplified view
+switch are saved. Opening a program, running it, or a box that grows because
+its preview appeared no longer change that folder, so it stops showing up in
+`git status` when you only looked.
+
+**A box that grows no longer costs you the places you chose.** The whole view
+is still laid out again so that nothing is covered, but on screen only, and
+with no undo entry. When the box is back at its old size, your saved places
+are back too. The same goes for a program you open whose saved places overlap
+at the sizes its boxes have now, and for a node that arrived from the text
+with no place yet.
+
+**If you move or delete a box while such a picture is on screen, the whole
+picture is saved with it**, so no other box jumps when you let go, and one
+undo takes you back to the picture you had before.
+
+**A fold, an unfold and a resize by hand still lay the view out again and
+save it**, and the gesture and the new places are one undo.
+
+**A group you resize by hand keeps the size you gave it.** It used to snap
+back to the size that just fits its boxes as soon as the view was laid out
+again. It still grows when its boxes need more room.
+
+**The arrow keys move a selected box and the move is kept.** It used to be
+lost at the next redraw. Each press is saved, and one undo takes back the
+presses you made in a row.
+
+**Smaller things.** Clicking a resize handle without dragging saves nothing.
+A "comes from" link whose node was deleted while its groups were opening
+now tells you so.
+
+**The browser extension asks your runtime for waiting tasks only while you
+are using the browser.** It stops as soon as you switch to another program,
+and a minute after your last key press or pointer move, so a cloud install
+nobody is using can go to sleep. For this the extension holds one more
+permission, `idle`.
+
+**A client's token can no longer be guessed on a program's own address**
+(`/program/...`). Repeated wrong tokens are now slowed down there like on
+weft's other doors. A caller with a right token notices nothing.
+
+The API the CLI and the editor talk to slows down repeated wrong operator
+keys the same way: after 30 from one address in a minute, that address gets
+`429` until the minute ends. Calls from the install's own machine are never
+counted, and wrong keys there and wrong tokens on a program's address are
+counted apart, so one never blocks the other.
+
+**The first build after this update takes longer.** weft and your programs
+are now built with Rust 1.101, so everything is compiled once again.
+
+## 2026-12-29 (0.2.295)
+
+**What breaks after this update:**
+
+**AirtableSearchRecords and NotionQueryDatabase read one page at a time.**
+They lose `maxRecords` and `limit`. They, and SlackGetThread, take `pageSize`
+and `pageToken` and give `nextPageToken` and `hasMore`, so a long result is
+no longer cut short without a word. A program that wires the old ports fails
+to build until you change it.
+
+**A distro key that is too fine is refused.** Keys in a node's `deps.toml`
+are spelled one way now: `rocky_9`, `alpine_3_20`. One like `rocky_9_4` used
+to match no system and fall to `default` in silence; it now fails naming the
+key to write.
+
+**A loop that reads its own result is refused at build.** Such a loop waited on
+itself for ever. The message names the loop.
+
+**NotionAppendBlocks refuses both `content` and `blocks`.** It used to write
+`blocks` and drop your text. Put the text in `blocks` too.
+
+**What gets better:**
+
+**A conversation goes on when a photo in it is gone.** A photo someone sends is
+deleted with the run it arrived in, and the next message of a conversation
+that held it used to fail. The model now reads a short note in its place. To
+keep the photo as long as the conversation, wire it through `KeepFile` first.
+
+**An answer sent while the database is busy is no longer lost.** A form
+answer, a resume or a program call the database did not take is tried again
+a few seconds later.
+
+**A busy worker no longer stops a trigger.** A worker that is full, still
+starting or stopping counts as no room: the event waits up to 15 seconds,
+then goes in its trigger's queue. Only a refusal, or no answer at all,
+counts as a failure.
+
+**Stopped queues and stopped runs start again when the project's worker
+comes back, three times in a row at most.** A trigger's queue that failures
+stopped, and a queued run whose workers could not be reached, each get one
+more try every time a worker of the project comes up. If three of those in a
+row fail, a worker coming back no longer tries them, so a program that cannot
+serve is not started over and over on an install nobody uses. `weft status`
+shows it and says what to do: `weft activate` or a new build for a queue, a
+new build or `weft workers set` for a run.
+
+**Events are kept across a stop.** Events weft read from a provider's socket
+and had not yet handed to a worker are put in their trigger's queue when you
+run `weft daemon stop`, update, or when a holder hands the socket over. They
+are lost only if the process is killed. The services `weft daemon start`
+makes now give the runtime 45 seconds to stop.
+
+**Triggers on one Slack app share one socket**, and a trigger whose worker is
+slow no longer holds up the others on it. Slack sends each event to only one
+of an app's sockets, so with a socket per trigger some events reached the
+wrong one.
+
+**A server-sent-event trigger reads characters split across two chunks**, and
+stops with a clear error on a stream that never ends an event.
+
+**Cancelling a sign-in at the provider ends the wait at once**, with the
+reason, instead of waiting until the sign-in times out.
+
+**`DELETE /signal-token/signals` tries everything and says what stayed.** It
+no longer stops at the first project that refuses. It answers
+`{ runIdsCancelled, entrySignalsDropped, failures }`, under 409 or 500 when
+something stayed, with a `{ project, error }` for each project whose triggers
+are still up and a `{ run, error }` for each run it could not cancel. The
+browser extension shows both. A trigger dropped this way goes down through
+its activation, and keeps the events it held.
+
+**A route called without `/connect` is told where it is served**, with a 404
+that gives the address to call.
+
+**A program stored before an update keeps its identity.** It no longer fails
+with `program identity does not match its graph` after an update that changed
+how programs are written down.
+
+**A symlink in a project is refused with the way out.** A version holds the
+files themselves, so a link is refused; when it is the standard library's
+folder, the message names `weft catalog update`, which replaces the link
+with the files.
+
+**A worker can ask only about its own project's tasks.**
+
+**`[build.worker] distro`** in `weft.toml` says which release a worker's base
+image is when its tag does not (`debian:latest`, an image pinned by digest),
+so a node whose packages differ per release gets the right ones.
+
+**WebSearch and KeenableSearch say when a result was cut**, on a new
+`truncated` port.
+
+**A live node test is never run twice.** One that an update interrupted says
+to run the test again.
+
+**A full file store says so.** The CLI names the full disk instead of
+printing a bare HTTP 500.
+
+**A clean or a build that fails after part of it went through answers 500**,
+no longer the 503 that means nothing ran.
+
+**Removing an install takes its runtime off the service manager**, so nothing
+restarts it afterwards.
 
 ## 2026-12-28 (0.2.294)
 

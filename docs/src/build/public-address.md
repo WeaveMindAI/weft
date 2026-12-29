@@ -21,15 +21,16 @@ These paths, and nothing else. Everything else on that address answers 404.
 |---|---|
 | `POST /events/<service>/<topic>` | A provider pushing you an event. A GET there answers 404 |
 | `POST /signal/<token>` | Somebody answering a waiting node through its link |
-| `DELETE /signal/<token>` | A client cancelling the run waiting behind that link, and every other wait of that run with it. It needs a signal token minted without `--tags`: either a token for whole projects, or an instance token (`weft token mint --instance`), which can only cancel its own instance's waits. On a trigger's link, it drops that trigger's signal instead |
+| `DELETE /signal/<token>` | A client cancelling the run waiting behind that link, and every other wait of that run with it. It needs a signal token minted without `--tags`: either a token for whole projects, or an instance token (`weft token mint --instance`), which can only cancel its own instance's waits. On a trigger's link there is no run to cancel: it switches that trigger off if the token was minted with `--triggers-off` (its address refuses, `weft status` shows it off, and `weft activate` turns it on again), and answers 403 naming that flag if it was not. A link the token does not reach (another project's, another instance's) answers 404, like one that does not exist |
 | `POST /signal/<token>/skip` | Somebody skipping that waiting node |
 | `GET /signal-token/signals` | A client holding a signal token, listing the nodes waiting on it |
-| `DELETE /signal-token/signals` | That client cancelling every run it can see waiting on anything (a form, a timer, a poll), and dropping every trigger signal it can see, listed or not: a webhook's or a schedule's too. It needs a token that covers whole projects (minted with `weft token mint` without `--tags`, not an instance token) |
+| `DELETE /signal-token/signals` | That client cancelling every run it can see waiting on anything (a form, a timer, a poll). If its token was minted with `--triggers-off`, it also switches off every trigger the token can see, listed or not: a webhook's or a schedule's too (each shows off in `weft status` until `weft activate`). Without that flag your triggers stay on. It answers `{ runIdsCancelled, entrySignalsDropped, failures }`. Every run and every project is tried: if a project keeps its triggers up (it is building, say) or a run's cancel fails, the answer is a `409` or a `500` with the same body, the counts say what did go, and `failures` lists each such project as `{ project, error }` (`project` being its name) and each such run as `{ run, error }`. It needs a token that covers whole projects (minted with `weft token mint` without `--tags`, not an instance token) |
 | `GET /signal-token/signals/<signal>/files/<field>` | That client asking for a fresh link to a file a listed form shows |
-| `GET /signal-token/health` | That client checking its token still works |
+| `GET /signal-token/health` | That client checking its token still works, and whether it may switch triggers off |
 | `GET /signal-token/displays` | That client listing what your nodes are showing (a QR code, say) |
 | `GET /signal-token/displays/<project>/<node>` | That client reading one node's display |
 | `POST /signal-token/displays/<project>/<node>/action` | That client pressing a button on it |
+| `/program/...` | Your website's server, holding a connections key (`weft token mint --connections`), setting the keys one program uses |
 | `/instance/...` | Somebody holding an instance token for one of your programs: that instance's fields, its connections, its runs (a failed run shows only `Something went wrong`; the reason stays on the run's record, where `weft logs <run id>` shows it to you) |
 | `GET`, `HEAD` or `PUT /files/runtime/...` | Somebody opening a file link your program handed out, or a page sending a part of an upload. The link's own signature is what lets it in |
 | `POST /files/upload/<step>` | A page uploading a file through an upload slot your program handed it |
@@ -44,6 +45,12 @@ Every `/signal-token/...` request, and a `DELETE /signal/<token>`, carries the
 signal token in its `Authorization: Bearer` header, so it stays out of proxy
 logs. The `<token>` in a `/signal/` path is a different one: the link's own
 token, which is made to be pasted.
+
+A signal token can switch your triggers off only if you minted it with
+`--triggers-off`. Every other token answers, skips and cancels what is waiting,
+and leaves your triggers on. If a trigger was switched off this way, `weft
+status` goes on listing it as on: run `weft deactivate` and then `weft activate`
+in its project to bring it back.
 
 Your dispatcher's real API, your projects, your journal and your runs are not
 on that port at all, so nothing arriving through the tunnel can reach them.

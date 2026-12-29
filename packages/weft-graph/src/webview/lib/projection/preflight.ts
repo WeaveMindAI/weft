@@ -11,6 +11,8 @@ import type { ProjectDefinition } from '../types';
 import type { EditOp } from '../../../protocol';
 import { applyOpsToProject, resolveEndpointId, resolveScopeGroup, type ProjectionCatalog } from './apply';
 import { isLogicLocked, lockReasonText, type LockState } from './types';
+import { isLoopNodeType, isScopeBoxNodeType } from '../types';
+import { isGatePort } from '../../../protocol';
 
 export type PreflightResult = { ok: true } | { ok: false; reason: string };
 
@@ -90,16 +92,52 @@ function checkSameScope(
   return a === b ? null : 'Cannot connect across scopes: both ends must live in the same group';
 }
 
-/** Node-level cycle detection over the visible edges plus the new edge.
- *  `__inner`-handled edges are group interface pass-throughs (data flowing
- *  through the group), not dependencies, so they don't participate. */
+const INNER = '__inner';
+const loopStop = (id: string, face: 'in' | 'out'): string => `${id}\u0000loop-${face}`;
+const gateStop = (id: string): string => `${id}\u0000gate`;
+
+/** One end of a drawn leg, as the compiler's cycle walk sees it
+ *  (`check_graph_shape`). The compiler's wires run from the node that makes a
+ *  value to the node that reads it, so a group is no stop of its own: each of
+ *  its ports is one (`g.x` and `self.x` are the two faces of the same port),
+ *  and two chains that only share a group stay apart. A loop is its `LoopIn`
+ *  and its `LoopOut`. An `@include` block hides its body, so neither its
+ *  inputs nor its gate are tied to its outputs: a cycle through one is the
+ *  compiler's to report. */
+// SYNC: wireStop <-> crates/weft-compiler/src/validate.rs check_graph_shape,
+// crates/weft-core/src/project/places.rs outgoing
+function wireStop(
+  kinds: Map<string, string>,
+  id: string,
+  handle: string | null,
+  side: 'source' | 'target',
+): string {
+  const kind = kinds.get(id);
+  if (!isScopeBoxNodeType(kind)) return id;
+  const inner = handle?.endsWith(INNER) ?? false;
+  const port = (inner ? handle!.slice(0, -INNER.length) : handle) ?? 'default';
+  // Arriving from outside and leaving on the inside are an input's two faces;
+  // the other two are an output's.
+  const face = (side === 'target') !== inner ? 'in' : 'out';
+  if (isLoopNodeType(kind)) return loopStop(id, face);
+  if (face === 'in' && !inner && isGatePort(port)) return gateStop(id);
+  return `${id}\u0000${face}\u0000${port}`;
+}
+
+/** Whether the new wire closes a cycle: whether its source is reached from
+ *  its target over the wires already there. Beside the legs, a loop's way in
+ *  leads to its way out (the iterations run between them), and a gate leads
+ *  to everything inside what it gates, however deep (a closed gate skips it
+ *  all), so a member feeding its own group's gate waits on itself. */
 function createsCycle(
   op: Extract<EditOp, { op: 'add_edge' }>,
   visible: ProjectDefinition,
 ): boolean {
   const src = endpointId(op.source, visible, op.scopeGroup);
   const tgt = endpointId(op.target, visible, op.scopeGroup);
-  if (!src || !tgt || src.inner || tgt.inner) return false;
+  if (!src || !tgt) return false;
+  const byId = new Map(visible.nodes.map((n) => [n.id, n]));
+  const kinds = new Map(visible.nodes.map((n) => [n.id, n.nodeType]));
   const adjacency = new Map<string, string[]>();
   const push = (from: string, to: string) => {
     const list = adjacency.get(from);
@@ -107,22 +145,30 @@ function createsCycle(
     else adjacency.set(from, [to]);
   };
   for (const e of visible.edges) {
-    if (e.sourceHandle?.endsWith('__inner') || e.targetHandle?.endsWith('__inner')) continue;
-    push(e.source, e.target);
+    push(wireStop(kinds, e.source, e.sourceHandle, 'source'), wireStop(kinds, e.target, e.targetHandle, 'target'));
   }
-  push(src.id, tgt.id);
-  const visited = new Set<string>();
-  const stack = new Set<string>();
-  const dfs = (node: string): boolean => {
-    if (stack.has(node)) return true;
-    if (visited.has(node)) return false;
-    visited.add(node);
-    stack.add(node);
-    for (const next of adjacency.get(node) ?? []) {
-      if (dfs(next)) return true;
+  for (const n of visible.nodes) {
+    if (isLoopNodeType(n.nodeType)) push(loopStop(n.id, 'in'), loopStop(n.id, 'out'));
+    // A group's own ports are reached by their wires, its members by its
+    // gate. An include's gate leads only to the nodes of its body, which
+    // are out of sight here, so it leads nowhere: tying it to the include's
+    // outputs would refuse one that only passes a value through.
+    if (isScopeBoxNodeType(n.nodeType) && !isLoopNodeType(n.nodeType)) continue;
+    const inside = isLoopNodeType(n.nodeType) ? loopStop(n.id, 'in') : n.id;
+    for (let around = n.parentId; around; around = byId.get(around)?.parentId) {
+      if (!isLoopNodeType(kinds.get(around))) push(gateStop(around), inside);
     }
-    stack.delete(node);
-    return false;
-  };
-  return dfs(src.id);
+  }
+  const from = wireStop(kinds, src.id, src.inner ? `${op.sourcePort}${INNER}` : op.sourcePort, 'source');
+  const to = wireStop(kinds, tgt.id, tgt.inner ? `${op.targetPort}${INNER}` : op.targetPort, 'target');
+  const seen = new Set<string>();
+  const pending = [to];
+  while (pending.length > 0) {
+    const at = pending.pop()!;
+    if (at === from) return true;
+    if (seen.has(at)) continue;
+    seen.add(at);
+    pending.push(...(adjacency.get(at) ?? []));
+  }
+  return false;
 }

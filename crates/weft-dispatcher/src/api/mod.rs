@@ -70,7 +70,7 @@ impl CallerAddress {
         format!("ip:{}", self.0)
     }
 
-    fn from_parts(parts: &axum::http::request::Parts) -> Result<Self, (axum::http::StatusCode, String)> {
+    pub(crate) fn from_parts(parts: &axum::http::request::Parts) -> Result<Self, (axum::http::StatusCode, String)> {
         let Some(TrustedHops(hops)) = parts.extensions.get::<TrustedHops>().copied() else {
             // Every listener's router sets it; a request without it is a
             // wiring bug, refused rather than read with a guessed count.
@@ -109,20 +109,24 @@ impl axum::extract::FromRequestParts<DispatcherState> for CallerAddress {
 /// (`weft_engine::door::limits`), and what comes back is the program's
 /// answer, whose 401 or 403 says nothing about a token.
 fn is_token_door(path: &str) -> bool {
-    ["/signal/", "/signal-token/", "/instance/"].iter().any(|p| path.starts_with(p))
+    ["/signal/", "/signal-token/", "/instance/", "/program/"].iter().any(|p| path.starts_with(p))
 }
 
 /// The layer over the outside-caller surface that stops token guessing:
-/// an address past the install's bound of refused tokens this minute is
-/// answered 429 on every token door until the minute ends, and each
-/// refusal a token door gives (401, 403, or a 404 for an unknown
-/// `/signal/` token) counts toward it.
+/// an address past the install's bound of unknown tokens this minute is
+/// answered 429 on every token door until the minute ends. What counts is
+/// a token no lookup knows, said by the lookup itself
+/// (`crate::entry_limits::note_unknown_token`), never an answer's status:
+/// a right token that is expired, refused what it asked for, or asking
+/// about a wait that is gone is no guess, and a website's server passes
+/// many people's calls from one address. A call with a working token from
+/// an address that is not blocked costs no query here
+/// (`crate::entry_limits::Blocked`).
 async fn guard_token_doors(
     axum::extract::State(state): axum::extract::State<DispatcherState>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::http::StatusCode;
     use axum::response::IntoResponse;
     let path = request.uri().path().to_string();
     if !is_token_door(&path) || state.edge.invalid_tokens_per_minute.is_none() {
@@ -133,24 +137,12 @@ async fn guard_token_doors(
         Ok(a) => a.0,
         Err(e) => return e.into_response(),
     };
+    let answer = next.run(axum::extract::Request::from_parts(parts, body));
     let now = crate::lease::now_unix();
-    match crate::entry_limits::token_guessing_blocked(&state.pg_pool, &state.edge, address, now).await {
-        Ok(Some(refused)) => return crate::entry_limits::too_many(refused),
-        Ok(None) => {}
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("rate limit: {e:#}")).into_response(),
+    match crate::entry_limits::stopping_guesses(&state.pg_pool, &state.edge, &state.token_guessers, address, now, answer).await {
+        Ok(response) => response,
+        Err(refused) => crate::entry_limits::too_many(refused),
     }
-    let response = next.run(axum::extract::Request::from_parts(parts, body)).await;
-    let status = response.status();
-    let refused_token = matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        || (status == StatusCode::NOT_FOUND && path.starts_with("/signal/"));
-    if refused_token {
-        // A lost count only lets one more guess through, and the refusal
-        // is the answer either way.
-        if let Err(e) = crate::entry_limits::note_invalid_token(&state.pg_pool, &state.edge, address, now).await {
-            tracing::warn!(target: "weft_dispatcher::api", error = %e, "could not count a refused token");
-        }
-    }
-    response
 }
 
 /// The layer that tells a CLI built from another weft commit than the
@@ -204,9 +196,9 @@ impl HoldQuery {
     /// When the held read answers as it stands: once its hold is up, or
     /// as soon as this copy starts stopping, so the client asks again on
     /// a running copy instead of being cut off at the exit.
-    pub fn hold(&self, stopping: &weft_task_store::stopping::Stopping) -> weft_task_store::stopping::Deadline {
+    pub fn hold(&self, stopping: &weft_task_wire::stopping::Stopping) -> weft_task_wire::stopping::Deadline {
         let hold = std::time::Duration::from_millis(self.wait_ms).min(MAX_HOLD);
-        weft_task_store::stopping::Deadline::at(tokio::time::Instant::now() + hold).or_stop(stopping)
+        weft_task_wire::stopping::Deadline::at(tokio::time::Instant::now() + hold).or_stop(stopping)
     }
 }
 
@@ -568,10 +560,10 @@ fn outside_caller_routes(state: DispatcherState) -> Router<DispatcherState> {
             post(provider_events::receive_event)
                 .layer(DefaultBodyLimit::max(PUBLIC_FIRE_BODY_LIMIT)),
         )
-        // Catch-all: a POST no more specific route matches. A route's
-        // or a socket's address called without `/connect` lands here
-        // and is refused, naming the address that serves it; nothing
-        // starts a run through it. Any other method is
+        // Catch-all: a POST no more specific route matches. Nothing is
+        // served here: a route's or a socket's address called without
+        // `/connect` is told where it is served, as a 404. Any other
+        // method is
         // answered 404, like a path nothing serves: this route matches
         // every path, so a 405 would tell a caller asking for an endpoint
         // the install does not have (a CLI asking an older weft) that it
@@ -690,26 +682,7 @@ pub(crate) fn request_base(headers: &axum::http::HeaderMap) -> Result<String, (a
     })
 }
 
-/// Whether `e` failed because the database did not take the call: too
-/// busy to give it a connection (`weft_task_store::db::busy`), or out of
-/// reach (`weft_task_store::db::database_unreachable`), anywhere in its
-/// chain. Nothing of the call itself is to blame, and the same call goes
-/// through once the database answers. A call that got no connection is
-/// said as what kept it (`weft_task_store::throttle::no_connection`: a
-/// busy database as capacity, an unreachable one as unreachable), so
-/// every wait on the database that goes through here is in the log, at
-/// most once a minute.
-/// The one place that decides it, for an answer and for a wait alike.
-// SYNC: database_did_not_take <-> crates/weft-core/src/install.rs (asks_again)
-pub(crate) fn database_did_not_take(e: &anyhow::Error) -> bool {
-    if !(weft_task_store::db::database_busy(e) || weft_task_store::db::database_unreachable(e)) {
-        return false;
-    }
-    if let Some(why) = weft_task_store::db::database_no_connection(e) {
-        weft_task_store::throttle::no_connection(why);
-    }
-    true
-}
+pub(crate) use weft_task_store::db::database_did_not_take;
 
 /// The answer to a call that failed doing `what`, before anything of the
 /// request it serves took effect: a `503` when the database did not take
@@ -825,7 +798,7 @@ mod unavailable_tests {
 mod token_door_tests {
     #[test]
     fn only_the_token_doors_count_refusals() {
-        for door in ["/signal/abc", "/signal-token/signals", "/instance/i1/runs"] {
+        for door in ["/signal/abc", "/signal-token/signals", "/instance/i1/runs", "/program/connections"] {
             assert!(super::is_token_door(door), "{door}");
         }
         // A live call's refusals are counted at the worker's door, and its

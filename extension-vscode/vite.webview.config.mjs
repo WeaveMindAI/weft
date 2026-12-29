@@ -9,9 +9,8 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 
 const extRoot = path.dirname(fileURLToPath(import.meta.url));
-// The graph webview was extracted into the shared `weft-graph` package so the
-// website can share one graph renderer. The extension still builds it into its
-// own bundle, just from the package source now.
+// The graph webview lives in the `weft-graph` package; the extension builds
+// it into its own bundle from that package's source.
 const webviewRoot = path.join(extRoot, '../packages/weft-graph/src/webview');
 const shimRoot = path.join(webviewRoot, 'shims');
 

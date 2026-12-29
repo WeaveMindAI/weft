@@ -19,17 +19,17 @@ use weft_task_store::pg_signal::AlsoTold;
 use crate::line::LineFanout;
 
 /// The channels news comes in on, for the watch that hears it.
-pub const NEWS_CHANNELS: &[&str] = &[weft_task_store::parked_fires::PARKED_FIRE_CHANNEL, weft_task_store::runs::CANCEL_CHANNEL];
+pub const NEWS_CHANNELS: &[&str] = &[weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL, weft_task_wire::runs::CANCEL_CHANNEL];
 
 /// What the database announces for `news`: an answer handed to a run as a
 /// parked fire naming the run, a cancel as a cancel naming it.
 // SYNC: the payloads <-> crates/weft-task-store/src/parked_fires.rs (parked_fire_notify), crates/weft-dispatcher/src/store/postgres.rs (cancel_run)
 fn as_announced(news: RunNews) -> (&'static str, String) {
     let channel = match news.kind {
-        NewsKind::Answer => weft_task_store::parked_fires::PARKED_FIRE_CHANNEL,
-        NewsKind::Cancel => weft_task_store::runs::CANCEL_CHANNEL,
+        NewsKind::Answer => weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL,
+        NewsKind::Cancel => weft_task_wire::runs::CANCEL_CHANNEL,
     };
-    (channel, weft_task_store::runs::run_payload(news.project, news.run))
+    (channel, weft_task_wire::runs::run_payload(news.project, news.run))
 }
 
 /// Tell `told` everything `listening` hears, for the life of the process:
@@ -80,7 +80,7 @@ mod tests {
     use tokio::sync::mpsc;
     use weft_broker_client::line::Notice;
     use weft_platform_traits::{FakeNews, News};
-    use weft_task_store::pg_signal::{Heard, Subscription};
+    use weft_task_wire::pg_signal::{Heard, Subscription};
 
     use super::*;
 
@@ -90,9 +90,9 @@ mod tests {
 
     #[test]
     fn news_is_told_as_the_database_announces_it() {
-        let payload = weft_task_store::runs::run_payload(uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
-        assert_eq!(as_announced(news(NewsKind::Answer)), (weft_task_store::parked_fires::PARKED_FIRE_CHANNEL, payload.clone()));
-        assert_eq!(as_announced(news(NewsKind::Cancel)), (weft_task_store::runs::CANCEL_CHANNEL, payload));
+        let payload = weft_task_wire::runs::run_payload(uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        assert_eq!(as_announced(news(NewsKind::Answer)), (weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL, payload.clone()));
+        assert_eq!(as_announced(news(NewsKind::Cancel)), (weft_task_wire::runs::CANCEL_CHANNEL, payload));
     }
 
     async fn next(heard: &mut Subscription) -> Heard {

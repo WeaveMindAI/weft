@@ -5,7 +5,7 @@
     use weft_core::node::NodeMetadata;
     use weft_core::ProjectDefinition;
     use weft_journal::{RunEvent, JournalClient};
-    use weft_task_store::InfraReader;
+    use weft_task_wire::InfraReader;
     use crate::context::InfraStateClient;
 
     pub(super) fn trivial_metadata(node_type: &str) -> NodeMetadata {
@@ -206,11 +206,11 @@
 
     pub(super) struct NoopTasks;
     #[async_trait]
-    impl weft_task_store::TaskStoreClient for NoopTasks {
-        async fn enqueue_dedup(&self, _s: weft_task_store::tasks::NewTask) -> anyhow::Result<weft_task_store::tasks::DedupOutcome> {
+    impl weft_task_wire::TaskStoreClient for NoopTasks {
+        async fn enqueue_dedup(&self, _s: weft_task_wire::tasks::NewTask) -> anyhow::Result<weft_task_wire::tasks::DedupOutcome> {
             unreachable!("rig tests enqueue no tasks")
         }
-        async fn wait_for_terminal(&self, _t: uuid::Uuid, _to: std::time::Duration) -> anyhow::Result<weft_task_store::tasks::TaskOutcome> {
+        async fn wait_for_terminal(&self, _t: uuid::Uuid, _to: std::time::Duration) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
             unreachable!()
         }
     }
@@ -258,15 +258,15 @@
         }
     }
     #[async_trait]
-    impl weft_task_store::TaskStoreClient for AwaitTasks {
-        async fn enqueue_dedup(&self, t: weft_task_store::tasks::NewTask) -> anyhow::Result<weft_task_store::tasks::DedupOutcome> {
+    impl weft_task_wire::TaskStoreClient for AwaitTasks {
+        async fn enqueue_dedup(&self, t: weft_task_wire::tasks::NewTask) -> anyhow::Result<weft_task_wire::tasks::DedupOutcome> {
             let id = uuid::Uuid::new_v4();
-            if t.kind == weft_task_store::TaskKind::WithdrawSignal {
-                let withdraw: weft_task_store::WithdrawSignalPayload = serde_json::from_value(t.payload)?;
+            if t.kind == weft_task_wire::TaskKind::WithdrawSignal {
+                let withdraw: weft_task_wire::WithdrawSignalPayload = serde_json::from_value(t.payload)?;
                 self.withdrawn.lock().unwrap().push(withdraw.token);
-                return Ok(weft_task_store::tasks::DedupOutcome::Inserted(id));
+                return Ok(weft_task_wire::tasks::DedupOutcome::Inserted(id));
             }
-            assert_eq!(t.kind, weft_task_store::TaskKind::RegisterSignal, "await tests only register and withdraw waits");
+            assert_eq!(t.kind, weft_task_wire::TaskKind::RegisterSignal, "await tests only register and withdraw waits");
             // The token derives from the wait's identity, as the
             // dispatcher's resume token does (`task_kinds::register_signal`):
             // two registrations of one (run, node, frames, wait number)
@@ -275,12 +275,12 @@
             let token = format!("tok-{}", uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, identity.join("/").as_bytes()));
             self.tokens.lock().unwrap().insert(id, token.clone());
             self.last_token.send_replace(Some(token));
-            Ok(weft_task_store::tasks::DedupOutcome::Inserted(id))
+            Ok(weft_task_wire::tasks::DedupOutcome::Inserted(id))
         }
-        async fn wait_for_terminal(&self, t: uuid::Uuid, _to: std::time::Duration) -> anyhow::Result<weft_task_store::tasks::TaskOutcome> {
+        async fn wait_for_terminal(&self, t: uuid::Uuid, _to: std::time::Duration) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
             let token = self.tokens.lock().unwrap().get(&t).cloned().expect("token for task id");
-            Ok(weft_task_store::tasks::TaskOutcome {
-                status: weft_task_store::tasks::TaskStatus::Complete,
+            Ok(weft_task_wire::tasks::TaskOutcome {
+                status: weft_task_wire::tasks::TaskStatus::Complete,
                 result: Some(serde_json::json!({ "kind": "registered", "token": token })),
                 error: None,
             })
@@ -810,7 +810,7 @@
     /// the process's own io runtime as a worker's are (`EngineClients::io`).
     pub(crate) fn clients_writing(journal: Arc<MemJournal>, settings: crate::journal_writer::WriterSettings) -> EngineClients {
         let io = crate::context::io_runtime().expect("the io runtime starts");
-        clients_on(journal, settings, io, Arc::new(weft_platform_traits::clock::SystemClock))
+        clients_on(journal, settings, io, Arc::new(weft_process::clock::SystemClock))
     }
 
     /// [`clients`] for a test on tokio's paused clock (`start_paused`):
@@ -826,12 +826,12 @@
     /// clock, which a paused runtime does not move.
     pub(crate) struct TokioClock;
     #[async_trait]
-    impl weft_platform_traits::Clock for TokioClock {
+    impl weft_process::Clock for TokioClock {
         fn now(&self) -> std::time::Instant {
             tokio::time::Instant::now().into_std()
         }
         fn now_unix(&self) -> i64 {
-            weft_platform_traits::Clock::now_unix(&weft_platform_traits::clock::SystemClock)
+            weft_process::Clock::now_unix(&weft_process::clock::SystemClock)
         }
         async fn sleep(&self, d: std::time::Duration) {
             tokio::time::sleep(d).await;
@@ -842,7 +842,7 @@
         journal: Arc<MemJournal>,
         settings: crate::journal_writer::WriterSettings,
         io: tokio::runtime::Handle,
-        clock: Arc<dyn weft_platform_traits::Clock>,
+        clock: Arc<dyn weft_process::Clock>,
     ) -> EngineClients {
         let answers = Arc::new(Answers::default());
         EngineClients {

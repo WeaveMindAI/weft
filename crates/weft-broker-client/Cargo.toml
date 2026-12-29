@@ -8,9 +8,9 @@ repository.workspace = true
 [dependencies]
 weft-core = { workspace = true }
 weft-journal = { workspace = true }
-weft-task-store = { workspace = true }
+weft-task-wire = { workspace = true }
 # The platform identity every call presents (`token::TokenSource`).
-weft-platform-traits = { workspace = true }
+weft-process = { workspace = true }
 
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -26,13 +26,10 @@ tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
 # The broker's half of the line (`line::server`), for the broker and for
 # tests standing a fake broker up.
-axum = { workspace = true, optional = true }
-tower = { workspace = true, features = ["util"], optional = true }
-bytes = { workspace = true, optional = true }
+axum = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+bytes = { workspace = true }
 weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
-
-[features]
-line-server = ["dep:axum", "dep:tower", "dep:bytes"]
 
 [lints]
 workspace = true

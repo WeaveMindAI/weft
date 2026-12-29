@@ -76,10 +76,13 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use weft_platform_traits::roles::TICK_PATH;
-use weft_platform_traits::{Alarm, CoreRole, Wake, WakeQueue};
+use weft_platform_traits::{Alarm, Wake, WakeQueue};
+use weft_process::CoreRole;
+use weft_task_wire::pg_signal::{Heard, Subscription};
+use weft_task_wire::wake::WakeOn;
 
 use crate::db::{Client as _, Pool};
-use crate::pg_signal::{Heard, PgSignalWatch, Subscription};
+use crate::pg_signal::PgSignalWatch;
 use crate::unanswered::{self, Callee};
 
 /// How often a local install's process looks at a loop anyway, for the
@@ -129,26 +132,6 @@ pub enum DrainStep {
     /// The runner looks again after this long, or on the next wake if
     /// that comes first.
     RetryIn(Duration),
-}
-
-/// Which notifications wake a loop: those on `channel` whose payload
-/// `concerns` says are its business.
-#[derive(Clone, Copy)]
-pub struct WakeOn {
-    pub channel: &'static str,
-    pub concerns: fn(&str) -> bool,
-}
-
-impl WakeOn {
-    /// Every notification on `channel`.
-    pub const fn any(channel: &'static str) -> Self {
-        Self { channel, concerns: |_| true }
-    }
-
-    /// Whether a notification on `channel` saying `payload` wakes this.
-    pub fn hears(&self, channel: &str, payload: &str) -> bool {
-        self.channel == channel && (self.concerns)(payload)
-    }
 }
 
 /// One background loop of a role: what wakes it, how often a local
@@ -1303,7 +1286,7 @@ mod db_tests {
     const ROLE: CoreRole = CoreRole::Dispatcher;
 
     async fn schema(pool: &Pool) {
-        crate::apply_groups(pool, &[&GROUP, &crate::unanswered::GROUP]).await.expect("role_loop_due schema");
+        crate::db::testing::with_groups(pool, &[&GROUP, &crate::unanswered::GROUP]).await;
         crate::unanswered::judged_run_columns(pool).await.expect("the run columns");
     }
 

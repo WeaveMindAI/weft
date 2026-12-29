@@ -21,16 +21,16 @@ use weft_platform_traits::FakeAlarm;
 /// enqueued (an entry's event never becomes a task).
 #[derive(Default)]
 struct FakeTasks {
-    answers: Mutex<Vec<weft_task_store::tasks::NewTask>>,
+    answers: Mutex<Vec<weft_task_wire::tasks::NewTask>>,
 }
 
 #[async_trait::async_trait]
-impl weft_task_store::TaskStoreClient for FakeTasks {
-    async fn enqueue_dedup(&self, spec: weft_task_store::tasks::NewTask) -> anyhow::Result<weft_task_store::tasks::DedupOutcome> {
+impl weft_task_wire::TaskStoreClient for FakeTasks {
+    async fn enqueue_dedup(&self, spec: weft_task_wire::tasks::NewTask) -> anyhow::Result<weft_task_wire::tasks::DedupOutcome> {
         self.answers.lock().unwrap().push(spec);
-        Ok(weft_task_store::tasks::DedupOutcome::Inserted(uuid::Uuid::new_v4()))
+        Ok(weft_task_wire::tasks::DedupOutcome::Inserted(uuid::Uuid::new_v4()))
     }
-    async fn wait_for_terminal(&self, _: uuid::Uuid, _: std::time::Duration) -> anyhow::Result<weft_task_store::tasks::TaskOutcome> {
+    async fn wait_for_terminal(&self, _: uuid::Uuid, _: std::time::Duration) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
         unreachable!()
     }
 }
@@ -132,7 +132,7 @@ async fn spawn_broker(rows: Rows, landing: Landing, get_held: Arc<GetHeld>, queu
                 async move {
                     let row = rows.lock().unwrap().get(req["token"].as_str().unwrap()).cloned().unwrap_or(Value::Null);
                     let (is_resume, run_id) = (row["is_resume"] == true, row["run_id"].clone());
-                    axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": is_resume, "run_id": run_id, "door": { "address": "http://worker.test", "waits_secs": 30 } }))
+                    axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": is_resume, "run_id": run_id, "address": "http://worker.test" }))
                 }
             }),
         )
@@ -469,9 +469,9 @@ fn link_as(broker: &str, replica: &str) -> weft_broker_client::BrokerLink {
     weft_broker_client::BrokerLink::new(
         broker.to_string(),
         weft_broker_client::TokenSource::role(
-            Arc::new(weft_platform_traits::FixedToken("test-token".into())),
+            Arc::new(weft_process::FixedToken("test-token".into())),
             replica.to_string(),
-            weft_platform_traits::CoreRole::Listener,
+            weft_process::CoreRole::Listener,
         ),
     )
 }
@@ -584,7 +584,7 @@ async fn a_timer_wake_fires_once_however_often_it_is_delivered() {
     let armed = rig.alarm.wakes_for("signal:tok");
     assert_eq!(armed.len(), 1);
     assert_eq!(armed[0].at_unix_ms, asked + 1_000, "the wake is the pinned moment");
-    assert_eq!(armed[0].role, weft_platform_traits::CoreRole::Listener);
+    assert_eq!(armed[0].role, weft_process::CoreRole::Listener);
     let body = || due("tok", asked + 1_000);
 
     wake(&rig.state, body()).await.unwrap();
@@ -2935,7 +2935,7 @@ struct FakeDoors {
 
 #[async_trait::async_trait]
 impl weft_listener::fire_sink::WorkerDoors for FakeDoors {
-    async fn fire(&self, _: uuid::Uuid, address: &str, fire: &weft_core::door_fire::DoorFire, _: std::time::Duration) -> anyhow::Result<weft_core::door_fire::Fired> {
+    async fn fire(&self, _: uuid::Uuid, address: &str, fire: &weft_core::door_fire::DoorFire) -> anyhow::Result<weft_core::door_fire::Fired> {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("no worker answers at {address}");
         }

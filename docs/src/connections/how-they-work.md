@@ -168,33 +168,118 @@ opened.
 
 ## Where the secrets are
 
-Sealed with AES-256-GCM, under `CREDENTIAL_ENCRYPTION_KEY`, which is 32 bytes
-in base64:
+Sealed with AES-256-GCM, under a key that belongs to one install: no two
+installs share one. Service names, client ids, which permissions were granted
+and who owns what stay readable, so weft can query them. Only the credentials
+themselves are sealed.
+
+**If you want to know where your key is**, run `weft daemon which` and read its
+`secrets:` line. That file is `secrets.env` in the install's folder
+(`~/.local/share/weft/secrets.env` for the default install), only your user can
+read it, and the key is its `CREDENTIAL_ENCRYPTION_KEY` line. The first
+`./setup.sh` of an install makes the key at random and ends by telling you
+where it put it. On a cloud install, Terraform makes it and hands it to every
+service as a secret.
+
+**If you back up the database, back that file up with it.** A database backup
+opens nothing without the key, and the key is nowhere in the database.
+
+**If the install does not start because its key is not the database's**, put
+the right key back first. That happens when `secrets.env` was lost or replaced,
+or when a database backup was restored beside another install's file.
+`weft daemon start` then gives the runtime half a minute of new tries and
+stops, with the runtime's own words:
+
+```text
+weft's runtime did not start. It last ended saying:
+... so nothing was changed and the install did not start.
+First, put the right key back. ...
+```
+
+Restore `secrets.env` from the backup you took with the database, run
+`weft daemon start` again, and nothing is lost.
+
+**If the key is gone for good**, what it sealed cannot be read back by anybody,
+and the way on is to forget it:
+
+```bash
+weft daemon forget-unreadable
+```
+
+It lists what the install's key does not open, by name where a name is stored
+in the clear, and says how much the key does open:
+
+```text
+This install's key opens 4 of the 7 sealed values it stores. It does not open what these 3 rows hold:
+  1 x connection an infra node published (no field asks for it again: run `weft infra rebake <node>` in its project, and the node publishes a new one, or says what its infrastructure needs first)
+      node db in project shop
+  1 x saved connection (each field that used it asks for a connection again)
+      slack "Work" (me@example.com)
+  1 x subscription to a service's events (weft subscribes again by itself once the connection its trigger uses opens: at once if that connection stays, else when you connect the service again)
+      slack message
+Whatever the key opens stays as it is. A run that is waiting and later asks for something forgotten fails then, and has to be started again.
+```
+
+If it says the key opens nothing at all, check the key before anything else:
+that usually means a wrong or mistyped key, and the right one loses nothing.
+
+Then it tells you that confirming stops the runtime and its workers, and asks
+you to type `forget 3` (the count it found). Anything else you type leaves
+everything alone. Once you confirm, it stops them, looks again (a running
+install may have changed the list, and a changed list is shown and asked about
+again), and removes exactly those rows in one step, which either finishes or
+leaves the database as it was.
+
+If you are scripting this, the listing prints the words to pass, which carry a
+short code of the exact rows listed:
+
+```bash
+weft daemon forget-unreadable --confirm "forget 3 9f2c1a7b"
+```
+
+Another set of rows has another code, even when the count is the same, so a
+script never forgets anything but the list it was written against. Run the
+command once without `--confirm` to get the words: with no terminal it prints
+the list and them, and forgets nothing.
+
+After that, `weft daemon start` starts the install, and each field that used a
+forgotten connection asks for one again in the editor and in `weft connect`.
+A connection an infra node published is not picked by any field, so its line
+in the list says what to run instead. Nothing runs any of this for you: a
+start never forgets anything.
+
+On a cloud install the key is the secret named `CREDENTIAL_ENCRYPTION_KEY`, and
+putting it back means giving that secret the value it had. If that value is
+gone, the same listing and the same confirmation are in the runtime's own
+binary: run `weft-runtime forget-unreadable` once with the environment the
+install's services run with (their image, their `WEFT_DATABASE_URL`, their
+key). weft has no workflow that does it for you.
+
+**If you want to bring your own key**, set `CREDENTIAL_ENCRYPTION_KEY` in your
+shell or your `.env` before the install's first `./setup.sh`. It is 32 bytes in
+base64:
 
 ```bash
 openssl rand -base64 32
 ```
 
-Service names, client ids, which permissions were granted and who owns what
-stay readable, so weft can query them. Only the credentials themselves are
-sealed.
+Once an install has a key it keeps it, and a start that finds a different one
+in your shell changes nothing and tells you where the kept one is. There is no
+rotation: no key opens what another sealed.
 
-**Without that key set**, weft uses a public development key built into its own
-source and warns you once. That key is in the repository, so anyone with a copy
-of your database can read every credential in it. Set a real one before you
-store anything you care about.
+**If you want to move an install that already has a key to your own**, you
+connect every service again, because of that. Stop it with `weft daemon stop`,
+put your key on the `CREDENTIAL_ENCRYPTION_KEY` line of its `secrets.env` (and
+have the same key, or none, in your shell and `.env`), run
+`weft daemon forget-unreadable` and confirm, then `weft daemon start` and
+connect each service again.
 
-**There is no rotation.** Change the key and everything sealed under the old
-one is unreadable:
-
-```text
-stored credential data does not open under the current CREDENTIAL_ENCRYPTION_KEY;
-if the key changed, the sealed rows it wrote are gone: reconnect the affected
-connections
-```
-
-Putting the old key back reads them again. Losing it means reconnecting
-everything.
+**If your install is older than its own key**, it sealed under a key written in
+weft's public source. The first start after the update seals every stored
+secret again under the install's own, in one step that either finishes or
+leaves the database exactly as it was, and checks that each one opens under
+the new key before it keeps the result. A secret that opens under neither key
+stops the start, changes nothing, and names the rows.
 
 ## The rest
 

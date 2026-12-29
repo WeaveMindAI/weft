@@ -57,7 +57,7 @@
             _ => None,
         }).collect();
         assert_eq!(errors.len(), 1, "one visible failure: {events:?}");
-        assert!(errors[0].contains(&file.key) && errors[0].contains("not found"), "{}", errors[0]);
+        assert!(errors[0].contains(&file.key) && errors[0].contains("is no longer available"), "{}", errors[0]);
         assert!(!events.iter().any(|event| matches!(event,
             RunEvent::NodeSkipped { node_id, .. } if node_id == "send_photo"
         )));

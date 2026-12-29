@@ -65,8 +65,8 @@ pub fn secret_gone(secret_id: weft_core::secret::SecretId) -> anyhow::Error {
     anyhow::anyhow!(
         "secret {secret_id} cannot be revealed: no run of this project keeps it. A secret lives as long as \
          the record of the run that made it, and that record is gone (its keep time ran out, or `weft clean`, \
-         `weft prune` or `weft rm` removed it); or the run that made it is not recorded, and only that run \
-         reveals its secrets"
+         `weft prune` or `weft rm` removed it, or `weft daemon forget-unreadable` forgot it with a sealing key \
+         that was lost); or the run that made it is not recorded, and only that run reveals its secrets"
     )
 }
 

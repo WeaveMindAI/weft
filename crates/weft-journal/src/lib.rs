@@ -1,7 +1,9 @@
 //! A run's record: its events (`RunEvent`), how they are stored
-//! (`stored`), carried (`frame`) and written and read (`record`, and the
-//! costs it reports: `costs`), and how
-//! folding them over the program rebuilds the run (`fold`). Shared by the
+//! (`stored`) and carried (`frame`), the types its writes and reads carry
+//! (`record`, and the costs it reports: `costs`), and how
+//! folding them over the program rebuilds the run (`fold`). The SQL that
+//! writes and reads it is `weft_journal_store`, so nothing here needs a
+//! database driver. Shared by the
 //! dispatcher, the engine and the broker, which all need the same events
 //! and the same writes. The listener never touches it: an event it holds
 //! reaches a run through the worker's door or a `fire_signal` task.
@@ -16,7 +18,6 @@ pub mod record;
 pub mod search;
 pub mod seed;
 pub mod stored;
-pub mod tags;
 pub mod traits;
 pub mod unrecorded;
 
@@ -48,7 +49,7 @@ pub async fn on_blocking_pool<T: Send + 'static>(work: impl FnOnce() -> T + Send
 /// them for the projects somebody watches. A wake-up only. Each payload is
 /// one project and runs of it that got rows ([`run_log_payloads`]), so a
 /// dispatcher where nobody watches that project reads one id and stops.
-// SYNC: RUN_LOG_CHANNEL <-> crates/weft-broker/src/notices.rs, crates/weft-journal/src/record.rs (append_locked_in), crates/weft-dispatcher/src/live_view.rs
+// SYNC: RUN_LOG_CHANNEL <-> crates/weft-broker/src/notices.rs, crates/weft-journal-store/src/record.rs (append_locked_in), crates/weft-dispatcher/src/live_view.rs
 pub const RUN_LOG_CHANNEL: &str = "weft_run_log";
 
 /// The channel runs that ended with somebody to tell (watched, or holding
@@ -56,7 +57,7 @@ pub const RUN_LOG_CHANNEL: &str = "weft_run_log";
 /// once. A wake-up only: the dispatcher reads the flagged runs off their
 /// rows (`run_end_unhandled`), so a wake-up for several costs one look.
 /// The payload is the run ids ([`run_ended_payloads`]).
-// SYNC: RUN_ENDED_CHANNEL <-> crates/weft-broker/src/notices.rs, crates/weft-journal/src/record.rs (append_locked_in), crates/weft-dispatcher/src/run_ends.rs
+// SYNC: RUN_ENDED_CHANNEL <-> crates/weft-broker/src/notices.rs, crates/weft-journal-store/src/record.rs (append_locked_in), crates/weft-dispatcher/src/run_ends.rs
 pub const RUN_ENDED_CHANNEL: &str = "weft_run_ended";
 
 /// The channel that wakes the dispatcher's retention: a run ended whose
@@ -66,7 +67,7 @@ pub const RUN_ENDED_CHANNEL: &str = "weft_run_ended";
 /// it (`weft_broker::notices`), never per run; the rarer endings the
 /// dispatcher and the broker write one at a time
 /// ([`record::append_locked_in`]) ring it each.
-// SYNC: RETENTION_CHANNEL <-> crates/weft-broker/src/notices.rs, crates/weft-journal/src/record.rs (append_locked_in), crates/weft-dispatcher/src/retention.rs
+// SYNC: RETENTION_CHANNEL <-> crates/weft-broker/src/notices.rs, crates/weft-journal-store/src/record.rs (append_locked_in), crates/weft-dispatcher/src/retention.rs
 pub const RETENTION_CHANNEL: &str = "weft_retention";
 
 /// Postgres refuses a notification payload of 8,000 bytes or more.

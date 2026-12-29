@@ -29,7 +29,8 @@ use anyhow::Result;
 use weft_core::install::{Certificate, Domain, DomainServes};
 use weft_platform_traits::DomainHosting;
 use weft_task_store::db::{self, Client as _, Pool};
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn, DB_NOW_MS};
+use weft_task_store::drain::{DrainLoop, DrainStep, DB_NOW_MS};
+use weft_task_wire::wake::WakeOn;
 
 use crate::state::DispatcherState;
 

@@ -25,16 +25,16 @@ use serde_json::Value;
 
 use weft_core::versions::{RunStarted, StartRun};
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
+use weft_task_wire::tasks::Task;
 
 use crate::actions::Refused;
 use crate::state::DispatcherState;
 
 /// The `start_run` task of project `project_id` carrying `ask`, to insert
 /// under the ask's own id (`weft_task_store::tasks::enqueue_as`).
-pub fn task(tenant: &str, project_id: uuid::Uuid, ask: &StartRun) -> Result<weft_task_store::tasks::NewTask, Refused> {
-    Ok(weft_task_store::tasks::NewTask {
-        kind: weft_task_store::TaskKind::StartRun,
+pub fn task(tenant: &str, project_id: uuid::Uuid, ask: &StartRun) -> Result<weft_task_wire::tasks::NewTask, Refused> {
+    Ok(weft_task_wire::tasks::NewTask {
+        kind: weft_task_wire::TaskKind::StartRun,
         project_id: Some(project_id),
         dedup_key: None,
         run_id: None,

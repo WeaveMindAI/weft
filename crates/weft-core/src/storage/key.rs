@@ -102,7 +102,6 @@ pub struct ParsedKey {
 /// prefixers) goes through `is_scope_tag` / `KeyScope::from_tag` so a new
 /// or renamed scope is changed in exactly one place. Keep this in sync with
 /// the `KeyScope` variants + `KeyScope::tag`.
-// SYNC: SCOPE_TAGS <-> weavemind/website/src/lib/graph/runtime-files.ts Tier
 pub const SCOPE_TAGS: [&str; 5] = ["run", "project", "shared", "asset", "instance"];
 
 /// Is `s` a TENANT-LESS runtime storage key (`<scope>/<owner>/<id>`, every

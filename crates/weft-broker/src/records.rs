@@ -30,7 +30,7 @@ use crate::auth::{AuthedCaller, CallerIdentity};
 use crate::door::worker;
 use crate::handlers::unavailable_or_internal;
 use crate::state::BrokerState;
-use weft_core::wire_shape::Json;
+use crate::wire_shape::Json;
 
 type Resp<T> = Result<Json<T>, (StatusCode, String)>;
 
@@ -76,7 +76,7 @@ pub fn previous_release_answer(answer: BatchAnswer) -> BatchAnswer {
 }
 
 /// One batch of the calling worker's writer lane, written in one
-/// statement (`weft_journal::record::record_batch`), on the record pool so
+/// statement (`weft_journal_store::record::record_batch`), on the record pool so
 /// a burst of records never starves the broker's other work. Once it
 /// commits, the dispatcher is told what changed ([`crate::notices`]).
 async fn write_batch(state: &BrokerState, caller: &CallerIdentity, body: &Bytes) -> Result<BatchAnswer, (StatusCode, String)> {
@@ -119,7 +119,7 @@ async fn write_batch(state: &BrokerState, caller: &CallerIdentity, body: &Bytes)
     let conn = state.record_pool.get().await.map_err(|e| unavailable_or_internal(e.into()))?;
     // A secret a run made is sealed here, before it is bound: its value
     // never reaches the database in the clear.
-    let recorded = weft_journal::record::record_batch(&conn, replica, tenant, &lane, &batch, &weft_access_store::seal_json)
+    let recorded = weft_journal_store::record::record_batch(&conn, replica, tenant, &lane, &batch, &weft_access_store::seal_json)
         .await
         .map_err(|e| unavailable_or_internal(e.context("write a batch of records")))?;
     drop(conn);
@@ -145,7 +145,7 @@ async fn own_run(state: &BrokerState, caller: &CallerIdentity, run_id: weft_core
 async fn record_of(State(state): State<Arc<BrokerState>>, AuthedCaller(caller): AuthedCaller, Json(req): Json<RecordOfRequest>) -> Result<Response, (StatusCode, String)> {
     worker(&caller)?;
     own_run(&state, &caller, req.run_id).await?;
-    let record = weft_journal::record::read_page(&state.pool, req.run_id, req.after)
+    let record = weft_journal_store::record::read_page(&state.pool, req.run_id, req.after)
         .await
         .map_err(|e| unavailable_or_internal(e.context("read a run's record")))?;
     let body = weft_journal::on_blocking_pool(move || serde_json::to_vec(&RecordOfResponse { record }))
@@ -181,7 +181,7 @@ pub async fn revealed(pool: &Pool, project: uuid::Uuid, secret_id: weft_core::se
 async fn run_claim(State(state): State<Arc<BrokerState>>, AuthedCaller(caller): AuthedCaller, Json(req): Json<RunClaimRequest>) -> Resp<RunClaimResponse> {
     let (_, project, replica) = worker(&caller)?;
     let conn = state.pool.get().await.map_err(|e| unavailable_or_internal(e.into()))?;
-    let claimed = weft_journal::record::claim(&conn, req.run_id, project, replica)
+    let claimed = weft_journal_store::record::claim(&conn, req.run_id, project, replica)
         .await
         .map_err(|e| unavailable_or_internal(e.context("claim a run")))?;
     Ok(Json(RunClaimResponse { claimed }))
@@ -208,10 +208,10 @@ async fn run_give_up(State(state): State<Arc<BrokerState>>, AuthedCaller(caller)
     own_run(&state, &caller, req.run_id).await?;
     let mut conn = state.record_pool.get().await.map_err(|e| unavailable_or_internal(e.into()))?;
     let tx = conn.transaction().await.map_err(|e| unavailable_or_internal(e.into()))?;
-    let gave_up = weft_journal::record::give_up_in(&tx, req.run_id, replica, &req.error)
+    let gave_up = weft_journal_store::record::give_up_in(&tx, req.run_id, replica, &req.error)
         .await
         .map_err(|e| unavailable_or_internal(e.context("end a run its worker gave up")))?;
-    let weft_journal::record::GaveUp::Ended(seq) = gave_up else {
+    let weft_journal_store::record::GaveUp::Ended(seq) = gave_up else {
         return Err((StatusCode::CONFLICT, format!("run {} is not driven by this worker", req.run_id)));
     };
     tx.commit().await.map_err(|e| unavailable_or_internal(e.into()))?;
@@ -256,7 +256,7 @@ pub async fn rechecked(pool: &Pool, replica: &str, project: uuid::Uuid) -> anyho
             (None, Some(token), Some(payload)) => rechecked.answers.push(RunAnswerOf {
                 run_id,
                 token,
-                answer: weft_task_store::parked_fires::stored_answer(payload.0, skipped),
+                answer: weft_task_wire::parked_fires::stored_answer(payload.0, skipped),
             }),
             (cause, token, payload) => {
                 anyhow::bail!("a recheck row of {run_id} is neither a cancel nor an answer: {cause:?} {token:?} {payload:?}")

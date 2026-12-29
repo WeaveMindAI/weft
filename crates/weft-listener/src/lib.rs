@@ -24,6 +24,7 @@
 
 pub mod config;
 pub mod event_context;
+pub mod event_queue;
 pub mod fire_sink;
 pub mod hold;
 pub mod kinds;
@@ -42,7 +43,7 @@ use std::sync::Arc;
 
 use weft_broker_client::{BrokerLink, BrokerSignalClient};
 use weft_platform_traits::{Alarm, HolderLiveness, HolderNews};
-use weft_task_store::TaskStoreClient;
+use weft_task_wire::TaskStoreClient;
 
 use crate::fire_sink::FireSignalSink;
 use crate::registry::Registry;
@@ -68,6 +69,8 @@ pub struct ListenerState {
     pub holders: HolderPlatform,
     /// Where this process connects and as whom, as the broker last said.
     pub reach: Arc<reach::Reach>,
+    /// The held signals' events on their way to their workers.
+    pub queues: Arc<event_queue::EventQueues>,
 }
 
 /// The platform's side of holding (`weft_platform_traits::holders`).
@@ -102,6 +105,7 @@ impl ListenerState {
             holding,
             holders,
             reach,
+            queues: Arc::default(),
         }
     }
 }

@@ -9,12 +9,10 @@ repository.workspace = true
 hex = "0.4"
 weft-core = { workspace = true }
 weft-journal = { workspace = true }
-weft-task-store = { workspace = true }
+weft-task-wire = { workspace = true }
 weft-broker-client = { path = "../weft-broker-client" }
-weft-platform-traits = { workspace = true }
-# A worker on Google Cloud asks the metadata server for its identity;
-# only that module, none of the platform's control side.
-weft-platform-gcp = { workspace = true }
+# The worker's identity and the headers its starter and it agree on.
+weft-process = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { version = "0.7" }
 async-trait = { workspace = true }
@@ -55,8 +53,7 @@ axum = { workspace = true }
 # Adapts the worker's outbound queue into a chunked HTTP response body.
 tokio-stream = { version = "0.1", features = ["sync"] }
 # The in-memory FakeWorkerStorage (the layer-3 storage fake) holds its map +
-# bytes; available under `test-helpers` to downstream crates, so these are
-# regular deps, not dev-only.
+# bytes.
 bytes = { workspace = true }
 parking_lot = { workspace = true }
 # The allocator the generated worker binary declares (`Jemalloc`, re-exported
@@ -73,7 +70,6 @@ weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 libc = "0.2"
 
 [features]
-test-helpers = []
 # The node-test rig + runner (`test_rig`, `test_runner`): enabled only
 # by the emitted per-package test crate, so a worker binary carries
 # none of it.
@@ -81,8 +77,6 @@ node-tests = ["dep:clap", "dep:tracing-subscriber"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
-weft-core = { workspace = true, features = ["test-helpers"] }
-weft-platform-traits = { workspace = true, features = ["test-helpers"] }
 # `oneshot` on the connection router: the arrival tests drive the real
 # router with a built request instead of binding a port.
 tower = { workspace = true }

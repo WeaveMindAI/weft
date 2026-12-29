@@ -9,17 +9,11 @@ repository.workspace = true
 name = "weft_infra_supervisor"
 path = "src/lib.rs"
 
-[features]
-default = []
-# Pulls in FakeBroker + the testing rig so other crates (and tests
-# in this crate's `tests/` dir) can exercise the supervisor against
-# in-memory dependencies. Cascades into platform-traits' fakes.
-test-helpers = ["weft-platform-traits/test-helpers", "dep:parking_lot"]
-
 [dependencies]
 weft-core = { workspace = true }
 weft-broker-client = { path = "../weft-broker-client" }
 weft-platform-traits = { workspace = true }
+weft-process = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,12 +27,10 @@ uuid = { workspace = true }
 # Optional: only the FakeBroker's Mutex needs it. parking_lot's
 # Mutex doesn't poison and won't deadlock at compile-time if a
 # future refactor accidentally holds it across .await.
-parking_lot = { workspace = true, optional = true }
+parking_lot = { workspace = true }
 weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 
 [dev-dependencies]
-weft-infra-supervisor = { path = ".", features = ["test-helpers"] }
-weft-platform-traits = { workspace = true, features = ["test-helpers"] }
 # `test-util` enables tokio's paused virtual clock so the hung-action
 # timeout test fires deterministically without a real 5s wait.
 tokio = { workspace = true, features = ["test-util"] }

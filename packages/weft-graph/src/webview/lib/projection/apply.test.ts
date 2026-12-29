@@ -58,7 +58,6 @@ function fixture(): ProjectDefinition {
       { id: 'e1', source: 'text_1', target: 'debug_1', sourceHandle: 'value', targetHandle: 'data' },
       { id: 'e2', source: 'G.inner_text', target: 'G', sourceHandle: 'value', targetHandle: 'out__inner' },
     ],
-    createdAt: '', updatedAt: '',
   };
 }
 
@@ -243,7 +242,6 @@ describe('applyOpsToProject: nested ungroup ordering', () => {
         node({ id: 'outer.inner.leaf', nodeType: 'Text', parentId: 'outer.inner', config: { parentId: 'outer.inner' }, scope: ['outer', 'outer.inner'] }),
       ],
       edges: [],
-      createdAt: '', updatedAt: '',
     };
   }
 
@@ -431,7 +429,6 @@ describe('loop carry ghost inputs', () => {
 			edges: [
 				{ id: 'e1', source: 'seed', target: 'L', sourceHandle: 'value', targetHandle: 'acc' },
 			],
-			createdAt: '', updatedAt: '',
 		};
 	}
 
@@ -519,7 +516,7 @@ describe("a container input's passesThrough, mirrored before the reparse", () =>
 				{ name: 'prefix', portType: 'String', required: true, passesThrough: true },
 			],
 		})],
-		edges: [], createdAt: '', updatedAt: '',
+		edges: [],
 	});
 
 	it('marks every group input, and a new loop input outside `over` and `carry`', () => {
@@ -576,7 +573,7 @@ describe('duplicate-Loop op sequence (port signature + carry)', () => {
 	// The signature must exist BEFORE the carry config so the projection (and
 	// the server) can pair carry outputs and re-synthesize the ghost input.
 	it('builds a Loop shell whose copied carry re-synthesizes its ghost input', () => {
-		const start: ProjectDefinition = { id: 'p1', nodes: [], edges: [], createdAt: '', updatedAt: '' };
+		const start: ProjectDefinition = { id: 'p1', nodes: [], edges: [] };
 		const p = applyOpsToProject(start, ops(
 			{ op: 'add_loop', label: 'L2', parentGroup: null },
 			{ op: 'update_loop_ports', loopId: 'L2',
@@ -669,7 +666,7 @@ describe('foldOps', () => {
 describe('portLiterals projection', () => {
   it('a setConfig(form inline) on an anywhere-placement port homes in portLiterals and survives folding', () => {
     const project: ProjectDefinition = {
-      id: 'p', createdAt: '', updatedAt: '',
+      id: 'p',
       nodes: [node({
         id: 'orc', nodeType: 'OpenRouterConfig',
         inputs: [{ name: 'systemPrompt', portType: 'String', required: false, literal: 'anywhere' }],
@@ -689,7 +686,7 @@ describe('portLiterals projection', () => {
 
   it('truth-side portLiterals survive a fold with no pending ops', () => {
     const project: ProjectDefinition = {
-      id: 'p', createdAt: '', updatedAt: '',
+      id: 'p',
       nodes: [node({
         id: 'orc', nodeType: 'OpenRouterConfig',
         inputs: [{ name: 'systemPrompt', portType: 'String', required: false, literal: 'anywhere' }],

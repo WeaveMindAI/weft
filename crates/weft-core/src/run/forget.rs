@@ -92,13 +92,11 @@ impl Forgetting {
 
     /// Whether `iteration` was launched and is not forgotten yet: what a
     /// test of an iteration outliving its loop reads.
-    #[cfg(any(test, feature = "test-helpers"))]
     pub fn holds_iteration(&self, iteration: &ScopeCopy) -> bool {
         self.iterations.contains_key(iteration)
     }
 
     /// Whether iteration `index` of `key` was forgotten.
-    #[cfg(any(test, feature = "test-helpers"))]
     pub fn forgot_iteration(&self, key: &LoopInstanceKey, index: u32) -> bool {
         self.finished.get(key).is_some_and(|done| done.contains(&index))
     }

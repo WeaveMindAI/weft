@@ -151,6 +151,29 @@ describe('simplified view', () => {
 	});
 });
 
+describe('a size a person chose for a group', () => {
+	it('is a floor: the group comes out at least that big, and the box beside it is placed clear of it', async () => {
+		// One group holding one small child, and a node wired after it.
+		// Fitted to its child the group is far smaller than 900x700.
+		const group = { ...node('g'), nodeType: 'Group', config: { expanded: true } };
+		const child = { ...node('g.child'), parentId: 'g' };
+		const after = node('after');
+		const edges = [{ id: 'e1', source: 'g', target: 'after', sourceHandle: 'value', targetHandle: 'value' }];
+		const sizes = new Map([['g.child', { width: 200, height: 100 }], ['after', { width: 200, height: 100 }]]);
+		const fitted = await autoOrganize([group, child, after] as any, edges as any, sizes);
+		expect(fitted.groupSizes.get('g')!.width).toBeLessThan(900);
+		const chosen = new Map([['g', { width: 900, height: 700 }]]);
+		const kept = await autoOrganize([group, child, after] as any, edges as any, sizes, undefined, false, undefined, chosen);
+		const g = kept.groupSizes.get('g')!;
+		expect(g.width).toBeGreaterThanOrEqual(900);
+		expect(g.height).toBeGreaterThanOrEqual(700);
+		const gAt = kept.positions.get('g')!;
+		const afterAt = kept.positions.get('after')!;
+		const clear = afterAt.x >= gAt.x + g.width || afterAt.x + 200 <= gAt.x || afterAt.y >= gAt.y + g.height || afterAt.y + 100 <= gAt.y;
+		expect(clear).toBe(true);
+	});
+});
+
 describe('a container is never smaller than the box it draws', () => {
 	it('a one-square simplified loop comes out at the renderer floor exactly', async () => {
 		// The engine's floor and the renderer's floor are one value

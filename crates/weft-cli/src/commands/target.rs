@@ -1001,6 +1001,7 @@ mod tests {
             all_displays: false,
             instance: None,
             connections: false,
+            triggers_off: false,
             expires_at_unix: None,
         };
         let token = |id: &str, kind: TokenKind, name: &str| scoped(id, kind, name, vec![]);

@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::news::{Listening, MayMiss};
-use crate::roles::CoreRole;
+use weft_process::CoreRole;
 use crate::{Alarm, HolderPool, Wake, WakeQueue};
 
 /// What holders are told. A platform that carries a note as a word
@@ -173,7 +173,6 @@ impl HolderLiveness for OneProcessHolds {
 }
 
 /// Records every note told, and hands every listener what a test sends.
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
     use tokio::sync::broadcast;

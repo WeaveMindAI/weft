@@ -1,0 +1,1 @@
+ALTER TABLE signal_token ADD CONSTRAINT signal_token_triggers_off_sees_whole_projects CHECK (((NOT triggers_off) OR ((kind = 'caller'::text) AND (instance_id IS NULL) AND (NOT connections) AND (cardinality(allowed_tags) = 0))));

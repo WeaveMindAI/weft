@@ -15,15 +15,6 @@ use std::fmt::Write;
 mod migration_files;
 
 fn main() {
-    // Only the `migrate` feature reads the history. A worker builds without
-    // it and from a copy of this crate that has no `migrations/` at all
-    // (`[package.metadata.weft]` in Cargo.toml), so a migration never names
-    // a new worker. Without this line cargo would rerun the script on any
-    // file of the crate changing.
-    if std::env::var_os("CARGO_FEATURE_MIGRATE").is_none() {
-        println!("cargo:rerun-if-changed=build.rs");
-        return;
-    }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
     println!("cargo:rerun-if-changed={}", root.display());
 

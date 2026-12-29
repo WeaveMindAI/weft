@@ -15,7 +15,8 @@
 use anyhow::Result;
 use weft_platform_traits::{BuildHandle, BuildStatus, ImageBuilder};
 use weft_task_store::db::Pool;
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn};
+use weft_task_store::drain::{DrainLoop, DrainStep};
+use weft_task_wire::wake::WakeOn;
 
 use super::ledger;
 use crate::state::DispatcherState;

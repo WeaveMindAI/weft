@@ -1,6 +1,6 @@
 //! weft-broker: the scoped HTTP door to Postgres for everything that is
 //! not the dispatcher. Every endpoint verifies the caller's platform
-//! identity (`weft_platform_traits::CallerIdentity`), derives what it may
+//! identity (`weft_process::CallerIdentity`), derives what it may
 //! act for, and runs a scope check before delegating to the underlying
 //! Postgres-direct client.
 //!
@@ -32,6 +32,7 @@ pub mod notices;
 pub mod records;
 pub mod state;
 pub mod wire;
+pub mod wire_shape;
 
 use std::sync::Arc;
 
@@ -82,7 +83,7 @@ fn loops_over(store: Arc<runtime_store::RuntimeStore>) -> anyhow::Result<Vec<wef
 /// a writer reads to wake a broker at zero for exactly the loops a write
 /// concerns (`weft_runtime::role_waker`). Read at run time from each
 /// loop's own static, so a rule here IS the loop's.
-pub fn loop_wakes() -> Vec<(&'static str, &'static [weft_task_store::drain::WakeOn])> {
+pub fn loop_wakes() -> Vec<(&'static str, &'static [weft_task_wire::wake::WakeOn])> {
     vec![(runtime_store::FILE_EXPIRY_LOOP, runtime_store::FILE_EXPIRY_WAKE)]
 }
 
@@ -267,9 +268,9 @@ mod tests {
         let store = Arc::new(runtime_store::RuntimeStore::new(
             pool,
             Arc::new(weft_platform_traits::object_store::fake::FakeObjectStore::new()),
-            Arc::new(weft_platform_traits::clock::SystemClock),
+            Arc::new(weft_process::clock::SystemClock),
         ));
         let loops = loops_over(store).expect("the loops agree with loop_wakes");
-        weft_task_store::drain::check_woken(weft_platform_traits::CoreRole::Broker, &loops).expect("every loop is woken");
+        weft_task_store::drain::check_woken(weft_process::CoreRole::Broker, &loops).expect("every loop is woken");
     }
 }

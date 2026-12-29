@@ -2,7 +2,8 @@
 //! reaches them through `__catalog/`, compile against the standard
 //! library and pass the full check `weft validate` runs.
 
-use weft_catalog::{stdlib_root, FsCatalog};
+use weft_catalog::stdlib_root;
+use crate::rig::stdlib;
 use weft_compiler::validate::ValidationMode;
 use weft_compiler::{compile_strict, CompileFs};
 
@@ -40,10 +41,9 @@ said = Debug { data: one.result }
 #[test]
 fn the_agent_and_perform_compile_and_validate_through_catalog_paths() {
     let dir = project_with_computer_files();
-    let catalog = FsCatalog::discover(&stdlib_root().expect("stdlib root")).expect("stdlib catalog");
     // The pipeline `weft validate` runs, runtime rules included.
     let (project, diagnostics) =
-        compile_strict(MAIN, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), &catalog, ValidationMode::Runtime, None);
+        compile_strict(MAIN, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), stdlib(), ValidationMode::Runtime, None);
     // Clean: no error, and no warning either (a level grown past what
     // the compiler accepts quietly, a name spelled off the weft way).
     assert!(diagnostics.is_empty(), "{diagnostics:#?}");

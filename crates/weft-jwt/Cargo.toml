@@ -1,0 +1,22 @@
+[package]
+name = "weft-jwt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Signing and checking JSON Web Tokens, on ring. The services that mint or
+# verify one link it (the broker, the access store, the GCP platform); a
+# worker never does.
+
+[dependencies]
+jsonwebtoken = { workspace = true }
+ring = { workspace = true }
+serde = { workspace = true }
+weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

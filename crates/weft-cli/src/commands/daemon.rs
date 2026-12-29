@@ -21,10 +21,6 @@
 //! runs `weft daemon prepare` first (hidden), which brings the containers
 //! back to what that start made, so a start the service manager makes on
 //! its own (a reboot) finds them right too.
-//!
-//! A machine that still holds the Kubernetes install an older weft ran is
-//! refused: its database cannot be carried forward, and
-//! `scripts/scrub-old-install.sh` wipes it (`refuse_an_older_install`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -63,9 +59,6 @@ const OBJECT_STORE_IMAGE: &str = "chrislusf/seaweedfs:4.59";
 /// The tunnel that brings the open internet to the outside doors.
 const TUNNEL_IMAGE: &str = "cloudflare/cloudflared:2026.12.2";
 
-/// The Kubernetes cluster an older weft ran on this machine.
-const OLD_KIND_CLUSTER: &str = "weft-local";
-
 pub enum DaemonAction {
     /// One verb for boot AND refresh (`restart` is a CLI alias): the
     /// reconcile below is idempotent.
@@ -77,6 +70,8 @@ pub enum DaemonAction {
     Logs { tail: usize, follow: bool },
     /// Say which install this command acts on, touching nothing.
     Which,
+    /// Forget what the install's key does not open, once confirmed.
+    ForgetUnreadable { confirm: Option<String> },
     /// Bring the install's database, the machine's object store and the
     /// runtime's image back to what the last start made: the runtime's own
     /// start line runs this before the runtime, at every start a service
@@ -89,18 +84,22 @@ pub enum DaemonAction {
 pub async fn run(ctx: Ctx, action: DaemonAction, wanted: Wanted) -> Result<()> {
     let install = Install::of(wanted.install.clone());
     match action {
-        DaemonAction::Start { rebuild, public_url } => {
-            if let Some(choice) = public_url {
-                set_public_url_choice(&install, choice)?;
-            }
-            start(&install, rebuild).await
-        }
+        DaemonAction::Start { rebuild, public_url } => start(&install, rebuild, public_url).await,
         DaemonAction::Stop => stop(&install).await,
         DaemonAction::Remove => remove(&install).await,
         DaemonAction::Status => status(&ctx, &install).await,
         DaemonAction::Logs { tail, follow } => logs(&install, tail, follow).await,
         DaemonAction::Which => which(&ctx, &wanted),
-        DaemonAction::Prepare => prepare(&install).await,
+        DaemonAction::ForgetUnreadable { confirm } => forget_unreadable(&install, confirm).await,
+        DaemonAction::Prepare => {
+            let prepared = prepare(&install).await;
+            // The start that waits on this start line reads why it ended.
+            if let Err(why) = &prepared {
+                let ended = weft_core::infra::ended_file(&install.log_path());
+                std::fs::write(&ended, format!("{why:#}\n")).with_context(|| format!("write {}", ended.display()))?;
+            }
+            prepared
+        }
     }
 }
 
@@ -856,7 +855,7 @@ fn database_url(install: &Install, port: u16) -> String {
 fn object_store_keys() -> Result<(String, String)> {
     let dir = data_dir().join("object-store");
     let path = dir.join("keys.env");
-    let held = read_env_file(&path);
+    let held = read_env_file(&path)?;
     let value = |name: &str| held.get(name).filter(|v| !v.is_empty()).cloned();
     if let (Some(access), Some(secret)) = (value(OBJECT_STORE_ACCESS_KEY_ENV), value(OBJECT_STORE_SECRET_KEY_ENV)) {
         return Ok((access, secret));
@@ -890,6 +889,102 @@ const OBJECT_STORE_CONFIG_VOLUME: &str = "weft-object-store-config";
 const OBJECT_STORE_CONFIG_DIR: &str = "/etc/weft";
 const OBJECT_STORE_CONFIG_FILE: &str = "s3.config.json";
 
+/// How big the object store lets one of its volumes grow (a volume is one
+/// of the files it packs stored files into; each bucket has its own). It
+/// is also how much free disk the store wants for every volume it has:
+/// see [`StoreRoom`].
+const OBJECT_STORE_VOLUME_MB: u64 = 1024;
+
+/// How many volumes the store opens at once for a bucket that has none
+/// to write to (SeaweedFS's growth for one copy; it opens fewer when
+/// fewer fit).
+const NEW_BUCKET_VOLUMES: u64 = 7;
+
+/// How much room the machine's object store has left, as the store
+/// itself counts it.
+///
+/// The store's image starts it with `-volume.max=0`, so it works out how
+/// many volumes it may hold from the disk: the ones it has, plus one for
+/// every [`OBJECT_STORE_VOLUME_MB`] of free disk left after it has set
+/// aside, for each volume it has, the space that volume may still grow
+/// into (and 1% of the disk it never uses). A hundred nearly empty
+/// volumes so hold back about a hundred GB. With no volume left to open,
+/// a write to a bucket whose volumes are full, or that has none yet, is
+/// answered with a bare HTTP 500.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoreRoom {
+    /// The volumes it has.
+    volumes: u64,
+    /// How many more it can open.
+    can_open: u64,
+    /// Free space on the disk its files are on, in KB.
+    disk_free_kb: u64,
+}
+
+impl StoreRoom {
+    /// Read from the store's own status (`/dir/status` on its master) and
+    /// `df -k` of its data folder. `None` while no volume server has
+    /// reported in yet (a store just started), when nothing is known.
+    fn read(dir_status: &str, df_line: &str) -> Result<Option<Self>> {
+        let status: serde_json::Value = serde_json::from_str(dir_status).context("the object store's status is not JSON")?;
+        let topology = &status["Topology"];
+        let nodes: Vec<&serde_json::Value> = topology["DataCenters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|center| center["Racks"].as_array().into_iter().flatten())
+            .flat_map(|rack| rack["DataNodes"].as_array().into_iter().flatten())
+            .collect();
+        if nodes.is_empty() {
+            return Ok(None);
+        }
+        let volumes = nodes.iter().map(|node| node["Volumes"].as_u64().unwrap_or_default()).sum();
+        let can_open = topology["Free"].as_u64().context("the object store's status names no free volume count")?;
+        // `Filesystem 1K-blocks Used Available Use% Mounted on`
+        let disk_free_kb = df_line
+            .split_whitespace()
+            .nth(3)
+            .and_then(|available| available.parse().ok())
+            .with_context(|| format!("`df -k` of the object store's data did not read: {df_line:?}"))?;
+        Ok(Some(Self { volumes, can_open, disk_free_kb }))
+    }
+
+    /// What to tell a person when the store can open no more volumes;
+    /// `None` while it can.
+    pub(crate) fn full(&self) -> Option<String> {
+        (self.can_open == 0).then(|| {
+            format!(
+                "the disk weft's file store keeps its files on is too full for it to open more room. The disk has \
+                 {:.1} GB free, and the store holds back up to {OBJECT_STORE_VOLUME_MB} MB of free disk for each of \
+                 its {} volumes, so nothing is left for a new one (a bucket's first file asks for up to \
+                 {NEW_BUCKET_VOLUMES}, and each install has its own bucket). Free some disk space, then try again: \
+                 `weft clean --images --all` drops the build caches no install uses, and \
+                 `WEFT_INSTALL=<name> weft daemon remove` removes an install you no longer use, with its bucket and \
+                 that bucket's volumes",
+                self.disk_free_kb as f64 / (1024.0 * 1024.0),
+                self.volumes,
+            )
+        })
+    }
+}
+
+/// Ask the machine's object store how much room it has ([`StoreRoom`]):
+/// one `docker exec`, of the store's own status and its disk.
+pub(crate) async fn object_store_room() -> Result<Option<StoreRoom>> {
+    let out = images::docker()
+        .args(["exec", OBJECT_STORE_CONTAINER, "sh", "-c", "wget -qO- http://127.0.0.1:9333/dir/status && echo && df -k /data | tail -n 1"])
+        .output()
+        .await
+        .context("run docker to ask the object store how much room it has")?;
+    anyhow::ensure!(out.status.success(), "asking the object store how much room it has failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let answer = String::from_utf8_lossy(&out.stdout);
+    let mut lines = answer.lines().filter(|line| !line.trim().is_empty());
+    let (Some(status), Some(df)) = (lines.next(), lines.next_back()) else {
+        anyhow::bail!("the object store answered neither its status nor its disk: {answer:?}");
+    };
+    StoreRoom::read(status, df)
+}
+
 /// The `docker run` arguments of the object store. Its master, volume and
 /// filer servers answer without any key (the filer serves and takes every
 /// file in the bucket, and its user service makes new S3 identities), so
@@ -910,7 +1005,7 @@ fn object_store_run_args(port: u16, config_label: &str) -> Vec<String> {
         OBJECT_STORE_IMAGE,
         "server", "-dir=/data", "-ip=127.0.0.1",
         "-s3", "-s3.ip.bind=0.0.0.0", "-s3.port=8333", &format!("-s3.config={OBJECT_STORE_CONFIG_DIR}/{OBJECT_STORE_CONFIG_FILE}"),
-        "-master.volumeSizeLimitMB=1024",
+        &format!("-master.volumeSizeLimitMB={OBJECT_STORE_VOLUME_MB}"),
         // No usage reports leave the machine, and the Iceberg and Lance
         // servers 4.x starts beside S3 stay off: weft speaks only S3.
         "-master.telemetry=false", "-s3.port.iceberg=0", "-s3.port.lance=0",
@@ -1034,11 +1129,48 @@ fn random_hex_32() -> String {
     format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
 }
 
-fn read_env_file(path: &Path) -> std::collections::BTreeMap<String, String> {
-    weft_core::infra::env_file_values(&std::fs::read_to_string(path).unwrap_or_default())
+/// The text of the env file at `path`, empty when there is no such file.
+/// A file that is there and cannot be read is an error, never "no
+/// values": the caller would make new secrets and write them over the
+/// only copy of the ones it could not read. So is a link to a place that
+/// is not there (a disk not mounted, a synced folder gone): it reads as
+/// "no such file", and is not a first start.
+fn read_env_text(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(body) => Ok(body),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::read_link(path) {
+            Ok(target) => anyhow::bail!(
+                "{} is a link to {}, which is not there. It holds secrets nothing can make again, so nothing was \
+                 changed. Bring that file back (mount its disk, restore it), or remove the link if this install \
+                 really has no secrets yet, then start again",
+                path.display(),
+                target.display()
+            ),
+            Err(_) => Ok(String::new()),
+        },
+        Err(e) => Err(anyhow::anyhow!(
+            "cannot read {}: {e}. It holds secrets nothing can make again, so nothing was changed. Make it a file \
+             your user can read (it is plain `NAME=value` text, mode 600), then start again",
+            path.display()
+        )),
+    }
 }
 
+/// The values of the env file at `path` ([`read_env_text`]).
+fn read_env_file(path: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(weft_core::infra::env_file_values(&read_env_text(path)?))
+}
+
+/// Write `content` to `path`, whole, readable by its owner only. A
+/// `path` that is a link is written where it points: the file stays
+/// where its owner put it, and the link stays a link.
 fn write_private(path: &Path, content: &str) -> Result<()> {
+    let path = match std::fs::symlink_metadata(path) {
+        Ok(found) if found.file_type().is_symlink() => {
+            std::fs::canonicalize(path).with_context(|| format!("{} is a link to a place that is not there", path.display()))?
+        }
+        _ => path.to_path_buf(),
+    };
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         anyhow::bail!("{} names no file in a folder", path.display());
     };
@@ -1060,14 +1192,17 @@ fn access_apps_file(repo_root: &Path) -> PathBuf {
 /// install made once (its identity key, the ticket secret) is kept as it
 /// is: a new one would void every token already handed out.
 /// `object_store_keys` are the ones [`ensure_object_store`] runs the
-/// store on.
+/// store on. `old` is what the secrets file holds and `sealing_key` the
+/// key in it, which the start settled before anything else
+/// ([`settle_sealing_key`]).
 fn secrets(
     install: &Install,
     ports: Ports,
     repo_root: &Path,
     object_store_keys: (String, String),
+    old: &std::collections::BTreeMap<String, String>,
+    sealing_key: String,
 ) -> Result<std::collections::BTreeMap<String, String>> {
-    let old = read_env_file(&install.secrets_path());
     let keep_or = |name: &str, make: &mut dyn FnMut() -> String| old.get(name).filter(|v| !v.is_empty()).cloned().unwrap_or_else(make);
     let mut env = std::collections::BTreeMap::new();
     // Read back by `weft_core::infra::Install::secret` (a migration's
@@ -1080,11 +1215,7 @@ fn secrets(
     // (`crate::credentials`).
     let key = weft_core::signal_token::INSTALL_KEY_SECRET;
     env.insert(key.to_string(), keep_or(key, &mut weft_core::signal_token::generate_token));
-    // The sealing key is the operator's (the shell or the `.env`); once
-    // given it is kept, since rows sealed with it open under no other.
-    if let Some(key) = std::env::var("CREDENTIAL_ENCRYPTION_KEY").ok().filter(|v| !v.is_empty()).or_else(|| old.get("CREDENTIAL_ENCRYPTION_KEY").cloned()) {
-        env.insert("CREDENTIAL_ENCRYPTION_KEY".to_string(), key);
-    }
+    env.insert(SEALING_KEY_ENV.to_string(), sealing_key);
     let (access, secret) = object_store_keys;
     env.insert(OBJECT_STORE_ACCESS_KEY_ENV.to_string(), access);
     env.insert(OBJECT_STORE_SECRET_KEY_ENV.to_string(), secret);
@@ -1102,6 +1233,161 @@ fn secrets(
         env.insert(lanes.to_string(), count);
     }
     Ok(env)
+}
+
+// The variable holding the key the install seals saved connections
+// under.
+use weft_core::sealing_key::KEY_ENV as SEALING_KEY_ENV;
+
+/// What `weft-runtime forget-unreadable` exits with when it listed and
+/// forgot nothing.
+// SYNC: FORGET_ASKS_EXIT <-> crates/weft-runtime/src/lib.rs (FORGET_ASKS_EXIT)
+const FORGET_ASKS_EXIT: i32 = 3;
+
+/// The lock on an install's secrets file, held over each read of it that
+/// ends in a write: two starts at once would otherwise each find no key,
+/// each make one, and the one written second would leave the database
+/// sealed under a key no file holds. Held for those few lines only, never
+/// across a build, so a start waiting on it holds nothing else up for
+/// long.
+async fn hold_secrets(install: &Install) -> Result<std::fs::File> {
+    images::hold_file_lock(install.dir.join("secrets.lock"), "another weft daemon start is writing this install's secrets; waiting for it").await
+}
+
+/// The first thing a start does: settle the install's sealing key
+/// ([`sealing_key`]) from its secrets file and what the operator gives,
+/// and, when the file had none, write it there at once and say where it
+/// is ([`sealing_key_kept_line`]), before anything else can fail. A file
+/// that cannot be read, a key line that cannot be trusted or a key that
+/// is no key stops the start here with nothing changed.
+async fn settle_sealing_key(install: &Install, given: Option<&str>) -> Result<SealingKeyFrom> {
+    let _turn = hold_secrets(install).await?;
+    let path = install.secrets_path();
+    let body = read_env_text(&path)?;
+    let (key, from) = sealing_key(sealing_key_in(&body, &path)?.as_deref(), given, &path)?;
+    if from != SealingKeyFrom::Kept {
+        write_private(&path, &secrets_body(&body, &[(SEALING_KEY_ENV.to_string(), key)].into()))?;
+        println!("{}", sealing_key_kept_line(&path));
+    }
+    Ok(from)
+}
+
+/// The sealing key the secrets file `body` holds, `None` when no line
+/// gives one. A file is refused, with nothing changed, when it cannot be
+/// trusted to say: a line that carries the key's name and a value in a
+/// form no reader takes (commented out, say), which a start would
+/// otherwise read as "no key" and make a new one beside; or two lines
+/// that give different values. The message names the line, never what
+/// is on it.
+fn sealing_key_in(body: &str, secrets_file: &Path) -> Result<Option<String>> {
+    let mut given: Vec<(usize, &str)> = Vec::new();
+    for (at, line) in body.lines().enumerate() {
+        match weft_core::infra::env_line(line) {
+            Some((name, value)) if name == SEALING_KEY_ENV => given.push((at + 1, value)),
+            Some((name, value)) if name.contains(SEALING_KEY_ENV) && !value.is_empty() => anyhow::bail!(
+                "line {} of {} carries {SEALING_KEY_ENV} in a form weft does not read (commented out, or with \
+                 something before the name), so this start would take the install for one with no key and make a \
+                 new one, and what the database holds opens under no other. Nothing was changed. If that line holds \
+                 the install's key, write it as `{SEALING_KEY_ENV}=<the key>` with nothing before it; if it does not, \
+                 delete the line. Then start again",
+                at + 1,
+                secrets_file.display()
+            ),
+            _ => {}
+        }
+    }
+    if let Some((_, first)) = given.first() {
+        if let Some((other, _)) = given.iter().find(|(_, value)| value != first) {
+            anyhow::bail!(
+                "lines {} and {other} of {} give {SEALING_KEY_ENV} two different values (an empty one counts), and \
+                 what the database holds opens under one of them only. Nothing was changed. Keep the line with the \
+                 install's key, delete the other, then start again",
+                given[0].0,
+                secrets_file.display()
+            );
+        }
+    }
+    Ok(given.first().map(|(_, value)| value.to_string()).filter(|value| !value.is_empty()))
+}
+
+/// The secrets file's new text: every line of `body` the start does not
+/// write itself, as it is (a line somebody added, a comment), then one
+/// `NAME=value` line for each of `written`. A start never drops a line
+/// it did not write.
+// SYNC: secrets.env lines <-> crates/weft-core/src/infra/install.rs (SECRETS_FILE, env_line: the
+//       parser), scripts/run-e2e.sh (install_secret)
+fn secrets_body(body: &str, written: &std::collections::BTreeMap<String, String>) -> String {
+    let theirs = body.lines().filter(|line| !weft_core::infra::env_line(line).is_some_and(|(name, _)| written.contains_key(name)));
+    let ours = written.iter().map(|(name, value)| format!("{name}={value}"));
+    theirs.map(str::to_string).chain(ours).map(|line| line + "\n").collect()
+}
+
+/// Where the sealing key a start writes came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SealingKeyFrom {
+    /// The install's secrets file already had it.
+    Kept,
+    /// The operator's own, from the shell or the `.env`, on an install
+    /// that had none.
+    Given,
+    /// Made now, at random: the install had none and none was given.
+    Made,
+}
+
+/// The install's sealing key: the one its secrets file `kept`, else the
+/// one the operator `given` (the shell or the `.env`), else a new random
+/// one. Each is checked with the check the runtime makes
+/// (`weft_core::sealing_key::parse`) before anything is written or
+/// stopped, so a key that is no key is never kept. A kept key is never
+/// replaced, since what it sealed opens under no other: a different one
+/// given is an error naming both ways out.
+fn sealing_key(kept: Option<&str>, given: Option<&str>, secrets_file: &Path) -> Result<(String, SealingKeyFrom)> {
+    let kept = kept.map(str::trim).filter(|k| !k.is_empty());
+    let given = given.map(str::trim).filter(|g| !g.is_empty());
+    if let Some(given) = given {
+        weft_core::sealing_key::parse(given)
+            .map_err(|why| anyhow::anyhow!("the key in your shell or .env is no key an install can seal under, so nothing was changed. {why}"))?;
+    }
+    if let Some(kept) = kept {
+        weft_core::sealing_key::parse(kept).map_err(|why| {
+            anyhow::anyhow!("the key kept in {} is no key an install can seal under, so nothing was changed. {why}", secrets_file.display())
+        })?;
+    }
+    match (kept, given) {
+        (Some(kept), Some(given)) if kept != given => anyhow::bail!(
+            "{SEALING_KEY_ENV} in your shell or .env is not the key this install seals its saved connections under, \
+             which is kept in {}. Changing the key would make every saved connection unreadable, so nothing was \
+             changed. To keep the install's key, remove {SEALING_KEY_ENV} from your shell and .env. To move to \
+             yours and connect every service again: put it on the {SEALING_KEY_ENV} line of that file, then run \
+             `{forget}`, which lists what the old key sealed (yours will not open it), asks you to confirm, stops \
+             the runtime and forgets it, then start again",
+            secrets_file.display(),
+            forget = weft_core::sealing_key::FORGET_COMMAND
+        ),
+        (Some(kept), _) => Ok((kept.to_string(), SealingKeyFrom::Kept)),
+        (None, Some(given)) => Ok((given.to_string(), SealingKeyFrom::Given)),
+        (None, None) => Ok((random_sealing_key(), SealingKeyFrom::Made)),
+    }
+}
+
+/// A new sealing key: base64 of 32 random bytes, made the way the
+/// install's other secrets are ([`random_hex_32`]).
+fn random_sealing_key() -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()].iter().flat_map(|half| *half.as_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// What a start says when it gives the install its sealing key (one it
+/// made, or the operator's own): where it is kept and why to keep it,
+/// never the key.
+// SYNC: this wording <-> setup.sh (sealing_key_note)
+fn sealing_key_kept_line(secrets_file: &Path) -> String {
+    format!(
+        "this install now has its own key for sealing saved connections, on the {SEALING_KEY_ENV} line of {}. \
+         A backup of the database opens nothing without that file: back them up together",
+        secrets_file.display()
+    )
 }
 
 // ----- the config --------------------------------------------------------
@@ -1124,6 +1410,9 @@ fn edge_config(kept: Option<KeptEdge>) -> Result<EdgeConfig> {
     // there or every internet caller would count as 127.0.0.1.
     let kept = kept.unwrap_or(KeptEdge { trusted_proxy_hops: KeptHops { public: 0, outside: 1 }, invalid_tokens_per_minute: Some(30) });
     let hops = std::env::var("WEFT_TRUSTED_PROXY_HOPS").ok().filter(|v| !v.trim().is_empty());
+    // SYNC: WEFT_INVALID_TOKENS_PER_MINUTE <-> crates/weft-process/src/worker.rs (INVALID_TOKENS_ENV),
+    //       crates/weft-compiler/src/codegen.rs (the generated main's Args),
+    //       crates/weft-core/src/caller_token.rs (ProjectSecret::from_env)
     let invalid = std::env::var("WEFT_INVALID_TOKENS_PER_MINUTE").ok().filter(|v| !v.trim().is_empty());
     Ok(EdgeConfig {
         trusted_proxy_hops: ProxyHops {
@@ -1546,8 +1835,7 @@ async fn announce_tunnel(install: &Install, Tunnel { url, named, .. }: &Tunnel, 
                 "{url} does not reach weft ({seen}).{} The tunnel's log: docker logs {container}",
                 if named {
                     format!(
-                        " In the Cloudflare dashboard, the tunnel's public hostname must send its traffic to {} \
-                         (a tunnel set up for an older weft sends it to a Kubernetes service that no longer exists).",
+                        " In the Cloudflare dashboard, the tunnel's public hostname must send its traffic to {}.",
                         tunnel_origin(ports).1
                     )
                 } else {
@@ -1621,9 +1909,62 @@ fn runtime_binary() -> Result<PathBuf> {
     Ok(bin)
 }
 
+// SYNC: the unit and its link <-> scripts/lib/weft-cleanup.sh (weft_stop_runtimes)
 fn systemd_unit_path(install: &Install) -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     home.join(".config/systemd/user").join(format!("{}.service", install.service_name()))
+}
+
+/// The target the runtime's unit is `WantedBy`, which starts it when the
+/// person's session does.
+const SYSTEMD_WANTED_BY: &str = "default.target";
+
+/// The link `systemctl --user enable` makes for the unit at `unit`, in
+/// the `.wants` folder of the target it is wanted by, beside it.
+fn systemd_wants_link(unit: &Path) -> PathBuf {
+    let name = unit.file_name().expect("a unit path names a file");
+    unit.with_file_name(format!("{SYSTEMD_WANTED_BY}.wants")).join(name)
+}
+
+/// Every file a service manager holds for `install`, whichever manager
+/// made it: the systemd unit, the link that enabling it made, and the
+/// launchd plist. What taking the install off the machine removes
+/// ([`take_off_service_manager`]).
+fn service_files(install: &Install) -> [PathBuf; 3] {
+    let unit = systemd_unit_path(install);
+    [systemd_wants_link(&unit), unit, launchd_plist_path(install)]
+}
+
+/// Remove each of `files` that is there, a dangling link included.
+fn remove_files(files: &[PathBuf]) -> Result<()> {
+    for file in files {
+        match std::fs::remove_file(file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", file.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Take `install`'s runtime off the service manager, the mirror of what
+/// [`start_runtime`] put there: the unit is disabled while its file is
+/// still there for systemd to read, every file goes ([`service_files`]),
+/// and systemd reads its units again so it forgets this one. The runtime
+/// is stopped already ([`stop_runtime`]).
+async fn take_off_service_manager(install: &Install) -> Result<()> {
+    let systemd = manager().await? == Manager::Systemd;
+    if systemd && systemd_unit_path(install).exists() {
+        let name = format!("{}.service", install.service_name());
+        run_checked(Command::new("systemctl").args(["--user", "disable", &name]), "systemctl --user disable").await?;
+    }
+    // Also what a disable cannot take: the link of a unit whose file an
+    // earlier, interrupted removal already deleted.
+    remove_files(&service_files(install))?;
+    if systemd {
+        run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]), "systemctl --user daemon-reload").await?;
+    }
+    Ok(())
 }
 
 fn launchd_label(install: &Install) -> String {
@@ -1638,9 +1979,12 @@ fn launchd_plist_path(install: &Install) -> PathBuf {
 /// The launchd job that runs `line` under `label`. What the shell prints
 /// before the runtime's own redirect takes over (a secrets file it cannot
 /// read, a binary gone) goes to `log` through `StandardErrorPath`.
+/// `ExitTimeOut` is how long a stop leaves the runtime before launchd
+/// kills it.
 fn launchd_plist(label: &str, line: &str, log: &str) -> String {
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{line}</string></array>\n<key>StandardErrorPath</key><string>{log}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{line}</string></array>\n<key>StandardErrorPath</key><string>{log}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ExitTimeOut</key><integer>{stops_within}</integer>\n</dict></plist>\n",
+        stops_within = weft_core::install::RUNTIME_STOPS_WITHIN.as_secs(),
         label = xml_text(label),
         line = xml_text(line),
         log = xml_text(log),
@@ -1736,12 +2080,15 @@ async fn start_runtime(install: &Install) -> Result<()> {
             // once, every time) after ten tries in five minutes instead of
             // retrying forever; its log says why, and the next `weft
             // daemon start` clears the limit (`reset-failed` below).
+            // `TimeoutStopSec`: how long a stop leaves the runtime, which
+            // it needs to hand on what it holds and wind down.
             std::fs::write(
                 &unit,
                 format!(
-                    "[Unit]\nDescription=weft runtime ({})\nAfter=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=10\n\n[Service]\nExecStart=/bin/sh -c \"{}\"\nRestart=always\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=default.target\n",
+                    "[Unit]\nDescription=weft runtime ({})\nAfter=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=10\n\n[Service]\nExecStart=/bin/sh -c \"{}\"\nRestart=always\nRestartSec=2\nKillMode=process\nTimeoutStopSec={}\n\n[Install]\nWantedBy={SYSTEMD_WANTED_BY}\n",
                     install.id.label_value(),
-                    systemd_quoted(&line)
+                    systemd_quoted(&line),
+                    weft_core::install::RUNTIME_STOPS_WITHIN.as_secs()
                 ),
             )?;
             run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]), "systemctl --user daemon-reload").await?;
@@ -1787,6 +2134,9 @@ async fn current_uid() -> Result<String> {
 /// Bounded: a runtime still there after a minute is stuck, and saying so
 /// beats waiting forever.
 const STOP_WITHIN: Duration = Duration::from_secs(60);
+// Longer than the service manager leaves the runtime before killing it, so
+// this never gives up on a runtime that is still stopping as it should.
+const _: () = assert!(STOP_WITHIN.as_secs() > weft_core::install::RUNTIME_STOPS_WITHIN.as_secs());
 const STOP_EVERY: Duration = Duration::from_millis(200);
 
 /// Ask `done` every `every` until it says yes; once `within` has passed and
@@ -1906,57 +2256,126 @@ fn launchd_never_let_go(target: &str) -> String {
     )
 }
 
-/// Wait until the runtime answers, naming its log when it does not.
-async fn wait_for_runtime(install: &Install, public: u16) -> Result<()> {
-    let client = &weft_core::net::http_client().timeout(Duration::from_secs(3)).build()?;
-    wait_until(
-        move || async move {
-            Ok(client.get(format!("http://127.0.0.1:{public}/health")).send().await.is_ok_and(|r| r.status().is_success()))
-        },
-        Duration::from_secs(180),
-        Duration::from_millis(500),
-        format!("weft's runtime did not answer on 127.0.0.1:{public}; its log: {}", install.log_path().display()),
-    )
-    .await
+/// Remove what an earlier start line wrote about why it ended
+/// (`weft_core::infra::ended_file`), before a new one starts.
+fn forget_why_it_ended(install: &Install) -> Result<()> {
+    let ended = weft_core::infra::ended_file(&install.log_path());
+    match std::fs::remove_file(&ended) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", ended.display())),
+    }
 }
 
-// ----- an older weft on this machine ------------------------------------
-
-/// Refuse to start beside the Kubernetes install an older weft ran here:
-/// its database cannot be carried forward, and its cluster would keep
-/// running for nothing. Nothing to do on a machine that never had one.
-/// Only the default install asks: that cluster held the default install's
-/// projects, and a named install shares neither its data nor its ports.
-/// The cluster is looked for by its node container, so a machine whose
-/// `kind` binary is gone is still caught.
-// SYNC: <-> scripts/lib/weft-cleanup.sh (weft_old_install_present)
-async fn refuse_an_older_install(install: &Install) -> Result<()> {
-    if install.id.name().is_some() {
-        return Ok(());
+/// Why the install's start line ended before the runtime served, when it
+/// said so (`weft_core::infra::ended_file`): the prepare that failed, or
+/// the runtime whose start did. `None` while neither has.
+fn why_it_ended(install: &Install) -> Result<Option<String>> {
+    let ended = weft_core::infra::ended_file(&install.log_path());
+    match std::fs::read_to_string(&ended) {
+        Ok(why) => Ok(Some(why.trim().to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", ended.display())),
     }
-    let node = format!("{OLD_KIND_CLUSTER}-control-plane");
-    let out = Command::new("docker")
-        .args(["ps", "-aq", "--filter", &format!("name=^{node}$")])
-        .output()
-        .await
-        .context("ask docker for an older weft's Kubernetes node")?;
-    anyhow::ensure!(out.status.success(), "docker ps failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    anyhow::ensure!(
-        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        "an older weft's Kubernetes cluster '{OLD_KIND_CLUSTER}' is still on this machine, and its \
-         database cannot be carried forward. Run ./setup.sh, which offers to wipe it (this \
-         deletes its projects' run history and stored connections; your project folders are \
-         untouched), or wipe it yourself with scripts/scrub-old-install.sh."
-    );
-    Ok(())
+}
+
+/// How long a start waits for the runtime to answer at all.
+const START_WITHIN: Duration = Duration::from_secs(180);
+
+/// How long a start goes on asking once the start line has ended saying
+/// why, where a service manager starts the line again: a first try may
+/// end on something that passes by itself (the database not taking
+/// connections yet, a port still being given back), and the next one
+/// serves. systemd waits 2 seconds before each new try and launchd
+/// starts it again at once; each try then prepares and boots, a few
+/// seconds more, so this leaves room for several.
+const RESTART_GRACE: Duration = Duration::from_secs(30);
+
+/// What one look at a starting runtime settles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// It answers: the start is done, whatever ended before.
+    Serves,
+    /// Nothing is settled yet.
+    GoOn,
+    /// The start line ended saying why, and no later try served within
+    /// the grace (or nothing tries again): fail with the last reason.
+    Ended,
+    /// Nothing answered and nothing said why, for the whole wait.
+    Silent,
+}
+
+/// Decide a look: `healthy` is whether the runtime answered now, `ended`
+/// how long into the wait a reason was first seen (`None` while none
+/// was), `waited` how long the wait has run, and `restarts` whether a
+/// service manager starts the line again by itself. A runtime that
+/// answers always wins, so a try that failed before a try that served is
+/// a start that worked.
+fn look(healthy: bool, ended: Option<Duration>, waited: Duration, restarts: bool) -> Look {
+    match (healthy, ended) {
+        (true, _) => Look::Serves,
+        (false, Some(_)) if !restarts => Look::Ended,
+        (false, Some(first)) if waited >= first + RESTART_GRACE => Look::Ended,
+        (false, Some(_)) => Look::GoOn,
+        (false, None) if waited >= START_WITHIN => Look::Silent,
+        (false, None) => Look::GoOn,
+    }
+}
+
+/// Wait until the runtime answers ([`look`]). A start line that ended
+/// saying why ([`why_it_ended`]) no longer keeps the start waiting its
+/// whole time: where nothing starts it again (`restarts` false) the wait
+/// ends at once, and where a service manager does, it ends
+/// [`RESTART_GRACE`] after the first reason unless a later try served,
+/// with the reason written last. One that ended without a word (killed,
+/// or a panic, whose last words are in the log) is not seen, and is
+/// waited on to the end.
+async fn wait_for_runtime(install: &Install, public: u16, restarts: bool) -> Result<()> {
+    let client = weft_core::net::http_client().timeout(Duration::from_secs(3)).build()?;
+    let began = std::time::Instant::now();
+    let mut ended: Option<Duration> = None;
+    loop {
+        let healthy = client.get(format!("http://127.0.0.1:{public}/health")).send().await.is_ok_and(|r| r.status().is_success());
+        let why = if healthy { None } else { why_it_ended(install)? };
+        if why.is_some() && ended.is_none() {
+            ended = Some(began.elapsed());
+        }
+        match look(healthy, ended, began.elapsed(), restarts) {
+            Look::Serves => return Ok(()),
+            Look::GoOn => tokio::time::sleep(Duration::from_millis(500)).await,
+            Look::Ended => anyhow::bail!("{}", did_not_start(why.as_deref().unwrap_or("nothing it wrote down"), &install.log_path(), restarts)),
+            Look::Silent => anyhow::bail!("weft's runtime did not answer on 127.0.0.1:{public}; its log: {}", install.log_path().display()),
+        }
+    }
+}
+
+/// What a start says when the start line ended and nothing served.
+fn did_not_start(why: &str, log: &Path, restarts: bool) -> String {
+    let again = if restarts {
+        format!(
+            "It was started again for {}s and did not serve. The machine's service manager keeps trying for a while \
+             (systemd stops after ten tries in five minutes), so if the cause passes by itself, `weft daemon status` \
+             will say it is up.",
+            RESTART_GRACE.as_secs()
+        )
+    } else {
+        "Nothing starts it again: run `weft daemon start` once the cause is gone.".to_string()
+    };
+    format!("weft's runtime did not start. It last ended saying:\n{why}\n{again}\nIts log: {}", log.display())
 }
 
 // ----- the verbs ---------------------------------------------------------
 
-async fn start(install: &Install, rebuild: bool) -> Result<()> {
+async fn start(install: &Install, rebuild: bool, public_url: Option<bool>) -> Result<()> {
     let repo_root = weft_compiler::build::resolve_weft_root().map_err(|e| anyhow::anyhow!("resolve weft repo root: {e}"))?;
     std::fs::create_dir_all(&install.dir)?;
-    refuse_an_older_install(install).await?;
+    // The install's sealing key, before anything else is touched: a
+    // refusal here leaves the install exactly as it was.
+    let given = std::env::var(SEALING_KEY_ENV).ok();
+    settle_sealing_key(install, given.as_deref()).await?;
+    if let Some(choice) = public_url {
+        set_public_url_choice(install, choice)?;
+    }
     // The levers the last start left, read once: a network address that is
     // no good (set now or kept) is refused before anything starts.
     let previous = match install.config_path().exists() {
@@ -1995,11 +2414,20 @@ async fn start(install: &Install, rebuild: bool) -> Result<()> {
 
     let config = install_config(install, ports, runtime, tunnel.as_ref(), previous)?;
     std::fs::write(install.config_path(), serde_json::to_vec_pretty(&config)?)?;
-    let env = secrets(install, ports, &repo_root, object_store_keys)?;
-    // SYNC: secrets.env lines <-> crates/weft-core/src/infra/install.rs (SECRETS_FILE,
-    //       env_file_values: the parser), scripts/run-e2e.sh (WEFT_E2E_DATABASE_URL)
-    let body: String = env.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-    write_private(&install.secrets_path(), &body)?;
+    {
+        let _turn = hold_secrets(install).await?;
+        let path = install.secrets_path();
+        let body = read_env_text(&path)?;
+        let sealing_key = sealing_key_in(&body, &path)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "the {SEALING_KEY_ENV} line of {} was removed while this start ran, so the start stopped before \
+                 writing anything more. Put the line back if you have it, then start again",
+                path.display()
+            )
+        })?;
+        let env = secrets(install, ports, &repo_root, object_store_keys, &weft_core::infra::env_file_values(&body), sealing_key)?;
+        write_private(&path, &secrets_body(&body, &env))?;
+    }
 
     // The runtime that ran before holds these ports; once it is stopped,
     // anything still listening there is another program, and the new
@@ -2018,8 +2446,12 @@ async fn start(install: &Install, rebuild: bool) -> Result<()> {
         uses.push(PortUse::of(install, network, "the doors devices on this machine's network use", "WEFT_OUTSIDE_PORT"));
     }
     refuse_taken_ports(&uses).await?;
+    // Whatever an earlier start line left there is not this one's.
+    forget_why_it_ended(install)?;
     start_runtime(install).await?;
-    wait_for_runtime(install, ports.public).await?;
+    // Only a service manager starts the line again after a try that ended.
+    let restarts = manager().await? != Manager::Detached;
+    wait_for_runtime(install, ports.public, restarts).await?;
     let key = install.id.secret(weft_core::signal_token::INSTALL_KEY_SECRET).map_err(anyhow::Error::msg)?;
     let local = crate::client::DispatcherClient::new(format!("http://127.0.0.1:{}", ports.public), Some(key));
     super::catalog::preload_standard_library(&local)
@@ -2030,6 +2462,18 @@ async fn start(install: &Install, rebuild: bool) -> Result<()> {
     }
     if let Some(url) = local_of(&config).network_url.as_deref() {
         println!("network address: {url} (the doors outside callers use, for devices on this machine's network; a start with {NETWORK_ADDRESS_ENV}=off closes it)");
+    }
+    // Said at every start, with the numbers, before some later upload is
+    // answered a bare HTTP 500. A warning, not a refusal: a bucket whose
+    // volumes still have room keeps taking files. Asked last, once the
+    // runtime has used the store, so the store is up to answer.
+    match object_store_room().await {
+        Ok(room) => {
+            if let Some(full) = room.and_then(|room| room.full()) {
+                eprintln!("warning: {full}");
+            }
+        }
+        Err(e) => eprintln!("warning: weft could not ask its file store how much room it has left: {e:#}"),
     }
     println!("weft is running at http://127.0.0.1:{} (install '{}')", ports.public, install.id.label_value());
     Ok(())
@@ -2073,7 +2517,7 @@ async fn prepare(install: &Install) -> Result<()> {
     let (access, secret) = ensure_stores(install, ports.postgres, store_port).await?;
     // The keys the store now runs on must be the ones the runtime is about
     // to read; putting new keys in the secrets is a start's job.
-    let held = read_env_file(&install.secrets_path());
+    let held = read_env_file(&install.secrets_path())?;
     anyhow::ensure!(
         held.get(OBJECT_STORE_ACCESS_KEY_ENV) == Some(&access) && held.get(OBJECT_STORE_SECRET_KEY_ENV) == Some(&secret),
         "the object store runs on keys {} does not hold; run `weft daemon start` to hand them to install '{}'",
@@ -2217,6 +2661,188 @@ async fn remove_docker_workers(install: &Install) -> Result<()> {
     Ok(())
 }
 
+/// The runtime's `forget-unreadable`, run as the install's runtime runs:
+/// its database and its key, both from the install's secrets file. The
+/// key is the file's alone and is checked as a start checks it
+/// ([`sealing_key`]), so one in the shell that differs is refused here
+/// too.
+fn forget_command(install: &Install) -> Result<Command> {
+    let (url, key) = forget_env(install, std::env::var(SEALING_KEY_ENV).ok().as_deref())?;
+    let mut command = Command::new(runtime_binary()?);
+    command.arg("forget-unreadable").env("WEFT_DATABASE_URL", url).env(SEALING_KEY_ENV, key).stdin(std::process::Stdio::null());
+    Ok(command)
+}
+
+/// The database and the key [`forget_command`] runs on, `given` being
+/// the key in the shell.
+fn forget_env(install: &Install, given: Option<&str>) -> Result<(String, String)> {
+    let path = install.secrets_path();
+    let no_start_yet = || format!("run `weft daemon start` first: it gives install '{}' what {} lacks", install.id.label_value(), path.display());
+    let kept = sealing_key_in(&read_env_text(&path)?, &path)?;
+    anyhow::ensure!(kept.is_some(), "{} holds no {SEALING_KEY_ENV}; {}", path.display(), no_start_yet());
+    let (key, _) = sealing_key(kept.as_deref(), given, &path)?;
+    let url = read_env_file(&path)?.remove("WEFT_DATABASE_URL").filter(|url| !url.is_empty());
+    let url = url.ok_or_else(|| anyhow::anyhow!("{} holds no WEFT_DATABASE_URL; {}", path.display(), no_start_yet()))?;
+    Ok((url, key))
+}
+
+/// What the install's key does not open, as `weft-runtime
+/// forget-unreadable --list` answers it: the whole confirmation of
+/// exactly these rows (what a script passes), the part of it a person
+/// types, and the listing they read.
+// SYNC: Listed <-> crates/weft-runtime/src/main.rs (Command::ForgetUnreadable, --list)
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listed {
+    confirm: String,
+    typed: String,
+    told: String,
+}
+
+/// Read what `--list` answered: nothing to forget when it succeeded, else
+/// its stdout, which must be one [`Listed`] object and nothing more. A
+/// stray line there (a log's) is an error, never a listing.
+fn listed(exit: Option<i32>, stdout: &[u8]) -> std::result::Result<Option<Listed>, String> {
+    match exit {
+        Some(0) => Ok(None),
+        Some(FORGET_ASKS_EXIT) => match serde_json::from_slice::<Listed>(stdout) {
+            Ok(listed) if !listed.confirm.is_empty() && listed.confirm.starts_with(&listed.typed) => Ok(Some(listed)),
+            Ok(_) => Err("it answered a listing whose confirmation cannot be right".to_string()),
+            Err(e) => Err(format!("what it printed is not the listing it should answer ({e})")),
+        },
+        _ => Err("it failed".to_string()),
+    }
+}
+
+/// What the install's key does not open, `None` when everything opens.
+/// Reads only, from a snapshot: it waits on nothing a running install
+/// holds.
+async fn unreadable(install: &Install) -> Result<Option<Listed>> {
+    let out = forget_command(install)?.arg("--list").output().await.context("run weft-runtime forget-unreadable")?;
+    listed(out.status.code(), &out.stdout).map_err(|why| {
+        anyhow::anyhow!(
+            "{why}: {}\nIf the database is not running, `weft daemon start` brings it up before it starts the runtime",
+            failed("weft-runtime forget-unreadable --list", &out)
+        )
+    })
+}
+
+/// What forgetting acts through, so its order of steps is checked with
+/// no install around ([`forget_unreadable_through`]).
+#[async_trait::async_trait]
+trait Forgetting: Sync {
+    /// What the key does not open now.
+    async fn listed(&self) -> Result<Option<Listed>>;
+    /// Stop the runtime and its workers.
+    async fn stop(&self) -> Result<()>;
+    /// Forget exactly the rows `confirm` names.
+    async fn forget(&self, confirm: &str) -> Result<()>;
+    /// Ask the person to type; `flag` is what answers with no terminal.
+    fn ask(&self, prompt: &str, flag: &str) -> Result<String>;
+    fn say(&self, text: &str);
+}
+
+struct OnInstall<'a>(&'a Install);
+
+#[async_trait::async_trait]
+impl Forgetting for OnInstall<'_> {
+    async fn listed(&self) -> Result<Option<Listed>> {
+        unreadable(self.0).await
+    }
+
+    async fn stop(&self) -> Result<()> {
+        stop_runtime(self.0).await?;
+        stop_workers(self.0).await
+    }
+
+    async fn forget(&self, confirm: &str) -> Result<()> {
+        let done = forget_command(self.0)?.args(["--confirm", confirm]).status().await.context("run weft-runtime forget-unreadable")?;
+        anyhow::ensure!(done.success(), "weft-runtime forget-unreadable did not finish ({done}); what it says above is what happened");
+        Ok(())
+    }
+
+    fn ask(&self, prompt: &str, flag: &str) -> Result<String> {
+        crate::prompt::prompt_line(prompt, flag)
+    }
+
+    fn say(&self, text: &str) {
+        println!("{text}");
+    }
+}
+
+const NOTHING_TO_FORGET: &str = "Everything stored opens under this install's key: there is nothing to forget.";
+const STOPPED: &str = "The runtime and its workers are stopped: start them with `weft daemon start`.";
+
+/// `weft daemon forget-unreadable`: list what the install's key does not
+/// open, and once the person typed the confirmation (or `confirm` gave
+/// it), stop the runtime and forget exactly that. Never run by a start
+/// or by anything else: only a person asking for it by name.
+async fn forget_unreadable(install: &Install, confirm: Option<String>) -> Result<()> {
+    forget_unreadable_through(&OnInstall(install), &install.secrets_path(), confirm.as_deref()).await
+}
+
+/// The steps of [`forget_unreadable`]. Before anything is asked, the
+/// person reads what goes, that the right key is the better way, and that
+/// confirming stops the runtime. Once it is stopped the list is read
+/// again, since a running install may have changed it, and a list that
+/// changed is shown and confirmed again; whatever fails from there says
+/// that the runtime is stopped and how to start it.
+async fn forget_unreadable_through(on: &impl Forgetting, secrets_file: &Path, confirm: Option<&str>) -> Result<()> {
+    let Some(shown) = on.listed().await? else {
+        on.say(NOTHING_TO_FORGET);
+        return Ok(());
+    };
+    on.say(&shown.told);
+    on.say(&format!(
+        "\nIf you can put the right key back, do that instead and nothing is lost: it is the {SEALING_KEY_ENV} line of {}, \
+         so restore that file from the backup taken with the database, then `weft daemon start`.\n\
+         Confirming stops this install's runtime and its workers first, as `weft daemon stop` does, then forgets these \
+         for good.\n\
+         From a script, exactly this list is forgotten by: {FORGET} --confirm \"{}\"",
+        secrets_file.display(),
+        shown.confirm,
+        FORGET = weft_core::sealing_key::FORGET_COMMAND,
+    ));
+    confirmed(on, &shown, confirm)?;
+    on.stop().await?;
+    let after_the_stop = async {
+        let Some(now) = on.listed().await? else {
+            on.say(&format!("Nothing is left to forget: everything stored now opens under this install's key. {STOPPED}"));
+            return Ok(());
+        };
+        if now.confirm != shown.confirm {
+            on.say(&format!("What the key does not open changed while the runtime was stopping. It is now:\n{}", now.told));
+            confirmed(on, &now, confirm)?;
+        }
+        on.forget(&now.confirm).await?;
+        on.say(&format!(
+            "{STOPPED} Then connect each service again: `weft connect` in a project, or the editor, where each field that \
+             used a forgotten connection asks for one."
+        ));
+        Ok(())
+    };
+    after_the_stop.await.map_err(|e: anyhow::Error| e.context(STOPPED))
+}
+
+/// Hold `listed` confirmed, or fail with nothing forgotten: by `flag`,
+/// which must be the whole confirmation of exactly this list, else by the
+/// person typing its count.
+fn confirmed(on: &impl Forgetting, listed: &Listed, flag: Option<&str>) -> Result<()> {
+    let by_flag = format!("--confirm \"{}\"", listed.confirm);
+    match flag {
+        Some(given) => anyhow::ensure!(
+            given.trim() == listed.confirm,
+            "`{}` does not confirm this list, so nothing was forgotten. To forget exactly these, pass {by_flag}",
+            given.trim()
+        ),
+        None => {
+            let said = on.ask(&format!("Type `{}` to forget them, anything else to leave everything as it is: ", listed.typed), &by_flag)?;
+            anyhow::ensure!(said.trim() == listed.typed, "`{}` is not `{}`, so nothing was forgotten", said.trim(), listed.typed);
+        }
+    }
+    Ok(())
+}
+
 async fn stop(install: &Install) -> Result<()> {
     stop_runtime(install).await?;
     // Workers serve only the runtime; infra keeps running, as it would
@@ -2239,9 +2865,7 @@ async fn remove(install: &Install) -> Result<()> {
     // Its process units, which no container listing finds, and which
     // nothing would stop once the folder that names them is gone.
     weft_platform_local::process_units::kill_all(&weft_platform_local::MachineProcesses, &weft_platform_local::InstallLayout::new(&install.dir).process_units()).await?;
-    for path in [systemd_unit_path(install), launchd_plist_path(install)] {
-        let _ = std::fs::remove_file(path);
-    }
+    take_off_service_manager(install).await?;
     // Everything it runs: workers, infra units, its database, its tunnel
     // (which restarts by itself, and would keep serving its address).
     for (name, _) in install_containers(install).await? {
@@ -2340,6 +2964,9 @@ pub struct Which {
     pub branch: Option<String>,
     /// Whether its `weft` is in `bin`.
     pub installed: bool,
+    /// The file its secrets are kept in, the key that seals its saved
+    /// connections among them. The path only, never what it holds.
+    pub secrets: PathBuf,
 }
 
 impl Which {
@@ -2355,6 +2982,7 @@ impl Which {
                 WantedFrom::Env | WantedFrom::Outside => None,
             },
             installed: crate::startup::cli_of(install).is_file(),
+            secrets: install.secrets_path(),
         }
     }
 
@@ -2375,6 +3003,10 @@ impl Which {
             format!("picked by: {picked}"),
             format!("files: {}", self.dir.display()),
             format!("binaries: {} ({state})", self.bin.display()),
+            format!(
+                "secrets: {} (the key that seals saved connections is its {SEALING_KEY_ENV} line; a database backup opens nothing without it)",
+                self.secrets.display()
+            ),
         ]
     }
 }
@@ -2395,6 +3027,76 @@ fn which(ctx: &Ctx, wanted: &Wanted) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Removing an install takes everything a start put with the service
+    /// manager: the unit, the link enabling it made under the target that
+    /// wants it, and the plist. A link left dangling (its unit already
+    /// gone) goes too, and a file that was never there is no error.
+    #[cfg(unix)]
+    #[test]
+    fn removal_takes_the_enabled_link_with_the_unit() {
+        let unit = Path::new("/home/u/.config/systemd/user/weft-fix-runtime.service");
+        assert_eq!(systemd_wants_link(unit), Path::new("/home/u/.config/systemd/user/default.target.wants/weft-fix-runtime.service"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("systemd/user/weft-fix-runtime.service");
+        let link = systemd_wants_link(&unit);
+        let plist = dir.path().join("LaunchAgents/never-made.plist");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "[Unit]\n").unwrap();
+        std::os::unix::fs::symlink(&unit, &link).unwrap();
+        let other = link.with_file_name("weft-other-runtime.service");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &other).unwrap();
+
+        remove_files(&[link.clone(), unit.clone(), plist.clone()]).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err() && !unit.exists(), "the unit and its link are gone");
+        assert!(std::fs::symlink_metadata(&other).is_ok(), "another install's link is not this removal's");
+
+        // The unit went first, in a removal that was cut short: its link dangles.
+        std::os::unix::fs::symlink(&unit, &link).unwrap();
+        remove_files(&[link.clone(), unit, plist]).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err(), "a dangling link is gone too");
+
+        // What a removal lists for an install is its own unit, that unit's link, and its plist.
+        let files = service_files(&install(Some("cell3")));
+        let named: Vec<String> = files.iter().map(|file| file.strip_prefix(std::env::var_os("HOME").unwrap_or_default()).unwrap().display().to_string()).collect();
+        assert_eq!(
+            named,
+            [
+                ".config/systemd/user/default.target.wants/weft-cell3-runtime.service",
+                ".config/systemd/user/weft-cell3-runtime.service",
+                "Library/LaunchAgents/ai.weavemind.weft-cell3-runtime.plist",
+            ]
+        );
+    }
+
+    /// The store's own count of the volumes it can still open is what
+    /// decides, read from its status as SeaweedFS 4.59 answers it. With
+    /// none left, the message names the disk, with the numbers and what
+    /// to do; with room, or before any volume server reported in, there
+    /// is nothing to say.
+    #[test]
+    fn a_store_that_can_open_no_volume_says_the_disk_is_too_full() {
+        let status = |free: u64| {
+            format!(
+                r#"{{"StartedAt":1798487964,"Topology":{{"Max":52,"Free":{free},"DataCenters":[{{"Id":"DefaultDataCenter","Racks":[{{"Id":"DefaultRack","DataNodes":[{{"Url":"127.0.0.1:8080","PublicUrl":"127.0.0.1:8080","Volumes":46,"EcShards":0,"Max":52,"VolumeIds":" 1-7 36-42"}}]}}]}}],"Layouts":[]}},"Version":"30GB 4.59"}}"#
+            )
+        };
+        let df = "/dev/sdd            948475328 882380604  46769360  95% /data";
+        let room = StoreRoom::read(&status(6), df).unwrap().expect("a volume server reported in");
+        assert_eq!(room, StoreRoom { volumes: 46, can_open: 6, disk_free_kb: 46769360 });
+        assert_eq!(room.full(), None);
+
+        let full = StoreRoom::read(&status(0), df).unwrap().unwrap().full().expect("no volume left to open");
+        for said in ["44.6 GB free", "1024 MB", "its 46 volumes", "weft clean --images --all", "weft daemon remove"] {
+            assert!(full.contains(said), "{said}: {full}");
+        }
+
+        let just_started = r#"{"Topology":{"Max":0,"Free":0,"DataCenters":[],"Layouts":[]}}"#;
+        assert_eq!(StoreRoom::read(just_started, df).unwrap(), None);
+        assert!(StoreRoom::read("not json", df).is_err());
+        assert!(StoreRoom::read(&status(0), "").is_err());
+    }
 
     /// Asks `wait_until` with a probe that says done on its `gone_on`th
     /// answer (never when `None`), and returns what it gave and how many
@@ -2693,6 +3395,7 @@ mod tests {
             bin: "/h/.local/share/weft/installs/deploy/bin".into(),
             branch: Some("deploy".into()),
             installed: false,
+            secrets: "/h/.local/share/weft/installs/deploy/secrets.env".into(),
         };
         let wire = serde_json::to_value(&deploy).unwrap();
         assert_eq!(
@@ -2700,6 +3403,7 @@ mod tests {
             serde_json::json!({
                 "name": "deploy", "env": "deploy", "dir": "/h/.local/share/weft/installs/deploy",
                 "bin": "/h/.local/share/weft/installs/deploy/bin", "branch": "deploy", "installed": false,
+                "secrets": "/h/.local/share/weft/installs/deploy/secrets.env",
             })
         );
         assert_eq!(serde_json::from_value::<Which>(wire).unwrap(), deploy);
@@ -2711,6 +3415,405 @@ mod tests {
         let from = WantedFrom::Checkout { root: "/w/deploy".into(), branch: "deploy".into() };
         let lines = deploy.lines(&from);
         assert!(lines[1].contains("branch deploy") && lines[3].contains("run ./setup.sh in /w/deploy"), "{lines:?}");
+        assert!(lines[4].starts_with("secrets: /h/.local/share/weft/installs/deploy/secrets.env"), "{lines:?}");
+        assert_eq!(default.secrets, default.dir.join("secrets.env"));
+    }
+
+    /// An install's sealing key is made once and never replaced: what
+    /// it sealed opens under no other.
+    #[test]
+    fn the_sealing_key_is_made_once_and_kept() {
+        use base64::Engine as _;
+        let b64 = |byte: u8| base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+        let file = Path::new("/i/secrets.env");
+        let (made, from) = sealing_key(None, None, file).unwrap();
+        assert_eq!(from, SealingKeyFrom::Made);
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(&made).unwrap().len(), 32);
+        assert_ne!(made, sealing_key(None, None, file).unwrap().0, "two installs never share a key");
+
+        // An install that has one keeps it, whether or not the shell
+        // names the same one.
+        assert_eq!(sealing_key(Some(&made), None, file).unwrap(), (made.clone(), SealingKeyFrom::Kept));
+        assert_eq!(sealing_key(Some(&made), Some(&made), file).unwrap(), (made.clone(), SealingKeyFrom::Kept));
+        // The operator's own is taken by an install that has none (an
+        // empty line counts as none).
+        let theirs = b64(9);
+        assert_eq!(sealing_key(None, Some(&theirs), file).unwrap(), (theirs.clone(), SealingKeyFrom::Given));
+        assert_eq!(sealing_key(Some(""), Some(&theirs), file).unwrap().1, SealingKeyFrom::Given);
+        // Another key than the kept one changes nothing and says where
+        // the kept one is.
+        let refused = sealing_key(Some(&made), Some(&theirs), file).unwrap_err().to_string();
+        assert!(refused.contains("/i/secrets.env") && refused.contains("nothing was changed"), "{refused}");
+        assert!(!refused.contains(&made) && !refused.contains(&theirs), "a refusal never prints a key: {refused}");
+
+        let said = sealing_key_kept_line(file);
+        assert!(said.contains("/i/secrets.env") && !said.contains(&made), "{said}");
+    }
+
+    /// A key that is no key (not 32 bytes of base64, or the one in the
+    /// public source) is refused before it is kept, by the runtime's own
+    /// check, so a corrected one is still taken afterwards.
+    #[test]
+    fn a_given_key_that_is_no_key_is_never_kept() {
+        use base64::Engine as _;
+        let file = Path::new("/i/secrets.env");
+        let public = base64::engine::general_purpose::STANDARD.encode(weft_core::sealing_key::OLDER_INSTALLS_SHARED);
+        let kept = sealing_key(None, None, file).unwrap().0;
+        for (bad, says) in [("not a key", "exactly 32 bytes"), ("c2hvcnQ=", "exactly 32 bytes"), (public.as_str(), "public source")] {
+            let refused = sealing_key(None, Some(bad), file).unwrap_err().to_string();
+            assert!(refused.contains(says) && refused.contains("nothing was changed"), "{bad}: {refused}");
+            // Beside a kept key too: the given one is what is wrong.
+            let refused = sealing_key(Some(&kept), Some(bad), file).unwrap_err().to_string();
+            assert!(refused.contains("your shell or .env") && refused.contains(says), "{bad}: {refused}");
+        }
+        // A kept line that is no key says which file.
+        let refused = sealing_key(Some("not a key"), None, file).unwrap_err().to_string();
+        assert!(refused.contains("/i/secrets.env") && refused.contains("exactly 32 bytes"), "{refused}");
+    }
+
+    /// The start's refusal of a second key says how to keep the install's
+    /// before it names the forgetting, names that exact command, and
+    /// prints no key.
+    #[test]
+    fn keeping_the_key_comes_before_forgetting_in_the_refusal() {
+        let file = Path::new("/i/secrets.env");
+        let forget = weft_core::sealing_key::FORGET_COMMAND;
+        let (kept, given) = (random_sealing_key(), random_sealing_key());
+        let refused = sealing_key(Some(&kept), Some(&given), file).unwrap_err().to_string();
+        assert!(refused.find("To keep the install's key").unwrap() < refused.find(forget).unwrap(), "{refused}");
+        assert!(!refused.contains(&kept) && !refused.contains(&given), "no key is ever printed");
+    }
+
+    /// The listing is read as the one object it is. A log line that got
+    /// onto the same stream is an error, never the words that confirm.
+    #[test]
+    fn a_listing_is_one_json_object_and_a_stray_line_is_never_the_confirmation() {
+        let listing = r#"{"confirm":"forget 2 ab12cd34","typed":"forget 2","told":"two rows"}"#;
+        let read = listed(Some(FORGET_ASKS_EXIT), listing.as_bytes()).unwrap().unwrap();
+        assert_eq!(read, Listed { confirm: "forget 2 ab12cd34".into(), typed: "forget 2".into(), told: "two rows".into() });
+        assert_eq!(listed(Some(0), b"").unwrap(), None, "nothing to forget");
+
+        let logged = format!("2026-01-01T00:00:00Z  INFO weft_task_store: connected\n{listing}\n");
+        assert!(listed(Some(FORGET_ASKS_EXIT), logged.as_bytes()).is_err(), "a log line before it");
+        assert!(listed(Some(FORGET_ASKS_EXIT), b"forget 2\ntwo rows\n").is_err(), "lines, not the object");
+        assert!(listed(Some(1), listing.as_bytes()).is_err(), "a failure is not a listing");
+        assert!(listed(None, listing.as_bytes()).is_err(), "killed");
+        let unbound = r#"{"confirm":"forget 3 ab12cd34","typed":"forget 2","told":"x"}"#;
+        assert!(listed(Some(FORGET_ASKS_EXIT), unbound.as_bytes()).is_err(), "what is typed is the start of what confirms");
+    }
+
+    /// A forgetting with no install: what it lists at each look, what the
+    /// person types, and everything it did, in order.
+    struct Scripted {
+        lists: std::sync::Mutex<std::collections::VecDeque<Option<Listed>>>,
+        typed: std::sync::Mutex<std::collections::VecDeque<&'static str>>,
+        forget_fails: bool,
+        did: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Scripted {
+        fn new(lists: Vec<Option<Listed>>, typed: Vec<&'static str>) -> Self {
+            Self { lists: lists.into_iter().collect::<std::collections::VecDeque<_>>().into(), typed: typed.into_iter().collect::<std::collections::VecDeque<_>>().into(), forget_fails: false, did: Vec::new().into() }
+        }
+
+        fn did(&self) -> Vec<String> {
+            self.did.lock().unwrap().clone()
+        }
+
+        /// When it stopped the runtime.
+        fn stopped(&self) -> usize {
+            self.did().iter().position(|did| did == "stop").unwrap_or_else(|| panic!("no stop in {:#?}", self.did()))
+        }
+
+        fn at(&self, what: &str) -> usize {
+            self.did().iter().position(|did| did.contains(what)).unwrap_or_else(|| panic!("no '{what}' in {:#?}", self.did()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Forgetting for Scripted {
+        async fn listed(&self) -> Result<Option<Listed>> {
+            self.did.lock().unwrap().push("list".into());
+            Ok(self.lists.lock().unwrap().pop_front().expect("one more look than scripted"))
+        }
+
+        async fn stop(&self) -> Result<()> {
+            self.did.lock().unwrap().push("stop".into());
+            Ok(())
+        }
+
+        async fn forget(&self, confirm: &str) -> Result<()> {
+            self.did.lock().unwrap().push(format!("forget with {confirm}"));
+            anyhow::ensure!(!self.forget_fails, "the database went away");
+            Ok(())
+        }
+
+        fn ask(&self, prompt: &str, flag: &str) -> Result<String> {
+            self.did.lock().unwrap().push(format!("ask: {prompt} [{flag}]"));
+            Ok(self.typed.lock().unwrap().pop_front().expect("one more question than scripted").to_string())
+        }
+
+        fn say(&self, text: &str) {
+            self.did.lock().unwrap().push(format!("say: {text}"));
+        }
+    }
+
+    fn list(count: usize, code: &str) -> Option<Listed> {
+        Some(Listed { confirm: format!("forget {count} {code}"), typed: format!("forget {count}"), told: format!("the list {code}") })
+    }
+
+    /// Before the person is asked, they are told that confirming stops
+    /// the runtime; what they type is the count, and what is forgotten is
+    /// the list they were shown, by its code, read again once stopped.
+    #[tokio::test]
+    async fn the_person_is_told_of_the_stop_before_being_asked_and_types_only_the_count() {
+        let on = Scripted::new(vec![list(2, "aaaa1111"), list(2, "aaaa1111")], vec!["forget 2"]);
+        forget_unreadable_through(&on, Path::new("/i/secrets.env"), None).await.unwrap();
+        let (told, asked, stopped, forgot) = (on.at("stops this install's runtime and its workers"), on.at("ask: Type `forget 2`"), on.stopped(), on.at("forget with forget 2 aaaa1111"));
+        assert!(told < asked && asked < stopped && stopped < forgot, "{:#?}", on.did());
+        assert!(on.did()[told].contains("put the right key back") && on.did()[told].contains("/i/secrets.env"), "{:#?}", on.did());
+        assert!(on.did()[told].contains("weft daemon forget-unreadable --confirm \"forget 2 aaaa1111\""), "a script is told what to pass");
+        assert_eq!(on.did().iter().filter(|did| *did == "list").count(), 2, "read again once stopped");
+        assert!(on.did().last().unwrap().contains("weft daemon start") && on.did().last().unwrap().contains("connect each service again"));
+
+        // Anything else typed forgets nothing and stops nothing.
+        let on = Scripted::new(vec![list(2, "aaaa1111")], vec!["yes"]);
+        let refused = forget_unreadable_through(&on, Path::new("/i/secrets.env"), None).await.unwrap_err().to_string();
+        assert!(refused.contains("nothing was forgotten"), "{refused}");
+        assert!(!on.did().contains(&"stop".to_string()), "{:#?}", on.did());
+    }
+
+    /// A list that changed while the runtime stopped is shown and
+    /// confirmed again, and a script's confirmation of the old one is
+    /// refused, saying the runtime is stopped.
+    #[tokio::test]
+    async fn a_list_that_changed_once_stopped_is_confirmed_again() {
+        let on = Scripted::new(vec![list(2, "aaaa1111"), list(2, "bbbb2222")], vec!["forget 2", "forget 2"]);
+        forget_unreadable_through(&on, Path::new("/i/secrets.env"), None).await.unwrap();
+        let (stopped, shown_again) = (on.stopped(), on.at("say: What the key does not open changed"));
+        assert!(stopped < shown_again && on.did()[shown_again].contains("the list bbbb2222"), "{:#?}", on.did());
+        assert!(shown_again < on.at("forget with forget 2 bbbb2222"), "{:#?}", on.did());
+        assert!(!on.did().iter().any(|did| did.contains("forget with forget 2 aaaa1111")), "the old list is never what goes");
+
+        let on = Scripted::new(vec![list(2, "aaaa1111"), list(2, "bbbb2222")], vec![]);
+        let refused = format!("{:#}", forget_unreadable_through(&on, Path::new("/i/secrets.env"), Some("forget 2 aaaa1111")).await.unwrap_err());
+        assert!(refused.contains("nothing was forgotten") && refused.contains("--confirm \"forget 2 bbbb2222\""), "{refused}");
+        assert!(refused.contains("are stopped") && refused.contains("weft daemon start"), "{refused}");
+        assert!(!on.did().iter().any(|did| did.starts_with("forget with")), "{:#?}", on.did());
+
+        // A script's flag is the whole confirmation: the count alone is not.
+        let on = Scripted::new(vec![list(2, "aaaa1111")], vec![]);
+        let refused = forget_unreadable_through(&on, Path::new("/i/secrets.env"), Some("forget 2")).await.unwrap_err().to_string();
+        assert!(refused.contains("--confirm \"forget 2 aaaa1111\""), "{refused}");
+        assert!(!on.did().contains(&"stop".to_string()), "{:#?}", on.did());
+    }
+
+    /// When nothing is left once stopped, nobody is sent to connect
+    /// services again; and a removal that fails says the runtime is
+    /// stopped and how to start it.
+    #[tokio::test]
+    async fn after_the_stop_every_ending_says_how_to_start_again() {
+        let on = Scripted::new(vec![list(1, "aaaa1111"), None], vec!["forget 1"]);
+        forget_unreadable_through(&on, Path::new("/i/secrets.env"), None).await.unwrap();
+        let last = on.did().last().unwrap().clone();
+        assert!(last.contains("Nothing is left to forget") && last.contains("weft daemon start"), "{last}");
+        assert!(!last.contains("connect"), "nothing was forgotten, so nothing is connected again: {last}");
+        assert!(!on.did().iter().any(|did| did.starts_with("forget with")), "{:#?}", on.did());
+
+        let mut on = Scripted::new(vec![list(1, "aaaa1111"), list(1, "aaaa1111")], vec!["forget 1"]);
+        on.forget_fails = true;
+        let failed = format!("{:#}", forget_unreadable_through(&on, Path::new("/i/secrets.env"), None).await.unwrap_err());
+        assert!(failed.contains("are stopped") && failed.contains("weft daemon start") && failed.contains("the database went away"), "{failed}");
+
+        // Nothing to forget at the first look: nothing is stopped.
+        let on = Scripted::new(vec![None], vec![]);
+        forget_unreadable_through(&on, Path::new("/i/secrets.env"), None).await.unwrap();
+        assert_eq!(on.did(), vec!["list".to_string(), format!("say: {NOTHING_TO_FORGET}")]);
+    }
+
+    /// A try that ended and a later try that served is a start that
+    /// worked; a reason that stays ends the wait within the grace, long
+    /// before the whole wait; and where nothing starts the line again, a
+    /// reason ends it at once.
+    #[test]
+    fn a_retry_that_serves_wins_and_a_reason_that_stays_ends_the_wait_within_the_grace() {
+        let secs = Duration::from_secs;
+        // A failure, then a success.
+        assert_eq!(look(false, Some(secs(3)), secs(4), true), Look::GoOn, "the manager is about to try again");
+        assert_eq!(look(true, Some(secs(3)), secs(9), true), Look::Serves);
+        assert_eq!(look(true, Some(secs(3)), secs(3) + RESTART_GRACE + secs(60), true), Look::Serves, "serving wins whenever it is seen");
+        // A failure that stays.
+        assert_eq!(look(false, Some(secs(3)), secs(3) + RESTART_GRACE - secs(1), true), Look::GoOn);
+        assert_eq!(look(false, Some(secs(3)), secs(3) + RESTART_GRACE, true), Look::Ended);
+        assert!(secs(3) + RESTART_GRACE < START_WITHIN, "within the grace, not after the whole wait");
+        assert!(RESTART_GRACE >= secs(2) * 2 + secs(10), "room for two of systemd's restarts (2s apart) and their boots");
+        // Nothing starts it again.
+        assert_eq!(look(false, Some(secs(3)), secs(3), false), Look::Ended);
+        // No reason at all.
+        assert_eq!(look(false, None, START_WITHIN - secs(1), true), Look::GoOn);
+        assert_eq!(look(false, None, START_WITHIN, true), Look::Silent);
+        assert_eq!(look(true, None, secs(1), false), Look::Serves);
+
+        let kept_trying = did_not_start("the database refused", Path::new("/i/runtime.log"), true);
+        assert!(kept_trying.contains("the database refused") && kept_trying.contains("/i/runtime.log"), "{kept_trying}");
+        assert!(kept_trying.contains("keeps trying") && kept_trying.contains("weft daemon status"), "{kept_trying}");
+        let alone = did_not_start("the database refused", Path::new("/i/runtime.log"), false);
+        assert!(alone.contains("Nothing starts it again") && !alone.contains("keeps trying"), "{alone}");
+    }
+
+    /// Where nothing starts the line again, a start line that ended
+    /// saying why ends the wait at once, with its reason.
+    #[tokio::test]
+    async fn a_start_line_that_ended_saying_why_ends_the_wait_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = Install { id: weft_core::infra::Install::default_install(), dir: dir.path().to_path_buf() };
+        // A port nothing listens on: bound, then let go.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_eq!(why_it_ended(&install).unwrap(), None);
+        std::fs::write(weft_core::infra::ended_file(&install.log_path()), "the key does not open what is stored\n").unwrap();
+        let began = std::time::Instant::now();
+        let ended = wait_for_runtime(&install, port, false).await.unwrap_err().to_string();
+        assert!(began.elapsed() < Duration::from_secs(20), "it waited {:?}", began.elapsed());
+        assert!(ended.contains("did not start") && ended.contains("the key does not open what is stored"), "{ended}");
+        assert!(ended.contains("runtime.log"), "{ended}");
+        forget_why_it_ended(&install).unwrap();
+        assert_eq!(why_it_ended(&install).unwrap(), None);
+        forget_why_it_ended(&install).unwrap();
+    }
+
+    /// The command forgets under the key of the install's secrets file,
+    /// never under one it would have to make: an install with no key
+    /// yet is sent to a start, and a key in the shell that is not the
+    /// file's is refused as a start refuses it.
+    #[test]
+    fn forgetting_runs_only_under_the_key_the_install_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = Install { id: weft_core::infra::Install::default_install(), dir: dir.path().to_path_buf() };
+        let none = forget_env(&install, None).unwrap_err().to_string();
+        assert!(none.contains("holds no CREDENTIAL_ENCRYPTION_KEY") && none.contains("weft daemon start"), "{none}");
+        assert!(!install.secrets_path().exists(), "nothing is written by it");
+
+        let kept = random_sealing_key();
+        std::fs::write(install.secrets_path(), format!("{SEALING_KEY_ENV}={kept}\n")).unwrap();
+        let no_url = forget_env(&install, None).unwrap_err().to_string();
+        assert!(no_url.contains("holds no WEFT_DATABASE_URL"), "{no_url}");
+
+        std::fs::write(install.secrets_path(), format!("{SEALING_KEY_ENV}={kept}\nWEFT_DATABASE_URL=postgres://here\n")).unwrap();
+        assert_eq!(forget_env(&install, None).unwrap(), ("postgres://here".to_string(), kept.clone()));
+        assert_eq!(forget_env(&install, Some(&kept)).unwrap().1, kept);
+        let other = forget_env(&install, Some(&random_sealing_key())).unwrap_err().to_string();
+        assert!(other.contains("nothing was changed"), "{other}");
+    }
+
+    /// Only a file that is not there reads as no values. One that is
+    /// there and cannot be read stops the start: reading it as empty
+    /// would make new secrets and write them over the only copy.
+    #[test]
+    fn a_secrets_file_that_cannot_be_read_is_an_error_never_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_env_file(&dir.path().join("secrets.env")).unwrap().is_empty(), "no file yet: a first start");
+
+        let there = dir.path().join("there.env");
+        std::fs::write(&there, "A=1\n").unwrap();
+        assert_eq!(read_env_file(&there).unwrap().get("A").map(String::as_str), Some("1"));
+
+        // Not text.
+        let garbled = dir.path().join("garbled.env");
+        std::fs::write(&garbled, [b'A', b'=', 0xff, 0xfe, b'\n']).unwrap();
+        let refused = read_env_file(&garbled).unwrap_err().to_string();
+        assert!(refused.contains("garbled.env") && refused.contains("nothing was changed"), "{refused}");
+        // Not a file at all.
+        let folder = dir.path().join("folder.env");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(read_env_file(&folder).unwrap_err().to_string().contains("folder.env"));
+    }
+
+    /// A first start writes its key at once, under the lock, and lets
+    /// the lock go; the next start finds that key and keeps it. The
+    /// operator's own key is taken the same way.
+    #[tokio::test]
+    async fn a_first_start_writes_its_key_at_once_and_the_next_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = Install { id: weft_core::infra::Install::default_install(), dir: dir.path().to_path_buf() };
+        let key_now = || sealing_key_in(&std::fs::read_to_string(install.secrets_path()).unwrap(), &install.secrets_path()).unwrap();
+
+        assert_eq!(settle_sealing_key(&install, None).await.unwrap(), SealingKeyFrom::Made);
+        let made = key_now().expect("written before anything else can fail");
+        assert!(weft_core::file_lock::try_hold(&dir.path().join("secrets.lock")).unwrap().is_some(), "the lock is let go");
+        assert_eq!(settle_sealing_key(&install, None).await.unwrap(), SealingKeyFrom::Kept);
+        assert_eq!(key_now(), Some(made));
+
+        let theirs = tempfile::tempdir().unwrap();
+        let install = Install { id: weft_core::infra::Install::default_install(), dir: theirs.path().to_path_buf() };
+        use base64::Engine as _;
+        let given = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+        assert_eq!(settle_sealing_key(&install, Some(&given)).await.unwrap(), SealingKeyFrom::Given);
+        assert_eq!(sealing_key_in(&std::fs::read_to_string(install.secrets_path()).unwrap(), &install.secrets_path()).unwrap(), Some(given));
+    }
+
+    /// A start keeps every line of the secrets file it did not write, and
+    /// reads the key however the shell that sources the file would. A
+    /// file that cannot be trusted to say what the key is (the name on a
+    /// line no reader takes, or two values) is refused, naming the line
+    /// and never its content: read as "no key", it would get a new key
+    /// written beside the only copy of the real one.
+    #[test]
+    fn a_start_never_drops_a_line_it_did_not_write_nor_misses_a_key() {
+        let file = Path::new("/i/secrets.env");
+        let key = "S0VZS0VZS0VZS0VZS0VZS0VZS0VZS0VZS0VZS0VZS0U=";
+        // Read as the shell reads it.
+        assert_eq!(sealing_key_in(&format!("{SEALING_KEY_ENV}={key}\n"), file).unwrap().as_deref(), Some(key));
+        assert_eq!(sealing_key_in(&format!("  export {SEALING_KEY_ENV} = {key} \n"), file).unwrap().as_deref(), Some(key));
+        assert_eq!(sealing_key_in(&format!("{SEALING_KEY_ENV}={key}\n{SEALING_KEY_ENV}={key}\n"), file).unwrap().as_deref(), Some(key));
+        assert_eq!(sealing_key_in("OTHER=1\n# a note\n", file).unwrap(), None);
+        assert_eq!(sealing_key_in(&format!("{SEALING_KEY_ENV}=\n"), file).unwrap(), None, "a lone empty line is no key");
+
+        // Commented out: the only copy, which a rebuild would erase.
+        let refused = sealing_key_in(&format!("A=1\n# {SEALING_KEY_ENV}={key}\n"), file).unwrap_err().to_string();
+        assert!(refused.contains("line 2 of /i/secrets.env") && refused.contains("Nothing was changed"), "{refused}");
+        assert!(!refused.contains(key), "never the line's content: {refused}");
+        // Emptied by a later line of the same name, or two keys.
+        for second in ["", "T1RIRVJPVEhFUk9USEVST1RIRVJPVEhFUk9USEVST1Q="] {
+            let body = format!("{SEALING_KEY_ENV}={key}\nA=1\n{SEALING_KEY_ENV}={second}\n");
+            let refused = sealing_key_in(&body, file).unwrap_err().to_string();
+            assert!(refused.contains("lines 1 and 3 of /i/secrets.env") && refused.contains("Nothing was changed"), "{refused}");
+            assert!(!refused.contains(key), "{refused}");
+        }
+
+        // What the start writes: its own names once, with its values,
+        // and everything else as it was.
+        let body = format!("# mine\nexport MY_OWN=1\nWEFT_IDENTITY_KEY=old\n{SEALING_KEY_ENV}={key}\nnot a line");
+        let written = [("WEFT_IDENTITY_KEY".to_string(), "new".to_string()), (SEALING_KEY_ENV.to_string(), key.to_string())].into();
+        assert_eq!(
+            secrets_body(&body, &written),
+            format!("# mine\nexport MY_OWN=1\nnot a line\n{SEALING_KEY_ENV}={key}\nWEFT_IDENTITY_KEY=new\n")
+        );
+        assert_eq!(secrets_body("", &written), format!("{SEALING_KEY_ENV}={key}\nWEFT_IDENTITY_KEY=new\n"));
+    }
+
+    /// A secrets file that is a link: one whose target is missing is
+    /// refused, naming the target (read as a first start, a new key
+    /// would be made); a working one is written where it points, and
+    /// stays a link.
+    #[test]
+    fn a_linked_secrets_file_is_read_and_written_where_it_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let (elsewhere, link) = (dir.path().join("vault"), dir.path().join("secrets.env"));
+        std::fs::create_dir(&elsewhere).unwrap();
+        let target = elsewhere.join("real.env");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let refused = read_env_text(&link).unwrap_err().to_string();
+        assert!(refused.contains("secrets.env is a link to") && refused.contains("real.env"), "{refused}");
+        assert!(refused.contains("nothing was changed"), "{refused}");
+        assert!(write_private(&link, "A=1\n").is_err(), "nor written through a link to nowhere");
+        assert!(!target.exists());
+
+        std::fs::write(&target, "A=1\n").unwrap();
+        assert_eq!(read_env_text(&link).unwrap(), "A=1\n");
+        write_private(&link, "A=2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "A=2\n", "written where it points");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "and still a link");
     }
 
     #[test]

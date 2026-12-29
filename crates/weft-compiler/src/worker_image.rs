@@ -15,7 +15,8 @@
 //!    derives a package manager and a `<distro>_<major>` key from
 //!    the image string (`[build.worker] package_manager` names the
 //!    manager when the family is not one weft knows, which is refused
-//!    otherwise).
+//!    otherwise; `[build.worker] distro` names the release when the tag
+//!    does not, which is refused where a need's packages depend on it).
 //!
 //! 2. **Collect per-stage packages.** Each referenced node's
 //!    `[[needs]]` (`weft_core::needs::Need`, read once by the build) has
@@ -93,9 +94,10 @@ pub struct WorkerDockerfile {
 pub struct BaseImage {
     pub raw: String,
     pub manager: PackageManager,
-    /// `<family>_<major>`. Empty when the image string doesn't
-    /// resolve to a known distro; codegen falls back to `default`
-    /// entries only in that case.
+    /// `<family>_<major>`, from a tag that names the release or from
+    /// `[build.worker] distro`. Empty when neither says: a need with
+    /// only `default` packages installs those, and one whose packages
+    /// differ by release is refused ([`collect_stage_packages`]).
     pub distro_key: String,
 }
 
@@ -278,10 +280,12 @@ pub fn emit(
             "{{install_runtime_system_packages}}",
             &render_install_line(base.manager, &runtime_packages),
         )
-        .replace("{{build_env_lines}}", &render_build_env_lines(&build_env))
         .replace("{{binary_name}}", binary_name)
         .replace("{{weft_mount}}", WEFT_MOUNT)
-        .replace("{{nodes_mount}}", NODES_MOUNT);
+        .replace("{{nodes_mount}}", NODES_MOUNT)
+        // Last, so a value that happens to spell one of the tokens above
+        // is not rewritten.
+        .replace("{{build_env_lines}}", &render_build_env_lines(&build_env));
 
     Ok(WorkerDockerfile {
         body,
@@ -382,7 +386,8 @@ impl BuilderStage {
 /// from the needs of `stage` in `needs`. Per need: distro_key match, else
 /// `default`, else an error if the need had entries for this manager but
 /// neither resolved. A need with no entry for this manager contributes
-/// nothing.
+/// nothing. With the image's release unknown, a need whose packages
+/// differ by release is an error naming `[build.worker] distro`.
 fn collect_stage_packages(needs: &NodeNeeds, base: &BaseImage, stage: NeedStage) -> BuildResult<Vec<String>> {
     let distro = (!base.distro_key.is_empty()).then_some(base.distro_key.as_str());
     let mut packages: BTreeSet<String> = BTreeSet::new();
@@ -391,6 +396,21 @@ fn collect_stage_packages(needs: &NodeNeeds, base: &BaseImage, stage: NeedStage)
             let Some(table) = need.install.get(&base.manager) else {
                 continue;
             };
+            // The release is unknown and this need's packages depend on
+            // it: `default` is for a release the node does not list, and
+            // this image may well be one it does.
+            if distro.is_none() && table.keys().any(|key| key != weft_core::needs::DEFAULT_DISTRO) {
+                let keys: Vec<&String> = table.keys().collect();
+                return Err(BuildError::Build(format!(
+                    "node '{node_type}' needs '{}', whose {} packages differ by release ({keys:?}), and weft cannot tell \
+                     which release the project's base image '{}' is: its name and tag do not say. Say it in weft.toml \
+                     with [build.worker] distro, written as the node's keys are: {}",
+                    need.name,
+                    manager_key(base.manager),
+                    base.raw,
+                    weft_core::needs::DISTRO_KEY_SHAPE,
+                )));
+            }
             let Some(list) = need.packages_for(base.manager, distro) else {
                 let keys: Vec<&String> = table.keys().collect();
                 let manager = manager_key(base.manager);
@@ -482,6 +502,7 @@ pub(crate) fn collect_build_env(
 
         for (k, v) in deps.build.env.iter() {
             let resolved = v.replace("{{catalog_path}}", &catalog_path);
+            refuse_unusable_build_env(node_type, k, &resolved)?;
             if let Some(existing) = merged.get(k) {
                 if existing != &resolved {
                     let other = declared.get(k).map(|(setter, _)| setter.clone()).unwrap_or_default();
@@ -498,6 +519,27 @@ pub(crate) fn collect_build_env(
         }
     }
     Ok(NodesBuildEnv { cache_tag: build_env_cache_tag(&declared), vars: merged, set_by })
+}
+
+/// Refuse a `[build.env]` entry no build can hand to cargo as written:
+/// a name that is no environment variable's, or a value with a line
+/// break or a NUL (a Dockerfile's `ENV` line cannot carry one, and a
+/// local build must not accept what a cloud build of the same node
+/// refuses).
+fn refuse_unusable_build_env(node_type: &str, name: &str, value: &str) -> BuildResult<()> {
+    let named = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !named {
+        return Err(BuildError::Build(format!(
+            "node '{node_type}': [build.env] {name:?} is not a name an environment variable can have \
+             (letters, digits and underscores, not starting with a digit)"
+        )));
+    }
+    if value.contains(['\n', '\r', '\0']) {
+        return Err(BuildError::Build(format!(
+            "node '{node_type}': [build.env] {name} holds a line break or a NUL, which a build cannot pass on: keep its value on one line"
+        )));
+    }
+    Ok(())
 }
 
 /// [`NodesBuildEnv::cache_tag`] of each variable's setter and its value as
@@ -536,107 +578,87 @@ fn node_catalog_path(
     Ok(format!("{NODES_MOUNT}/{}", rel.display()))
 }
 
-/// Parse a base-image string into a `BaseImage`. Recognizes the
-/// Docker Hub tag conventions for the families we support.
+/// The two parts of an image reference weft reads: the repository's last
+/// path segment and the tag, both lower-cased. A digest (`@sha256:...`)
+/// is dropped, since it names no release, and a `:` before the last `/`
+/// is a registry's port, not a tag.
+struct ImageName {
+    repository: String,
+    /// Empty when the reference carries none.
+    tag: String,
+}
+
+impl ImageName {
+    fn of(raw: &str) -> Self {
+        let named = raw.split_once('@').map_or(raw, |(named, _digest)| named);
+        let path_end = match (named.rfind(':'), named.rfind('/')) {
+            (Some(colon), Some(slash)) if colon > slash => colon,
+            (Some(colon), None) => colon,
+            _ => named.len(),
+        };
+        let (path, tag) = (&named[..path_end], named[path_end..].trim_start_matches(':'));
+        let repository = path.rsplit('/').next().unwrap_or(path);
+        Self { repository: repository.to_ascii_lowercase(), tag: tag.to_ascii_lowercase() }
+    }
+}
+
+/// Parse a base-image string into a `BaseImage`: the family from the
+/// repository's name, by Docker Hub's names for the families weft
+/// supports, and the release only from a tag that names one. A tag
+/// that names none (`latest`, no tag, a digest alone) leaves the release
+/// unknown (`distro_key` empty): the image's maintainers move such a tag
+/// from release to release, so any release written here would be a guess.
 pub fn parse_base_image(raw: &str) -> Option<BaseImage> {
-    let (image, tag) = match raw.rsplit_once(':') {
-        Some((i, t)) => (i.to_string(), t.to_string()),
-        None => (raw.to_string(), String::new()),
+    let ImageName { repository, tag } = ImageName::of(raw);
+    let base = |manager, distro_key: Option<String>| {
+        Some(BaseImage { raw: raw.to_string(), manager, distro_key: distro_key.unwrap_or_default() })
     };
-    let image_lc = image.to_ascii_lowercase();
-    let tag_lc = tag.to_ascii_lowercase();
 
-    if image_lc.ends_with("debian") || image_lc.contains("debian") {
-        let version = debian_tag_to_version(&tag_lc);
-        let distro_key = version
-            .map(|v| format!("debian_{v}"))
-            .unwrap_or_default();
-        return Some(BaseImage {
-            raw: raw.to_string(),
-            manager: PackageManager::Apt,
-            distro_key,
-        });
+    // Every key is spelled by the one function a machine's own and a
+    // node's are (`weft_core::needs::distro_key`), from the system's
+    // `/etc/os-release` ID and the release the tag names.
+    let key = |id: &str, version: Option<&str>| version.and_then(|version| weft_core::needs::distro_key(id, version));
+    if repository.contains("debian") {
+        return base(PackageManager::Apt, key("debian", debian_tag_to_version(&tag)));
     }
-    if image_lc.ends_with("ubuntu") || image_lc.contains("ubuntu") {
-        let version = ubuntu_tag_to_version(&tag_lc);
-        let distro_key = version
-            .map(|v| format!("ubuntu_{v}"))
-            .unwrap_or_default();
-        return Some(BaseImage {
-            raw: raw.to_string(),
-            manager: PackageManager::Apt,
-            distro_key,
-        });
+    if repository.contains("ubuntu") {
+        return base(PackageManager::Apt, key("ubuntu", ubuntu_tag_to_version(&tag).as_deref()));
     }
-
-    if image_lc.ends_with("alpine") || image_lc.contains("alpine") {
-        let version = alpine_tag_to_version(&tag_lc);
-        let distro_key = version
-            .map(|v| format!("alpine_{v}"))
-            .unwrap_or_default();
-        return Some(BaseImage {
-            raw: raw.to_string(),
-            manager: PackageManager::Apk,
-            distro_key,
-        });
+    if repository.contains("alpine") {
+        return base(PackageManager::Apk, key("alpine", leading_version(&tag)));
     }
-
-    for (needle, key_prefix) in [
+    // The repository's word, and the ID its images' /etc/os-release carries.
+    for (needle, id) in [
         ("rockylinux", "rocky"),
         ("rocky", "rocky"),
-        ("almalinux", "alma"),
+        ("almalinux", "almalinux"),
         ("centos", "centos"),
         ("fedora", "fedora"),
-        ("amazonlinux", "amazonlinux"),
-        ("oraclelinux", "oracle"),
+        ("amazonlinux", "amzn"),
+        ("oraclelinux", "ol"),
         ("rhel", "rhel"),
     ] {
-        if image_lc.contains(needle) {
-            let distro_key = rhel_family_version(&tag_lc)
-                .map(|v| format!("{key_prefix}_{v}"))
-                .unwrap_or_default();
-            return Some(BaseImage {
-                raw: raw.to_string(),
-                manager: PackageManager::Dnf,
-                distro_key,
-            });
+        if repository.contains(needle) {
+            return base(PackageManager::Dnf, key(id, rhel_family_version(&tag)));
         }
     }
-
-    if image_lc.contains("homebrew") || image_lc.contains("/brew") {
-        return Some(BaseImage {
-            raw: raw.to_string(),
-            manager: PackageManager::Brew,
-            distro_key: String::new(),
-        });
+    if repository.contains("homebrew") || repository == "brew" {
+        return base(PackageManager::Brew, None);
     }
-
-    if image_lc.starts_with("python") {
+    if repository.starts_with("python") {
         // A tag naming no release (`3.15-slim`) follows whichever Debian
         // the image's maintainers moved it to, so no distro is guessed.
-        let distro_key = if tag_lc.contains("trixie") {
-            "debian_13".to_string()
-        } else if tag_lc.contains("bookworm") {
-            "debian_12".to_string()
-        } else if tag_lc.contains("bullseye") {
-            "debian_11".to_string()
-        } else if tag_lc.contains("alpine") {
-            "alpine_3".to_string()
-        } else {
-            String::new()
-        };
-        let manager = if tag_lc.contains("alpine") {
-            PackageManager::Apk
-        } else {
-            PackageManager::Apt
-        };
-        return Some(BaseImage {
-            raw: raw.to_string(),
-            manager,
-            distro_key,
-        });
+        // An Alpine one says its release after the word (`3.12-alpine3.20`);
+        // the bare word names none.
+        let alpine = tag.split("alpine").nth(1).and_then(|after| key("alpine", leading_version(after)));
+        let distro_key = [("trixie", "13"), ("bookworm", "12"), ("bullseye", "11")]
+            .into_iter()
+            .find(|(word, _)| tag.contains(word))
+            .and_then(|(_, major)| key("debian", Some(major)))
+            .or(alpine);
+        let manager = if tag.contains("alpine") { PackageManager::Apk } else { PackageManager::Apt };
+        return base(manager, distro_key);
     }
-
     None
 }
 
@@ -646,56 +668,51 @@ fn default_base_image() -> BaseImage {
 }
 
 /// The base image a project's worker image is built on, and how needs
-/// are installed on it: its family read off its name ([`parse_base_image`]),
-/// with `[build.worker] package_manager` deciding the manager when it is
-/// set. An image of no family weft knows, with no package manager named,
-/// is refused: weft would have to guess how to install a need on it.
+/// are installed on it: its family and release read off its name
+/// ([`parse_base_image`]), with `[build.worker] package_manager` deciding
+/// the manager and `[build.worker] distro` the release when they are set.
+/// An image of no family weft knows, with no package manager named, is
+/// refused: weft would have to guess how to install a need on it. A
+/// release the name does not tell and the project does not say stays
+/// unknown, and is refused where it decides something
+/// ([`collect_stage_packages`]).
 pub fn base_image_of(build: &WorkerBuildSection) -> BuildResult<BaseImage> {
     let raw = build.base_image.clone().unwrap_or_else(|| DEFAULT_BASE_IMAGE.to_string());
-    match (parse_base_image(&raw), build.package_manager) {
-        (Some(base), None) => Ok(base),
-        (Some(base), Some(manager)) => Ok(BaseImage { manager, ..base }),
-        (None, Some(manager)) => Ok(BaseImage { raw, manager, distro_key: String::new() }),
-        (None, None) => Err(BuildError::Build(format!(
-            "weft.toml's [build.worker] base_image {raw:?} is of no family weft knows how to install a node's needs on \
-             (debian, ubuntu, alpine, the rhel family, python, homebrew); name its package manager with \
-             [build.worker] package_manager = \"apt\" (or \"dnf\", \"apk\", \"brew\")"
-        ))),
-    }
+    let base = match (parse_base_image(&raw), build.package_manager) {
+        (Some(base), None) => base,
+        (Some(base), Some(manager)) => BaseImage { manager, ..base },
+        (None, Some(manager)) => BaseImage { raw, manager, distro_key: String::new() },
+        (None, None) => {
+            return Err(BuildError::Build(format!(
+                "weft.toml's [build.worker] base_image {raw:?} is of no family weft knows how to install a node's needs on \
+                 (debian, ubuntu, alpine, the rhel family, python, homebrew); name its package manager with \
+                 [build.worker] package_manager = \"apt\" (or \"dnf\", \"apk\", \"brew\")"
+            )))
+        }
+    };
+    Ok(match &build.distro {
+        Some(distro) => BaseImage { distro_key: distro.clone(), ..base },
+        None => base,
+    })
 }
 
+/// The Debian release a tag names, by codename or number; `None` for one
+/// that names none.
 fn debian_tag_to_version(tag: &str) -> Option<&'static str> {
-    if tag.is_empty() || tag == "latest" {
-        return Some("13");
-    }
-    for (codename, major) in [
-        ("bookworm", "12"),
-        ("bullseye", "11"),
-        ("buster", "10"),
-        ("trixie", "13"),
-    ] {
-        if tag.contains(codename) {
-            return Some(major);
-        }
-    }
-    for major in ["10", "11", "12", "13"] {
-        if tag.starts_with(major) {
-            return Some(match major {
-                "10" => "10",
-                "11" => "11",
-                "12" => "12",
-                "13" => "13",
-                _ => unreachable!(),
-            });
-        }
-    }
-    None
+    [("bookworm", "12"), ("bullseye", "11"), ("buster", "10"), ("trixie", "13")]
+        .into_iter()
+        .find(|(codename, _)| tag.contains(codename))
+        .map(|(_, major)| major)
+        .or_else(|| ["10", "11", "12", "13"].into_iter().find(|major| leads_with_number(tag, major)))
+}
+
+/// Whether `tag` starts with the whole number `number` (`12`, `12-slim`,
+/// `12.5`), and not with a longer one that begins the same (`120`).
+fn leads_with_number(tag: &str, number: &str) -> bool {
+    tag.strip_prefix(number).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 fn ubuntu_tag_to_version(tag: &str) -> Option<String> {
-    if tag.is_empty() || tag == "latest" {
-        return Some("24_04".into());
-    }
     for (codename, ver) in [
         ("noble", "24_04"),
         ("jammy", "22_04"),
@@ -718,34 +735,18 @@ fn ubuntu_tag_to_version(tag: &str) -> Option<String> {
     None
 }
 
-fn alpine_tag_to_version(tag: &str) -> Option<String> {
-    if tag.is_empty() || tag == "latest" {
-        return Some("3".into());
-    }
-    if tag.starts_with('3') {
-        let mut parts = tag.split('.');
-        let maj = parts.next()?;
-        if let Some(min) = parts.next() {
-            return Some(format!("{maj}_{min}"));
-        }
-        return Some(maj.into());
-    }
-    None
+/// The dotted number `text` starts with (`3.20` of `3.20-slim`); `None`
+/// when it starts with none.
+fn leading_version(text: &str) -> Option<&str> {
+    let end = text.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(text.len());
+    let version = text[..end].trim_end_matches('.');
+    (!version.is_empty()).then_some(version)
 }
 
 fn rhel_family_version(tag: &str) -> Option<&'static str> {
-    for major in ["7", "8", "9", "10"] {
-        if tag == major || tag.starts_with(&format!("{major}.")) || tag.starts_with(&format!("{major}-")) {
-            return Some(match major {
-                "7" => "7",
-                "8" => "8",
-                "9" => "9",
-                "10" => "10",
-                _ => unreachable!(),
-            });
-        }
-    }
-    None
+    ["7", "8", "9", "10"]
+        .into_iter()
+        .find(|major| tag == *major || tag.starts_with(&format!("{major}.")) || tag.starts_with(&format!("{major}-")))
 }
 
 /// The `cargo build` RUN block shared by both built-in templates.
@@ -976,18 +977,31 @@ fn prebuilt_base_template() -> String {
     .concat()
 }
 
-/// Render `ENV K=V` lines for the builder stage. One per entry,
+/// Render `ENV K="V"` lines for the builder stage. One per entry,
 /// stable ordering from the sorted map. Returns empty when there
-/// are no entries so the template collapses cleanly.
+/// are no entries so the template collapses cleanly. Each value arrives
+/// in the image exactly as `env` holds it ([`dockerfile_quoted`]); the
+/// names and values are the ones [`collect_build_env`] let through.
 fn render_build_env_lines(env: &std::collections::BTreeMap<String, String>) -> String {
-    if env.is_empty() {
-        return String::new();
+    env.iter().map(|(name, value)| format!("ENV {name}={}\n", dockerfile_quoted(value))).collect()
+}
+
+/// `value` as one double-quoted Dockerfile word that Docker reads back
+/// as exactly `value`. Inside double quotes Docker keeps spaces and
+/// single quotes as they are, and treats three characters specially: `"`
+/// ends the word, `$` starts a variable, and `\` escapes either of them
+/// or itself. So those three are escaped and nothing else is.
+fn dockerfile_quoted(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for ch in value.chars() {
+        if matches!(ch, '"' | '$' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
     }
-    let mut out = String::new();
-    for (k, v) in env {
-        out.push_str(&format!("ENV {k}={v}\n"));
-    }
-    out
+    quoted.push('"');
+    quoted
 }
 
 /// Builder-stage baseline. Every cargo build needs a C compiler
@@ -1098,7 +1112,7 @@ mod tests {
         assert_ne!(tag("Heif", "/a").unwrap(), vips, "one template, declared by two nodes, names two folders");
 
         let mount = |ty: &str| {
-            let build = WorkerBuildSection { base_image: None, dockerfile_template: None, package_manager: None };
+            let build = WorkerBuildSection { base_image: None, dockerfile_template: None, package_manager: None, distro: None };
             let out = emit(&build, temp.path(), &catalog, &referenced(ty), &NodeNeeds::new(), "worker_test", "weft-builder-base:cafebabe", &nothing_baked()).unwrap();
             let at = out.body.find(WORKER_CACHE_MOUNT_ID_PREFIX).unwrap() + WORKER_CACHE_MOUNT_ID_PREFIX.len();
             out.body[at..at + 16].to_string()
@@ -1147,6 +1161,33 @@ mod tests {
         assert_eq!(b.distro_key, "rocky_9");
     }
 
+    /// An image's key read off its tag is the one its own
+    /// `/etc/os-release` would give (`weft_core::needs::distro_key`), so a
+    /// node's key for a release matches it whichever way weft learned the
+    /// release. A tag that does not say the whole release names none.
+    #[test]
+    fn a_tags_key_is_the_one_the_images_own_os_release_gives() {
+        let key = |raw: &str| parse_base_image(raw).unwrap_or_else(|| panic!("{raw} is of a family weft knows")).distro_key;
+        // What a machine's own `ID` and `VERSION_ID` spell
+        // (`System::from_os_release` goes through the same function).
+        let of_os_release = |id: &str, version: &str| weft_core::needs::distro_key(id, version).unwrap();
+        for (image, id, version, spelled) in [
+            ("rockylinux:9.4", "rocky", "9.4", "rocky_9"),
+            ("rockylinux:9-minimal", "rocky", "9.4", "rocky_9"),
+            ("alpine:3.20.1", "alpine", "3.20.1", "alpine_3_20"),
+            ("alpine:3.20", "alpine", "3.20.1", "alpine_3_20"),
+            ("almalinux:9", "almalinux", "9.5", "almalinux_9"),
+            ("oraclelinux:9", "ol", "9.5", "ol_9"),
+            ("ubuntu:24.04", "ubuntu", "24.04", "ubuntu_24_04"),
+            ("python:3.12-alpine3.20", "alpine", "3.20.3", "alpine_3_20"),
+        ] {
+            assert_eq!((key(image).as_str(), of_os_release(id, version).as_str()), (spelled, spelled), "{image}");
+        }
+        for names_no_release in ["alpine:3", "alpine:latest", "python:3.12-alpine"] {
+            assert_eq!(key(names_no_release), "", "{names_no_release}");
+        }
+    }
+
     #[test]
     fn python_image_uses_debian_under_the_hood() {
         let b = parse_base_image("python:3.13-slim-bookworm").unwrap();
@@ -1161,7 +1202,7 @@ mod tests {
     /// its distro with the manager named.
     #[test]
     fn an_unknown_image_needs_its_package_manager_named() {
-        let build = |base: &str, manager| WorkerBuildSection { base_image: Some(base.into()), dockerfile_template: None, package_manager: manager };
+        let build = |base: &str, manager| WorkerBuildSection { base_image: Some(base.into()), dockerfile_template: None, package_manager: manager, distro: None };
         assert!(parse_base_image("registry.example.com/my-org/my-base:abc123").is_none());
         let err = base_image_of(&build("registry.example.com/my-org/my-base:abc123", None)).unwrap_err().to_string();
         assert!(err.contains("package_manager"), "{err}");
@@ -1169,6 +1210,67 @@ mod tests {
         assert_eq!((named.manager, named.distro_key.as_str()), (PackageManager::Apk, ""));
         let known = base_image_of(&build("debian:bookworm-slim", Some(PackageManager::Apt))).unwrap();
         assert_eq!(known.distro_key, "debian_12");
+    }
+
+    /// The release is read only from a tag that names it. A digest is no
+    /// tag, a registry's port is no tag, and `latest` or no tag names no
+    /// release, so none is written down for them.
+    #[test]
+    fn a_release_is_read_only_from_a_tag_that_names_it() {
+        let key = |raw: &str| {
+            let base = parse_base_image(raw).unwrap_or_else(|| panic!("{raw} is of a family weft knows"));
+            (base.manager, base.distro_key)
+        };
+        let apt = |release: &str| (PackageManager::Apt, release.to_string());
+        // A digest's first characters are not a release.
+        assert_eq!(key("debian@sha256:12ab34cd"), apt(""));
+        assert_eq!(key("debian@sha256:13ab34cd"), apt(""));
+        assert_eq!(key("debian:trixie-slim@sha256:12ab34cd"), apt("debian_13"));
+        // A registry's port is not a tag, and its host is not the family.
+        assert_eq!(key("registry:5000/debian"), apt(""));
+        assert_eq!(key("registry:5000/library/debian:12-slim"), apt("debian_12"));
+        assert!(parse_base_image("debian.example.com:5000/my-org/my-base:1").is_none());
+        // A moving tag names no release.
+        for moving in ["debian", "debian:latest", "debian:stable-slim", "ubuntu:latest", "ubuntu", "debian:120"] {
+            assert_eq!(key(moving), apt(""), "{moving}");
+        }
+        assert_eq!(key("alpine:latest"), (PackageManager::Apk, String::new()));
+        assert_eq!(key("docker.io/library/python:3.13-slim-bookworm"), apt("debian_12"));
+    }
+
+    fn needs_of(install: serde_json::Value) -> NodeNeeds {
+        let need = serde_json::from_value(serde_json::json!({ "name": "libvips", "check": ["vips", "--version"], "install": install })).unwrap();
+        NodeNeeds::from([("Vips".to_string(), vec![need])])
+    }
+
+    /// With the base image's release unknown, a need whose packages differ
+    /// by release is refused naming `[build.worker] distro`, since
+    /// `default` is for a release the node does not list and this image
+    /// may be one it does. Declaring the release picks its packages; a
+    /// need with only `default` never asks.
+    #[test]
+    fn an_unknown_release_is_refused_only_where_packages_depend_on_it() {
+        let build = |base: &str, distro: Option<&str>| WorkerBuildSection {
+            base_image: Some(base.into()),
+            dockerfile_template: None,
+            package_manager: None,
+            distro: distro.map(str::to_string),
+        };
+        let packages = |build: &WorkerBuildSection, needs: &NodeNeeds| collect_stage_packages(needs, &base_image_of(build).unwrap(), NeedStage::Run);
+        let by_release = needs_of(serde_json::json!({ "apt": { "debian_12": ["libvips42"], "default": ["libvips42t64"] } }));
+        let same_everywhere = needs_of(serde_json::json!({ "apt": { "default": ["libvips-tools"] } }));
+
+        for unknown in ["debian@sha256:12ab34cd", "debian:latest", "python:3.15-slim"] {
+            let err = packages(&build(unknown, None), &by_release).unwrap_err().to_string();
+            assert!(err.contains("[build.worker] distro") && err.contains("'Vips'") && err.contains(unknown), "{unknown}: {err}");
+            assert_eq!(packages(&build(unknown, None), &same_everywhere).unwrap(), ["libvips-tools"], "{unknown}");
+            assert_eq!(packages(&build(unknown, Some("debian_12")), &by_release).unwrap(), ["libvips42"], "{unknown}");
+            assert_eq!(packages(&build(unknown, Some("debian_13")), &by_release).unwrap(), ["libvips42t64"], "{unknown}");
+        }
+        // A release the tag names needs nothing declared, and a declared
+        // one wins over it.
+        assert_eq!(packages(&build("debian:bookworm-slim", None), &by_release).unwrap(), ["libvips42"]);
+        assert_eq!(packages(&build("debian:bookworm-slim", Some("debian_13")), &by_release).unwrap(), ["libvips42t64"]);
     }
 
     #[test]
@@ -1204,7 +1306,38 @@ mod tests {
         env.insert("B_VAR".into(), "two".into());
         env.insert("A_VAR".into(), "one".into());
         let out = render_build_env_lines(&env);
-        assert_eq!(out, "ENV A_VAR=one\nENV B_VAR=two\n");
+        assert_eq!(out, "ENV A_VAR=\"one\"\nENV B_VAR=\"two\"\n");
+    }
+
+    /// A value reaches the image exactly as `weft.toml` holds it: spaces
+    /// and single quotes stay inside the one quoted word, and the three
+    /// characters Docker reads specially inside double quotes are escaped.
+    /// (Checked against Docker itself: these lines, built `FROM scratch`,
+    /// give back the values on the left in the image's `Env`.)
+    #[test]
+    fn build_env_values_are_quoted_for_the_dockerfile() {
+        for (value, line) in [
+            ("-C target-cpu=native", r#"ENV V="-C target-cpu=native""#),
+            (r#"say "hi" 'there'"#, r#"ENV V="say \"hi\" 'there'""#),
+            ("cost $HOME ${X}", r#"ENV V="cost \$HOME \${X}""#),
+            (r"back\slash end\", r#"ENV V="back\\slash end\\""#),
+            ("", r#"ENV V="""#),
+        ] {
+            let env = std::collections::BTreeMap::from([("V".to_string(), value.to_string())]);
+            assert_eq!(render_build_env_lines(&env), format!("{line}\n"), "{value}");
+        }
+    }
+
+    /// A `[build.env]` entry no Dockerfile line can carry, or whose name
+    /// is no variable's, is refused naming the node.
+    #[test]
+    fn a_build_env_entry_no_build_can_pass_on_is_refused() {
+        refuse_unusable_build_env("Vips", "PKG_CONFIG_PATH", "/a b/c").unwrap();
+        refuse_unusable_build_env("Vips", "_x9", "").unwrap();
+        for (name, value) in [("MY VAR", "x"), ("A=B", "x"), ("9LIVES", "x"), ("", "x"), ("OK", "two\nlines"), ("OK", "nul\0")] {
+            let err = refuse_unusable_build_env("Vips", name, value).unwrap_err().to_string();
+            assert!(err.contains("'Vips'") && err.contains("[build.env]"), "{name:?}={value:?}: {err}");
+        }
     }
 
     #[test]
@@ -1248,6 +1381,7 @@ mod tests {
             base_image: Some("alpine:3.19".into()),
             dockerfile_template: None,
             package_manager: None,
+            distro: None,
         };
         let project_root = std::path::Path::new("/tmp");
         let catalog = weft_catalog::FsCatalog::empty();
@@ -1294,7 +1428,7 @@ mod tests {
     #[test]
     fn only_the_builder_bases_own_release_takes_the_prebuilt_base() {
         let uses_prebuilt = |base: &str| {
-            let build = crate::project::WorkerBuildSection { base_image: Some(base.into()), dockerfile_template: None, package_manager: None };
+            let build = crate::project::WorkerBuildSection { base_image: Some(base.into()), dockerfile_template: None, package_manager: None, distro: None };
             let out = emit(
                 &build,
                 std::path::Path::new("/tmp"),
@@ -1309,7 +1443,8 @@ mod tests {
             out.builder_base.is_some()
         };
         assert!(uses_prebuilt(DEFAULT_BASE_IMAGE));
-        for other in ["debian:bookworm-slim", "ubuntu:24.04", "python:3.15-slim"] {
+        // A tag that names no release is not taken for the builder base's.
+        for other in ["debian:bookworm-slim", "ubuntu:24.04", "python:3.15-slim", "debian:latest", "debian@sha256:13ab34cd"] {
             assert!(!uses_prebuilt(other), "{other} builds from scratch");
         }
     }
@@ -1336,6 +1471,7 @@ mod tests {
             base_image: None,
             dockerfile_template: Some("Dockerfile.tpl".into()),
             package_manager: None,
+            distro: None,
         };
         let catalog = weft_catalog::FsCatalog::empty();
         let referenced = std::collections::BTreeSet::new();
@@ -1376,6 +1512,7 @@ mod tests {
             base_image: None,
             dockerfile_template: Some("Dockerfile.tpl".into()),
             package_manager: None,
+            distro: None,
         };
         let Err(err) = emit(
             &build,
@@ -1404,6 +1541,7 @@ mod tests {
             base_image: None,
             dockerfile_template: None,
             package_manager: None,
+            distro: None,
         };
         let project_root = std::path::Path::new("/tmp");
         let catalog = weft_catalog::FsCatalog::empty();
@@ -1518,7 +1656,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let catalog = crate::codegen::tests::catalog_with_needs(dir.path());
         let referenced: BTreeSet<String> = ["Run".to_string(), "Plain".to_string()].into();
-        let build = WorkerBuildSection { base_image: Some("debian:trixie-slim".into()), dockerfile_template: None, package_manager: None };
+        let build = WorkerBuildSection { base_image: Some("debian:trixie-slim".into()), dockerfile_template: None, package_manager: None, distro: None };
         let needs = crate::codegen::node_needs(&referenced, &catalog).unwrap();
         let out = emit(&build, dir.path(), &catalog, &referenced, &needs, "worker_test", "weft-builder-base:x", &nothing_baked()).expect("emit");
         assert_eq!(out.runtime_packages, ["python3"]);
@@ -1528,7 +1666,7 @@ mod tests {
         assert!(runtime.contains("apt-get install -y --no-install-recommends python3 "), "{runtime}");
         assert!(!out.body.contains("ffmpeg") && !out.body.contains(" say"), "{}", out.body);
 
-        let rocky = WorkerBuildSection { base_image: Some("rockylinux:9".into()), dockerfile_template: None, package_manager: None };
+        let rocky = WorkerBuildSection { base_image: Some("rockylinux:9".into()), dockerfile_template: None, package_manager: None, distro: None };
         let out = emit(&rocky, dir.path(), &catalog, &referenced, &needs, "worker_test", "weft-builder-base:x", &nothing_baked()).expect("emit");
         assert_eq!(out.runtime_packages, ["python3-libs"]);
         assert!(out.build_packages.is_empty(), "the build need has no dnf entry: {:?}", out.build_packages);
@@ -1548,10 +1686,10 @@ mod tests {
             let out = emit(build, dir.path(), &catalog, &referenced, &needs, "worker_test", "weft-builder-base:x", &nothing_baked()).expect("emit");
             out.left_to_machine(needs.clone()).values().flatten().map(|need| need.name.clone()).collect()
         };
-        assert_eq!(left(&WorkerBuildSection { base_image: Some("debian:trixie-slim".into()), dockerfile_template: None, package_manager: None }), ["say"]);
-        assert_eq!(left(&WorkerBuildSection { base_image: Some("rockylinux:9".into()), dockerfile_template: None, package_manager: None }), ["libvips", "say"]);
+        assert_eq!(left(&WorkerBuildSection { base_image: Some("debian:trixie-slim".into()), dockerfile_template: None, package_manager: None, distro: None }), ["say"]);
+        assert_eq!(left(&WorkerBuildSection { base_image: Some("rockylinux:9".into()), dockerfile_template: None, package_manager: None, distro: None }), ["libvips", "say"]);
         std::fs::write(dir.path().join("Dockerfile.custom"), "FROM {{base_image}}\n{{install_runtime_system_packages}}\n").unwrap();
-        let custom = WorkerBuildSection { base_image: Some("debian:trixie-slim".into()), dockerfile_template: Some("Dockerfile.custom".into()), package_manager: None };
+        let custom = WorkerBuildSection { base_image: Some("debian:trixie-slim".into()), dockerfile_template: Some("Dockerfile.custom".into()), package_manager: None, distro: None };
         assert_eq!(left(&custom), ["libvips", "say"], "the template installs no build stage");
     }
 
@@ -1566,7 +1704,7 @@ mod tests {
         std::fs::write(node.join("mod.rs"), "// impl\n").unwrap();
         std::fs::write(node.join("deps.toml"), "[[needs]]\nname = \"python3\"\ncheck = [\"python3\"]\n[needs.install.apt]\ndebian_11 = [\"python3.9\"]\n").unwrap();
         let catalog = FsCatalog::discover(&dir.path().join("nodes")).unwrap();
-        let build = WorkerBuildSection { base_image: None, dockerfile_template: None, package_manager: None };
+        let build = WorkerBuildSection { base_image: None, dockerfile_template: None, package_manager: None, distro: None };
         let old: BTreeSet<String> = ["Old".to_string()].into();
         let needs = crate::codegen::node_needs(&old, &catalog).unwrap();
         let err = emit(&build, dir.path(), &catalog, &old, &needs, "worker_test", "weft-builder-base:x", &nothing_baked())
@@ -1577,7 +1715,8 @@ mod tests {
     }
 
     /// A fake cargo target dir for the sweep: `release/` and the JSON
-    /// messages a build wrote, each unit named by a sixteen-hex hash.
+    /// messages a build wrote, each unit a folder
+    /// `build/<package>/<sixteen-hex hash>/`.
     struct FakeCache {
         _root: tempfile::TempDir,
         release: std::path::PathBuf,
@@ -1589,62 +1728,61 @@ mod tests {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let release = root.path().join("release");
-            for dir in ["deps", ".fingerprint", "build"] {
-                std::fs::create_dir_all(release.join(dir)).unwrap();
-            }
+            std::fs::create_dir_all(release.join("build")).unwrap();
             let script = root.path().join(CACHE_GC_SCRIPT_NAME);
             std::fs::write(&script, CACHE_GC_SCRIPT).unwrap();
             let messages = root.path().join("messages.json");
             Self { release, messages, script, _root: root }
         }
 
-        fn deps(&self) -> std::path::PathBuf {
-            self.release.join("deps")
+        fn unit(&self, package: &str, hash: &str) -> std::path::PathBuf {
+            self.release.join("build").join(package).join(hash)
         }
 
-        fn fingerprints(&self) -> std::path::PathBuf {
-            self.release.join(".fingerprint")
+        /// A unit of `package` holding `files` in its `out/`.
+        fn write(&self, package: &str, hash: &str, files: &[String]) {
+            let unit = self.unit(package, hash);
+            std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            std::fs::create_dir_all(unit.join("out")).unwrap();
+            for file in files {
+                std::fs::write(unit.join("out").join(file), b"x").unwrap();
+            }
         }
 
         /// A library unit of `package`: its outputs and dep-info under the
-        /// crate's name (`_` where the package has `-`), its fingerprint
-        /// under the package's.
+        /// crate's name (`_` where the package has `-`).
         fn lib(&self, package: &str, hash: &str) {
             let krate = package.replace('-', "_");
-            for file in [format!("lib{krate}-{hash}.rlib"), format!("lib{krate}-{hash}.rmeta"), format!("{krate}-{hash}.d")] {
-                std::fs::write(self.deps().join(file), b"x").unwrap();
-            }
-            std::fs::create_dir_all(self.fingerprints().join(format!("{package}-{hash}"))).unwrap();
+            self.write(package, hash, &[format!("lib{krate}-{hash}.rlib"), format!("lib{krate}-{hash}.rmeta"), format!("{krate}-{hash}.d")]);
         }
 
         /// A binary unit, and the hard link of it cargo puts at the top
         /// of `release/` when it is what the build asked for.
-        fn bin(&self, krate: &str, hash: &str, linked_as: Option<&str>) {
-            let unit = self.deps().join(format!("{krate}-{hash}"));
-            std::fs::write(&unit, b"bin").unwrap();
-            std::fs::write(self.deps().join(format!("{krate}-{hash}.d")), b"x").unwrap();
-            std::fs::create_dir_all(self.fingerprints().join(format!("{krate}-{hash}"))).unwrap();
+        fn bin(&self, package: &str, hash: &str, linked_as: Option<&str>) {
+            let krate = package.replace('-', "_");
+            self.write(package, hash, &[krate.clone(), format!("{krate}.d")]);
             if let Some(name) = linked_as {
-                std::fs::hard_link(&unit, self.release.join(name)).unwrap();
+                std::fs::hard_link(self.unit(package, hash).join("out").join(krate), self.release.join(name)).unwrap();
             }
         }
 
-        /// The messages of a build that used `libs` (crate, hash), ran
-        /// the build script units `scripts` (`build/<dir>`), and linked
-        /// `top` at the top of `release/`, the way cargo writes them
-        /// (fresh units included).
-        fn used(&self, libs: &[(&str, &str)], scripts: &[&str], top: &str) {
+        /// The messages of a build that used the library units `libs`
+        /// (package, hash), ran the build script units `scripts` (package,
+        /// hash), and linked `top` at the top of `release/`, the way cargo
+        /// writes them (fresh units included).
+        fn used(&self, libs: &[(&str, &str)], scripts: &[(&str, &str)], top: &str) {
             let release = self.release.display();
             let mut lines: Vec<String> = libs
                 .iter()
-                .map(|(krate, hash)| {
+                .map(|(package, hash)| {
+                    let krate = package.replace('-', "_");
                     format!(
-                        r#"{{"reason":"compiler-artifact","filenames":["{release}/deps/lib{krate}-{hash}.rlib","{release}/deps/lib{krate}-{hash}.rmeta"],"executable":null,"fresh":true}}"#
+                        r#"{{"reason":"compiler-artifact","filenames":["{release}/build/{package}/{hash}/out/lib{krate}-{hash}.rlib","{release}/build/{package}/{hash}/out/lib{krate}-{hash}.rmeta"],"executable":null,"fresh":true}}"#
                     )
                 })
                 .collect();
-            for dir in scripts {
-                lines.push(format!(r#"{{"reason":"build-script-executed","out_dir":"{release}/build/{dir}/out"}}"#));
+            for (package, hash) in scripts {
+                lines.push(format!(r#"{{"reason":"build-script-executed","out_dir":"{release}/build/{package}/{hash}/out"}}"#));
             }
             lines.push(format!(r#"{{"reason":"compiler-artifact","filenames":["{release}/{top}"],"executable":"{release}/{top}","fresh":false}}"#));
             lines.push(r#"{"reason":"build-finished","success":true}"#.to_string());
@@ -1679,7 +1817,8 @@ mod tests {
     /// (known only through the hard link), the build scripts it ran, and
     /// as many incremental directories per crate as it used units of
     /// that crate; a superseded dependency version, an engine unit of an
-    /// older lock and an older binary go, fingerprints included.
+    /// older lock and an older binary go whole, and so does the folder of
+    /// a package none of whose units is left.
     #[test]
     fn a_this_build_sweep_keeps_exactly_what_the_build_used() {
         let cache = FakeCache::new();
@@ -1687,34 +1826,29 @@ mod tests {
         cache.lib("serde", H[1]); // an older version: goes
         cache.lib("weft-core", H[2]); // used
         cache.lib("weft-core", H[3]); // built against an older lock: goes
-        cache.bin("weft_runtime", H[4], Some("weft-runtime")); // linked by this build
-        cache.bin("weft_runtime", H[5], None); // an older link: goes
-        let build = cache.release.join("build");
-        for dir in [format!("ring-{}", H[6]), format!("ring-{}", H[7])] {
-            std::fs::create_dir_all(build.join(&dir).join("out")).unwrap();
-        }
-        std::fs::write(cache.deps().join("not-a-unit.txt"), b"x").unwrap();
+        cache.bin("weft-runtime", H[4], Some("weft-runtime")); // linked by this build
+        cache.bin("weft-runtime", H[5], None); // an older link: goes
+        cache.write("ring", H[6], &[]); // a build script this build ran
+        cache.write("ring", H[7], &[]); // one it did not: goes
+        cache.lib("gone-crate", H[7]); // a package the build no longer has
+        std::fs::write(cache.release.join("build/serde/not-a-unit.txt"), b"x").unwrap();
         let incremental = cache.release.join("incremental");
         for (dir, days) in [("weft_core-newest", 0), ("weft_core-older", 2), ("weft_runtime-x", 1), ("gone_crate-y", 0)] {
             std::fs::create_dir_all(incremental.join(dir)).unwrap();
             cache.age(&incremental.join(dir), days);
         }
-        cache.used(&[("serde", H[0]), ("weft_core", H[2])], &[&format!("ring-{}", H[6])], "weft-runtime");
+        cache.used(&[("serde", H[0]), ("weft-core", H[2])], &[("ring", H[6])], "weft-runtime");
 
         cache.sweep(&["this-build"]);
 
-        let deps = cache.deps();
-        for kept in [format!("libserde-{}.rlib", H[0]), format!("weft_core-{}.d", H[2]), format!("weft_runtime-{}", H[4])] {
-            assert!(deps.join(&kept).exists(), "{kept} was used and stays");
+        for (package, hash) in [("serde", H[0]), ("weft-core", H[2]), ("weft-runtime", H[4]), ("ring", H[6])] {
+            assert!(cache.unit(package, hash).join("fingerprint").exists(), "{package} {hash} was used and stays");
         }
-        for gone in [format!("libserde-{}.rlib", H[1]), format!("serde-{}.d", H[1]), format!("libweft_core-{}.rmeta", H[3]), format!("weft_runtime-{}", H[5])] {
-            assert!(!deps.join(&gone).exists(), "{gone} was not used and goes");
+        for (package, hash) in [("serde", H[1]), ("weft-core", H[3]), ("weft-runtime", H[5]), ("ring", H[7])] {
+            assert!(!cache.unit(package, hash).exists(), "{package} {hash} was not used and goes");
         }
-        let fingerprints = cache.fingerprints();
-        assert!(fingerprints.join(format!("weft-core-{}", H[2])).exists() && fingerprints.join(format!("weft_runtime-{}", H[4])).exists());
-        assert!(!fingerprints.join(format!("weft-core-{}", H[3])).exists() && !fingerprints.join(format!("serde-{}", H[1])).exists());
-        assert!(build.join(format!("ring-{}", H[6])).exists() && !build.join(format!("ring-{}", H[7])).exists());
-        assert!(deps.join("not-a-unit.txt").exists(), "a file no hash names is not the sweep's business");
+        assert!(!cache.release.join("build/gone-crate").exists(), "a package with no unit left leaves no folder");
+        assert!(cache.release.join("build/serde/not-a-unit.txt").exists(), "a file no hash names is not the sweep's business");
         assert!(cache.release.join("weft-runtime").exists(), "the linked binary stays");
         assert!(incremental.join("weft_core-newest").exists() && incremental.join("weft_runtime-x").exists());
         assert!(!incremental.join("weft_core-older").exists(), "one weft_core unit used, one incremental dir kept");
@@ -1729,13 +1863,13 @@ mod tests {
     fn a_this_build_sweep_that_cannot_see_the_whole_build_removes_nothing() {
         let cache = FakeCache::new();
         cache.lib("serde", H[1]);
-        cache.bin("weft_runtime", H[4], None);
+        cache.bin("weft-runtime", H[4], None);
         std::fs::write(cache.release.join("weft-runtime"), b"a copy").unwrap();
         cache.sweep(&["this-build"]);
-        assert!(cache.deps().join(format!("libserde-{}.rlib", H[1])).exists(), "no messages: nothing goes");
+        assert!(cache.unit("serde", H[1]).exists(), "no messages: nothing goes");
         cache.used(&[("serde", H[0])], &[], "weft-runtime");
         cache.sweep(&["this-build"]);
-        assert!(cache.deps().join(format!("libserde-{}.rlib", H[1])).exists(), "an untraced binary: nothing goes");
-        assert!(cache.deps().join(format!("weft_runtime-{}", H[4])).exists());
+        assert!(cache.unit("serde", H[1]).exists(), "an untraced binary: nothing goes");
+        assert!(cache.unit("weft-runtime", H[4]).exists());
     }
 }

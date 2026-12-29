@@ -8,11 +8,6 @@ repository.workspace = true
 # The local implementation of the translation layer's traits
 # (`weft-platform-traits`): plain processes and the local Docker daemon.
 
-[features]
-default = []
-# The fakes (`docker::fake`) for other crates' tests.
-test-helpers = []
-
 [dependencies]
 weft-platform-traits = { workspace = true }
 weft-core = { workspace = true }
@@ -20,6 +15,8 @@ weft-core = { workspace = true }
 chrono = { workspace = true }
 # The `alarm` table the local alarm keeps its wakes in.
 weft-task-store = { workspace = true }
+weft-task-wire = { workspace = true }
+weft-process = { workspace = true }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
 reqwest = { workspace = true }
@@ -42,10 +39,7 @@ weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
-# The database tests build their tables with `apply_groups`.
-weft-task-store = { workspace = true, features = ["migrate", "test-helpers"] }
 axum = { workspace = true }
-weft-platform-traits = { workspace = true, features = ["test-helpers"] }
 # `#[weft_db_macros::test]` hands each Layer-3 test a fresh database of
 # its own on $DATABASE_URL, dropped after.
 weft-db-macros = { workspace = true }

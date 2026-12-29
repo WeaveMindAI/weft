@@ -21,14 +21,14 @@ use weft_dispatcher::store::RunStore;
 use weft_core::working_copy::{Expect, Head, WorkingChange};
 use weft_dispatcher::versions::{version_id, PostgresVersionStore, VersionRow, VersionStoreOps};
 use weft_dispatcher::working_copies::{PostgresWorkingCopyStore, WorkingCopyStoreOps, Write, Written};
-use weft_journal::record::{Queued, Then};
+use weft_journal_store::record::{Queued, Then};
 use weft_journal::RunEvent;
 use weft_task_store::db::{Client as _, Pool};
 
 const TENANT: &str = "tenant-1";
 
 async fn setup(pool: &Pool) -> (PostgresStore, weft_dispatcher::ProjectStore, PostgresVersionStore) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let store = PostgresStore::from_pool(pool.clone());
     let projects: weft_dispatcher::ProjectStore =
         std::sync::Arc::new(weft_dispatcher::PostgresProjectStore::new(pool.clone()));
@@ -336,7 +336,7 @@ async fn deleting_versions_takes_their_runs_out_of_the_tree(pool: Pool) {
     let r2 = start_run(&store, project, &child.id, None, Some(&RunSpec::default()), 4).await;
     for run in [r1, r2] {
         let written = store.append(run, &[RunEvent::RunCompleted { run_id: run, at_unix: 5 }], Then::Stays).await.unwrap();
-        assert!(matches!(written, weft_journal::record::Appended::At(_)));
+        assert!(matches!(written, weft_journal_store::record::Appended::At(_)));
     }
     versions.delete_versions(project, std::slice::from_ref(&child.id)).await.unwrap();
     assert!(versions.run(r2).await.unwrap().is_none());

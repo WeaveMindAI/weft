@@ -569,7 +569,6 @@ export interface NodeFiring {
 	id: string;
 	nodeId: string;
 	status: NodeFiringStatus;
-	pulseId: string;
 	error?: string;
 	callbackId?: string;
 	startedAt: number;
@@ -606,8 +605,6 @@ export interface NodeFiring {
 	/// The changes this firing made to stored files, in the order they
 	/// landed (deduped on key + produced version across replay and live).
 	fileEdits?: import('../../../protocol').FileEditWire[];
-	logs: unknown[];
-	runId: string;
 	frames: Frame[];
 	/// Frame stack serialized as JSON, used to correlate completion
 	/// events to the right running row when several firings run
@@ -885,8 +882,6 @@ export interface ProjectDefinition {
 	// Derived in-memory from weftCode (not stored)
 	nodes: NodeInstance[];
 	edges: Edge[];
-	createdAt: string;
-	updatedAt: string;
 }
 
 // =============================================================================
@@ -914,11 +909,10 @@ export interface NodeDataUpdates {
 	/// (`self.<port> = <value>`); null removes the line. Becomes a
 	/// `set_metadata_value` op, after any header change in the same update.
 	metadataValue?: { port: string; value: unknown };
-	/// Set ONLY when the user dragged the resize handle. The host re-runs ELK on a
-	/// resize (neighbours make room), so this must distinguish a real user resize
-	/// from a programmatic dimension write (min-height auto-enforce, a rebuild after
-	/// a move), which carry width/height too but must NOT trigger a relayout.
-	resized?: boolean;
+	/// Set ONLY when the user let go of a resize handle: the size and the
+	/// place the handle left the box at (a handle on the top or the left
+	/// edge moves the box too). The only way a size is saved.
+	resized?: { x: number; y: number; width: number; height: number };
 }
 
 /** Resolve a container node's kind. Returns null for non-containers.

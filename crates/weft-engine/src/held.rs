@@ -10,7 +10,7 @@
 //! every change to them down the worker's line (`weft_broker_client::line`:
 //! an infra copy that changes status or address, a connection, a pick or
 //! an instance value that changes), so the worker keeps each answer until
-//! then (`weft_task_store::held_copy`), and keeps nothing while the line is
+//! then (`weft_task_wire::held_copy`), and keeps nothing while the line is
 //! down.
 //!
 //! The broker stays the judge: what is kept is exactly what it answered,
@@ -31,8 +31,8 @@ use weft_broker_client::protocol::{
 };
 use weft_core::infra::{EndpointAddress, InfraHandle};
 use weft_core::instance::InstanceId;
-use weft_task_store::held_copy::{Changed, HeldCopy};
-use weft_task_store::InfraReader;
+use weft_task_wire::held_copy::{Changed, HeldCopy};
+use weft_task_wire::InfraReader;
 
 use crate::context::AccessBroker;
 
@@ -261,7 +261,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::broadcast;
-    use weft_task_store::pg_signal::{Heard, Subscription};
+    use weft_task_wire::pg_signal::{Heard, Subscription};
 
     /// Counts the reads that reached it, and answers every address with
     /// `address`.

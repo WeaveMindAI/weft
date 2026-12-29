@@ -32,7 +32,7 @@ const PAGE: usize = 2;
 
 /// `events`, all of one run, as a record whose every event is a row of its
 /// own, read after row `after` a page at a time, as the broker's record
-/// answers (`weft_journal::record::read_page`).
+/// answers (`weft_journal_store::record::read_page`).
 pub(crate) fn page_of(events: &[RunEvent], after: Option<i32>) -> RawRecord {
     let rows = events
         .iter()

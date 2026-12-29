@@ -146,6 +146,9 @@ impl ProjectSecret {
     }
 
     /// The project's secret a worker was given (`WEFT_PROJECT_SECRET`).
+    // SYNC: WEFT_PROJECT_SECRET <-> crates/weft-process/src/worker.rs (PROJECT_SECRET_ENV),
+    //       crates/weft-compiler/src/codegen.rs (the generated main's Args),
+    //       crates/weft-cli/src/commands/daemon.rs (edge_config)
     pub fn from_env() -> Result<Self, String> {
         let raw = std::env::var("WEFT_PROJECT_SECRET").map_err(|_| "WEFT_PROJECT_SECRET is required".to_string())?;
         Self::from_hex(&raw).map_err(|e| format!("WEFT_PROJECT_SECRET: {e}"))
@@ -166,7 +169,7 @@ impl ProjectSecret {
     }
 
     /// The key weft's own calls to the project's workers carry, hex
-    /// (`weft_platform_traits::WORKER_AUTH_HEADER`).
+    /// (`weft_process::WORKER_AUTH_HEADER`).
     pub fn worker_door_key(&self) -> String {
         crate::access::hex_of(&signed_token::derive_key(&self.0, "worker-door"))
     }

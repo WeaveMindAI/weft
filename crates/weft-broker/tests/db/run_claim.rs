@@ -1,5 +1,5 @@
 //! Layer-3 contract test for a worker claiming a queued run
-//! (`weft_journal::record::claim`, behind `POST /v1/run/claim`), against
+//! (`weft_journal_store::record::claim`, behind `POST /v1/run/claim`), against
 //! a REAL Postgres: the claim and the end of what `weft status` shows of
 //! the project's workers commit together.
 
@@ -8,18 +8,18 @@ use weft_dispatcher::store::RunStore;
 use weft_journal::RunEvent;
 use weft_task_store::unanswered::{failed, Callee};
 
-const PROJECT: uuid::Uuid = uuid::Uuid::from_u128(1);
-const TENANT: &str = "t1";
+pub(crate) const PROJECT: uuid::Uuid = uuid::Uuid::from_u128(1);
+pub(crate) const TENANT: &str = "t1";
 
 /// The schema, the project, and one run of it queued.
-async fn queued(pool: &Pool) -> weft_core::RunId {
+pub(crate) async fn queued(pool: &Pool) -> weft_core::RunId {
     queued_running(pool, Some("def-1"), Some("bin-1")).await
 }
 
 /// [`queued`], running the program `definition_hash` on the build
 /// `binary_hash` (`None` both for a run of no program, a node test's).
 async fn queued_running(pool: &Pool, definition_hash: Option<&str>, binary_hash: Option<&str>) -> weft_core::RunId {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     pool.execute(
         "INSERT INTO project (id, name, tenant_id, status, project_json, updated_at, project_json_version, resync_version, running_build_inputs_version) \
          VALUES ($1, 'p', $2, 'registered', '{}', 0, $3, 1, 1)",
@@ -48,7 +48,7 @@ async fn queued_running(pool: &Pool, definition_hash: Option<&str>, binary_hash:
         settings: Default::default(),
         at_unix: 0,
     };
-    let queued = weft_journal::record::Queued {
+    let queued = weft_journal_store::record::Queued {
         events: std::slice::from_ref(&birth),
         tenant: TENANT,
         keep_for: weft_core::run_settings::KeepFor::WEFT_DEFAULT,
@@ -94,13 +94,13 @@ async fn a_claim_and_the_end_of_its_workers_failure_land_together(pool: Pool) {
     .await
     .unwrap();
     let conn = pool.get().await.unwrap();
-    assert!(weft_journal::record::claim(&conn, run_id, PROJECT, "w1").await.is_err());
+    assert!(weft_journal_store::record::claim(&conn, run_id, PROJECT, "w1").await.is_err());
     assert_eq!(standing(&pool, run_id).await, before, "the claim went with its clearing");
     assert!(workers_written(&pool).await);
 
     // The clearing goes through: both are kept.
     pool.batch_execute("DROP TRIGGER refuse ON unanswered_call").await.unwrap();
-    let claimed = weft_journal::record::claim(&conn, run_id, PROJECT, "w1").await.unwrap().expect("claimed");
+    let claimed = weft_journal_store::record::claim(&conn, run_id, PROJECT, "w1").await.unwrap().expect("claimed");
     assert_eq!(standing(&pool, run_id).await, ("running".to_string(), claimed.epoch, false));
     assert!(!workers_written(&pool).await, "the last run its workers failed reached one");
 }
@@ -112,7 +112,7 @@ async fn a_run_of_no_program_is_refused_with_nothing_claimed(pool: Pool) {
     let run_id = queued_running(&pool, None, None).await;
     let before = standing(&pool, run_id).await;
     let conn = pool.get().await.unwrap();
-    let refused = weft_journal::record::claim(&conn, run_id, PROJECT, "w1").await.unwrap_err();
+    let refused = weft_journal_store::record::claim(&conn, run_id, PROJECT, "w1").await.unwrap_err();
     assert!(format!("{refused:#}").contains("runs no program"), "{refused:#}");
     assert_eq!(standing(&pool, run_id).await, before, "nothing of the claim was written");
     let owner: Option<String> = pool.scalar("SELECT owner FROM run WHERE run_id = $1", &[&run_id]).await.unwrap();

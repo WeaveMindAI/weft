@@ -218,9 +218,10 @@ program for a missing need, look at the `[build.worker]` section of
 `weft.toml`, which the worker's image on the cloud is built from:
 
 - `base_image`: the image it starts from, `debian:trixie-slim` when unset.
-  On any Debian 13 (trixie) image the build starts from weft's prebuilt
-  compiler image; on any other, an older Debian included, it installs Rust
-  and compiles the worker inside that image, which takes longer.
+  When weft knows the image's release is `debian_13` (see `distro`), the
+  build starts from weft's prebuilt compiler image; on any other, an older
+  Debian or a release weft cannot tell included, it installs Rust and
+  compiles the worker inside that image, which takes longer.
 - `dockerfile_template`: the path, from the project folder, to a Dockerfile
   used instead of weft's. A missing file fails the build naming the path.
   Without the `{{install_runtime_system_packages}}` placeholder in it, every
@@ -233,12 +234,22 @@ program for a missing need, look at the `[build.worker]` section of
   `docker.io/library/python:3.12` needs it and `python:3.12` does not);
   without it the build fails with `base_image ... is of no family weft
   knows`. When set, it wins over the family weft reads from the name.
+- `distro`: which release the image is, written as the key a node's
+  `deps.toml` names its packages under (`debian_13`, `ubuntu_24_04`,
+  `rocky_9`). weft reads it from the image's tag when the tag names a
+  release (`debian:bookworm-slim`, `ubuntu:24.04`). A tag that names none
+  (`debian:latest`, no tag, an image pinned by digest alone) leaves the
+  release unknown: a node whose packages differ by release then fails the
+  build with a message naming `[build.worker] distro`, and a Debian 13
+  image pinned by digest alone (`debian@sha256:...`) no longer starts from
+  the prebuilt compiler image until `distro = "debian_13"` is set. When
+  set, it wins over the tag.
 
 A build that fails with `none matches the project's base image` means a
 node's need has packages for this manager but not for this distro: add a
 `default` (or that distro key) under `[needs.install.<manager>]` in the
-node's `deps.toml`. If any of the three is set, the cloud builds an image
-for this project alone. A local run never builds this image, so a project
+node's `deps.toml`. If any of these four keys is set, the cloud builds an
+image for this project alone. A local run never builds this image, so a project
 proven on this machine can still fail its cloud build on this section.
 
 ## A project's frontend: `weft frontend`

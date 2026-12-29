@@ -9,7 +9,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use weft_task_store::db::{Client as _, Pool};
 use weft_platform_local::{Deliver, EarlierDeliveries, LocalAlarm, NotTaken};
-use weft_platform_traits::{Alarm, CoreRole, Wake, WakeCall, WakeQueue};
+use weft_platform_traits::{Alarm, Wake, WakeCall, WakeQueue};
+use weft_process::CoreRole;
 
 #[derive(Default)]
 struct Recorder {
@@ -36,7 +37,7 @@ impl Deliver for Recorder {
 }
 
 async fn schema(pool: &Pool) {
-    weft_task_store::apply_groups(pool, &[&weft_task_store::alarm::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(pool, &[&weft_task_store::alarm::GROUP]).await;
 }
 
 fn wake(at: i64) -> Wake {

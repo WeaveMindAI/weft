@@ -13,8 +13,9 @@ use std::sync::Arc;
 use anyhow::Context;
 use tracing::info;
 use weft_platform_traits::config::InstallConfig;
-use weft_platform_traits::CoreRole;
-use weft_task_store::drain::{DrainLoop, WakeOn};
+use weft_process::CoreRole;
+use weft_task_store::drain::DrainLoop;
+use weft_task_wire::wake::WakeOn;
 
 use crate::store::postgres::PostgresStore;
 use crate::listener::ListenerClient;
@@ -136,7 +137,7 @@ pub const DISPATCHER_CHANNELS: &[&str] = &[
     weft_broker_client::lifecycle_command::INFRA_COMMAND_CHANNEL,
     crate::infra_event_bridge::INFRA_EVENT_CHANNEL,
     weft_task_store::runs::EVENTS_CHANNEL,
-    weft_task_store::parked_fires::PARKED_FIRE_CHANNEL,
+    weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL,
     crate::working_copies::WORKING_COPY_CHANNEL,
     crate::reaper::STORAGE_SWEEP_CHANNEL,
     crate::display_feeds::LOOK_NOW_CHANNEL,
@@ -185,11 +186,11 @@ pub struct DispatcherSettings<'a> {
     /// See `DispatcherState::holder_news`.
     pub holder_news: Arc<dyn weft_platform_traits::HolderNews>,
     /// The dispatcher's identity for its calls to the other roles.
-    pub tokens: Arc<dyn weft_platform_traits::IdentityTokens>,
+    pub tokens: Arc<dyn weft_process::IdentityTokens>,
     /// See `DispatcherState::booking`.
     pub booking: Option<weft_task_store::drain::Booking>,
     /// See `DispatcherState::stopping`.
-    pub stopping: weft_task_store::stopping::Stopping,
+    pub stopping: weft_task_wire::stopping::Stopping,
 }
 
 /// Build the dispatcher state.
@@ -298,6 +299,8 @@ pub async fn build_state(settings: DispatcherSettings<'_>, defaults: Defaults) -
             _ => None,
         },
         edge: config.edge,
+        token_guessers: Arc::default(),
+        key_guessers: Arc::new(crate::entry_limits::Blocked::at(crate::entry_limits::Door::Management)),
         broker: RoleClient::new(CoreRole::Broker, addresses.broker.clone(), tokens.clone(), http.clone()),
         broker_line: weft_broker_client::BrokerLink::new(
             addresses.broker.clone(),
@@ -350,9 +353,9 @@ pub fn install_info(config: &InstallConfig) -> weft_core::install::InstallInfo {
     }
 }
 
-/// The executor of every task kind (`weft_task_store::TaskKind`).
+/// The executor of every task kind (`weft_task_wire::TaskKind`).
 pub fn task_registry() -> crate::task_executor::TaskRegistry {
-    use weft_task_store::TaskKind;
+    use weft_task_wire::TaskKind;
     crate::task_executor::TaskRegistry::every_kind(|kind| match kind {
         TaskKind::RegisterSignal => Arc::new(crate::task_kinds::RegisterSignalExecutor),
         TaskKind::WithdrawSignal => Arc::new(crate::task_kinds::WithdrawSignalExecutor),
@@ -465,7 +468,7 @@ async fn reclaim_after_infra_changes(state: DispatcherState) {
     let mut heard = state.signals.subscribe();
     loop {
         match heard.next().await {
-            Ok(weft_task_store::pg_signal::Heard::Signal { channel, .. }) if channel == crate::held::INFRA_STATUS_CHANNEL => {
+            Ok(weft_task_wire::pg_signal::Heard::Signal { channel, .. }) if channel == crate::held::INFRA_STATUS_CHANNEL => {
                 state.builder.prunes.request(&state, None);
             }
             Ok(_) => {}

@@ -6,7 +6,7 @@
 
 locals {
   # Every role that is a service of its own.
-  # SYNC: these roles <-> crates/weft-platform-traits/src/roles.rs (CoreRole)
+  # SYNC: these roles <-> crates/weft-process/src/role.rs (CoreRole)
   serverless_roles = ["dispatcher", "broker", "listener", "supervisor"]
   # A Cloud Run service's own address is fixed by its name, the project
   # number and the region.
@@ -155,6 +155,30 @@ resource "google_secret_manager_secret_version" "config" {
 
 resource "google_secret_manager_secret_iam_member" "core_reads_config" {
   secret_id = google_secret_manager_secret.config.id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = local.core
+}
+
+# The install config as this run would write it, in a secret of its own
+# that only a database reset reads (the workflow's history step, before
+# any role is deployed): the roles' own still holds what the weft running
+# now reads until the cloud is created, and the reset needs one this weft
+# can read to find what the install started for its projects.
+resource "google_secret_manager_secret" "reset_config" {
+  secret_id = "${var.name}-reset-config"
+  replication {
+    auto {}
+  }
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_secret_manager_secret_version" "reset_config" {
+  secret      = google_secret_manager_secret.reset_config.id
+  secret_data = jsonencode(local.install_config)
+}
+
+resource "google_secret_manager_secret_iam_member" "core_reads_reset_config" {
+  secret_id = google_secret_manager_secret.reset_config.id
   role      = "roles/secretmanager.secretAccessor"
   member    = local.core
 }

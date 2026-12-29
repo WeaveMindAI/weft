@@ -30,7 +30,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use weft_platform_traits::config::GcpPlatform;
 use weft_platform_traits::runner::{PlatformRefused, WorkerWontStart};
-use weft_platform_traits::{Patience, Runner, WorkerEndpoint, WorkerSettings, WorkerStarting, WorkerTarget};
+use weft_platform_traits::{HeldWorkers, Patience, Runner, WorkerEndpoint, WorkerSettings, WorkerStarting, WorkerTarget};
+use weft_process::worker;
 
 use crate::api::{is_status, Google};
 use crate::names;
@@ -433,8 +434,9 @@ pub struct CloudRunRunner {
     edge: weft_platform_traits::config::EdgeConfig,
     /// The install's caller-ticket secret, decoded: what each project's own
     /// secret is derived from (`weft_core::caller_token::ProjectSecret`). A
-    /// worker is given only its project's.
-    install_secret: Arc<Vec<u8>>,
+    /// worker is given only its project's. `None` in a runner built only
+    /// to list and remove ([`CloudRunRunner::for_removal`]).
+    install_secret: Option<Arc<Vec<u8>>>,
     /// One change at a time per service in this process. Only spares
     /// duplicate work and needless conflicts: every change is made against
     /// the service as Cloud Run holds it (its `etag`), since another
@@ -461,11 +463,24 @@ impl CloudRunRunner {
             broker_url,
             install,
             edge,
-            install_secret: Arc::new(install_secret),
+            install_secret: Some(Arc::new(install_secret)),
             changing: Arc::default(),
             known: Arc::default(),
             flights: Arc::new(Flights::new(CALLER_HOLD)),
         }
+    }
+
+    /// A runner that lists and removes what runs the projects' workers
+    /// and starts none: what a database reset takes, which runs before
+    /// the install's roles and holds no secret of theirs.
+    pub fn for_removal(
+        google: Google,
+        gcp: GcpPlatform,
+        broker_url: String,
+        install: weft_core::infra::Install,
+        edge: weft_platform_traits::config::EdgeConfig,
+    ) -> Self {
+        Self { install_secret: None, ..Self::new(google, gcp, broker_url, install, edge, Vec::new()) }
     }
 
     fn run_base(&self) -> String {
@@ -485,8 +500,11 @@ impl CloudRunRunner {
     }
 
     /// `project`'s own secret, which its workers hold.
-    fn secret_of(&self, project: uuid::Uuid) -> weft_core::caller_token::ProjectSecret {
-        weft_core::caller_token::ProjectSecret::of(&self.install_secret, project)
+    fn secret_of(&self, project: uuid::Uuid) -> anyhow::Result<weft_core::caller_token::ProjectSecret> {
+        let install = self.install_secret.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("this runner was built to list and remove workers (a database reset) and holds no install secret, so it starts and reaches none")
+        })?;
+        Ok(weft_core::caller_token::ProjectSecret::of(install, project))
     }
 
     /// The account `project`'s workers run as. It needs no grant: what a
@@ -495,34 +513,28 @@ impl CloudRunRunner {
         crate::accounts::ensure_project_account(&self.google, &self.gcp, project, &[]).await
     }
 
-    // SYNC: the worker's environment <-> crates/weft-compiler/src/codegen.rs (write_main_rs Args),
-    //       crates/weft-platform-local/src/runner.rs (worker_env),
-    //       crates/weft-core/src/caller_token.rs (ProjectSecret::from_env),
-    //       crates/weft-engine/src/worker.rs (identity_from_env),
-    //       crates/weft-engine/src/test_runner.rs (Args::Serve run_cap_secs, the test server's WEFT_RUN_CAP_SECS),
-    //       crates/weft-core/src/needs.rs (NEEDS_FROM_ENV)
-    fn container(&self, target: &WorkerTarget) -> Value {
-        let secret = self.secret_of(target.project);
-        let mut env = vec![
-            json!({ "name": "WEFT_PROJECT_ID", "value": target.project.to_string() }),
-            json!({ "name": "WEFT_TENANT_ID", "value": target.tenant }),
-            json!({ "name": "WEFT_BROKER_URL", "value": self.broker_url }),
-            json!({ "name": "WEFT_WORKER_IDENTITY", "value": "gcp-metadata" }),
-            json!({ "name": "WEFT_PROJECT_SECRET", "value": secret.to_hex() }),
+    /// The worker's container: its environment is what every platform
+    /// sets (`weft_process::worker::WorkerEnv`) and Cloud Run's own two.
+    fn container(&self, target: &WorkerTarget) -> anyhow::Result<Value> {
+        let shared = worker::WorkerEnv {
+            project: target.project,
+            tenant: target.tenant.clone(),
+            broker_url: self.broker_url.clone(),
+            identity: weft_process::ProcessIdentity::GcpMetadata,
+            project_secret: self.secret_of(target.project)?.to_hex(),
             // Google's front end appends the caller's address, the way it
             // does for the install's own public door.
-            json!({ "name": "WEFT_TRUSTED_HOPS", "value": self.edge.trusted_proxy_hops.public.to_string() }),
-            json!({ "name": "WEFT_INVALID_TOKENS_PER_MINUTE", "value": weft_platform_traits::config::invalid_tokens_env(self.edge.invalid_tokens_per_minute) }),
-            json!({ "name": weft_core::needs::NEEDS_FROM_ENV, "value": weft_core::needs::NeedsFrom::Image.env_value() }),
-        ];
-        env.extend(target.settings.worker_env().into_iter().map(|(name, value)| json!({ "name": name, "value": value })));
-        if let Some(binary_hash) = &target.binary_hash {
-            env.push(json!({ "name": "WEFT_BINARY_HASH", "value": binary_hash }));
-        }
-        env.push(json!({ "name": "WEFT_RUN_CAP_SECS", "value": REQUEST_CAP.as_secs().to_string() }));
+            trusted_hops: self.edge.trusted_proxy_hops.public,
+            invalid_tokens_per_minute: self.edge.invalid_tokens_per_minute,
+            needs_from: weft_core::needs::NeedsFrom::Image,
+            settings: target.settings.worker_env(),
+            binary_hash: target.binary_hash.clone(),
+        };
+        let mut env: Vec<Value> = shared.to_env().into_iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
+        env.push(json!({ "name": worker::RUN_CAP_SECS_ENV, "value": REQUEST_CAP.as_secs().to_string() }));
         // Cloud Run may stop an instance no request holds open, so a run
         // left with no caller moves under weft's own held call.
-        env.push(json!({ "name": "WEFT_RESUME_WHEN_CALLER_LEAVES", "value": "true" }));
+        env.push(json!({ "name": worker::RESUME_WHEN_CALLER_LEAVES_ENV, "value": "true" }));
         let mut c = json!({
             "image": target.image,
             "env": env,
@@ -536,7 +548,7 @@ impl CloudRunRunner {
         c["ports"] = json!([{ "containerPort": WORKER_PORT }]);
         c["resources"]["cpuIdle"] = json!(!target.settings.cpu_always_allocated);
         c["resources"]["startupCpuBoost"] = json!(target.settings.startup_boost);
-        c
+        Ok(c)
     }
 
     fn vpc(&self) -> Value {
@@ -559,9 +571,10 @@ impl CloudRunRunner {
     }
 
     /// The revision `revision` running `target`, as the service's template.
-    fn revision_template(&self, target: &WorkerTarget, account: &str, revision: &str) -> Value {
+    fn revision_template(&self, target: &WorkerTarget, account: &str, revision: &str) -> anyhow::Result<Value> {
         let s: &WorkerSettings = &target.settings;
-        json!({
+        let container = self.container(target)?;
+        Ok(json!({
             "revision": revision,
             "labels": { "weft-image": names::image_hash(&target.image), "weft-tag": Self::tag_of(target) },
             "serviceAccount": account,
@@ -570,8 +583,8 @@ impl CloudRunRunner {
             "maxInstanceRequestConcurrency": s.concurrency,
             "timeout": format!("{}s", REQUEST_CAP.as_secs()),
             "vpcAccess": self.vpc(),
-            "containers": [self.container(target)],
-        })
+            "containers": [container],
+        }))
     }
 
     /// The project's service as weft writes it: open to every caller (the
@@ -681,7 +694,7 @@ impl CloudRunRunner {
                         // this process may have just written the service.
                         let found = self.google.get_opt(&url).await?;
                         let revision = format!("{service}-{tag}-{}", random_suffix());
-                        let template = self.revision_template(target, &account, &revision);
+                        let template = self.revision_template(target, &account, &revision)?;
                         let traffic = traffic_with(found.as_ref(), &tag, &revision, false);
                         let etag = found.as_ref().and_then(|f| f.get("etag")).and_then(Value::as_str);
                         let body = self.service_body(target.project, template, traffic, found.as_ref().map_or(0, warm_of), etag);
@@ -810,8 +823,10 @@ impl CloudRunRunner {
         }
     }
 
-    /// The names of the services labeled `label=value`.
-    async fn labeled(&self, label: &str, value: &str) -> anyhow::Result<Vec<String>> {
+    /// Every Cloud Run service carrying this install's label, each with
+    /// what its `weft-project` label says: the one listing every removal
+    /// and every question about what the install still runs starts from.
+    async fn ours(&self) -> anyhow::Result<Vec<Ours>> {
         let mut out = Vec::new();
         let mut page: Option<String> = None;
         loop {
@@ -823,10 +838,11 @@ impl CloudRunRunner {
             for item in listed.get("services").and_then(Value::as_array).into_iter().flatten() {
                 let labels = item.get("labels");
                 let ours = labels.and_then(|l| l.get(weft_core::infra::INSTALL_LABEL)).and_then(Value::as_str) == Some(self.install.label_value());
-                if ours && labels.and_then(|l| l.get(label)).and_then(Value::as_str) == Some(value) {
-                    if let Some(name) = item.get("name").and_then(Value::as_str) {
-                        out.push(name.to_string());
-                    }
+                if let (true, Some(name)) = (ours, item.get("name").and_then(Value::as_str)) {
+                    out.push(Ours {
+                        name: name.to_string(),
+                        project: labels.and_then(|l| l.get("weft-project")).and_then(Value::as_str).map(str::to_string),
+                    });
                 }
             }
             page = listed.get("nextPageToken").and_then(Value::as_str).map(str::to_string);
@@ -928,7 +944,7 @@ impl Runner for CloudRunRunner {
 
     async fn endpoint(&self, target: &WorkerTarget, patience: Patience) -> anyhow::Result<WorkerEndpoint> {
         let base_url = self.ensure(target, patience).await?;
-        Ok(WorkerEndpoint { base_url, bearer: self.secret_of(target.project).worker_door_key(), hold: None })
+        Ok(WorkerEndpoint { base_url, bearer: self.secret_of(target.project)?.worker_door_key(), hold: None })
     }
 
     async fn front(&self, target: &WorkerTarget, _port: Option<u16>) -> anyhow::Result<weft_core::projects::ProjectAddress> {
@@ -973,9 +989,9 @@ impl Runner for CloudRunRunner {
         self.known.lock().remove(&(names::worker_service(target.project), Self::tag_of(target)));
     }
 
-    async fn kill_workers(&self, _tenant: &str, project: uuid::Uuid) -> anyhow::Result<()> {
+    async fn kill_workers(&self, project: uuid::Uuid) -> anyhow::Result<()> {
         let value = project.simple().to_string();
-        let all = self.labeled("weft-project", &value).await.map_err(|e| anyhow::anyhow!(
+        let all = self.ours().await.map_err(|e| anyhow::anyhow!(
             "could not list the project's worker services ({e:#}); find them with `gcloud run services list \
              --project {} --region {} --filter=metadata.labels.weft-project={value}` and delete each with \
              `gcloud run services delete <name> --project {} --region {}`",
@@ -985,7 +1001,7 @@ impl Runner for CloudRunRunner {
         // Deleting a service stops its instances outright. Every one is
         // tried, so the error names all that are left.
         let mut left = Vec::new();
-        for name in all {
+        for name in all.into_iter().filter(|s| s.project.as_deref() == Some(value.as_str())).map(|s| s.name) {
             if let Err(e) = self.delete_all(vec![name.clone()]).await {
                 left.push((name.rsplit('/').next().unwrap_or(&name).to_string(), e));
             }
@@ -1002,25 +1018,100 @@ impl Runner for CloudRunRunner {
         )
     }
 
-    async fn retire(&self, _tenant: &str, project: uuid::Uuid) -> anyhow::Result<()> {
-        crate::accounts::revoke_project_account(&self.google, &self.gcp, project).await
+    async fn held_workers(&self) -> anyhow::Result<Vec<HeldWorkers>> {
+        held_workers_of(&self.ours().await?, &self.gcp)
+    }
+
+    async fn retire(&self, project: uuid::Uuid) -> anyhow::Result<()> {
+        // Named, so a person can delete it when weft cannot.
+        crate::accounts::revoke_project_account(&self.google, &self.gcp, project)
+            .await
+            .map_err(|e| e.context(format!("remove the service account {}", names::project_account_email(project, &self.gcp.project))))
     }
 
     async fn forget_image(&self, image: &str) -> anyhow::Result<()> {
         let hash = names::image_hash(image);
         self.known.lock().retain(|_, k| k.image_hash != hash);
-        for service in self.labeled(weft_core::infra::INSTALL_LABEL, self.install.label_value()).await? {
-            if service.rsplit('/').next().is_some_and(|name| name.starts_with("wk-")) {
-                self.forget_revisions(&service, &hash).await?;
+        for service in self.ours().await? {
+            if service.runs_workers() {
+                self.forget_revisions(&service.name, &hash).await?;
             }
         }
         Ok(())
     }
 }
 
+/// One of the install's Cloud Run services, as the listing gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ours {
+    /// Its full resource name (`projects/<p>/locations/<r>/services/<s>`).
+    name: String,
+    /// What its `weft-project` label says, when it has one.
+    project: Option<String>,
+}
+
+impl Ours {
+    /// Its name within the region.
+    fn short_name(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or(&self.name)
+    }
+
+    /// Whether it runs a project's workers (`names::worker_service`).
+    fn runs_workers(&self) -> bool {
+        self.short_name().starts_with("wk-")
+    }
+}
+
+/// The workers' services among `ours`, each with the project its label
+/// names. One whose label names no project fails the listing, naming it:
+/// what it belongs to cannot be said, so nothing may be decided from a
+/// list that leaves it out.
+fn held_workers_of(ours: &[Ours], gcp: &GcpPlatform) -> anyhow::Result<Vec<HeldWorkers>> {
+    ours.iter()
+        .filter(|s| s.runs_workers())
+        .map(|s| {
+            let project = s.project.as_deref().and_then(|p| uuid::Uuid::parse_str(p).ok()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the worker service {} carries this install's label but its weft-project label ({}) names no project",
+                    s.short_name(),
+                    s.project.as_deref().unwrap_or("none"),
+                )
+            })?;
+            Ok(HeldWorkers {
+                project,
+                name: s.short_name().to_string(),
+                delete_by_hand: format!("gcloud run services delete {} --region {} --project {}", s.short_name(), gcp.region, gcp.project),
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the workers' services are listed, each under the project its
+    /// label names, and one that names none fails the listing.
+    #[test]
+    fn the_install_s_worker_services_are_listed_by_project() {
+        let p = uuid::Uuid::from_u128(7);
+        let service = |name: &str, project: Option<&str>| Ours {
+            name: format!("projects/acme/locations/us-central1/services/{name}"),
+            project: project.map(str::to_string),
+        };
+        let worker = names::worker_service(p);
+        let listed = held_workers_of(&[service(&worker, Some(&p.simple().to_string())), service("weft-other", None)], &gcp()).unwrap();
+        assert_eq!(
+            listed,
+            [HeldWorkers {
+                project: p,
+                name: worker.clone(),
+                delete_by_hand: format!("gcloud run services delete {worker} --region us-central1 --project acme"),
+            }]
+        );
+        let why = held_workers_of(&[service(&worker, None)], &gcp()).unwrap_err().to_string();
+        assert!(why.contains(&worker) && why.contains("names no project"), "{why}");
+    }
 
     fn gcp() -> GcpPlatform {
         GcpPlatform {
@@ -1065,7 +1156,7 @@ mod tests {
 
     fn runner(broker: &str) -> CloudRunRunner {
         CloudRunRunner::new(
-            Google::new(Arc::new(crate::metadata::MetadataTokens::new())),
+            Google::new(Arc::new(weft_process::MetadataTokens::new())),
             gcp(),
             broker.into(),
             weft_core::infra::Install::default_install(),
@@ -1074,20 +1165,36 @@ mod tests {
         )
     }
 
+    /// A runner built to list and remove holds no install secret: asked
+    /// for a worker's template, it says what it is instead of deriving a
+    /// project's secret from nothing.
+    #[test]
+    fn a_runner_built_for_removal_starts_no_worker() {
+        let r = CloudRunRunner::for_removal(
+            Google::new(Arc::new(weft_process::MetadataTokens::new())),
+            gcp(),
+            "https://broker.run.app".into(),
+            weft_core::infra::Install::default_install(),
+            edge(),
+        );
+        let refused = r.revision_template(&target(WorkerSettings::default()), "a", "rev-1").unwrap_err();
+        assert!(format!("{refused:#}").contains("built to list and remove workers"), "{refused:#}");
+    }
+
     /// A revision keeps no warm instance of its own, whatever the settings:
     /// those are the front's (`service_body`), so a revision that stops
     /// taking calls stops costing anything.
     #[test]
     fn a_revision_keeps_no_warm_instance_of_its_own() {
         let r = runner("b");
-        let t = r.revision_template(&target(WorkerSettings { min_instances: 2, ..WorkerSettings::default() }), "a", "rev-1");
+        let t = r.revision_template(&target(WorkerSettings { min_instances: 2, ..WorkerSettings::default() }), "a", "rev-1").unwrap();
         assert_eq!(t["scaling"]["minInstanceCount"], 0);
     }
 
     #[test]
     fn a_revision_carries_every_worker_lever_and_scales_to_zero_by_default() {
         let r = runner("http://10.10.0.2:14113/broker");
-        let t = r.revision_template(&target(WorkerSettings::default()), "wp-x@acme.iam.gserviceaccount.com", "rev-1");
+        let t = r.revision_template(&target(WorkerSettings::default()), "wp-x@acme.iam.gserviceaccount.com", "rev-1").unwrap();
         assert_eq!(t["revision"], "rev-1");
         assert_eq!(t["scaling"]["minInstanceCount"], 0);
         assert_eq!(t["scaling"]["maxInstanceCount"], 10);

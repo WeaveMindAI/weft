@@ -90,6 +90,9 @@ pub struct SpawnCtx {
     pub room: Arc<crate::registry::RoomWait>,
     /// The credentials this process connects with, as the broker last said.
     pub reach: Arc<crate::reach::Reach>,
+    /// Where a kind that reads several signals' events off one connection
+    /// opens each signal's queue (`crate::event_queue`).
+    pub queues: Arc<crate::event_queue::EventQueues>,
 }
 
 /// Everything a kind needs to render what it is showing. Bundled
@@ -1038,6 +1041,7 @@ fn spawn_ctx(
         said: state.holding.changed.clone(),
         room: Arc::default(),
         reach: state.reach.clone(),
+        queues: state.queues.clone(),
     }
 }
 
@@ -1094,7 +1098,7 @@ fn signal_wake(token: &str, generation: i64, set_again: u32, at_unix_ms: i64, bo
         at_unix_ms,
         generation,
         queue: weft_platform_traits::WakeQueue::Triggers,
-        role: weft_platform_traits::CoreRole::Listener,
+        role: weft_process::CoreRole::Listener,
         path: WAKE_PATH.to_string(),
         body,
     }

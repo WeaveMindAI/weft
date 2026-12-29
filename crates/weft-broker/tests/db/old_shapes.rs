@@ -9,7 +9,7 @@ use axum::http::{Request, StatusCode};
 use serde_json::json;
 use tower::ServiceExt;
 
-use weft_platform_traits::identity::{IdentityRefused, Principal};
+use weft_process::identity::{IdentityRefused, Principal};
 use weft_task_store::db::Pool;
 
 const WORKER_TOKEN: &str = "worker-token";
@@ -19,7 +19,7 @@ pub(crate) const CORE_TOKEN: &str = "core-token";
 struct OneWorker;
 
 #[async_trait::async_trait]
-impl weft_platform_traits::CallerIdentity for OneWorker {
+impl weft_process::CallerIdentity for OneWorker {
     async fn verify(&self, bearer: &str, _audiences: &[String]) -> Result<Principal, IdentityRefused> {
         match bearer {
             WORKER_TOKEN => Ok(Principal::Worker { tenant: "tenant-a".into(), project: uuid::Uuid::from_u128(7) }),
@@ -62,7 +62,6 @@ pub(crate) async fn broker_state_on(pool: Pool, object_store: Arc<dyn weft_platf
             service_url: "http://broker".into(),
             internet: weft_platform_traits::config::InternetAddress::None,
             own_base_url: "http://broker".into(),
-            worker_defaults: Default::default(),
             container_files_base: None,
             object_store_public_internet: false,
             install: weft_core::install::InstallKind::Local,
@@ -70,7 +69,7 @@ pub(crate) async fn broker_state_on(pool: Pool, object_store: Arc<dyn weft_platf
             line_max_age: None,
             dispatcher_alarm: None,
             supervisor_booking: None,
-            stopping: weft_task_store::stopping::Stopping::new(),
+            stopping: weft_task_wire::stopping::Stopping::new(),
         },
     )
     .expect("the broker builds")
@@ -209,7 +208,7 @@ async fn a_body_that_is_not_json_is_refused_as_a_stranger_before_it_is_read(pool
 /// can never be taken), and one that reads is handled.
 #[weft_db_macros::test]
 async fn a_holders_check_of_another_shape_is_answered_as_unreadable(pool: Pool) {
-    weft_task_store::apply_groups(&pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(&pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let router = weft_broker::held_check_route(broker_state(pool).await);
     let check = |body: serde_json::Value| {
         Request::post(weft_platform_traits::HELD_CHECK_PATH)

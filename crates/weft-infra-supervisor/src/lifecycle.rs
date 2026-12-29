@@ -476,9 +476,7 @@ async fn rowless_copies(
             copy.copy_id == NodeRef::copy_id(cmd.project_id, &copy.node, Some(instance))
         }
     };
-    Ok(state
-        .host
-        .copies()
+    Ok(crate::ownership::readable_copies(state)
         .await?
         .into_iter()
         .filter(|c| c.project == cmd.project_id)

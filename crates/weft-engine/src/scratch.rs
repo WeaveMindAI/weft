@@ -7,8 +7,7 @@
 use std::path::PathBuf;
 
 /// The variable naming the worker's own scratch folder.
-// SYNC: SCRATCH_DIR_ENV <-> crates/weft-platform-local/src/runner.rs (worker_env)
-pub const SCRATCH_DIR_ENV: &str = "WEFT_SCRATCH_DIR";
+pub const SCRATCH_DIR_ENV: &str = weft_process::worker::SCRATCH_DIR_ENV;
 
 /// The worker's scratch folder. A [`SCRATCH_DIR_ENV`] set to nothing is
 /// refused, rather than read as the folder the worker runs in.

@@ -4,7 +4,7 @@
 //! written by the run's own worker) AND kept in `run_tag`, one row per
 //! (run, tag), which the broker writes once the event is on record. An
 //! unrecorded run writes its birth instead of the event
-//! (`crate::unrecorded`), so it is tagged and stopped through its run row
+//! (`weft_journal::unrecorded`), so it is tagged and stopped through its run row
 //! like any run, and its tag rows go with that row.
 //! The table exists because `ctx.stop_tagged` has to answer "which live
 //! runs of this project carry tag T" on every inbound message, and

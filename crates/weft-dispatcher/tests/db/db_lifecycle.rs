@@ -22,11 +22,13 @@ use weft_dispatcher::activation_store::{
     ActivationLifecycle, ActivationStoreOps, Claimant, DownCause, Forget, LifecycleWrite, PostgresActivationStore, ProjectStatus, SignalsGoing,
 };
 use weft_dispatcher::api::signal::{signals_visible_to, waiting_fires};
-use weft_task_store::parked_fires::{WaitsFor, WaitsOn};
+use weft_core::door_fire::{UnclockedWait, WaitsOn};
+use weft_task_wire::parked_fires::{Turn, WaitsFor};
 use weft_dispatcher::parked_drain::{due_tokens, next_look};
-use weft_journal::record::{Queued, Then};
+use weft_journal_store::record::{Queued, Then};
 use weft_journal::RunEvent;
-use weft_task_store::parked_fires::{park, ParkAppend, ParkRefusal, Waiting};
+use weft_task_store::parked_fires::{park, ParkAppend, ParkRefusal};
+use weft_task_wire::parked_fires::Waiting;
 use weft_dispatcher::store::postgres::PostgresStore;
 use weft_dispatcher::store::{BakeStore, RunStore, SignalRegistration, SignalStore, TokenStore};
 use weft_dispatcher::versions::VersionStoreOps;
@@ -37,7 +39,7 @@ const TENANT: &str = "tenant-1";
 /// dependency order, in one pass. Returns the run store + the project store, the two handles the
 /// SQL under test goes through.
 async fn setup(pool: &Pool) -> (PostgresStore, weft_dispatcher::ProjectStore) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let store = PostgresStore::from_pool(pool.clone());
     let projects: weft_dispatcher::ProjectStore =
         std::sync::Arc::new(weft_dispatcher::PostgresProjectStore::new(pool.clone()));
@@ -109,7 +111,7 @@ async fn queued_run(store: &PostgresStore, project_id: Uuid) -> weft_core::RunId
 async fn complete(store: &PostgresStore, run_id: weft_core::RunId) -> RunEvent {
     let completed = RunEvent::RunCompleted { run_id, at_unix: 2 };
     let written = store.append(run_id, std::slice::from_ref(&completed), Then::Stays).await.unwrap();
-    assert!(matches!(written, weft_journal::record::Appended::At(_)), "{written:?}");
+    assert!(matches!(written, weft_journal_store::record::Appended::At(_)), "{written:?}");
     completed
 }
 
@@ -1338,7 +1340,7 @@ async fn news_of(pool: &Pool, run: weft_core::RunId) -> Vec<(Uuid, String)> {
 /// Claim queued run `run_id` of `project_id` for `owner`, the way
 /// a worker takes it.
 async fn claim(pool: &Pool, run_id: weft_core::RunId, project_id: Uuid, owner: &str) {
-    weft_journal::record::claim(&pool.get().await.unwrap(), run_id, project_id, owner).await.unwrap().expect("claimed");
+    weft_journal_store::record::claim(&pool.get().await.unwrap(), run_id, project_id, owner).await.unwrap().expect("claimed");
 }
 
 /// A drain counts what the project's live workers say they drive for the
@@ -1449,7 +1451,7 @@ async fn a_lost_run_is_queued_again_when_durable_and_ended_when_fast_or_asked_to
 async fn a_vouching_workers_runs_are_its_own_until_its_vouch_passes(pool: Pool) {
     use weft_dispatcher::store::Lost;
     use weft_task_store::runs::in_flight;
-    use weft_task_store::worker_door::lease_until;
+    use weft_task_wire::worker_door::lease_until;
     let (store, projects) = setup(&pool).await;
     let id = Uuid::new_v4();
     seed_project(&projects, id, "bin-A").await;
@@ -1489,7 +1491,7 @@ async fn a_vouching_workers_runs_are_its_own_until_its_vouch_passes(pool: Pool) 
     assert!(in_flight(&pool, run).await.unwrap(), "vouched: still worked on");
     assert_eq!(store.let_go_of_lost(run, now + 500, None).await.unwrap(), Lost::NotLost, "its own until its vouch passes");
     pool.execute("DELETE FROM worker_lease WHERE replica = 'worker-b'", &[]).await.unwrap();
-    let margin = weft_task_store::worker_door::WORKER_LEASE_SECS;
+    let margin = weft_task_wire::worker_door::WORKER_LEASE_SECS;
     let earliest = |at: i64| {
         let pool = pool.clone();
         async move { weft_dispatcher::lapses::earliest_lapse(&pool, at).await.unwrap() }
@@ -1590,7 +1592,7 @@ async fn a_cancel_queues_the_last_call_of_each_wait_that_carries_one(pool: Pool)
         pool.all("SELECT kind, dedup_key, run_id, payload FROM task WHERE kind = 'cancel_call'", &[]).await.unwrap();
     assert_eq!(tasks.len(), 1, "{tasks:?}");
     let (_, dedup, task_run, payload) = &tasks[0];
-    assert_eq!(dedup.as_deref(), Some(weft_task_store::kinds::cancel_call_key("tok-calling").as_str()));
+    assert_eq!(dedup.as_deref(), Some(weft_task_wire::kinds::cancel_call_key("tok-calling").as_str()));
     assert_eq!(*task_run, Some(run));
     let call: weft_core::signal::listener_protocol::CancelCallRequest = serde_json::from_value(payload.0.clone()).unwrap();
     assert_eq!(call.token, "tok-calling");
@@ -1615,7 +1617,7 @@ async fn a_cancel_queues_the_last_call_of_each_wait_that_carries_one(pool: Pool)
     // own, so the removal must not wait on that row.
     let mut holding_conn = pool.get().await.unwrap();
     let holding = holding_conn.transaction().await.unwrap();
-    weft_journal::record::lock_in(&holding, driven).await.unwrap();
+    weft_journal_store::record::lock_in(&holding, driven).await.unwrap();
     let removed = tokio::time::timeout(std::time::Duration::from_secs(10), store.signal_remove_for_run_id(driven))
         .await
         .expect("the removal never waits on the run's row")
@@ -1624,7 +1626,7 @@ async fn a_cancel_queues_the_last_call_of_each_wait_that_carries_one(pool: Pool)
     assert_eq!(removed.len(), 1);
     let queued: Vec<Option<String>> =
         pool.scalars("SELECT dedup_key FROM task WHERE kind = 'cancel_call' AND run_id = $1", &[&driven]).await.unwrap();
-    assert_eq!(queued, vec![Some(weft_task_store::kinds::cancel_call_key("tok-late"))]);
+    assert_eq!(queued, vec![Some(weft_task_wire::kinds::cancel_call_key("tok-late"))]);
 
     // A run that ended any other way takes its waits down without a call,
     // even one asked to cancel that finished before its worker saw it.
@@ -1657,9 +1659,9 @@ async fn a_cancel_queues_the_last_call_of_each_wait_that_carries_one(pool: Pool)
     let kept: Vec<Option<String>> = pool.scalars("SELECT dedup_key FROM task WHERE kind = 'cancel_call' ORDER BY dedup_key", &[])
         .await
         .unwrap();
-    assert!(kept.contains(&Some(weft_task_store::kinds::cancel_call_key("tok-stranded"))), "{kept:?}");
-    assert!(kept.contains(&Some(weft_task_store::kinds::cancel_call_key("tok-calling"))), "a queued call outlives the project: {kept:?}");
-    assert!(!kept.contains(&Some(weft_task_store::kinds::cancel_call_key("tok-kept"))), "{kept:?}");
+    assert!(kept.contains(&Some(weft_task_wire::kinds::cancel_call_key("tok-stranded"))), "{kept:?}");
+    assert!(kept.contains(&Some(weft_task_wire::kinds::cancel_call_key("tok-calling"))), "a queued call outlives the project: {kept:?}");
+    assert!(!kept.contains(&Some(weft_task_wire::kinds::cancel_call_key("tok-kept"))), "{kept:?}");
 }
 
 /// A charge an earlier drive opened and no response priced is booked
@@ -1682,7 +1684,7 @@ async fn a_cancel_books_a_parked_runs_open_charge_unknown(pool: Pool) {
         at_unix: 2,
     };
     let written = store.append(run, std::slice::from_ref(&opened), Then::Stays).await.unwrap();
-    assert!(matches!(written, weft_journal::record::Appended::At(_)), "{written:?}");
+    assert!(matches!(written, weft_journal_store::record::Appended::At(_)), "{written:?}");
     pool.execute("UPDATE run SET state = 'parked' WHERE run_id = $1", &[&run]).await.unwrap();
 
     let written = store.cancel_run(run, None, &weft_core::run::CancelCause::User).await.unwrap();
@@ -1954,16 +1956,16 @@ async fn an_answer_reaches_its_run_once(pool: Pool) {
     let driven = queued_run(&store, project).await;
     claim(&pool, driven, project, "worker-a").await;
     seed_wait(&store, "tok-driven", project, driven).await;
-    static CHANNELS: &[&str] = &[weft_task_store::parked_fires::PARKED_FIRE_CHANNEL];
+    static CHANNELS: &[&str] = &[weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
     assert!(matches!(store.answer("tok-driven", &weft_core::primitive::WaitAnswer::Given { value: json!(2) }).await.unwrap(), Answered::Reached { .. }));
     assert_eq!(news_of(&pool, driven).await, vec![(project, "answer".to_string())], "the install's news says it was handed, with the write");
     assert!(news_of(&pool, parked_run).await.is_empty(), "an answer written into a record makes no news");
-    let named = weft_task_store::runs::run_payload(project, driven);
+    let named = weft_task_wire::runs::run_payload(project, driven);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     assert!(
-        heard.woken_before(deadline, |c, p| c == weft_task_store::parked_fires::PARKED_FIRE_CHANNEL && p == named).await.unwrap(),
+        heard.woken_before(deadline, |c, p| c == weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL && p == named).await.unwrap(),
         "the database announces the answer handed, naming its run"
     );
     assert_eq!(crate::events(store.events_log(driven).await.unwrap()).len(), 1, "nothing written into a record its worker writes");
@@ -2688,7 +2690,7 @@ fn about(stamp: i64, now: i64, secs: i64) -> bool {
 /// fire id, is taken again.
 #[weft_db_macros::test]
 async fn two_drains_never_take_one_head_and_events_leave_in_order(pool: Pool) {
-    use weft_task_store::parked_fires::{head_hold_secs, let_go, remove_in, restamp_in, take_head, take_head_now, Turn};
+    use weft_task_store::parked_fires::{head_hold_secs, let_go, remove_in, restamp_in, take_head, take_head_now};
     let (store, projects) = setup(&pool).await;
     let project = Uuid::new_v4();
     seed_project(&projects, project, "bin-A").await;
@@ -2791,7 +2793,7 @@ async fn a_hold_is_kept_while_a_hand_over_runs_and_only_its_owner_removes_the_he
 #[weft_db_macros::test]
 async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
     use weft_dispatcher::parked_drain::release_waiting_on;
-    use weft_task_store::parked_fires::{restamp_in, take_head, Restamped, Turn, UnclockedWait};
+    use weft_task_store::parked_fires::{restamp_in, take_head, Restamped};
     let (store, projects) = setup(&pool).await;
     let project = Uuid::new_v4();
     seed_project(&projects, project, "bin-A").await;
@@ -2844,7 +2846,8 @@ async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
 /// it from the queue, which reads the row first, is what writes the wait.
 #[weft_db_macros::test]
 async fn a_first_park_writes_no_wait_that_no_clock_brings(pool: Pool) {
-    use weft_task_store::parked_fires::{restamp_in, take_head, waiting, Restamped, Turn};
+    use weft_task_store::parked_fires::{restamp_in, take_head, Restamped};
+    use weft_task_wire::parked_fires::waiting;
     let (store, projects) = setup(&pool).await;
     let project = Uuid::new_v4();
     seed_project(&projects, project, "bin-A").await;
@@ -2922,7 +2925,8 @@ async fn an_event_queued_by_its_late_offer_writes_no_wait_its_worker_decided_bef
 #[weft_db_macros::test]
 async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool: Pool) {
     use weft_dispatcher::parked_drain::release_waiting_on;
-    use weft_task_store::parked_fires::{restamp_in, take_head, take_head_now, waiting, Turn};
+    use weft_task_store::parked_fires::{restamp_in, take_head, take_head_now};
+    use weft_task_wire::parked_fires::waiting;
     let (store, projects) = setup(&pool).await;
     let project = Uuid::new_v4();
     seed_project(&projects, project, "bin-A").await;
@@ -2950,7 +2954,6 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
 
     let waits = waiting_fires(&pool, project).await.unwrap();
     let stopped = waits.get(&ActivationKey::new("trigger-tok-fail", Owner::Shared)).expect("shown");
-    use weft_task_store::parked_fires::UnclockedWait;
     assert_eq!((stopped.fires, stopped.on, stopped.reason.as_str()), (2, UnclockedWait::Failure, "the worker could not be reached"), "the stopped head and the event held up behind it");
     assert!(release_waiting_on(&pool, UnclockedWait::Failure, Some(Uuid::new_v4()), None).await.unwrap().is_empty(), "another project's fix is not this one's");
     assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "so it stays stopped");
@@ -2983,7 +2986,7 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
 #[weft_db_macros::test]
 async fn a_release_reaches_the_events_behind_a_held_head_and_the_wait_its_hand_over_brings_back(pool: Pool) {
     use weft_dispatcher::parked_drain::release_waiting_on;
-    use weft_task_store::parked_fires::{remove_in, restamp_in, take_head, Restamped, Turn, UnclockedWait};
+    use weft_task_store::parked_fires::{remove_in, restamp_in, take_head, Restamped};
     let (store, projects) = setup(&pool).await;
     let project = Uuid::new_v4();
     seed_project(&projects, project, "bin-A").await;
@@ -3031,6 +3034,15 @@ async fn a_release_reaches_the_events_behind_a_held_head_and_the_wait_its_hand_o
     let head = take_head(&pool, "tok", now + 60).await.unwrap().expect("due on its clock");
     assert!(remove_in(&pool, &head).await.unwrap().is_some());
     assert_eq!(take_head(&pool, "tok", now).await.unwrap().expect("its turn, with no wait left").waiting.fire_id, behind.fire_id);
+
+    // The project is one infra coming back may reach while a drain holds
+    // an event of it, and no longer once nothing is held or waits.
+    use weft_dispatcher::parked_drain::projects_waiting_on;
+    assert_eq!(projects_waiting_on(&pool, UnclockedWait::Infra).await.unwrap(), [project], "the held event may still come back waiting on it");
+    hold_ran_out(&pool, "tok").await;
+    let head = take_head(&pool, "tok", now).await.unwrap().expect("taken over");
+    assert!(remove_in(&pool, &head).await.unwrap().is_some());
+    assert!(projects_waiting_on(&pool, UnclockedWait::Infra).await.unwrap().is_empty());
 }
 
 /// A push's offer that its worker settles in time writes nothing. One the
@@ -3201,15 +3213,119 @@ async fn a_push_brought_again_is_told_taken_only_once_its_event_is_kept(pool: Po
 #[weft_db_macros::test]
 async fn a_turn_stamped_outside_the_sweep_wakes_it(pool: Pool) {
     let (_store, _projects) = setup(&pool).await;
-    static CHANNELS: &[&str] = &[weft_task_store::parked_fires::PARKED_FIRE_CHANNEL];
+    static CHANNELS: &[&str] = &[weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
     weft_dispatcher::parked_drain::wake_sweep(&pool).await.unwrap();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     assert!(
-        heard.woken_before(deadline, |c, p| c == weft_task_store::parked_fires::PARKED_FIRE_CHANNEL && !p.contains(' ')).await.unwrap(),
+        heard.woken_before(deadline, |c, p| c == weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL && !p.contains(' ')).await.unwrap(),
         "the sweep's channel carries the wake"
     );
+}
+
+/// A queue a failing hand-over stopped is taken again by a worker of the
+/// project that came alive after the stop, a few times in a row at most.
+/// One alive since before the stop does not take it, and none takes a
+/// queue that waits on infra.
+#[weft_db_macros::test]
+async fn a_worker_back_takes_a_stopped_queue_again_a_few_times(pool: Pool) {
+    use weft_dispatcher::parked_drain::worker_back_tokens;
+    use weft_task_store::parked_fires::{restamp_in, take_head, take_head_now};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    seed_parked_signal(&store, "tok-fail", project).await;
+    seed_parked_signal(&store, "tok-infra", project).await;
+    let failed = parked(0, 0);
+    park(&pool, "tok-fail", &failed, None).await.unwrap();
+    park(&pool, "tok-infra", &parked(0, 0), None).await.unwrap();
+    let now = weft_dispatcher::lease::now_unix();
+    // The dispatcher's own clock runs two hours behind the database's here.
+    let behind = now - 7200;
+    let head = take_head(&pool, "tok-infra", now).await.unwrap().expect("the head");
+    restamp_in(&pool, &head, &Turn::next(0, 0, WaitsOn::Infra, "infra 'db' is not running", behind)).await.unwrap();
+    for _ in 1..=3 {
+        let head = take_head_now(&pool, "tok-fail").await.unwrap().expect("the head");
+        let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
+        restamp_in(&pool, &head, &turn).await.unwrap();
+    }
+    let stopped = || async {
+        pool.scalar::<bool>("SELECT COALESCE(waits_for LIKE 'failure: %', FALSE) FROM parked_fire WHERE token = 'tok-fail'", &[]).await.unwrap()
+    };
+    assert!(stopped().await);
+    let stopped_at: i64 =
+        pool.scalar("SELECT not_before FROM parked_fire WHERE token = 'tok-fail' ORDER BY seq LIMIT 1", &[]).await.unwrap();
+    assert!(stopped_at >= now - 5, "the stop is stamped on the database's clock, the one a worker's alive_since is on: {stopped_at} vs {now}");
+    assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "no worker of the project is alive");
+    pool.execute(
+        "INSERT INTO worker_lease (replica, project_id, tenant_id, binary_hash, leased_until_unix, alive_since) VALUES ('w-back', $1, $2, 'bin-A', $3, $4)",
+        &[&project, &TENANT, &(now + 15), &(stopped_at - 1)],
+    )
+    .await
+    .unwrap();
+    assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "alive since before the queue stopped: it is what failed");
+    pool.execute("UPDATE worker_lease SET alive_since = $1 WHERE replica = 'w-back'", &[&(stopped_at + 1)]).await.unwrap();
+    assert_eq!(worker_back_tokens(&pool).await.unwrap(), ["tok-fail"], "a worker back since the stop takes it again");
+
+    let head = take_head_now(&pool, "tok-fail").await.unwrap().expect("the worker back takes it");
+    assert_eq!(head.waiting.fire_id, failed.fire_id);
+
+    // The hand-over can start a worker itself. One that came alive between
+    // the take and the stamp is the one that failed, so it does not start
+    // the queue again: the stop is stamped when it is written, never when
+    // a transaction around it began. (The second waited here is what tells
+    // those two moments apart.)
+    let mut conn = pool.get().await.unwrap();
+    let tx = conn.transaction().await.unwrap();
+    tx.execute("SELECT 1", &[]).await.unwrap();
+    pool.execute("DELETE FROM worker_lease WHERE replica = 'w-back'", &[]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    pool.execute(
+        "INSERT INTO worker_lease (replica, project_id, tenant_id, binary_hash, leased_until_unix, alive_since) \
+         VALUES ('w-started', $1, $2, 'bin-A', $3, EXTRACT(EPOCH FROM clock_timestamp())::BIGINT)",
+        &[&project, &TENANT, &(now + 60)],
+    )
+    .await
+    .unwrap();
+    let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
+    restamp_in(&tx, &head, &turn).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(stopped().await, "stopped again");
+    assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "the worker the failing hand-over started is not one that came back since");
+
+    // A worker that does come alive after the stop starts the queue again,
+    // a few times in a row: once that many starts each failed, a worker
+    // coming back starts it no more (a program that cannot serve would be
+    // started for ever), the reason says what to do, and what a person
+    // does still takes it.
+    use weft_task_wire::parked_fires::{STOPPED_FOR_GOOD, STOPPED_FOR_GOOD_AT};
+    let back_after_the_stop = || async {
+        pool.execute(
+            "UPDATE worker_lease SET alive_since = (SELECT not_before + 1 FROM parked_fire WHERE token = 'tok-fail' ORDER BY seq LIMIT 1) \
+             WHERE replica = 'w-started'",
+            &[],
+        )
+        .await
+        .unwrap();
+    };
+    let mut failures = turn.failures;
+    while failures < STOPPED_FOR_GOOD_AT {
+        back_after_the_stop().await;
+        assert_eq!(worker_back_tokens(&pool).await.unwrap(), ["tok-fail"], "after {failures} failures a worker back takes it again");
+        let head = take_head_now(&pool, "tok-fail").await.unwrap().expect("taken again");
+        let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
+        restamp_in(&pool, &head, &turn).await.unwrap();
+        failures = turn.failures;
+    }
+    back_after_the_stop().await;
+    assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "after {failures} failures in a row a worker coming back starts it no more");
+    let waits = waiting_fires(&pool, project).await.unwrap();
+    let stopped = waits.get(&ActivationKey::new("trigger-tok-fail", Owner::Shared)).expect("shown");
+    assert_eq!(stopped.reason, format!("the worker could not be reached ({STOPPED_FOR_GOOD})"));
+    let released = weft_dispatcher::parked_drain::release_waiting_on(&pool, UnclockedWait::Failure, Some(project), None).await.unwrap();
+    assert_eq!(released, ["tok-fail"], "an activation or a new build still does");
+    assert!(take_head(&pool, "tok-fail", now).await.unwrap().is_some());
 }
 
 /// Every status reader goes through `infra_node::observe`, which reads
@@ -3432,7 +3548,7 @@ async fn removing_a_projects_runs_frees_every_table_they_touched(pool: Pool) {
     // Everything else a run leaves behind, on the first run.
     let mut conn = pool.get().await.unwrap();
     let tx = conn.transaction().await.unwrap();
-    weft_journal::tags::tag_run_in(&tx, first, &["user_7".to_string()], 10)
+    weft_journal_store::tags::tag_run_in(&tx, first, &["user_7".to_string()], 10)
         .await
         .expect("tag");
     tx.commit().await.unwrap();
@@ -3495,8 +3611,8 @@ async fn removing_a_project_takes_everything_kept_under_it(pool: Pool) {
         async move {
             weft_task_store::tasks::enqueue_dedup(
                 &pool,
-                weft_task_store::tasks::NewTask {
-                    kind: weft_task_store::TaskKind::RegisterSignal,
+                weft_task_wire::tasks::NewTask {
+                    kind: weft_task_wire::TaskKind::RegisterSignal,
                     project_id: Some(project),
                     dedup_key: Some(key.into()),
                     run_id: None,
@@ -3602,7 +3718,7 @@ async fn a_project_being_removed_has_no_run_born(pool: Pool) {
                 events_version: weft_journal::stored::STORED_EVENTS.version(),
             };
             let batch = Batch { head, rows: vec![row.as_slice()] };
-            let answers = weft_journal::record::record_batch(&pool.get().await.unwrap(), "w1", TENANT, "w1:0", &batch, &weft_access_store::seal_json).await.unwrap();
+            let answers = weft_journal_store::record::record_batch(&pool.get().await.unwrap(), "w1", TENANT, "w1:0", &batch, &weft_access_store::seal_json).await.unwrap();
             (answers[0].fate, run_column::<String>(&pool, "state", run_id).await)
         }
     };
@@ -3650,6 +3766,7 @@ async fn removing_a_project_takes_what_its_instances_had(pool: Pool) {
         created_at: 0,
         instance,
         connections,
+        triggers_off: false,
         expires_at,
         kind: weft_core::signal_token::TokenKind::Caller,
     };
@@ -4394,7 +4511,7 @@ async fn a_holders_load_said_wakes_the_holder_sizing(pool: Pool) {
     static CHANNELS: &[&str] = &[HELD_SIGNALS_CHANNEL];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
-    async fn woken(heard: &mut weft_task_store::pg_signal::Subscription) -> bool {
+    async fn woken(heard: &mut weft_task_wire::pg_signal::Subscription) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         heard.woken_before(deadline, |c, _| c == HELD_SIGNALS_CHANNEL).await.unwrap()
     }
@@ -4424,7 +4541,7 @@ async fn a_held_row_coming_or_going_wakes_the_holder_sizing(pool: Pool) {
     static CHANNELS: &[&str] = &[HELD_SIGNALS_CHANNEL];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
-    async fn woken(heard: &mut weft_task_store::pg_signal::Subscription) -> bool {
+    async fn woken(heard: &mut weft_task_wire::pg_signal::Subscription) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         heard.woken_before(deadline, |c, _| c == HELD_SIGNALS_CHANNEL).await.unwrap()
     }
@@ -4468,7 +4585,7 @@ async fn the_held_rows_announce_their_changes(pool: Pool) {
     static CHANNELS: &[&str] = &[ROUTES_CHANNEL, WORKER_SETTINGS_CHANNEL, INFRA_STATUS_CHANNEL];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
-    async fn heard_on(heard: &mut weft_task_store::pg_signal::Subscription, channel: &'static str, key: &str) -> bool {
+    async fn heard_on(heard: &mut weft_task_wire::pg_signal::Subscription, channel: &'static str, key: &str) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         heard.woken_before(deadline, |c, p| c == channel && p == key).await.unwrap()
     }
@@ -4618,8 +4735,8 @@ async fn an_activation_is_orphaned_only_once_its_task_is_over(pool: Pool) {
     seed_project(&projects, id, "bin-A").await;
     let task = weft_task_store::tasks::enqueue(
         &pool,
-        weft_task_store::tasks::NewTask {
-            kind: weft_task_store::TaskKind::Activate,
+        weft_task_wire::tasks::NewTask {
+            kind: weft_task_wire::TaskKind::Activate,
             project_id: Some(id),
             dedup_key: None,
             run_id: None,
@@ -4705,8 +4822,8 @@ async fn a_resting_task_claim_lapses_only_after_its_run_ended(pool: Pool) {
     seed_project(&projects, id, "bin-A").await;
     let task = weft_task_store::tasks::enqueue(
         &pool,
-        weft_task_store::tasks::NewTask {
-            kind: weft_task_store::TaskKind::ProgramCall,
+        weft_task_wire::tasks::NewTask {
+            kind: weft_task_wire::TaskKind::ProgramCall,
             project_id: Some(id),
             dedup_key: None,
             run_id: None,
@@ -4818,11 +4935,14 @@ async fn new_worker_levers_hand_the_refused_runs_out_again(pool: Pool) {
 /// and the third such hand-off stops its tries without ending it: nothing
 /// books it, until a worker of its project comes alive after that (which
 /// wakes the delivery, as no other project's worker does), or a build of
-/// the project registers, either of which starts its tries again. A run
-/// its worker claimed before the call broke counts nothing.
+/// the project registers. A worker coming alive gives it one try, counted
+/// on when it reaches nobody, and the third such return is the last; a
+/// delivery whose process died is taken again all the same; a worker that
+/// answers it starts its count again; a build starts its tries again from
+/// none. A run its worker claimed before the call broke counts nothing.
 #[weft_db_macros::test]
 async fn a_run_whose_workers_cannot_be_reached_waits_for_what_can_fix_it(pool: Pool) {
-    use weft_dispatcher::delivery::{next_hand_out, take, unreached, RETRY_WAITS, UNREACHED_TO_STOP};
+    use weft_dispatcher::delivery::{busy, next_hand_out, take, unreached, wait_for_worker, RETRY_WAITS, UNREACHED_TO_END_RETURNS, UNREACHED_TO_STOP};
     let (store, projects) = setup(&pool).await;
     let id = Uuid::new_v4();
     seed_project(&projects, id, "bin-A").await;
@@ -4873,19 +4993,56 @@ async fn a_run_whose_workers_cannot_be_reached_waits_for_what_can_fix_it(pool: P
     pool.execute("UPDATE worker_lease SET alive_since = $1", &[&stopped_at]).await.unwrap();
     let taken: Vec<_> = take(&pool, now, 32).await.unwrap().into_iter().map(|d| d.run_id).collect();
     assert_eq!(taken, [run], "a worker alive since the second they stopped");
-    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(0), "its tries start again");
+    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(UNREACHED_TO_STOP), "one try, its count kept");
 
-    // Its tries stopped again, a build of the project registering starts
-    // them again.
-    for _ in 0..UNREACHED_TO_STOP {
-        unreached(&pool, run).await.unwrap();
-    }
+    // Out for that try, it is a delivery like any other: booked until its
+    // lease runs out, not taken twice, and taken again once the lease ran
+    // out with no word (the process delivering it died).
+    let lease: i64 = run_column(&pool, "delivered_until", run).await.unwrap();
+    assert_eq!(next_hand_out(&pool).await.unwrap(), Some(lease), "its delivery's lease is booked");
+    assert!(take(&pool, now, 32).await.unwrap().is_empty(), "out with its delivery");
+    let taken: Vec<_> = take(&pool, lease + 1, 32).await.unwrap().into_iter().map(|d| d.run_id).collect();
+    assert_eq!(taken, [run], "a delivery that never came back is made again");
+    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(UNREACHED_TO_STOP), "which counts nothing");
+
+    // The try reaches nobody: counted on, and stopped again at once. Each
+    // return of a worker gives one more, and the third is the last.
+    let back_since_the_stop = || async {
+        let stopped_at: i64 = run_column(&pool, "delivered_until", run).await.unwrap();
+        pool.execute("UPDATE worker_lease SET alive_since = $1", &[&stopped_at]).await.unwrap();
+        take(&pool, weft_dispatcher::lease::now_unix(), 32).await.unwrap().into_iter().map(|d| d.run_id).collect::<Vec<_>>()
+    };
+    assert_eq!(unreached(&pool, run).await.unwrap(), Some(UNREACHED_TO_STOP + 1));
+    assert_eq!(next_hand_out(&pool).await.unwrap(), None, "stopped again at once: nothing books it");
+    assert_eq!(back_since_the_stop().await, [run], "the second return");
+    // A worker still starting spends the try the same way: the run stops
+    // as of now, for that worker to take once it is alive.
+    wait_for_worker(&pool, run).await.unwrap();
+    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(UNREACHED_TO_STOP + 2));
+    assert_eq!(next_hand_out(&pool).await.unwrap(), None, "waiting on that worker, on no clock");
+    assert_eq!(back_since_the_stop().await, [run], "the third return");
+    assert_eq!(unreached(&pool, run).await.unwrap(), Some(UNREACHED_TO_END_RETURNS));
+    assert!(back_since_the_stop().await.is_empty(), "a worker coming alive takes it no more");
+    assert_eq!(run_column::<String>(&pool, "state", run).await.as_deref(), Some("queued"), "the run still waits");
+
+    // What a person does still takes it: a build of the project
+    // registering starts its tries again from none.
     seed_project(&projects, id, "bin-B").await;
     assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(0));
     assert_eq!(run_column::<Option<i64>>(&pool, "delivered_until", run).await, Some(None), "takeable at once");
 
+    // A stopped run a worker answers (busy here) was reached: its count
+    // starts again and it is tried on its clock, like any other.
+    for _ in 0..UNREACHED_TO_STOP {
+        unreached(&pool, run).await.unwrap();
+    }
+    assert_eq!(back_since_the_stop().await, [run]);
+    busy(&pool, run).await.unwrap().expect("queued");
+    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(0), "reached again");
+    assert!(next_hand_out(&pool).await.unwrap().is_some(), "its next try is booked");
+
     // Claimed by its worker before the call broke: nothing is counted.
-    assert!(weft_journal::record::claim(&pool.get().await.unwrap(), run, id, "w-1").await.unwrap().is_some());
+    assert!(weft_journal_store::record::claim(&pool.get().await.unwrap(), run, id, "w-1").await.unwrap().is_some());
     assert_eq!(unreached(&pool, run).await.unwrap(), None, "a claimed run is its worker's");
 }
 
@@ -5007,9 +5164,9 @@ async fn a_run_its_workers_keep_answering_busy_is_tried_again_with_a_growing_pau
     claim(&pool, refused_run, id, "worker-a").await;
     assert_eq!(written().await, 0, "the last run they failed reaching a worker clears it");
 
-    // A run whose tries stopped and started again (a worker of the
-    // project came alive) no longer counts its failures, yet it reaching a
-    // worker still clears what was written of them.
+    // A run whose tries stopped and that a worker of the project coming
+    // alive gave one more try: reaching a worker clears what was written
+    // of its failures, and its count with them.
     use weft_dispatcher::delivery::{take, UNREACHED_TO_STOP};
     let back = queued_run(&store, id).await;
     for _ in 0..UNREACHED_TO_STOP {
@@ -5025,13 +5182,14 @@ async fn a_run_its_workers_keep_answering_busy_is_tried_again_with_a_growing_pau
     .await
     .unwrap();
     let taken: Vec<_> = take(&pool, stopped_at, 32).await.unwrap().into_iter().map(|d| d.run_id).collect();
-    assert!(taken.contains(&back), "its worker coming alive starts its tries again: {taken:?}");
-    assert_eq!(run_column::<i16>(&pool, "unreached", back).await, Some(0), "its tries start again");
+    assert!(taken.contains(&back), "its worker coming alive gives it a try: {taken:?}");
+    assert_eq!(run_column::<i16>(&pool, "unreached", back).await, Some(UNREACHED_TO_STOP), "with its count kept");
     assert_eq!(run_column::<bool>(&pool, "waited_on_workers", back).await, Some(true), "the failure it carried is kept");
     assert_eq!(written().await, 1, "nothing reached a worker yet");
     claim(&pool, back, id, "worker-a").await;
     assert_eq!(written().await, 0, "a run they failed reaching a worker clears it, its tries started again or not");
     assert_eq!(run_column::<bool>(&pool, "waited_on_workers", back).await, Some(false), "a claim clears the mark");
+    assert_eq!(run_column::<i16>(&pool, "unreached", back).await, Some(0), "and its count");
 
     // A run its worker keeps answering busy (a worker that could not read
     // it from the store answers the same way) never stops being tried,
@@ -5164,7 +5322,7 @@ async fn a_resync_keeps_builds_and_other_activations_out_until_it_lets_go(pool: 
     let driver = projects.try_begin_resyncing(id, &plan, task(TENANT, id, plan.driver)).await.unwrap().expect("entered");
     assert_eq!(transition(projects.clone()).await, "resyncing");
     let kind: String = pool.scalar("SELECT kind FROM task WHERE id = $1", &[&driver]).await.unwrap();
-    assert_eq!(kind, weft_task_store::TaskKind::Resync.as_str(), "its task is enqueued with it");
+    assert_eq!(kind, weft_task_wire::TaskKind::Resync.as_str(), "its task is enqueued with it");
     let held = projects.resync(id).await.unwrap().expect("its plan is written down");
     assert_eq!((held.plan.clone(), held.driven, held.standing_still()), (plan.clone(), true, None));
     let other = ResyncPlan { driver: Uuid::new_v4(), ..plan.clone() };

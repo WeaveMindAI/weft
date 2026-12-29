@@ -1,8 +1,7 @@
 //! In-memory implementation of the four stores for tests. Mirrors the
 //! Postgres semantics: a `run` row per run, its record, and the signal and
-//! token tables. Compiled only under `cfg(test)` and behind the
-//! `test-helpers` feature so dependent crates can pull it in for their own
-//! tests.
+//! token tables. Always compiled, so dependent crates can use it in their
+//! own tests.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -11,7 +10,7 @@ use async_trait::async_trait;
 
 use weft_core::RunId;
 
-use weft_journal::record::{Appended, Queued, Then};
+use weft_journal_store::record::{Appended, Queued, Then};
 use weft_journal::RunEvent;
 use crate::store::{
     Answered, BakeStore, CancelWrite, LogEntry, Lost, RunListQuery, RunOwner, RunStore, SignalRegistration, SignalStore,
@@ -640,16 +639,16 @@ impl RunStore for FakeStore {
         &self,
         project_id: uuid::Uuid,
         tag: &str,
-    ) -> anyhow::Result<Vec<weft_journal::tags::TaggedRun>> {
+    ) -> anyhow::Result<Vec<weft_journal_store::tags::TaggedRun>> {
         let g = self.inner.lock().unwrap();
-        let mut out: Vec<weft_journal::tags::TaggedRun> = g
+        let mut out: Vec<weft_journal_store::tags::TaggedRun> = g
             .run_tags
             .iter()
             .filter(|((_, t), _)| t == tag)
             .filter(|((run_id, _), _)| {
                 g.runs.get(run_id).is_some_and(|row| row.project_id == project_id && row.kind == "project" && row.state != "ended")
             })
-            .map(|((run_id, _), seq)| weft_journal::tags::TaggedRun { run_id: *run_id, seq: *seq })
+            .map(|((run_id, _), seq)| weft_journal_store::tags::TaggedRun { run_id: *run_id, seq: *seq })
             .collect();
         out.sort_by_key(|t| t.seq);
         Ok(out)

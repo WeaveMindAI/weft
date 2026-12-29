@@ -19,6 +19,7 @@ mod crypt;
 mod flows;
 pub mod instance_tokens;
 pub mod migrate;
+pub mod own_key;
 mod picks;
 mod resolve;
 mod subscriptions;
@@ -27,14 +28,14 @@ mod transfer;
 use weft_task_store::db::{Client as _, JsonText, Transaction};
 use weft_task_store::documents::Rederived;
 
-pub use crypt::{open_json, open_str, seal_json, seal_str};
+pub use crypt::{open_json, open_str, seal_json, seal_str, SealingKey, KEY_ENV};
 
 pub use flows::{
     begin_oauth, begin_picker, own_connection_gate, change_instance_values, complete_oauth, connection_handle, connect_direct, delete_grant,
     delete_published_grants, finish_picker, forget_instance_grants, forget_project_access, list_grants, load_picker,
     instance_connection_counts, instance_value_counts, instance_values, own_sign_in_services, publish_grant, published_connection,
     ConnectionValue, InstanceValueWrite,
-    take_connect_result, BeginPicker, GrantOwnerScope, OAuthComplete, PickerSession,
+    take_connect_result, BeginPicker, GrantOwnerScope, OAuthComplete, PickerSession, ProviderSaid,
     PublishAccess, write_pushed_values,
 };
 pub use picks::{change_install_picks, forget_if_unused, install_picks, move_stored, picked_grants, stored_fields, PickWrite};

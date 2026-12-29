@@ -15,12 +15,13 @@
 //! an earlier one: the broker rings this loop for the runs its batches end
 //! when one may come due before the look booked (`weft_broker::notices`),
 //! the endings written one at a time ring it each
-//! (`weft_journal::record::append_locked_in`), and a run whose ending was
+//! (`weft_journal_store::record::append_locked_in`), and a run whose ending was
 //! just handled books its own erase time ([`book_at`]).
 
 use std::time::Duration;
 
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn};
+use weft_task_store::drain::{DrainLoop, DrainStep};
+use weft_task_wire::wake::WakeOn;
 
 use crate::state::DispatcherState;
 

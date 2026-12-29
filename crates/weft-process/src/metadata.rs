@@ -3,7 +3,7 @@
 //!
 //! Two kinds of token come from it: an identity token for a given
 //! audience (what a call to a Cloud Run service or to a weft role
-//! presents, and what `GoogleIdentity` verifies), and an access token
+//! presents, and what `weft_platform_gcp::GoogleIdentity` verifies), and an access token
 //! for Google's own APIs. Both are cached until shortly before they
 //! expire.
 
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use weft_platform_traits::IdentityTokens;
+use crate::identity::IdentityTokens;
 
 const METADATA: &str = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default";
 
@@ -51,7 +51,6 @@ impl MetadataTokens {
 
     /// Tokens that hand out `token` as the access token, for a test that
     /// talks to a fake of a Google API.
-    #[cfg(test)]
     pub fn with_access_token(token: &str) -> Self {
         let tokens = Self::new();
         *tokens.access.lock() = Some((token.to_string(), Instant::now() + Duration::from_secs(3600)));
@@ -133,25 +132,6 @@ impl MetadataTokens {
             .context("read this process's account")?;
         *self.email.lock() = Some(email.clone());
         Ok(email)
-    }
-}
-
-/// The identity a process weft started presents to the broker, from the
-/// variable `var` its starter set: `token:<token>` (a token the install
-/// signed and handed it, the local platform) or `gcp-metadata` (the
-/// service account it runs as, asked of the metadata server, on Google
-/// Cloud).
-pub fn identity_from_env(var: &str) -> anyhow::Result<std::sync::Arc<dyn IdentityTokens>> {
-    let raw = std::env::var(var).with_context(|| format!("{var} is required: `token:<token>` or `gcp-metadata`"))?;
-    match raw.trim() {
-        "gcp-metadata" => Ok(std::sync::Arc::new(MetadataTokens::new())),
-        other => {
-            let token = other
-                .strip_prefix("token:")
-                .filter(|t| !t.is_empty())
-                .with_context(|| format!("{var} is `token:<token>` or `gcp-metadata`"))?;
-            Ok(std::sync::Arc::new(weft_platform_traits::FixedToken(token.to_string())))
-        }
     }
 }
 

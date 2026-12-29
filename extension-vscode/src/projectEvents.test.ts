@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { DispatcherClient } from './dispatcher';
-import { ProjectEventStream, ReconnectingStream } from './projectEvents';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DispatcherClient, SseRefused } from './dispatcher';
+import { ProjectEventStream, ReconnectingStream, type StreamRefusal } from './projectEvents';
 import type { DispatcherEvent } from './runFollower';
 import type { LivePause } from './presence';
 
@@ -89,6 +89,101 @@ describe('the project stream', () => {
     expect(seen).toEqual([{ eventId: 'e1', kind: 'working_copy_changed', projectId: 'p1', workingCopy: 'wc1' }]);
     const ev = seen[0];
     expect(ev.kind === 'working_copy_changed' && ev.workingCopy).toBe('wc1');
+    stream.dispose();
+  });
+});
+
+describe('a stream the install refuses', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+  const fromInstall = (status: number, said = '') => new SseRefused('http://d/x', status, true, said);
+
+  it('stops asking after an answer that will not change, and says what the install said', () => {
+    for (const status of [401, 403, 404]) {
+      const { client, stream } = rig();
+      const refusals: StreamRefusal[] = [];
+      stream.onRefused((refusal) => refusals.push(refusal));
+      stream.setPath('/display/p');
+      client.subscriptions[0].handlers.onError?.(fromInstall(status, 'the key is refused'));
+      expect(refusals).toEqual([{ status, said: 'the key is refused' }]);
+      // Long past the longest wait between retries: nothing asked again.
+      vi.advanceTimersByTime(60_000);
+      expect(client.subscriptions).toHaveLength(1);
+      stream.dispose();
+    }
+  });
+
+  it('keeps asking when nothing answered, or the install said to ask again', () => {
+    const { client, stream } = rig();
+    const refusals: StreamRefusal[] = [];
+    stream.onRefused((refusal) => refusals.push(refusal));
+    stream.setPath('/display/p');
+    client.subscriptions[0].handlers.onError?.(new Error('connect ECONNREFUSED'));
+    vi.advanceTimersByTime(500);
+    expect(client.subscriptions).toHaveLength(2);
+    client.subscriptions[1].handlers.onError?.(fromInstall(503));
+    vi.advanceTimersByTime(1000);
+    expect(client.subscriptions).toHaveLength(3);
+    expect(refusals).toEqual([]);
+    stream.dispose();
+  });
+
+  it('opens again once asked to, pointed again, on another install, or when the person is back', () => {
+    const refuse = (client: FakeDispatcher) => client.subscriptions[client.subscriptions.length - 1].handlers.onError?.(fromInstall(401));
+    const { client, pause, stream } = rig();
+    stream.setPath('/display/p');
+    // Asked while it is open: nothing to do.
+    stream.retryRefused();
+    expect(client.subscriptions).toHaveLength(1);
+    refuse(client);
+    stream.retryRefused();
+    expect(client.subscriptions).toHaveLength(2);
+    refuse(client);
+    stream.setPath('/display/p');
+    expect(client.subscriptions).toHaveLength(3);
+    refuse(client);
+    client.setInstall({ url: 'https://elsewhere.example.com', operatorKey: 'key', remote: true });
+    expect(client.subscriptions).toHaveLength(4);
+    refuse(client);
+    pause.set(true);
+    pause.set(false);
+    expect(client.subscriptions).toHaveLength(5);
+    stream.dispose();
+  });
+
+  it("stops asking for the displays of a project the install has not built yet, until it is told to ask again", () => {
+    const client = new FakeDispatcher();
+    const stream = new ReconnectingStream<unknown>(client, 'displays', new ManualPause());
+    const refusals: StreamRefusal[] = [];
+    stream.onRefused((refusal) => refusals.push(refusal));
+    stream.setPath('/events/project/p1/displays?infra=db');
+    client.subscriptions[0].handlers.onError?.(fromInstall(404));
+    // Nothing more is sent while the project is not there.
+    vi.advanceTimersByTime(60_000);
+    expect(client.subscriptions).toHaveLength(1);
+    expect(refusals).toEqual([{ status: 404, said: '' }]);
+    // The project's events connected (its first build), or a refresh.
+    stream.retryRefused();
+    expect(client.subscriptions).toHaveLength(2);
+    expect(client.subscriptions[1].path).toBe('/events/project/p1/displays?infra=db');
+    stream.dispose();
+  });
+
+  it("keeps asking for a project the install has not built yet: its first build is what changes the answer", () => {
+    const client = new FakeDispatcher();
+    const stream = new ProjectEventStream(client, new ManualPause());
+    const refusals: StreamRefusal[] = [];
+    stream.onRefused((refusal) => refusals.push(refusal));
+    stream.setProject('p1');
+    client.subscriptions[0].handlers.onError?.(fromInstall(404));
+    vi.advanceTimersByTime(500);
+    expect(client.subscriptions).toHaveLength(2);
+    expect(refusals).toEqual([]);
+    // A refused key is as final for it as for any stream.
+    client.subscriptions[1].handlers.onError?.(fromInstall(401));
+    vi.advanceTimersByTime(60_000);
+    expect(client.subscriptions).toHaveLength(2);
+    expect(refusals).toEqual([{ status: 401, said: '' }]);
     stream.dispose();
   });
 });

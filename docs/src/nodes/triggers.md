@@ -91,7 +91,7 @@ run --fire` cannot tell you what to send.
 | `Socket` | An inbound WebSocket |
 | `SocketListen` | A socket weft dials out to and holds |
 | `StreamListen` | A TCP or TLS stream |
-| `SseSubscribe` | A server-sent-event stream weft subscribes to |
+| `SseSubscribe` | A server-sent-event stream weft subscribes to. One event can be at most 8 MiB: if the stream sends more than that without the blank line that ends an event, the trigger stops and gives the size limit as its error |
 | `PollEndpoint` | An address weft checks on a timer. For waiting on the status address of a job your node started, go and read [waiting on a job a service runs](durable-execution.md#waiting-on-a-job-a-service-runs) |
 | `ProviderEvents` | A service's own events, by topic, through its recipe |
 

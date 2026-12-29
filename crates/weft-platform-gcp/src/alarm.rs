@@ -226,7 +226,7 @@ const TRIED_HEADER: &str = "x-cloudtasks-taskretrycount";
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use weft_platform_traits::CoreRole;
+    use weft_process::CoreRole;
 
     fn wake_at(at_unix_ms: i64) -> Wake {
         Wake {
@@ -323,7 +323,7 @@ mod tests {
     }
 
     fn alarm_at(api: String) -> CloudTasksAlarm {
-        let tokens = Arc::new(crate::metadata::MetadataTokens::with_access_token("test-token"));
+        let tokens = Arc::new(weft_process::MetadataTokens::with_access_token("test-token"));
         let gcp = GcpPlatform {
             name: "weft".into(),
             project: "p".into(),

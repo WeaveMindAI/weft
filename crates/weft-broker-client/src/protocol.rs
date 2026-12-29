@@ -11,7 +11,7 @@ use uuid::Uuid;
 // answers the same struct, so publish and read-back cannot drift.
 use weft_core::access::wire::PublishedConnection;
 use weft_core::RunId;
-use weft_task_store::tasks::{NewTask, TaskOutcome, TaskStatus};
+use weft_task_wire::tasks::{NewTask, TaskOutcome, TaskStatus};
 
 // The wire-enum helper is weft-core's (`weft_core::wire_enum!`), so an
 // enum can live beside the messages that carry it in any crate.
@@ -172,7 +172,7 @@ pub const JOURNAL_RECORD_BODY_LIMIT: usize = 64 * weft_core::storage::MAX_WIRE_V
 pub const RECORD_OF: BrokerCall = BrokerCall { path: "/v1/journal/record_of", twice: Twice::Harmless };
 
 /// `POST /v1/journal/record_of`: one page of the record of a run of the
-/// calling worker's project, raw (`weft_journal::record::read_page`): its
+/// calling worker's project, raw (`weft_journal_store::record::read_page`): its
 /// rows after `after`, from its first when `null`, empty once none is
 /// left. A worker reads a record a page at a time (a run it claimed, its
 /// fold catching up after answers, a seed ancestor), so no answer carries
@@ -221,12 +221,12 @@ impl std::fmt::Debug for RecordSecretResponse {
 
 /// A worker claiming a run it was handed. Harmless twice: a claim the caller
 /// holds already is given again under a new epoch, for this very case
-/// (`weft_journal::record::claim`), and nothing was written under the old
+/// (`weft_journal_store::record::claim`), and nothing was written under the old
 /// one; the run's `attempts` count one more, which nothing acts on.
 pub const RUN_CLAIM: BrokerCall = BrokerCall { path: "/v1/run/claim", twice: Twice::Harmless };
 
 /// `POST /v1/run/claim`: the calling worker claims a queued run of its
-/// project, the one it was handed (`weft_journal::record::claim`). `None`
+/// project, the one it was handed (`weft_journal_store::record::claim`). `None`
 /// when it is not queued. Its record the worker reads after, a page at a
 /// time ([`RecordOfRequest`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,7 +313,7 @@ pub struct RunAnswerOf {
 pub const RUN_GIVE_UP: BrokerCall = BrokerCall { path: "/v1/run/give_up", twice: Twice::NotSafe };
 
 /// `POST /v1/run/give_up`: end a run the calling worker drives but whose
-/// record it can no longer write (`weft_journal::record::give_up_in`).
+/// record it can no longer write (`weft_journal_store::record::give_up_in`).
 /// Answered 409 when the worker does not drive it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunGiveUpRequest {
@@ -338,7 +338,7 @@ pub struct RunCancel {
 // ---------- Run steering (`ctx.tag_run` / `ctx.stop_tagged`) ----------
 
 /// A worker tagging its run. Harmless twice: the tags go in
-/// `ON CONFLICT (run_id, tag) DO NOTHING` (`weft_journal::tags`), keeping the first one's place.
+/// `ON CONFLICT (run_id, tag) DO NOTHING` (`weft_journal_store::tags`), keeping the first one's place.
 pub const RUN_TAG: BrokerCall = BrokerCall { path: "/v1/run/tag", twice: Twice::Harmless };
 
 /// `POST /v1/run/tag`: the worker tags the run it is
@@ -2045,23 +2045,10 @@ pub struct SignalFireTarget {
     /// signal's row).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<weft_core::RunId>,
-    /// The door of the project's front, `None` while nothing of the
-    /// project takes work there.
+    /// Where the project's front answers (`project.api_address`), `None`
+    /// while nothing of the project takes work there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub door: Option<FireDoor>,
-}
-
-/// The door an entry's event is handed to: where it answers and how long
-/// it may wait before it decides. The two travel together, so nobody
-/// calls a door without knowing how long to wait for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FireDoor {
-    /// Where the project's front answers (`project.api_address`).
-    pub address: String,
-    /// How long that door may wait for a free slot before it decides: the
-    /// project's `max_queue_wait_seconds`, its own lever over the
-    /// install's (`WorkerSettings::for_project`).
-    pub waits_secs: u64,
+    pub address: Option<String>,
 }
 
 /// One held signal. Harmless twice: it only reads.
@@ -2600,7 +2587,7 @@ pub const DOOR_PARK_FIRE: BrokerCall = BrokerCall { path: "/v1/door/park_fire", 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoorParkRequest {
     pub token: String,
-    pub fire: weft_task_store::parked_fires::Waiting,
+    pub fire: weft_task_wire::parked_fires::Waiting,
     /// The holder a held connection picked the event up under: it is
     /// kept only while the signal is still held under that name, and once
     /// kept it is the trigger's, whoever holds the signal by the time it is
@@ -2812,7 +2799,7 @@ pub struct DoorTickRequest {
     pub counts: Vec<DoorCount>,
     /// Until when (unix seconds) the lease holds without another tick: set
     /// by the last tick before a worker whose runs only wait stops ticking
-    /// (`weft_task_store::worker_door::lease_until`).
+    /// (`weft_task_wire::worker_door::lease_until`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vouch_until: Option<i64>,
     /// Set on the first tick of a worker told to stop while its last tick
@@ -2850,7 +2837,7 @@ pub struct DoorTick {
 /// first set.
 pub const DOOR_MEMORY: BrokerCall = BrokerCall { path: "/v1/door/memory", twice: Twice::Harmless };
 
-pub use weft_task_store::worker_door::MemoryNote;
+pub use weft_task_wire::worker_door::MemoryNote;
 
 /// `POST /v1/door/memory`: the worker's memory just crossed the busy
 /// guard's line (`weft_engine::busy`), one way or the other, once per

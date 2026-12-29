@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::spec::{ConnectCall, MintedSocket};
+use crate::signal::predicate::{self, Predicate};
 
 /// A path prefix marking a field that lives in the HTTP HEADERS of an
 /// incoming push rather than in its body. Several providers put the
@@ -156,6 +157,15 @@ pub struct SocketRecipe {
     /// frame IS the event.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub event_path: String,
+    /// Which of the socket's frames are this topic's: predicates over
+    /// the whole frame, all of which must hold. Topics whose `connect`
+    /// call is the same share one socket (the provider hands each frame
+    /// to one open socket of a credential, whatever it carries), so each
+    /// of them declares this and a frame goes to the topic it belongs
+    /// to ([`validate_topics`] refuses one that does not). Empty = every
+    /// frame carrying something at `eventPath`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<Predicate>,
     /// True when this ONE socket carries frames for several installs'
     /// accounts (the app-scoped funnel). Each frame then names the
     /// account it concerns through the topic's account path (see
@@ -1216,6 +1226,20 @@ impl EventsSpec {
         }))
     }
 
+    /// The event a socket frame carries for this topic: `None` when the
+    /// frame is not this topic's (`socket.frames`) or carries nothing at
+    /// `eventPath` (protocol chatter: a hello, an acknowledgement).
+    pub fn socket_frame_event<'f>(&self, frame: &'f Value) -> Option<&'f Value> {
+        let socket = self.socket.as_ref()?;
+        if !predicate::matches(&socket.frames, frame) {
+            return None;
+        }
+        match socket.event_path.as_str() {
+            "" => Some(frame),
+            path => super::spec::lookup_path(frame, path),
+        }
+    }
+
     /// The account a socket FRAME concerns, on a socket marked
     /// `multiAccount`: the topic's account path, read from the
     /// object the event sits in (`eventPath` minus its last segment;
@@ -1275,9 +1299,11 @@ impl EventsSpec {
                 return Err(format!(
                     "service '{service}' events.socket declares an unknown key '{key}'; \
                      fix the spelling (the recipe's fields are connect, urlFrom, \
-                     replies, eventPath, multiAccount)"
+                     replies, eventPath, frames, multiAccount)"
                 ));
             }
+            predicate::validate(&socket.frames)
+                .map_err(|why| format!("service '{service}' events.socket.frames: {why}"))?;
             if socket.multi_account && header_name(&self.account.path).is_some() {
                 return Err(format!(
                     "service '{service}' marks its socket multiAccount, but the account \
@@ -1508,6 +1534,41 @@ pub fn validate_topics(
                 ))
             }
             Some(_) => {}
+        }
+    }
+    shared_sockets_route_their_frames(service, topics)
+}
+
+/// Topics whose `connect` call is the same are served by ONE socket (the
+/// call signs in the same way, so the provider sees one client and hands
+/// each frame to one open socket of it). So they must agree on the rest
+/// of how that socket is minted and answered, and each must say which
+/// frames are its own; otherwise one topic's frames would be read as the
+/// other's.
+fn shared_sockets_route_their_frames(service: &str, topics: &BTreeMap<String, EventsSpec>) -> Result<(), String> {
+    let sockets: Vec<(&String, &SocketRecipe)> =
+        topics.iter().filter_map(|(name, spec)| Some((name, spec.socket.as_ref()?))).collect();
+    for (at, (first, a)) in sockets.iter().enumerate() {
+        for (second, b) in &sockets[at + 1..] {
+            if a.minted.connect.is_none() || a.minted.connect != b.minted.connect {
+                continue;
+            }
+            if a.minted != b.minted {
+                return Err(format!(
+                    "service '{service}' topics '{first}' and '{second}' open their socket with the \
+                     same connect call, so they share one socket, but disagree on its `urlFrom` or \
+                     `replies`; declare the same on both"
+                ));
+            }
+            if let Some(silent) = [(first, a), (second, b)].into_iter().find(|(_, s)| s.frames.is_empty()) {
+                return Err(format!(
+                    "service '{service}' topics '{first}' and '{second}' open their socket with the \
+                     same connect call, so they share one socket, and '{}' does not say which of its \
+                     frames are its own; declare `socket.frames` on each (conditions on a frame, \
+                     such as its type)",
+                    silent.0
+                ));
+            }
         }
     }
     Ok(())
@@ -2050,6 +2111,88 @@ mod tests {
         spec.account.path = "header:X-Team".into();
         let err = spec.validate("slack").unwrap_err();
         assert!(err.contains("header"), "{err}");
+    }
+
+    /// A topic takes the frames its `frames` predicates pass and hands
+    /// back what sits at its `eventPath`; another topic's frame, and a
+    /// frame with nothing there, are not its own.
+    #[test]
+    fn a_topic_takes_only_the_frames_it_declares() {
+        let mut events = slack_events();
+        events.socket.as_mut().unwrap().frames = vec![Predicate::eq("type", "events_api")];
+        let mut actions = slack_events();
+        {
+            let socket = actions.socket.as_mut().unwrap();
+            socket.frames = vec![Predicate::eq("type", "interactive"), Predicate::exists("payload.actions")];
+            socket.event_path = "payload".into();
+        }
+        let message = json!({ "type": "events_api", "envelope_id": "e-1",
+                              "payload": { "team_id": "T9", "event": { "type": "message" } } });
+        let click = json!({ "type": "interactive", "envelope_id": "e-2",
+                            "payload": { "type": "block_actions", "actions": [{ "value": "ok" }] } });
+        let hello = json!({ "type": "hello" });
+
+        assert_eq!(events.socket_frame_event(&message), Some(&json!({ "type": "message" })));
+        assert_eq!(events.socket_frame_event(&click), None, "another topic's frame");
+        assert_eq!(actions.socket_frame_event(&click), Some(&click["payload"]));
+        assert_eq!(actions.socket_frame_event(&message), None);
+        // Every predicate must hold.
+        assert_eq!(actions.socket_frame_event(&json!({ "type": "interactive", "payload": {} })), None);
+        // Chatter: the type is nobody's, and nothing sits at the path.
+        assert_eq!(events.socket_frame_event(&hello), None);
+        assert_eq!(events.socket_frame_event(&json!({ "type": "events_api" })), None, "nothing at the event path");
+
+        // A topic declaring no `frames` takes every frame carrying an
+        // event, and the frame itself when its path is empty.
+        let mut all = slack_events();
+        assert_eq!(all.socket_frame_event(&message), Some(&json!({ "type": "message" })));
+        assert_eq!(all.socket_frame_event(&hello), None);
+        all.socket.as_mut().unwrap().event_path = String::new();
+        assert_eq!(all.socket_frame_event(&hello), Some(&hello));
+        all.socket = None;
+        assert_eq!(all.socket_frame_event(&message), None, "no socket recipe, no socket frames");
+    }
+
+    /// Topics opening their socket with the same connect call share one
+    /// socket, so each must say which frames are its own, and they must
+    /// agree on how the socket is answered. Topics with different calls
+    /// have a socket each and owe nothing.
+    #[test]
+    fn topics_sharing_a_socket_must_each_declare_their_frames() {
+        let with_frames = |kind: &str| {
+            let mut spec = slack_events();
+            spec.socket.as_mut().unwrap().frames = vec![Predicate::eq("type", kind)];
+            spec
+        };
+        let topics = |a: EventsSpec, b: EventsSpec| BTreeMap::from([("messages".to_string(), a), ("clicks".to_string(), b)]);
+
+        validate_topics("chat", &topics(with_frames("events_api"), with_frames("interactive"))).expect("each says its frames");
+
+        let err = validate_topics("chat", &topics(slack_events(), with_frames("interactive"))).unwrap_err();
+        assert!(err.contains("share one socket") && err.contains("'messages' does not say"), "{err}");
+        let err = validate_topics("chat", &topics(slack_events(), slack_events())).unwrap_err();
+        assert!(err.contains("socket.frames"), "{err}");
+
+        let mut other_replies = with_frames("interactive");
+        other_replies.socket.as_mut().unwrap().minted.replies.clear();
+        let err = validate_topics("chat", &topics(with_frames("events_api"), other_replies)).unwrap_err();
+        assert!(err.contains("disagree on its `urlFrom` or `replies`"), "{err}");
+
+        // A different connect call is a different socket.
+        let mut elsewhere = slack_events();
+        elsewhere.socket.as_mut().unwrap().minted.connect.as_mut().unwrap().url =
+            crate::access::spec::Template("https://slack.com/api/other.open".into());
+        validate_topics("chat", &topics(slack_events(), elsewhere)).expect("two sockets, nothing shared");
+
+        // One topic alone, and a topic that only takes pushes, owe nothing.
+        let mut pushed = slack_events();
+        pushed.socket = None;
+        validate_topics("chat", &topics(slack_events(), pushed)).expect("one socket topic");
+
+        // A malformed predicate is refused where the recipe is written.
+        let mut bad = with_frames("x");
+        bad.socket.as_mut().unwrap().frames = vec![Predicate::regex("type", "(")];
+        assert!(bad.validate("chat.messages").unwrap_err().contains("events.socket.frames"));
     }
 
     /// The frame's account is the topic's account path read from the

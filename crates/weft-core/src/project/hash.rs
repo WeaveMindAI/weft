@@ -75,8 +75,11 @@ impl ProgramIdentity {
     /// dependency identity and cannot reuse a partial body. One digest per
     /// PLACE: a node of an included file has one per call that reaches it,
     /// since what feeds it there is that call's chain.
+    ///
+    /// `project` is the program this identity names, read by its hash.
+    /// It is not hashed again here: a stored program an upgrade respelled
+    /// keeps the hash it was written under ([`compute_definition_hash`]).
     pub fn slice_hashes(&self, project: &ProjectDefinition) -> anyhow::Result<BTreeMap<Located, SourceHash>> {
-        anyhow::ensure!(self.definition_hash == compute_definition_hash(project)?, "program identity does not match its graph");
         let graph = super::graph::ProjectGraph::new(project);
         super::places::every_place_in(&graph).into_iter().map(|place| {
             let walked = super::cut::walk_bounds(&graph, &super::cut::Bounds::setup(std::slice::from_ref(&place)));

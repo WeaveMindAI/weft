@@ -98,8 +98,79 @@ pub fn held_workers(workers: &Path, install: &str) -> anyhow::Result<Vec<String>
 /// record names as its standard worker (the standard worker of a weft an
 /// update replaced, a removed install's programs). A test server is never
 /// one: the next build of its package replaces it.
-pub fn reclaim_workers(workers: &Path, installs: &[String]) -> anyhow::Result<Vec<String>> {
-    programs::reclaim_workers(workers, installs)
+///
+/// The unused workers the machine spared ([`KEEP_WORKERS_GB_ENV`]) go,
+/// stay as they are, or stay while they fit, as `spares` says; and with
+/// them the machine's record of how much it spares is removed, left, or
+/// written.
+pub fn reclaim_workers(workers: &Path, installs: &[String], spares: Spares) -> anyhow::Result<Reclaimed> {
+    programs::reclaim_workers(workers, installs, spares)
+}
+
+/// The binary hashes of the workers in `workers` the machine spared: let
+/// go of by their last install and kept for a later build to take whole.
+pub fn spared_workers(workers: &Path) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let Some(machine_dir) = workers.parent().filter(|_| workers.is_dir()) else { return Ok(Default::default()) };
+    Ok(programs::spares(workers, machine_dir)?.into_iter().map(|spare| spare.hash).collect())
+}
+
+/// How many gigabytes of worker programs nothing uses any more this
+/// machine keeps, for the next build of the same program to take as it
+/// is. For a machine that builds the same projects again and again: the
+/// e2e runner sets it.
+///
+/// `weft clean --images` reads it from its own environment and passes it
+/// to [`reclaim_workers`] ([`Spares::Within`]), which records the size in
+/// the machine's workers folder. From then on, whichever shell started
+/// it, a runtime letting go of a worker's last hold leaves the worker
+/// there, marked with the moment, and drops the least recently used of
+/// them once together they pass the size. A `weft clean --images --all`
+/// with the variable unset ([`Spares::Drop`]) removes the record and
+/// every spared worker.
+// SYNC: KEEP_WORKERS_GB_ENV <-> scripts/run-e2e.sh
+pub const KEEP_WORKERS_GB_ENV: &str = "WEFT_KEEP_WORKERS_GB";
+
+/// The size [`KEEP_WORKERS_GB_ENV`] names, in bytes, from this process's
+/// environment; `None` when it is unset.
+pub fn keep_size() -> anyhow::Result<Option<u64>> {
+    parse_keep_size(std::env::var(KEEP_WORKERS_GB_ENV).ok().as_deref())
+}
+
+/// [`keep_size`] from the variable's value.
+pub fn parse_keep_size(raw: Option<&str>) -> anyhow::Result<Option<u64>> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => match raw.trim().parse::<u64>() {
+            Ok(gb) if (1..=1024 * 1024).contains(&gb) => Ok(Some(gb * 1024 * 1024 * 1024)),
+            _ => anyhow::bail!("{KEEP_WORKERS_GB_ENV}={raw:?}: expected a whole number of gigabytes, at least 1 (unset it to keep no unused worker)"),
+        },
+    }
+}
+
+/// What a [`reclaim_workers`] does with the unused workers the machine
+/// spared, and with its record of how much it spares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spares {
+    /// They go with every other unused worker, and the machine spares
+    /// none from now on: a person asked for its disk back.
+    Drop,
+    /// They stay as they are, and so does the record: a routine sweep,
+    /// told no size.
+    Leave,
+    /// The machine spares this many bytes from now on: they stay while
+    /// together they fit, the least recently used going first.
+    Within(u64),
+}
+
+/// What a [`reclaim_workers`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Reclaimed {
+    /// The binary hashes of the workers it removed, sorted.
+    pub removed: Vec<String>,
+    /// How many unused workers it left for a later build, and their size
+    /// in bytes.
+    pub spared: usize,
+    pub spared_bytes: u64,
 }
 
 pub struct LocalImageBuilder {
@@ -303,18 +374,117 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Sen
 /// Which installs hold each program ([`Program`], by its ref): a file per
 /// install in the program's `held-by/` folder, named by the install's
 /// label. A program goes once no install holds it and, for a worker, no
-/// install's image record names it as its standard worker. Every change
+/// install's image record names it as its standard worker, unless it is
+/// marked to be spared ([`LAST_USED`]). Every change
 /// happens under one lock on the workers folder, so a build taking its
 /// hold and a removal letting go never cross.
 mod programs {
     use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use weft_platform_traits::ImageDeleted;
 
-    use super::Program;
+    use super::{Program, Reclaimed, Spares};
 
     const HELD_BY: &str = "held-by";
     const LOCK: &str = ".lock";
+    /// The machine's record of how many bytes of unused workers it
+    /// spares, in the workers folder (no worker's folder is named so: a
+    /// hash has no dash). [`reclaim_workers`] writes and removes it;
+    /// [`let_go`] reads it each time, so a runtime follows it whenever it
+    /// was started.
+    const SPARE_ROOM: &str = "spare-room";
+    /// The mark of a spared worker, in its folder: when its last hold
+    /// went, in seconds since 1970. [`let_go`] writes it on a machine
+    /// that spares, where it would have removed the folder; the worker
+    /// then stays until the spared ones pass their size and it is the
+    /// least recently used, or a [`reclaim_workers`] drops them all.
+    const LAST_USED: &str = "last-used";
+
+    /// How many bytes of unused workers the machine spares
+    /// ([`SPARE_ROOM`]); `None` when it spares none. A record that does
+    /// not read as a size is an error naming the file.
+    fn spare_room(workers: &Path) -> anyhow::Result<Option<u64>> {
+        let record = workers.join(SPARE_ROOM);
+        match std::fs::read_to_string(&record) {
+            Ok(text) => text.trim().parse().map(Some).map_err(|e| {
+                anyhow::anyhow!("{} should hold how many bytes of unused workers this machine keeps, and holds {text:?} ({e}); remove the file", record.display())
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => anyhow::bail!("read {}: {e}", record.display()),
+        }
+    }
+
+    /// A worker nobody uses that was spared.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct Spare {
+        pub hash: String,
+        pub last_used: u64,
+        pub bytes: u64,
+    }
+
+    /// Which of `spares` go so that the rest fit in `budget` bytes
+    /// together: the least recently used first, one at a time, until what
+    /// is left fits (two used in the same second go by their hash, so the
+    /// same folder always gives the same answer). One larger than the
+    /// budget by itself goes too.
+    pub(super) fn beyond(spares: &[Spare], budget: u64) -> Vec<String> {
+        let mut oldest_first: Vec<&Spare> = spares.iter().collect();
+        oldest_first.sort_by(|a, b| (a.last_used, &a.hash).cmp(&(b.last_used, &b.hash)));
+        let mut left: u64 = spares.iter().map(|s| s.bytes).sum();
+        let mut gone = Vec::new();
+        for spare in oldest_first {
+            if left <= budget {
+                break;
+            }
+            left -= spare.bytes;
+            gone.push(spare.hash.clone());
+        }
+        gone
+    }
+
+    /// How many bytes the files under `dir` take.
+    pub(super) fn size_of(dir: &Path) -> anyhow::Result<u64> {
+        let mut bytes = 0;
+        for entry in std::fs::read_dir(dir).map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", dir.display()))?;
+            let meta = entry.metadata().map_err(|e| anyhow::anyhow!("read {}: {e}", entry.path().display()))?;
+            bytes += if meta.is_dir() { size_of(&entry.path())? } else { meta.len() };
+        }
+        Ok(bytes)
+    }
+
+    /// The binary hash of every worker program in `workers`.
+    fn worker_hashes(workers: &Path) -> anyhow::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(workers) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => anyhow::bail!("read {}: {e}", workers.display()),
+        };
+        let mut hashes = Vec::new();
+        for entry in entries {
+            let name = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", workers.display()))?.file_name().to_string_lossy().to_string();
+            if let Some(Program::Worker(hash)) = Program::of(&format!("{}:{name}", super::WORKER_REPO)) {
+                hashes.push(hash.to_string());
+            }
+        }
+        hashes.sort();
+        Ok(hashes)
+    }
+
+    /// When the worker in `dir` was last used, if it was spared. A mark
+    /// that does not read as a time is an error: guessing one would drop
+    /// or keep the wrong worker.
+    fn spared_since(dir: &Path) -> anyhow::Result<Option<u64>> {
+        let mark = dir.join(LAST_USED);
+        match std::fs::read_to_string(&mark) {
+            Ok(text) => text.trim().parse().map(Some).map_err(|e| {
+                anyhow::anyhow!("{} should hold when the worker was last used, in seconds, and holds {text:?} ({e}); remove the file", mark.display())
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => anyhow::bail!("read {}: {e}", mark.display()),
+        }
+    }
 
     fn turn(workers: &Path) -> anyhow::Result<std::fs::File> {
         let path = workers.join(LOCK);
@@ -344,28 +514,18 @@ mod programs {
 
     /// The binary hashes of the worker programs `install` holds.
     pub fn held_workers(workers: &Path, install: &str) -> anyhow::Result<Vec<String>> {
-        let entries = match std::fs::read_dir(workers) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => anyhow::bail!("read {}: {e}", workers.display()),
-        };
-        let mut held = Vec::new();
-        for entry in entries {
-            let name = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", workers.display()))?.file_name().to_string_lossy().to_string();
-            if let Some(Program::Worker(hash)) = Program::of(&format!("{}:{name}", super::WORKER_REPO)) {
-                if holds(workers, Program::Worker(hash), install) {
-                    held.push(hash.to_string());
-                }
-            }
-        }
-        held.sort();
-        Ok(held)
+        Ok(worker_hashes(workers)?.into_iter().filter(|hash| holds(workers, Program::Worker(hash), install)).collect())
     }
 
     /// `install` no longer holds the program `image_ref` names: its
     /// folder goes when nobody else holds it and, for a worker, no install
     /// on the machine (`machine_dir`, and each folder of `installs/`)
     /// names it as its standard worker.
+    ///
+    /// On a machine that spares ([`SPARE_ROOM`]), a worker that would go
+    /// stays instead, marked with this moment ([`LAST_USED`]), and the
+    /// spared workers that no longer fit in the machine's size together
+    /// go, the least recently used first.
     pub fn let_go(workers: &Path, image_ref: &str, install: &str) -> anyhow::Result<ImageDeleted> {
         let machine_dir = workers.parent().expect("the workers folder is in weft's data folder");
         let program = Program::of(image_ref).ok_or_else(|| anyhow::anyhow!("{image_ref} names no program of weft's"))?;
@@ -390,25 +550,80 @@ mod programs {
             Program::NodeTestServer(_) => false,
         };
         if others == 0 && !standard {
-            std::fs::remove_dir_all(&dir).map_err(|e| anyhow::anyhow!("remove {}: {e}", dir.display()))?;
+            // Only a worker that was built is spared: a folder with no
+            // program in it (a build that failed) is nothing to take
+            // later.
+            let room = match program {
+                Program::Worker(_) if program.file(workers).is_file() => spare_room(workers)?,
+                _ => None,
+            };
+            match room {
+                Some(room) => {
+                    let mark = dir.join(LAST_USED);
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                    std::fs::write(&mark, now.to_string()).map_err(|e| anyhow::anyhow!("write {}: {e}", mark.display()))?;
+                    drop_beyond(workers, machine_dir, room)?;
+                }
+                None => std::fs::remove_dir_all(&dir).map_err(|e| anyhow::anyhow!("remove {}: {e}", dir.display()))?,
+            }
         }
         Ok(ImageDeleted::Deleted)
     }
 
+    /// The spared workers in `workers`: marked, held by nobody, and no
+    /// install's standard worker.
+    pub(super) fn spares(workers: &Path, machine_dir: &Path) -> anyhow::Result<Vec<Spare>> {
+        let mut spares = Vec::new();
+        for hash in worker_hashes(workers)? {
+            let dir = Program::Worker(&hash).dir(workers);
+            let Some(last_used) = spared_since(&dir)? else { continue };
+            let held = match std::fs::read_dir(dir.join(HELD_BY)) {
+                Ok(mut entries) => entries.next().is_some(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => anyhow::bail!("read {}: {e}", dir.join(HELD_BY).display()),
+            };
+            if !held && !a_standard_worker(machine_dir, &hash)? {
+                spares.push(Spare { bytes: size_of(&dir)?, hash, last_used });
+            }
+        }
+        Ok(spares)
+    }
+
+    /// Remove the spared workers that do not fit in `room` bytes together
+    /// ([`beyond`]), answering the ones removed and the ones left.
+    fn drop_beyond(workers: &Path, machine_dir: &Path, room: u64) -> anyhow::Result<(Vec<String>, Vec<Spare>)> {
+        let mut left = spares(workers, machine_dir)?;
+        let gone = beyond(&left, room);
+        for hash in &gone {
+            let dir = Program::Worker(hash).dir(workers);
+            std::fs::remove_dir_all(&dir).map_err(|e| anyhow::anyhow!("remove {}: {e}", dir.display()))?;
+        }
+        left.retain(|spare| !gone.contains(&spare.hash));
+        Ok((gone, left))
+    }
+
     /// [`super::reclaim_workers`].
-    pub fn reclaim_workers(workers: &Path, installs: &[String]) -> anyhow::Result<Vec<String>> {
+    pub fn reclaim_workers(workers: &Path, installs: &[String], spared: Spares) -> anyhow::Result<Reclaimed> {
         let machine_dir = workers.parent().expect("the workers folder is in weft's data folder");
         if !workers.is_dir() {
-            return Ok(Vec::new());
+            return Ok(Reclaimed::default());
         }
         let _turn = turn(workers)?;
-        let entries = std::fs::read_dir(workers).map_err(|e| anyhow::anyhow!("read {}: {e}", workers.display()))?;
+        let record = workers.join(SPARE_ROOM);
+        match spared {
+            Spares::Drop => {
+                if let Err(e) = std::fs::remove_file(&record) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        anyhow::bail!("remove {}: {e}", record.display());
+                    }
+                }
+            }
+            Spares::Leave => {}
+            Spares::Within(room) => std::fs::write(&record, room.to_string()).map_err(|e| anyhow::anyhow!("write {}: {e}", record.display()))?,
+        }
         let mut removed = Vec::new();
-        for entry in entries {
-            let name = entry.map_err(|e| anyhow::anyhow!("read {}: {e}", workers.display()))?.file_name().to_string_lossy().to_string();
-            let image_ref = format!("{}:{name}", super::WORKER_REPO);
-            let Some(Program::Worker(hash)) = Program::of(&image_ref) else { continue };
-            let dir = Program::Worker(hash).dir(workers);
+        for hash in worker_hashes(workers)? {
+            let dir = Program::Worker(&hash).dir(workers);
             let held = dir.join(HELD_BY);
             let mut holders = 0;
             match std::fs::read_dir(&held) {
@@ -425,13 +640,26 @@ mod programs {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => anyhow::bail!("read {}: {e}", held.display()),
             }
-            if holders == 0 && !a_standard_worker(machine_dir, hash)? {
-                std::fs::remove_dir_all(&dir).map_err(|e| anyhow::anyhow!("remove {}: {e}", dir.display()))?;
-                removed.push(hash.to_string());
+            if holders > 0 || a_standard_worker(machine_dir, &hash)? {
+                continue;
             }
+            if spared != Spares::Drop && spared_since(&dir)?.is_some() {
+                continue;
+            }
+            std::fs::remove_dir_all(&dir).map_err(|e| anyhow::anyhow!("remove {}: {e}", dir.display()))?;
+            removed.push(hash);
         }
+        let left = match spared {
+            Spares::Drop => Vec::new(),
+            Spares::Leave => spares(workers, machine_dir)?,
+            Spares::Within(room) => {
+                let (gone, left) = drop_beyond(workers, machine_dir, room)?;
+                removed.extend(gone);
+                left
+            }
+        };
         removed.sort();
-        Ok(removed)
+        Ok(Reclaimed { removed, spared: left.len(), spared_bytes: left.iter().map(|s| s.bytes).sum() })
     }
 
     /// Whether any install on the machine names the program `hash` as its
@@ -568,8 +796,9 @@ impl ImageBuilder for LocalImageBuilder {
     }
 
     /// A build still running is stopped, and a program's lets go of the
-    /// hold it took (the program folder goes with the last hold, a part
-    /// copied in with it). The dispatcher joins same-image builds of one
+    /// hold it took (with the last hold the program folder goes too, a part
+    /// copied in with it; on a machine that spares, a worker stays:
+    /// `programs::let_go`). The dispatcher joins same-image builds of one
     /// install into one build, so no other build of this install relies on
     /// that hold.
     async fn release(&self, handle: &BuildHandle) {
@@ -586,7 +815,8 @@ impl ImageBuilder for LocalImageBuilder {
     }
 
     /// Removes this install's name for the image: its hold on a program
-    /// (the program goes with the last one, `programs::let_go`),
+    /// (the program goes with the last one, or stays as a spare on a
+    /// machine that spares: `programs::let_go`),
     /// or its Docker name on an infra image (`docker image rm` of that
     /// name: Docker deletes the image itself only with its last name, so
     /// an image another install still holds under its own name stays for
@@ -890,6 +1120,15 @@ mod tests {
             self.builder_with(install, self.toolchain.clone())
         }
 
+        /// The machine spares `room` bytes of unused workers from now on
+        /// (`None`: none, and the spared ones go), as a reclaim told so
+        /// records it.
+        fn spares(&self, room: Option<u64>) -> Reclaimed {
+            std::fs::create_dir_all(self.layout().workers()).unwrap();
+            let installs: Vec<String> = std::fs::read_dir(self.installs.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+            reclaim_workers(&self.layout().workers(), &installs, room.map_or(Spares::Drop, Spares::Within)).unwrap()
+        }
+
         fn builder_with(&self, install: &str, toolchain: Arc<dyn Toolchain>) -> LocalImageBuilder {
             let dir = self.installs.path().join(install);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1034,7 +1273,7 @@ mod tests {
         let (kept, dropped) = ("00000000000000a1", "00000000000000b2");
         for cache in [m.layout().lane_cache(0, None), m.layout().seed_cache()] {
             for hash in [kept, dropped] {
-                let rlib = cache.join(format!("release/deps/libpkg_x-{hash}.rlib"));
+                let rlib = cache.join(format!("release/build/pkg_x/{hash}/out/libpkg_x-{hash}.rlib"));
                 std::fs::create_dir_all(rlib.parent().unwrap()).unwrap();
                 std::fs::write(rlib, b"rlib").unwrap();
             }
@@ -1051,9 +1290,9 @@ mod tests {
         let h = b.start(m.request(&b, "abc", b"{}")).await.unwrap();
         assert_eq!(settled(&b, &h).await, BuildStatus::Succeeded { result: Some(b"{}".to_vec()) });
         for cache in [m.layout().lane_cache(0, None), m.layout().seed_cache()] {
-            let deps = cache.join("release/deps");
-            assert!(deps.join(format!("libpkg_x-{kept}.rlib")).exists(), "{}: another program's piece stays", cache.display());
-            assert!(!deps.join(format!("libpkg_x-{dropped}.rlib")).exists(), "{}: a piece no program used goes", cache.display());
+            let units = cache.join("release/build/pkg_x");
+            assert!(units.join(kept).join(format!("out/libpkg_x-{kept}.rlib")).exists(), "{}: another program's piece stays", cache.display());
+            assert!(!units.join(dropped).exists(), "{}: a piece no program used goes", cache.display());
         }
         assert!(m.layout().shared_crates().join("pkg_kept-1").is_dir(), "another program's crate stays");
         assert!(!m.layout().shared_crates().join("pkg_dropped-2").exists(), "a crate no program used goes");
@@ -1285,10 +1524,225 @@ mod tests {
         let server = m.layout().node_test_servers().join("abc");
         std::fs::create_dir_all(&server).unwrap();
 
-        let removed = reclaim_workers(&m.layout().workers(), &["one".to_string()]).unwrap();
+        let removed = reclaim_workers(&m.layout().workers(), &["one".to_string()], Spares::Leave).unwrap().removed;
         assert_eq!(removed, ["orphan", "replaced"]);
         assert!(m.program_dir("kept").join("worker").exists() && m.program_dir("standard").join("worker").exists());
         assert!(server.exists(), "a test server is its package's to replace");
+    }
+
+    fn spare(hash: &str, last_used: u64, bytes: u64) -> programs::Spare {
+        programs::Spare { hash: hash.into(), last_used, bytes }
+    }
+
+    /// Past the size they may take together, the spared workers go least
+    /// recently used first, and only as many as it takes.
+    #[test]
+    fn the_least_recently_used_spares_go_first_past_the_size() {
+        let spares = [spare("new", 300, 40), spare("old", 100, 40), spare("mid", 200, 40)];
+        assert!(programs::beyond(&spares, 120).is_empty(), "they fit exactly");
+        assert!(programs::beyond(&spares, u64::MAX).is_empty());
+        assert_eq!(programs::beyond(&spares, 119), ["old"]);
+        assert_eq!(programs::beyond(&spares, 80), ["old"]);
+        assert_eq!(programs::beyond(&spares, 79), ["old", "mid"]);
+        assert_eq!(programs::beyond(&spares, 0), ["old", "mid", "new"]);
+        assert!(programs::beyond(&[], 0).is_empty());
+        // Size never jumps the queue: a small old one goes before a large
+        // new one, even where dropping the large one alone would do.
+        assert_eq!(programs::beyond(&[spare("large", 200, 90), spare("small", 100, 20)], 95), ["small"]);
+        assert_eq!(programs::beyond(&[spare("large", 200, 90), spare("small", 100, 20)], 50), ["small", "large"], "one larger than the size goes too");
+        // Used in the same second: by hash, so the answer never depends
+        // on the order the folder was read in.
+        assert_eq!(programs::beyond(&[spare("b", 100, 10), spare("a", 100, 10)], 10), ["a"]);
+        assert_eq!(programs::beyond(&[spare("a", 100, 10), spare("b", 100, 10)], 10), ["a"]);
+    }
+
+    /// The keep size is unset, or a whole number of gigabytes.
+    #[test]
+    fn the_keep_size_is_the_variable_in_gigabytes_or_none() {
+        assert_eq!(parse_keep_size(None).unwrap(), None);
+        assert_eq!(parse_keep_size(Some(" 10 ")).unwrap(), Some(10 * 1024 * 1024 * 1024));
+        for bad in ["", "0", "-1", "ten", "1.5", "99999999999999999999"] {
+            let e = parse_keep_size(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains(KEEP_WORKERS_GB_ENV), "{bad}: {e}");
+        }
+    }
+
+    /// A spared worker keeps nothing in the compile caches or the shared
+    /// crates: a later build takes it whole. Held again, it keeps what it
+    /// was built from, like any worker in use.
+    #[tokio::test]
+    async fn a_spared_worker_keeps_nothing_it_was_built_from() {
+        let m = HostMachine::new();
+        let b = m.builder("one");
+        m.spares(Some(u64::MAX));
+        spared(&m, &b, "abc", 1_000).await;
+        let built_from = host_build::Used { units: ["00000000000000a1".to_string()].into(), crates: ["pkg_x-1".to_string()].into() };
+        std::fs::write(m.program_dir("abc").join(host_build::USED_FILE), serde_json::to_vec(&built_from).unwrap()).unwrap();
+        assert_eq!(spared_workers(&m.layout().workers()).unwrap(), ["abc".to_string()].into());
+        assert_eq!(host_build::Used::of_programs(&m.layout()).unwrap(), host_build::Used::default());
+
+        let h = b.start(m.request(&b, "abc", b"{}")).await.unwrap();
+        settled(&b, &h).await;
+        assert!(spared_workers(&m.layout().workers()).unwrap().is_empty());
+        assert_eq!(host_build::Used::of_programs(&m.layout()).unwrap(), built_from);
+    }
+
+    /// On a machine that spares: a worker `b` built and let go of, the
+    /// mark that leaves set to `last_used`.
+    async fn spared(m: &HostMachine, b: &LocalImageBuilder, hash: &str, last_used: u64) {
+        let req = m.request(b, hash, b"{}");
+        let image = req.image_ref.clone();
+        let h = b.start(req).await.unwrap();
+        settled(b, &h).await;
+        assert_eq!(b.delete_image(&image).await.unwrap(), ImageDeleted::Deleted);
+        assert!(!b.image_exists(&image).await.unwrap(), "{hash}: the install no longer holds it");
+        let mark = m.program_dir(hash).join("last-used");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let written: u64 = std::fs::read_to_string(&mark).expect("spared: marked").parse().unwrap();
+        assert!(written <= now && now - written < 60, "{hash}: marked with the moment it was let go, {written} vs {now}");
+        std::fs::write(mark, last_used.to_string()).unwrap();
+    }
+
+    /// On a machine told to spare, a worker an install lets go of stays,
+    /// and the next build of it takes it with nothing built; a build that
+    /// failed leaves nothing; and once the machine is told to spare none,
+    /// the spared ones go and a let-go removes the worker again.
+    #[tokio::test]
+    async fn a_sparing_machine_leaves_unused_workers_for_the_next_build() {
+        let m = HostMachine::new();
+        let b = m.builder("one");
+        assert_eq!(m.spares(Some(u64::MAX)), Reclaimed::default());
+        spared(&m, &b, "abc", 1_000).await;
+        assert!(m.program_dir("abc").join("worker").exists());
+
+        let ran = m.toolchain.calls.lock().len();
+        let req = m.request(&b, "abc", b"{}");
+        let image = req.image_ref.clone();
+        let h = b.start(req).await.unwrap();
+        assert_eq!(settled(&b, &h).await, BuildStatus::Succeeded { result: Some(b"{}".to_vec()) });
+        assert_eq!(m.toolchain.calls.lock().len(), ran, "nothing built");
+        assert!(b.image_exists(&image).await.unwrap());
+        spared(&m, &b, "abc", 1_000).await;
+        spared(&m, &b, "def", 2_000).await;
+
+        assert_eq!(m.spares(None).removed, ["abc", "def"], "told to spare none, the spared ones go");
+        let ran = m.toolchain.calls.lock().len();
+        let req = m.request(&b, "abc", b"{}");
+        let image = req.image_ref.clone();
+        let h = b.start(req).await.unwrap();
+        settled(&b, &h).await;
+        assert!(m.toolchain.calls.lock().len() > ran, "abc was built again");
+        assert_eq!(b.delete_image(&image).await.unwrap(), ImageDeleted::Deleted);
+        assert!(!m.program_dir("abc").exists(), "and a let-go removes it, as on any machine that spares none");
+
+        // A build that failed leaves no folder to take later.
+        m.spares(Some(u64::MAX));
+        m.toolchain.fails("cargo");
+        let h = b.start(m.request(&b, "broken", b"{}")).await.unwrap();
+        assert!(matches!(settled(&b, &h).await, BuildStatus::Failed { .. }));
+        assert!(!m.program_dir("broken").exists());
+    }
+
+    /// Each worker let go of on a sparing machine joins the spared ones,
+    /// and the least recently used of them go once they no longer fit in
+    /// the machine's size together.
+    #[tokio::test]
+    async fn a_let_go_drops_the_spares_that_no_longer_fit() {
+        let m = HostMachine::new();
+        let b = m.builder("one");
+        m.spares(Some(u64::MAX));
+        for (hash, last_used) in [("old", 1_000), ("mid", 2_000), ("new", 3_000)] {
+            spared(&m, &b, hash, last_used).await;
+        }
+        let one = programs::size_of(&m.program_dir("new")).unwrap();
+        assert_eq!(one, programs::size_of(&m.program_dir("old")).unwrap(), "the fake builds are all one size");
+        // Room for three: the one let go next, and the two used last.
+        // (The moment a let-go writes is six digits longer than the times
+        // this test writes over it.)
+        assert_eq!(m.spares(Some(one * 3 + 6)), Reclaimed { removed: vec![], spared: 3, spared_bytes: one * 3 });
+        let req = m.request(&b, "last", b"{}");
+        let image = req.image_ref.clone();
+        let h = b.start(req).await.unwrap();
+        settled(&b, &h).await;
+        b.delete_image(&image).await.unwrap();
+        assert!(!m.program_dir("old").exists(), "the least recently used went");
+        for hash in ["mid", "new", "last"] {
+            assert!(m.program_dir(hash).join("worker").exists(), "{hash}");
+        }
+    }
+
+    /// What a reclaim does with the spared workers is what it is told:
+    /// leave them all, keep the most recently used that fit, or drop them
+    /// with every other unused worker. One held again, or an install's
+    /// standard worker, is never one of them.
+    #[tokio::test]
+    async fn a_reclaim_leaves_keeps_or_drops_the_spared_workers() {
+        let m = HostMachine::new();
+        let one = m.builder("one");
+        let workers = m.layout().workers();
+        m.spares(Some(u64::MAX));
+        for (hash, last_used) in [("old", 1_000), ("mid", 2_000), ("new", 3_000), ("held", 10), ("standard", 20)] {
+            spared(&m, &one, hash, last_used).await;
+        }
+        // Held again, its old mark still in the folder.
+        let h = one.start(m.request(&one, "held", b"{}")).await.unwrap();
+        settled(&one, &h).await;
+        weft_core::images::ImageRefs {
+            runtime: "weft-runtime:r".into(),
+            standard_worker: "weft-worker:standard".into(),
+            builder_bases: Default::default(),
+            compile_cache_keys: Default::default(),
+        }
+        .save(m.machine.path())
+        .unwrap();
+        // One nobody holds and nobody spared.
+        std::fs::create_dir_all(m.program_dir("unmarked")).unwrap();
+        std::fs::write(m.program_dir("unmarked").join("worker"), b"\x7fELF").unwrap();
+        let installs = ["one".to_string()];
+        let size = |hash: &str| programs::size_of(&m.program_dir(hash)).unwrap();
+
+        let left = reclaim_workers(&workers, &installs, Spares::Leave).unwrap();
+        assert_eq!(left, Reclaimed { removed: vec!["unmarked".into()], spared: 3, spared_bytes: size("old") + size("mid") + size("new") });
+
+        let room = size("mid") + size("new");
+        let kept = reclaim_workers(&workers, &installs, Spares::Within(room)).unwrap();
+        assert_eq!(kept, Reclaimed { removed: vec!["old".into()], spared: 2, spared_bytes: room });
+        assert_eq!(reclaim_workers(&workers, &installs, Spares::Leave).unwrap().removed, Vec::<String>::new(), "they fit now");
+
+        let dropped = reclaim_workers(&workers, &installs, Spares::Drop).unwrap();
+        assert_eq!(dropped, Reclaimed { removed: vec!["mid".into(), "new".into()], spared: 0, spared_bytes: 0 });
+        assert!(m.program_dir("held").join("worker").exists() && m.program_dir("standard").join("worker").exists());
+    }
+
+    /// A record of the machine's size that does not read as one stops the
+    /// let-go, naming the file, with the worker left where it was.
+    #[tokio::test]
+    async fn a_size_that_is_not_one_stops_the_let_go() {
+        let m = HostMachine::new();
+        let b = m.builder("one");
+        let req = m.request(&b, "abc", b"{}");
+        let image = req.image_ref.clone();
+        let h = b.start(req).await.unwrap();
+        settled(&b, &h).await;
+        std::fs::write(m.layout().workers().join("spare-room"), "plenty").unwrap();
+        let refused = b.delete_image(&image).await.unwrap_err().to_string();
+        assert!(refused.contains("spare-room") && refused.contains("plenty"), "{refused}");
+        assert!(m.program_dir("abc").join("worker").exists());
+    }
+
+    /// A mark that does not read as a time stops the reclaim, naming the
+    /// file, with nothing removed on a guess.
+    #[test]
+    fn a_mark_that_is_not_a_time_stops_the_reclaim() {
+        let m = HostMachine::new();
+        std::fs::create_dir_all(m.program_dir("abc")).unwrap();
+        std::fs::write(m.program_dir("abc").join("worker"), b"\x7fELF").unwrap();
+        std::fs::write(m.program_dir("abc").join("last-used"), "yesterday").unwrap();
+        for told in [Spares::Leave, Spares::Within(u64::MAX)] {
+            let refused = reclaim_workers(&m.layout().workers(), &[], told).unwrap_err().to_string();
+            assert!(refused.contains("last-used") && refused.contains("yesterday"), "{refused}");
+            assert!(m.program_dir("abc").join("worker").exists());
+        }
     }
 
     /// A build that fails answers its log's last lines, and lets go of the

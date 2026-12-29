@@ -17,7 +17,7 @@ use weft_dispatcher::authenticator::authorize_run;
 use weft_dispatcher::store::postgres::PostgresStore;
 use weft_dispatcher::store::{RunListQuery, RunStore, SignalToken, TokenStore};
 use weft_dispatcher::tenant::TenantId;
-use weft_journal::record::Queued;
+use weft_journal_store::record::Queued;
 use weft_journal::RunEvent;
 use weft_task_store::db::Pool;
 
@@ -25,7 +25,7 @@ const TENANT_A: &str = "tenant-a";
 const TENANT_B: &str = "tenant-b";
 
 async fn setup(pool: &Pool) -> (PostgresStore, weft_dispatcher::ProjectStore) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let store = PostgresStore::from_pool(pool.clone());
     let projects: weft_dispatcher::ProjectStore =
         std::sync::Arc::new(weft_dispatcher::PostgresProjectStore::new(pool.clone()));
@@ -108,6 +108,7 @@ fn token(hash: &str, tenant: &str) -> SignalToken {
         created_at: 0,
         instance: None,
         connections: false,
+        triggers_off: false,
         expires_at: None,
     }
 }
@@ -126,6 +127,27 @@ async fn list_projects_is_scoped_to_the_caller_tenant(pool: Pool) {
 
     let b_ids: Vec<Uuid> = projects.list(TENANT_B).await.unwrap().iter().map(|p| p.id).collect();
     assert_eq!(b_ids, vec![b1], "B sees only its own");
+}
+
+/// Whether a token may switch triggers off is kept on its row, read back
+/// by its hash and in the list, and the table itself refuses it on a
+/// token that does not see whole projects.
+#[weft_db_macros::test]
+async fn a_token_keeps_whether_it_may_switch_triggers_off(pool: Pool) {
+    let (store, _) = setup(&pool).await;
+    let plain = token("hash-plain", TENANT_A);
+    let may = SignalToken { triggers_off: true, ..token("hash-may", TENANT_A) };
+    store.mint_signal_token(&plain).await.unwrap();
+    store.mint_signal_token(&may).await.unwrap();
+
+    assert!(!store.get_signal_token("hash-plain").await.unwrap().unwrap().triggers_off);
+    assert!(store.get_signal_token("hash-may").await.unwrap().unwrap().triggers_off);
+    let listed: Vec<bool> = store.list_signal_tokens(TENANT_A).await.unwrap().iter().filter(|t| t.id == may.id).map(|t| t.triggers_off).collect();
+    assert_eq!(listed, vec![true]);
+
+    let tagged = SignalToken { triggers_off: true, allowed_tags: vec!["team".into()], ..token("hash-tagged", TENANT_A) };
+    let refused = store.mint_signal_token(&tagged).await.expect_err("a tag-scoped token never switches triggers off");
+    assert!(format!("{refused:#}").contains("signal_token_triggers_off_sees_whole_projects"), "{refused:#}");
 }
 
 /// `authorize_project` authorizes iff `tenant_for(id) == caller`: the

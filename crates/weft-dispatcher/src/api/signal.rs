@@ -17,7 +17,8 @@ use weft_task_store::db::Client as _;
 use crate::authenticator::{authorize_project, CallerTenant};
 use crate::state::DispatcherState;
 
-pub use weft_task_store::parked_fires::{park, park_backoff_secs, ParkAppend, ParkRefusal, Waiting};
+pub use weft_task_store::parked_fires::{park, ParkAppend, ParkRefusal};
+pub use weft_task_wire::parked_fires::{park_backoff_secs, Waiting};
 
 /// What became of an entry's event handed to the worker's door.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +75,7 @@ pub async fn waiting_fires(
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("signal.instance_id for trigger {trigger}: {e}"))?;
             let key = weft_core::activation::ActivationKey::new(trigger, weft_core::instance::Owner::from_instance(instance));
-            let waits = weft_task_store::parked_fires::WaitsFor::parse(&waits_for)?;
+            let waits = weft_task_wire::parked_fires::WaitsFor::parse(&waits_for)?;
             Ok((key, weft_core::program::WaitingFires { fires: fires as u32, on: waits.on, reason: waits.reason }))
         })
         .collect()
@@ -109,7 +110,7 @@ pub async fn skip_signal(
     Path(token): Path<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let routing = match lookup_signal_routing(&state, &token).await {
+    let routing = match presented_signal_routing(&state, &token).await {
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
@@ -139,7 +140,7 @@ async fn fire_signal_inner(
     payload: Value,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let routing = match lookup_signal_routing(state, token).await {
+    let routing = match presented_signal_routing(state, token).await {
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
@@ -221,7 +222,7 @@ pub(crate) async fn fire_named_signal_by(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal lookup: {e:#}")))?
         .ok_or((StatusCode::NOT_FOUND, "unknown signal token".to_string()))?;
-    let routing = gate_info(&row)?;
+    let routing = gate_info(&row).map_err(NotDone::from)?;
     if !matches!(EventRoad::of(&routing), EventRoad::Entry) {
         return take_event(state, token, &routing, payload, None, fire_id).await.map_err(Into::into);
     }
@@ -230,7 +231,7 @@ pub(crate) async fn fire_named_signal_by(
         return Ok(StatusCode::OK);
     }
     let why = "its worker had not said what became of it when its sender had to be answered";
-    let waiting = weft_task_store::parked_fires::waiting(fire_id, payload.clone(), None, 0, weft_core::door_fire::WaitsOn::Room, why);
+    let waiting = weft_task_wire::parked_fires::waiting(fire_id, payload.clone(), None, 0, weft_core::door_fire::WaitsOn::Room, why);
     let fire = entry_fire(token, payload, None, fire_id);
     let (told, said) = tokio::sync::oneshot::channel();
     let (state, token) = (state.clone(), token.to_string());
@@ -386,7 +387,7 @@ impl EventRoad {
 fn served_live(at: &str) -> (StatusCode, String) {
     (
         StatusCode::NOT_FOUND,
-        format!("this is the address of a route or a socket, which answers its callers live: call it at {at}"),
+        format!("this address is a route, and a route is served at /connect: call it at {at}"),
     )
 }
 
@@ -429,10 +430,11 @@ pub(crate) async fn answer_run(
     token: &str,
     routing: &FireGateInfo,
     answer: weft_core::primitive::WaitAnswer,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, NotDone> {
+    use anyhow::Context as _;
     match routing.standing().arrival(crate::lease::now_unix()) {
         weft_core::arrival::Arrival::Live => {
-            let answered = state.registrations.answer(token, &answer).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("answer: {e:#}")))?;
+            let answered = state.registrations.answer(token, &answer).await.context("answer")?;
             match answered {
                 crate::store::Answered::Reached { consumed } => {
                     // The row is gone now, so the listener only learns of
@@ -442,34 +444,77 @@ pub(crate) async fn answer_run(
                 }
                 crate::store::Answered::RunEnded { consumed } => {
                     state.listener.unregister_many(&consumed).await;
-                    Err((StatusCode::GONE, "the run this answers has ended".into()))
+                    Err(NotDone::refused(StatusCode::GONE, "the run this answers has ended"))
                 }
                 crate::store::Answered::Gone => {
-                    Err((StatusCode::CONFLICT, "suspension already answered; duplicate submission ignored".into()))
+                    Err(NotDone::refused(StatusCode::CONFLICT, "suspension already answered; duplicate submission ignored"))
                 }
             }
         }
         // An answer for a waiting run whose trigger takes no work any more:
         // there is no run to hand it to now, or later.
-        weft_core::arrival::Arrival::Refused => Err((StatusCode::GONE, "This no longer takes answers.".into())),
+        weft_core::arrival::Arrival::Refused => Err(NotDone::refused(StatusCode::GONE, "This no longer takes answers.")),
         weft_core::arrival::Arrival::Wait => {
-            let waiting = weft_task_store::parked_fires::waiting_answer(uuid::Uuid::new_v4(), answer);
+            let waiting = weft_task_wire::parked_fires::waiting_answer(uuid::Uuid::new_v4(), answer);
             // The shared park names its refusal; never swallow one under a
             // 200.
-            match park(&state.pg_pool, token, &waiting, None).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("park: {e}")))? {
+            match park(&state.pg_pool, token, &waiting, None).await.context("park")? {
                 ParkAppend::Parked => Ok(StatusCode::OK),
                 ParkAppend::Refused(ParkRefusal::ResumeAlreadyAnswered) => {
-                    Err((StatusCode::CONFLICT, "suspension already answered; duplicate submission ignored".into()))
+                    Err(NotDone::refused(StatusCode::CONFLICT, "suspension already answered; duplicate submission ignored"))
                 }
                 ParkAppend::Refused(ParkRefusal::RowGone) => {
-                    Err((StatusCode::CONFLICT, "suspension already answered; duplicate submission ignored".into()))
+                    Err(NotDone::refused(StatusCode::CONFLICT, "suspension already answered; duplicate submission ignored"))
                 }
-                refused @ ParkAppend::Refused(ParkRefusal::QueueFull | ParkRefusal::AlreadyQueued | ParkRefusal::NotHeld) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("park: an answer with a fresh id, in no holder's name, was refused: {refused:?}"),
-                )),
+                refused @ ParkAppend::Refused(ParkRefusal::QueueFull | ParkRefusal::AlreadyQueued | ParkRefusal::NotHeld) => {
+                    Err(anyhow::anyhow!("park: an answer with a fresh id, in no holder's name, was refused: {refused:?}").into())
+                }
             }
         }
+    }
+}
+
+/// Why a signal was not read, or an answer not handed to its run.
+#[derive(Debug)]
+pub(crate) enum NotDone {
+    /// The install's own answer about the signal: a status and its words.
+    Refused(StatusCode, String),
+    /// A call under it failed. The cause is kept whole, so whoever runs
+    /// this for a task can tell a database that did not take the call
+    /// (`weft_task_store::db::database_did_not_take`) from a real failure.
+    Failed(anyhow::Error),
+}
+
+impl NotDone {
+    fn refused(status: StatusCode, message: &str) -> Self {
+        Self::Refused(status, message.to_string())
+    }
+}
+
+impl From<anyhow::Error> for NotDone {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<NotDone> for (StatusCode, String) {
+    fn from(not_done: NotDone) -> Self {
+        match not_done {
+            NotDone::Refused(status, message) => (status, message),
+            NotDone::Failed(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+        }
+    }
+}
+
+impl From<NotDone> for GateRefusal {
+    fn from(not_done: NotDone) -> Self {
+        <(StatusCode, String)>::from(not_done).into()
+    }
+}
+
+impl axum::response::IntoResponse for NotDone {
+    fn into_response(self) -> axum::response::Response {
+        <(StatusCode, String)>::from(self).into_response()
     }
 }
 
@@ -533,16 +578,16 @@ fn gate_select(more: &str) -> String {
     )
 }
 
-fn gate_info(row: &weft_task_store::db::Row) -> Result<FireGateInfo, (StatusCode, String)> {
-    fn get_err(e: impl std::fmt::Display) -> (StatusCode, String) {
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("row: {e}"))
+fn gate_info(row: &weft_task_store::db::Row) -> anyhow::Result<FireGateInfo> {
+    fn get_err(e: impl std::error::Error + Send + Sync + 'static) -> anyhow::Error {
+        anyhow::Error::new(e).context("row")
     }
     let status_str: String = row.try_get("status").map_err(get_err)?;
     Ok(FireGateInfo {
         project_id: row.try_get("project_id").map_err(get_err)?,
         tenant_id: row.try_get("tenant_id").map_err(get_err)?,
         status: crate::activation_store::ProjectStatus::parse(&status_str)
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, format!("unknown activation status '{status_str}'")))?,
+            .ok_or_else(|| anyhow::anyhow!("unknown activation status '{status_str}'"))?,
         accepting_fires: row.try_get("accepting_fires").map_err(get_err)?,
         fires_deadline_unix: row.try_get("fires_deadline_unix").map_err(get_err)?,
         surface_kind: row.try_get("surface_kind").map_err(get_err)?,
@@ -558,25 +603,40 @@ fn gate_info(row: &weft_task_store::db::Row) -> Result<FireGateInfo, (StatusCode
 pub(crate) async fn lookup_signal_routing(
     state: &DispatcherState,
     token: &str,
-) -> Result<FireGateInfo, (StatusCode, String)> {
+) -> Result<FireGateInfo, NotDone> {
     lookup_routing(&state.pg_pool, token).await
 }
 
 /// [`lookup_signal_routing`], from the database alone.
-pub(crate) async fn lookup_routing(pool: &weft_task_store::db::Pool, token: &str) -> Result<FireGateInfo, (StatusCode, String)> {
-    let row = pool
-        .opt::<weft_task_store::db::Row>(&gate_select(""), &[&token])
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal lookup: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, "unknown signal token".into()))?;
-    gate_info(&row)
+pub(crate) async fn lookup_routing(pool: &weft_task_store::db::Pool, token: &str) -> Result<FireGateInfo, NotDone> {
+    find_signal_routing(pool, token).await?.ok_or_else(|| NotDone::refused(StatusCode::NOT_FOUND, "unknown signal token"))
+}
+
+/// The routing of the signal `token` names, `None` when no signal has it.
+async fn find_signal_routing(pool: &weft_task_store::db::Pool, token: &str) -> Result<Option<FireGateInfo>, NotDone> {
+    use anyhow::Context as _;
+    let row = pool.opt::<weft_task_store::db::Row>(&gate_select(""), &[&token]).await.context("signal lookup")?;
+    Ok(row.map(|row| gate_info(&row)).transpose()?)
+}
+
+/// [`lookup_signal_routing`] for a token the CALLER presented, in the
+/// address of a public door: one no signal has counts as a guess
+/// (`crate::entry_limits::note_unknown_token`).
+async fn presented_signal_routing(state: &DispatcherState, token: &str) -> Result<FireGateInfo, NotDone> {
+    find_signal_routing(&state.pg_pool, token).await?.ok_or_else(|| {
+        crate::entry_limits::note_unknown_token();
+        NotDone::refused(StatusCode::NOT_FOUND, "unknown signal token")
+    })
 }
 
 
 /// Hand an entry's event to the worker's door of the program its trigger
-/// is armed on (`crate::worker_fire`). A worker out of reach is no loss:
-/// the fire waits in its trigger's queue, and the drain hands it over
-/// again.
+/// is armed on (`crate::worker_fire`). A worker that did not take it is
+/// no loss: the fire waits in its trigger's queue, and the drain hands it
+/// over again. What it waits on is the worker's answer read the way a
+/// queued run's is (`weft_platform_traits::event_waits_on`): a worker
+/// busy, stopping or still starting is waited on for room and counts no
+/// failure; a no, or no answer, is a failed hand-over.
 pub(crate) async fn fire_entry(state: &DispatcherState, routing: &FireGateInfo, fire: weft_core::door_fire::DoorFire) -> anyhow::Result<Landed> {
     let project_id = routing.project_id;
     let Some(binary_hash) = &routing.binary_hash else {
@@ -592,12 +652,11 @@ pub(crate) async fn fire_entry(state: &DispatcherState, routing: &FireGateInfo, 
         }
         return Ok(Landed::Done);
     };
-    let reason = match crate::worker_fire::fire(state, &routing.tenant_id, project_id, binary_hash, &fire).await {
+    let (reason, on) = match crate::worker_fire::fire(state, &routing.tenant_id, project_id, binary_hash, &fire).await {
         Ok(answer) => return answered(answer, &fire.token, project_id),
-        Err(e) => format!("its worker could not take it: {e:#}"),
+        Err(e) => (format!("its worker could not take it: {e:#}"), weft_platform_traits::event_waits_on(&e)),
     };
-    let on = weft_core::door_fire::WaitsOn::Failure;
-    let parked = weft_task_store::parked_fires::waiting(fire.fire_id, fire.payload, fire.caller, fire.attempts, on, &reason);
+    let parked = weft_task_wire::parked_fires::waiting(fire.fire_id, fire.payload, fire.caller, fire.attempts, on, &reason);
     match park(&state.pg_pool, &fire.token, &parked, None).await? {
         ParkAppend::Parked | ParkAppend::Refused(ParkRefusal::AlreadyQueued) => {
             tracing::warn!(target: "weft_dispatcher::signal", token = %fire.token, %project_id, "a fire waits in its trigger's queue: {reason}");
@@ -677,6 +736,136 @@ pub(crate) async fn delete_signals(
     Ok(())
 }
 
+/// Drop the entry signals `signals` for a token door. A signal an
+/// activation governs goes the one way a trigger goes down
+/// (`crate::take_down::take_down`), so its activation moves with it:
+/// `weft status` shows the trigger off and `weft activate` turns it on
+/// again. The door refuses from then on, what the trigger held is kept
+/// for when it is back, and the runs going are left to finish. One no
+/// activation governs has nothing to keep in step, and its row is deleted
+/// ([`delete_signals`]). Every project is tried, whatever another one
+/// answered, and a project that is gone took its triggers with it.
+async fn drop_entries(state: &DispatcherState, signals: &[crate::store::SignalRegistration]) -> Dropped {
+    const DROPPED: weft_core::take_down::TakeDown = weft_core::take_down::TakeDown {
+        door: weft_core::take_down::Door::Refuse,
+        door_for_minutes: None,
+        held: weft_core::take_down::Held::Keep,
+        running: weft_core::take_down::Running::Wait,
+    };
+    let (governed, ungoverned) = entries_by_project(signals);
+    let mut tried = Vec::new();
+    for (project, entries) in governed {
+        let target = crate::take_down::TakeDownTarget::Activations(entries.keys);
+        let taken =
+            crate::take_down::take_down(state, project, &target, &DROPPED, crate::take_down::DownCause::Person, crate::take_down::TakeDownAsker::Outside)
+                .await
+                .map(|taken| match taken {
+                    crate::take_down::TakenDown::Done(_) | crate::take_down::TakenDown::ProjectGone => (),
+                    crate::take_down::TakenDown::ResyncGone => unreachable!("a token door's drop is no resync's"),
+                });
+        tried.push((project, entries.signals, taken));
+    }
+    let mut rows: std::collections::BTreeMap<uuid::Uuid, Vec<crate::store::SignalRegistration>> = Default::default();
+    for signal in ungoverned {
+        rows.entry(signal.project_id).or_default().push(signal);
+    }
+    for (project, signals) in rows {
+        tried.push((project, signals.len(), delete_signals(state, &signals).await));
+    }
+    Dropped::of(tried)
+}
+
+/// One project a drop tried: how many of its signals, and how it went.
+type TriedDrop = (uuid::Uuid, usize, Result<(), (StatusCode, String)>);
+
+/// What a drop of entry signals came to: how many went, and each project
+/// whose signals stayed, with why.
+#[derive(Debug, Default, PartialEq)]
+struct Dropped {
+    dropped: usize,
+    failures: Vec<(uuid::Uuid, (StatusCode, String))>,
+}
+
+impl Dropped {
+    /// From each project tried: its signals, and how its drop went.
+    fn of(tried: Vec<TriedDrop>) -> Self {
+        let mut all = Dropped::default();
+        for (project, signals, went) in tried {
+            match went {
+                Ok(()) => all.dropped += signals,
+                Err(why) => all.failures.push((project, why)),
+            }
+        }
+        all
+    }
+
+    /// For a door that dropped one signal: its failure, if it stayed.
+    fn or_first_failure(self) -> Result<(), (StatusCode, String)> {
+        self.failures.into_iter().next().map_or(Ok(()), |(_, why)| Err(why))
+    }
+}
+
+/// The activations of one project a drop takes down, and how many
+/// signals they govern.
+#[derive(Debug, Default, PartialEq)]
+struct GovernedEntries {
+    keys: Vec<weft_core::activation::ActivationKey>,
+    signals: usize,
+}
+
+/// The activations that govern `signals`, by project, and the signals no
+/// activation governs.
+fn entries_by_project(
+    signals: &[crate::store::SignalRegistration],
+) -> (std::collections::BTreeMap<uuid::Uuid, GovernedEntries>, Vec<crate::store::SignalRegistration>) {
+    let mut governed: std::collections::BTreeMap<uuid::Uuid, GovernedEntries> = Default::default();
+    let mut ungoverned = Vec::new();
+    for signal in signals {
+        match &signal.activation_trigger {
+            Some(trigger) => {
+                let owner = weft_core::instance::Owner::from_instance(signal.instance.clone());
+                let key = weft_core::activation::ActivationKey::new(trigger.clone(), owner);
+                let entries = governed.entry(signal.project_id).or_default();
+                entries.signals += 1;
+                if !entries.keys.contains(&key) {
+                    entries.keys.push(key);
+                }
+            }
+            None => ungoverned.push(signal.clone()),
+        }
+    }
+    (governed, ungoverned)
+}
+
+/// The answer of a clear-all: the counts, and each project whose triggers
+/// stayed up and each run whose cancel failed, with why. Any failure makes the whole answer a
+/// failure (a conflict when every one is the caller's to fix, else the
+/// install's), so no reader takes a partial clear for a full one; the
+/// counts say what did go.
+fn clear_all_answer(runs_cancelled: usize, dropped: usize, failures: Vec<(Stayed, (StatusCode, String))>) -> (StatusCode, Json<Value>) {
+    let status = match &failures[..] {
+        [] => StatusCode::OK,
+        some if some.iter().all(|(_, (status, _))| status.is_client_error()) => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let failures: Vec<Value> = failures
+        .into_iter()
+        .map(|(stayed, (_, error))| match stayed {
+            Stayed::Project(project) => serde_json::json!({ "project": project, "error": error }),
+            Stayed::Run(run) => serde_json::json!({ "run": run, "error": error }),
+        })
+        .collect();
+    (status, Json(serde_json::json!({ "runIdsCancelled": runs_cancelled, "entrySignalsDropped": dropped, "failures": failures })))
+}
+
+/// What a clear-all could not clear.
+enum Stayed {
+    /// A project whose triggers stayed up, by name.
+    Project(String),
+    /// A run whose cancel failed.
+    Run(weft_core::RunId),
+}
+
 /// `DELETE /signal/{token}`. Hard-cancel the underlying run
 /// for a resume signal: every signal attached to the same run
 /// goes down (so canceling one HumanQuery in a 5-parallel set
@@ -686,14 +875,17 @@ pub(crate) async fn delete_signals(
 /// preserves everything for log-review.
 ///
 /// For an entry-trigger signal (is_resume=false, e.g. a webhook),
-/// there's no run to cancel: the signal row gets dropped
-/// and the listener registration unregistered.
+/// there's no run to cancel: its trigger is taken down
+/// ([`drop_entries`]). Only a token made with that option does it
+/// ([`crate::store::SignalToken::may_switch_triggers_off`]); any other is
+/// refused (403, naming the option) and the trigger stays.
 ///
 /// Auth: requires `Authorization: Bearer <signal_token>` AND the
-/// token's scope must be ≥ project (kinds + tags both empty,
-/// project covered). Tag-scoped tokens cannot cancel because
-/// cancellation reaches into sibling signals the token can't see.
-/// Tag-scoped tokens can still skip via POST /signal/{token}/skip.
+/// token's scope must be ≥ project (no tags, project covered).
+/// Tag-scoped tokens cannot cancel (403) because cancellation reaches
+/// into sibling signals the token can't see; they can still skip via
+/// POST /signal/{token}/skip. A signal the token does not reach is
+/// answered like one that does not exist (404).
 pub async fn cancel_signal(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
@@ -702,27 +894,32 @@ pub async fn cancel_signal(
     let scoping_token = bearer_token(&headers)?;
     let scope = require_scoped_signal_token(&state, &scoping_token).await?;
 
+    // A tag-scoped token cancels nothing, whatever it names: cancelling
+    // reaches the run's other waits, which it cannot see. Said before the
+    // row is looked at, so the answer tells nothing about the row.
+    if !scope.row.allowed_tags.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "cancel requires a token whose scope is at least the whole project (no tag restrictions)".into(),
+        ));
+    }
+    // One answer, a 404, for a signal that is not there and for one this
+    // token does not reach (another tenant's, another project's, another
+    // instance's): a caller holding one right token cannot use this door
+    // to learn which signal tokens exist outside what it sees.
+    // An unknown one is not counted as a guess
+    // (`crate::entry_limits::note_unknown_token`): a wait that was just
+    // answered, or whose run ended, has no row either, and nothing here
+    // tells that right caller from a guesser.
+    let unknown = || (StatusCode::NOT_FOUND, "unknown signal token".to_string());
     let row = state
         .registrations
         .signal_get(&signal_token)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal_get: {e}")))?
-        .ok_or((StatusCode::NOT_FOUND, "unknown signal token".into()))?;
-
-    // Tenant wall FIRST, as a 404: a signal token owned by ANOTHER tenant must be
-    // indistinguishable from a nonexistent one (both "unknown signal token" / 404),
-    // so a caller holding one valid token of their own cannot probe which tokens
-    // exist on other accounts (a cross-tenant existence oracle). Only AFTER the
-    // signal is confirmed same-tenant do we distinguish the intra-tenant
-    // scope-too-narrow case as a 403 (which reveals nothing across the wall).
-    if !scope.same_tenant(&row) {
-        return Err((StatusCode::NOT_FOUND, "unknown signal token".into()));
-    }
-    if !scope.can_cancel_within_tenant(&row) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "cancel requires a token whose scope is at least the whole project (no kind/tag restrictions)".into(),
-        ));
+        .ok_or_else(unknown)?;
+    if !scope.reaches_to_cancel(&row) {
+        return Err(unknown());
     }
 
     if let Some(run_id) = row.run_id {
@@ -732,10 +929,9 @@ pub async fn cancel_signal(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("cancel: {e}")))?;
     } else {
-        // Entry-trigger signal: no run to cancel. Single
-        // signal deletion via the shared helper that owns the
-        // DB-first-listener-second ordering.
-        delete_signals(&state, std::slice::from_ref(&row)).await?;
+        // Entry-trigger signal: no run to cancel, its trigger goes down.
+        scope.row.may_switch_triggers_off().map_err(|why| (StatusCode::FORBIDDEN, why))?;
+        drop_entries(&state, std::slice::from_ref(&row)).await.or_first_failure()?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -915,14 +1111,17 @@ pub fn consumer_listing(visible: Vec<crate::store::SignalRegistration>) -> Vec<V
     out
 }
 
-/// `GET /signal-token/health` (Bearer-authenticated). Liveness + auth probe.
+/// `GET /signal-token/health` (Bearer-authenticated). Liveness + auth
+/// probe, which also says whether the token may switch triggers off, so a
+/// client offers only what its token can do.
+// SYNC: the health answer <-> extension-browser/src/lib/api.ts tokenSwitchesTriggersOff
 pub async fn signal_token_health(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let signal_token = bearer_token(&headers)?;
-    require_scoped_signal_token(&state, &signal_token).await?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let scope = require_scoped_signal_token(&state, &signal_token).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "triggersOff": scope.row.triggers_off })))
 }
 
 /// `DELETE /signal-token/signals` (signal token in `Authorization: Bearer`).
@@ -930,17 +1129,23 @@ pub async fn signal_token_health(
 /// every run this token has visibility over. Distinct runs
 /// cancel once each (cancel_run_id drops every sibling signal of
 /// the same run), so a 5-parallel HumanQuery set under one
-/// run costs one cancel call.
+/// run costs one cancel call. The triggers it sees are switched off with
+/// them only when the token was made with that option
+/// ([`cleared_by`]); any other token leaves every trigger as it is and
+/// answers `entrySignalsDropped: 0`.
 ///
 /// Auth: token's scope must be ≥ project (kinds + tags empty).
 /// Tag-scoped or kind-scoped tokens get 403: clear-all reaches
 /// into sibling signals they can't see; same rationale as cancel.
 ///
-/// Returns counts: { runIdsCancelled, entrySignalsDropped }.
+/// Answers `{ runIdsCancelled, entrySignalsDropped, failures }`
+/// ([`clear_all_answer`]): every run and every project is tried, and a
+/// run whose cancel failed or a project whose triggers stayed up is named
+/// in `failures` under a failure status.
 pub async fn clear_all_signals(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, String)> {
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)> {
     let signal_token = bearer_token(&headers)?;
     let scope = require_scoped_signal_token(&state, &signal_token).await?;
     if scope.row.instance.is_some() {
@@ -961,9 +1166,44 @@ pub async fn clear_all_signals(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("filter: {e}")))?;
 
-    // Distinct runs only. cancel_run_id drops every sibling
-    // signal of the same run, so cancelling once per run is
-    // both correct AND avoids duplicate work on parallel HumanQueries.
+    let (run_ids, entry_signals) = cleared_by(&scope.row, visible);
+
+    // One run whose cancel fails does not stop the others: it is not
+    // counted, and the answer names it.
+    let mut named = Vec::new();
+    let mut cancelled = 0;
+    for run_id in &run_ids {
+        match crate::api::run::cancel_run_id(&state, *run_id, &weft_core::run::CancelCause::User).await {
+            Ok(()) => cancelled += 1,
+            Err(e) => {
+                tracing::warn!(target: "weft_dispatcher::signal", %run_id, error = %format!("{e:#}"), "clear-all: a run's cancel failed");
+                named.push((Stayed::Run(*run_id), (StatusCode::INTERNAL_SERVER_ERROR, format!("cancel: {e:#}"))));
+            }
+        }
+    }
+    // Entry-trigger signals have no run to cancel: their triggers go down.
+    let Dropped { dropped, failures } = drop_entries(&state, &entry_signals).await;
+    for (project, why) in failures {
+        // Only a failure pays for its project's name; one that cannot be
+        // read is named by its id.
+        let name = match state.projects.get(project).await {
+            Ok(Some(summary)) => summary.name,
+            Ok(None) | Err(_) => project.to_string(),
+        };
+        named.push((Stayed::Project(name), why));
+    }
+    Ok(clear_all_answer(cancelled, dropped, named))
+}
+
+/// What a clear-all by `token` takes of the signals it sees: the runs
+/// waiting behind them, each once (`cancel_run_id` drops every sibling
+/// signal of the same run, so cancelling once per run is both correct and
+/// avoids duplicate work on parallel HumanQueries), and the triggers'
+/// own signals only when the token may switch triggers off.
+fn cleared_by(
+    token: &crate::store::SignalToken,
+    visible: Vec<crate::store::SignalRegistration>,
+) -> (std::collections::BTreeSet<weft_core::RunId>, Vec<crate::store::SignalRegistration>) {
     let mut run_ids: std::collections::BTreeSet<weft_core::RunId> = Default::default();
     let mut entry_signals: Vec<crate::store::SignalRegistration> = Vec::new();
     for s in visible {
@@ -971,37 +1211,11 @@ pub async fn clear_all_signals(
             Some(c) => {
                 run_ids.insert(c);
             }
-            None => entry_signals.push(s),
+            None if token.may_switch_triggers_off().is_ok() => entry_signals.push(s),
+            None => {}
         }
     }
-
-    for run_id in &run_ids {
-        cancel_run_id_logged(&state, *run_id).await;
-    }
-    // Entry-trigger signals have no run to cancel; delete via the
-    // shared helper (DB-first-listener-second ordering).
-    delete_signals(&state, &entry_signals).await?;
-
-    Ok(Json(serde_json::json!({
-        "runIdsCancelled": run_ids.len(),
-        "entrySignalsDropped": entry_signals.len(),
-    })))
-}
-
-/// Best-effort `cancel_run_id` wrapper for the admin sweep path:
-/// failures are logged and skipped so one bad run doesn't block
-/// the whole clear-all. (The handler exists for the admin "drop
-/// everything" verb where best-effort is the contract.)
-async fn cancel_run_id_logged(state: &DispatcherState, run_id: weft_core::RunId) {
-    if let Err(e) =
-        crate::api::run::cancel_run_id(state, run_id, &weft_core::run::CancelCause::User).await
-    {
-        tracing::warn!(
-            target: "weft_dispatcher::signal",
-            %run_id, error = %e,
-            "clear_all_signals: cancel_run_id failed; skipping"
-        );
-    }
+    (run_ids, entry_signals)
 }
 
 /// Pull the bearer token from `Authorization: Bearer <token>`.
@@ -1035,21 +1249,37 @@ async fn require_scoped_signal_token(
 /// The live caller token a PRESENTED value names, whatever it grants. The
 /// DB stores only the sha256 of the value (show-once), so the lookup
 /// hashes first: a fixed-width digest match, never a raw-secret equality.
-/// 401 if the token doesn't exist, expired, or is an operator key.
+/// 401 if the token doesn't exist, expired, or is an operator key. The
+/// first and the last count as a guess
+/// (`crate::entry_limits::note_unknown_token`); an expired token is one
+/// weft made for this door, which nobody arrives at by guessing.
 async fn caller_token(state: &DispatcherState, token: &str) -> Result<crate::store::SignalToken, (StatusCode, String)> {
     let hash = weft_core::signal_token::token_hash(token);
     let row = state
         .tokens
         .get_signal_token(&hash)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal_token: {e}")))?
-        .ok_or((StatusCode::UNAUTHORIZED, "unknown signal token".into()))?;
-    if row.expired(crate::lease::now_unix() as u64) {
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal_token: {e}")))?;
+    live_caller_token(row, crate::lease::now_unix() as u64)
+}
+
+/// The caller token of the row a lookup found, or the refusal: no row
+/// (marked as a guess), one that has expired, or an operator key.
+fn live_caller_token(row: Option<crate::store::SignalToken>, now: u64) -> Result<crate::store::SignalToken, (StatusCode, String)> {
+    let Some(row) = row else {
+        crate::entry_limits::note_unknown_token();
+        return Err((StatusCode::UNAUTHORIZED, "unknown signal token".into()));
+    };
+    if row.expired(now) {
         return Err((StatusCode::UNAUTHORIZED, "this token has expired; ask for a new one".into()));
     }
     // An operator key is never taken on the outside doors: it would be
-    // an admin key living in a frontend. Answered like an unknown token.
+    // an admin key living in a frontend. Answered like an unknown token
+    // in every way, the count included, so nothing here (not even when
+    // the 429 comes) tells its holder it is a key. No caller of weft's
+    // sends one to these doors.
     if row.kind != weft_core::signal_token::TokenKind::Caller {
+        crate::entry_limits::note_unknown_token();
         return Err((StatusCode::UNAUTHORIZED, "unknown signal token".into()));
     }
     Ok(row)
@@ -1099,6 +1329,14 @@ impl TokenScope {
     /// Rule (within the tenant): covered project AND no tag restriction. Empty
     /// allowed_tags = "I see everything in the projects I'm allowed in." A
     /// tag-scoped token can only skip its own visible signals, never cancel.
+    /// Whether this token reaches `sig` to cancel it: its own tenant's,
+    /// and within it a signal it may cancel. The one question
+    /// `DELETE /signal/{token}` asks of a row, answered the same way for
+    /// every row it does not reach.
+    fn reaches_to_cancel(&self, sig: &crate::store::SignalRegistration) -> bool {
+        self.same_tenant(sig) && self.can_cancel_within_tenant(sig)
+    }
+
     fn can_cancel_within_tenant(&self, sig: &crate::store::SignalRegistration) -> bool {
         if !self.row.allowed_tags.is_empty() {
             return false;
@@ -1176,16 +1414,15 @@ pub async fn signals_visible_to(
 
 // ---------- PublicEntry catch-all + inspector display/action -----------
 
-/// `POST /<mount_path>` catch-all, the address of a route or a socket
-/// without `/connect` in front. Nothing starts a run here: every address a
-/// project registers is served live at `/connect/...`, where the worker
-/// answers its caller. So a call that matches one is refused, naming that
-/// address (it used to be answered 200 with nothing started), and
-/// anything that matches nothing 404s.
+/// `POST /<mount_path>` catch-all: a route's address called without
+/// `/connect`. Nothing is served here. Every public entry is a route,
+/// and a route is served (and gated, and answered) at the worker's door,
+/// `/connect/...`, so a call that matches one is told where to call, as
+/// a 404. Anything that matches nothing gets the vague 404.
 pub async fn fire_public_entry(State(state): State<DispatcherState>, headers: HeaderMap, Path(mount_path): Path<String>) -> axum::response::Response {
     use axum::response::IntoResponse;
-    // A bare fire runs for nobody: naming an instance here would be dropped
-    // on the floor, so it is refused, pointing at the door that honours it.
+    // Naming an instance here would be dropped on the floor, so it is
+    // refused, pointing at the door that honours it.
     for named in [weft_core::instance::INSTANCE_HEADER, weft_core::instance::INSTANCE_TOKEN_HEADER] {
         if headers.contains_key(named) {
             return (
@@ -1198,12 +1435,14 @@ pub async fn fire_public_entry(State(state): State<DispatcherState>, headers: He
                 .into_response();
         }
     }
-    bare_address_refusal(&state, &mount_path).await.into_response()
+    served_at_connect(&state, &mount_path).await.into_response()
 }
 
-/// What a call at a bare address is answered: where the route it matches
-/// is served, or the same vague words whatever else went wrong.
-async fn bare_address_refusal(state: &DispatcherState, mount_path: &str) -> (StatusCode, String) {
+/// What a call at a route's address without `/connect` is answered: where
+/// the route is served when the address matches one, the same vague words
+/// whatever else went wrong, or the error of a read that failed. Every
+/// one is a refusal: nothing is served here.
+async fn served_at_connect(state: &DispatcherState, mount_path: &str) -> (StatusCode, String) {
     // Normalize: catch-all gives us a path without the leading
     // slash. Convert to `/foo` form (or `/` for empty) to match
     // the row.
@@ -1234,13 +1473,20 @@ async fn bare_address_refusal(state: &DispatcherState, mount_path: &str) -> (Sta
         Some(held) if resolve_route(&held, mount, "POST", called).is_ok() => held,
         _ => match fresh_tenant_routes(state, mount.tenant).await {
             Ok(fresh) => rows_of(&fresh, mount.project),
-            Err(e) => return e,
+            Err(read_failed) => return read_failed,
         },
     };
     match resolve_route(&rows, mount, "POST", called) {
-        Ok(_) => served_live(&format!("/connect{normalized}")),
+        Ok(_) => at_connect(&normalized),
         Err(_) => refuse(),
     }
+}
+
+/// The answer to a call at the route `address` without `/connect`: a loud
+/// 404 naming the address that serves it. A `200` here would tell the
+/// caller a run started when none did.
+fn at_connect(address: &str) -> (StatusCode, String) {
+    served_live(&format!("/connect{address}"))
 }
 
 /// The rows of `project` among a tenant's held routes.
@@ -1652,6 +1898,15 @@ mod route_lookup_tests {
         assert_eq!(resolve_route(&rows, mount(), "GET", "").unwrap().0.token, "root");
     }
 
+    /// A route's address called without `/connect` is a 404 that names
+    /// where it is served, never a success for a run that did not start.
+    #[test]
+    fn a_route_called_without_connect_is_told_where_it_is_served() {
+        let (status, words) = super::at_connect("/acme/p1/hook");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(words.ends_with("call it at /connect/acme/p1/hook"), "{words}");
+    }
+
     #[test]
     fn a_corrupt_stored_pattern_is_skipped_not_fatal() {
         let rows = vec![at("bad/{", &[], "bad"), at("good", &[], "good")];
@@ -1762,6 +2017,70 @@ mod public_path_tests {
         let s = fresh("future_kind", None);
         assert!(s.public_path().is_none());
     }
+
+    /// A token door drops a trigger's signal by taking the trigger down,
+    /// so its activation moves with it: each governed signal names its
+    /// trigger under its project and owner, once, and only a signal no
+    /// activation governs is left to be deleted by its row.
+    #[test]
+    fn a_dropped_entry_names_the_activation_that_governs_it() {
+        use weft_core::instance::{InstanceId, Owner};
+        let ada = InstanceId::new("ada").unwrap();
+        let entry = |token: &str, trigger: Option<&str>, instance: Option<&InstanceId>| {
+            let mut s = fresh("public_entry", Some("/hook"));
+            s.token = token.into();
+            s.activation_trigger = trigger.map(str::to_string);
+            s.instance = instance.cloned();
+            s
+        };
+        let signals = [entry("a", Some("door"), None), entry("b", Some("feed"), None), entry("c", Some("door"), None), entry("d", Some("door"), Some(&ada)), entry("e", None, None)];
+        let project = signals[0].project_id;
+        let (governed, ungoverned) = super::entries_by_project(&signals);
+        let key = |trigger: &str, owner: Owner| weft_core::activation::ActivationKey::new(trigger, owner);
+        assert_eq!(
+            governed.get(&project),
+            Some(&super::GovernedEntries {
+                keys: vec![key("door", Owner::Shared), key("feed", Owner::Shared), key("door", Owner::Instance(ada))],
+                signals: 4,
+            })
+        );
+        assert_eq!(governed.len(), 1);
+        assert_eq!(ungoverned.iter().map(|s| s.token.as_str()).collect::<Vec<_>>(), ["e"]);
+    }
+
+    /// A clear-all tries every project: one that refuses keeps the others'
+    /// drops counted, and the answer is a failure naming it, with the
+    /// counts of what did go.
+    #[test]
+    fn a_clear_all_counts_what_went_and_names_each_project_that_stayed() {
+        use axum::http::StatusCode;
+        let (building, broken, fine) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let conflict = (StatusCode::CONFLICT, "cannot take triggers down: project is building; cancel the build first".to_string());
+        let dropped = super::Dropped::of(vec![(building, 2, Err(conflict.clone())), (fine, 3, Ok(())), (fine, 1, Ok(()))]);
+        assert_eq!(dropped, super::Dropped { dropped: 4, failures: vec![(building, conflict.clone())] });
+
+        let (status, body) = super::clear_all_answer(5, 4, vec![(super::Stayed::Project("shop".into()), conflict.clone())]);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body.0,
+            serde_json::json!({
+                "runIdsCancelled": 5,
+                "entrySignalsDropped": 4,
+                "failures": [{ "project": "shop", "error": "cannot take triggers down: project is building; cancel the build first" }],
+            })
+        );
+        let read_failed = (StatusCode::INTERNAL_SERVER_ERROR, "activations: the database is busy".to_string());
+        let (status, _) =
+            super::clear_all_answer(0, 0, vec![(super::Stayed::Project("shop".into()), conflict), (super::Stayed::Project(broken.to_string()), read_failed)]);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        // A run whose cancel failed is not counted, and is named.
+        let run = uuid::Uuid::new_v4();
+        let (status, body) = super::clear_all_answer(2, 0, vec![(super::Stayed::Run(run), (StatusCode::INTERNAL_SERVER_ERROR, "cancel: no".into()))]);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body.0, serde_json::json!({ "runIdsCancelled": 2, "entrySignalsDropped": 0, "failures": [{ "run": run, "error": "cancel: no" }] }));
+        let (status, body) = super::clear_all_answer(1, 2, Vec::new());
+        assert_eq!((status, &body.0["failures"]), (StatusCode::OK, &serde_json::json!([])));
+    }
 }
 
 
@@ -1793,9 +2112,57 @@ mod can_cancel_tests {
                 created_at: 0,
                 instance: None,
                 connections: false,
+                triggers_off: false,
                 expires_at: None,
             },
         }
+    }
+
+    /// Only a token no outside door takes counts as a guess: one no
+    /// lookup knows, and an operator key, which is answered like it in
+    /// every way. An expired token is refused with the same 401 and
+    /// counted for nothing: weft made it for this door, so a website's
+    /// server passing on many people's old tokens never gets its address
+    /// blocked for it.
+    #[tokio::test]
+    async fn only_a_token_no_lookup_knows_is_a_guess() {
+        use axum::http::StatusCode;
+        let asked = |row: Option<SignalToken>| {
+            crate::entry_limits::answer_noting_unknown_token(async move { super::live_caller_token(row, 100).map(|_| ()).map_err(|e| e.0) })
+        };
+        let live = || token("tenant-a", vec![], vec![]).row;
+        assert_eq!(asked(None).await, (Err(StatusCode::UNAUTHORIZED), true));
+        assert_eq!(asked(Some(SignalToken { expires_at: Some(50), ..live() })).await, (Err(StatusCode::UNAUTHORIZED), false));
+        let operator = SignalToken { kind: weft_core::signal_token::TokenKind::Operator, ..live() };
+        assert_eq!(asked(Some(operator)).await, (Err(StatusCode::UNAUTHORIZED), true));
+        assert_eq!(asked(Some(live())).await, (Ok(()), false));
+    }
+
+    /// A token made without the option never removes a trigger's signal:
+    /// one alone is refused with a message naming the option, and a
+    /// clear-all cancels the waiting runs and leaves every trigger. A
+    /// token made with it takes both.
+    #[test]
+    fn only_a_token_made_for_it_switches_triggers_off() {
+        let pid = uuid::Uuid::from_u128(1);
+        let trigger = signal("tenant-a", pid);
+        let (first, second) = (uuid::Uuid::from_u128(7), uuid::Uuid::from_u128(8));
+        let waiting = |run| SignalRegistration { run_id: Some(run), is_resume: true, ..signal("tenant-a", pid) };
+        let seen = || vec![trigger.clone(), waiting(first), waiting(first), waiting(second)];
+
+        let plain = token("tenant-a", vec![pid], vec![]);
+        let refused = plain.row.may_switch_triggers_off().unwrap_err();
+        assert!(refused.contains("--triggers-off"), "{refused}");
+        let (runs, triggers) = super::cleared_by(&plain.row, seen());
+        assert_eq!(runs.into_iter().collect::<Vec<_>>(), vec![first, second], "each waiting run once");
+        assert!(triggers.is_empty(), "the trigger stays");
+
+        let mut may = token("tenant-a", vec![pid], vec![]);
+        may.row.triggers_off = true;
+        assert!(may.row.may_switch_triggers_off().is_ok());
+        let (runs, triggers) = super::cleared_by(&may.row, seen());
+        assert_eq!(runs.len(), 2);
+        assert_eq!(triggers.len(), 1);
     }
 
     fn signal(tenant: &str, project: uuid::Uuid) -> SignalRegistration {
@@ -1889,11 +2256,21 @@ mod can_cancel_tests {
         let other = uuid::Uuid::from_u128(2);
         let a = token("tenant-a", vec![covered], vec![]);
         let sig = signal("tenant-a", other);
-        assert!(a.same_tenant(&sig), "same tenant, so it is a 403 (scope), not a 404");
-        assert!(
-            !a.can_cancel_within_tenant(&sig),
-            "a project-scoped token can't cancel outside its projects (403)"
-        );
+        assert!(a.same_tenant(&sig));
+        assert!(!a.can_cancel_within_tenant(&sig), "a project-scoped token can't cancel outside its projects");
+    }
+
+    /// A signal the token does not reach is one question with one
+    /// answer, whichever wall it is behind (another tenant, another
+    /// project, another instance), so the cancel door answers each like a
+    /// signal that is not there.
+    #[test]
+    fn a_signal_out_of_reach_is_one_answer_whatever_the_wall() {
+        let (covered, other) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let a = token("tenant-a", vec![covered], vec![]);
+        assert!(a.reaches_to_cancel(&signal("tenant-a", covered)));
+        assert!(!a.reaches_to_cancel(&signal("tenant-b", covered)), "another tenant's");
+        assert!(!a.reaches_to_cancel(&signal("tenant-a", other)), "another project's");
     }
 
     #[test]
@@ -1973,15 +2350,6 @@ mod gated_entry_tests {
         assert!(refused.message.contains("send it again"), "{}", refused.message);
     }
 
-    /// An event for an address served live is refused, naming where to
-    /// call it.
-    #[test]
-    fn an_address_served_live_is_refused_naming_where_to_call_it() {
-        let (status, message) = served_live("/connect/local/p/chat");
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(message.contains("call it at /connect/local/p/chat"), "{message}");
-    }
-
     /// Only a question a waiting run asked can be skipped at
     /// `POST /signal/{token}/skip`: an entry is refused with a 409 (it
     /// starts runs, there is nothing to decline) and a signal with no
@@ -2017,7 +2385,7 @@ mod db_tests {
     /// Trigger `door` of a fresh project, activated, its live route at
     /// `users/{id}` on program `bin-A`.
     async fn an_active_route(pool: &Pool) -> (uuid::Uuid, PostgresActivationStore) {
-        weft_task_store::apply_groups(pool, crate::app::DISPATCHER_GROUPS).await.unwrap();
+        weft_task_store::db::testing::with_groups(pool, crate::app::DISPATCHER_GROUPS).await;
         let store = PostgresStore::from_pool(pool.clone());
         let projects = crate::PostgresProjectStore::new(pool.clone());
         let id = uuid::Uuid::new_v4();

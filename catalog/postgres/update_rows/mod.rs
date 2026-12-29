@@ -103,31 +103,19 @@ impl Node for PostgresUpdateRowsNode {
         // The node writes this SQL, so a column it could not read back is
         // refused before any row is changed, with no cast to suggest, and
         // a changed value it could not read back undoes the update.
-        let rows = client.query_json(&sql, &names, &params, WrittenBy::Node).await?;
+        let answered = client.query_json(&sql, &names, &params, WrittenBy::Node).await?;
         // The update has committed by now, so nothing past this point
         // may fail it: `count` is every changed row, and `rows` the
-        // leading ones that fit the 100 KB a wire carries, with
-        // `truncated` saying when some were left out.
-        let count = rows.len() as f64;
-        let (kept, truncated) = capped_rows(rows);
+        // leading ones that fit the 100 KB a wire carries (the only
+        // ones ever kept), with `truncated` saying when some were left
+        // out.
+        let truncated = answered.over_wire().is_some();
         ctx.pulse_downstream(
             NodeOutput::new()
-                .set("rows", Value::Array(kept))
-                .set("count", count)
+                .set("rows", Value::Array(answered.rows))
+                .set("count", answered.count as f64)
                 .set("truncated", truncated),
         )
         .await
     }
-}
-
-/// The leading `rows` that one wire carries, and whether any were left
-/// out. A first row heavier than a wire on its own leaves none.
-pub fn capped_rows(mut rows: Vec<Value>) -> (Vec<Value>, bool) {
-    let end = match weft::storage::wire_page(&rows, 0, usize::MAX) {
-        Ok(fits) => fits.end,
-        Err(_) => 0,
-    };
-    let truncated = end < rows.len();
-    rows.truncate(end);
-    (rows, truncated)
 }

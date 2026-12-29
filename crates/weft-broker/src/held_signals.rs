@@ -40,85 +40,33 @@ pub async fn signal_held(pool: &Pool, token: &str) -> anyhow::Result<Option<Sign
 }
 
 /// What [`fire_target`] reads of a signal: its project, `is_resume`,
-/// `run_id`, and of the project's row its `api_address` and its own
-/// worker levers (`worker_settings_json`), both as stored.
-pub type FireTargetRow = (uuid::Uuid, bool, Option<weft_core::RunId>, Option<String>, Option<String>);
+/// `run_id`, and its project's `api_address` as stored.
+pub type FireTargetRow = (uuid::Uuid, bool, Option<weft_core::RunId>, Option<String>);
 
 /// Where an event of signal `token` goes: its project, whether it answers
-/// a waiting run and which one, and the project's stored address and
-/// worker levers (as `project.api_address` and
-/// `project.worker_settings_json` keep them), read off the one row the
-/// statement already joins. `None` when the signal is gone.
+/// a waiting run and which one, and the project's stored address (as
+/// `project.api_address` keeps it), read off the one row the statement
+/// already joins. `None` when the signal is gone.
 pub async fn fire_target(pool: &Pool, token: &str) -> anyhow::Result<Option<FireTargetRow>> {
     Ok(pool
         .opt(
-            "SELECT s.project_id, s.is_resume, s.run_id, p.api_address, p.worker_settings_json \
+            "SELECT s.project_id, s.is_resume, s.run_id, p.api_address \
              FROM signal s LEFT JOIN project p ON p.id = s.project_id WHERE s.token = $1",
             &[&token],
         )
         .await?)
 }
 
-/// The door of `project`'s front, from what its row stores: the address
-/// when it serves one, with how long that door may wait for a free slot,
-/// which is the project's own levers resolved over the install's by the
-/// rule the dispatcher resolves its worker target with
-/// (`WorkerSettings::for_project`). `None` while nothing of the project
-/// takes work at an address. A stored value that does not read back is
-/// said, never guessed around.
-pub fn fire_door(
-    install: &weft_core::workers::WorkerSettings,
-    project: uuid::Uuid,
-    address: Option<&str>,
-    levers: Option<&str>,
-) -> Result<Option<weft_broker_client::protocol::FireDoor>, String> {
+/// The address of `project`'s front, from what its row stores: only one
+/// that serves (one the front could not open says why instead). `None`
+/// while nothing of the project takes work at an address. A stored value
+/// that does not read back is said, never guessed around.
+pub fn serving_address(project: uuid::Uuid, address: Option<&str>) -> Result<Option<String>, String> {
     use weft_core::projects::ProjectAddress;
-    // Only an address that serves: one the project's front could not open
-    // says why instead.
-    let address = match address.map(serde_json::from_str::<ProjectAddress>).transpose() {
-        Ok(Some(ProjectAddress::Serving { url })) => url,
-        Ok(Some(ProjectAddress::Unavailable { .. }) | None) => return Ok(None),
-        Err(e) => return Err(format!("project {project}'s stored address does not read back: {e}")),
-    };
-    let levers = levers.ok_or_else(|| format!("project {project} serves an address and stores no worker settings"))?;
-    let levers: weft_core::workers::WorkerOverrides =
-        serde_json::from_str(levers).map_err(|e| format!("project {project}'s stored worker settings do not read back: {e}"))?;
-    let settings = install.for_project(&levers).map_err(|e| format!("project {project}'s worker settings cannot run: {e}"))?;
-    Ok(Some(weft_broker_client::protocol::FireDoor { address, waits_secs: settings.max_queue_wait_seconds }))
-}
-
-#[cfg(test)]
-mod fire_door_tests {
-    use super::fire_door;
-    use weft_core::workers::WorkerSettings;
-
-    const SERVING: &str = r#"{"state":"serving","url":"http://127.0.0.1:9100"}"#;
-
-    /// The listener is told how long the door it calls may wait: the
-    /// project's own lever where it set one, the install's where it did
-    /// not, by the rule its workers are started with.
-    #[test]
-    fn the_door_waits_as_long_as_the_projects_workers_were_told_to() {
-        let project = uuid::Uuid::nil();
-        let install = WorkerSettings { max_queue_wait_seconds: 45, ..Default::default() };
-        let waits = |levers: &str| fire_door(&install, project, Some(SERVING), Some(levers)).map(|door| door.map(|door| (door.address, door.waits_secs)));
-        assert_eq!(waits("{}"), Ok(Some(("http://127.0.0.1:9100".into(), 45))), "no lever of its own: the install's");
-        assert_eq!(waits(r#"{"max_queue_wait_seconds":600}"#), Ok(Some(("http://127.0.0.1:9100".into(), 600))), "its own lever wins");
-        assert_eq!(waits(r#"{"memory":"2Gi"}"#).unwrap().unwrap().1, 45, "another lever leaves this one the install's");
-
-        // Nothing takes work at an address: no door, whatever is stored.
-        assert_eq!(fire_door(&install, project, None, None), Ok(None));
-        let unavailable = r#"{"state":"unavailable","why":"its port is taken"}"#;
-        assert_eq!(fire_door(&install, project, Some(unavailable), Some("not json")), Ok(None));
-
-        // What does not read back is said.
-        let said = waits("not json").unwrap_err();
-        assert!(said.contains("stored worker settings do not read back"), "{said}");
-        let said = waits(r#"{"max_instances":0}"#).unwrap_err();
-        assert!(said.contains("cannot run") && said.contains("max_instances"), "{said}");
-        let said = fire_door(&install, project, Some(SERVING), None).unwrap_err();
-        assert!(said.contains("stores no worker settings"), "{said}");
-        assert!(fire_door(&install, project, Some("not json"), Some("{}")).unwrap_err().contains("stored address does not read back"));
+    match address.map(serde_json::from_str::<ProjectAddress>).transpose() {
+        Ok(Some(ProjectAddress::Serving { url })) => Ok(Some(url)),
+        Ok(Some(ProjectAddress::Unavailable { .. }) | None) => Ok(None),
+        Err(e) => Err(format!("project {project}'s stored address does not read back: {e}")),
     }
 }
 
@@ -398,7 +346,7 @@ pub fn sent_by_its_holder(sender: Option<&str>, held_by: &str) -> bool {
 pub async fn judge_held_fire(
     pool: &Pool,
     sender: Option<&str>,
-    fire: &weft_task_store::kinds::FireSignalPayload,
+    fire: &weft_task_wire::kinds::FireSignalPayload,
 ) -> anyhow::Result<HeldFire> {
     let Some(held_by) = fire.held_by.as_deref() else { return Ok(HeldFire::Taken) };
     if !sent_by_its_holder(sender, held_by) {
@@ -547,4 +495,20 @@ fn decode(r: Row) -> anyhow::Result<SignalRowWire> {
         generation: r.try_get("generation")?,
         held_failed: r.try_get("held_failed")?,
     })
+}
+
+#[cfg(test)]
+mod serving_address_tests {
+    use super::serving_address;
+
+    /// Only an address that serves is one to call, and one that does not
+    /// read back is said.
+    #[test]
+    fn only_an_address_that_serves_is_one_to_call() {
+        let project = uuid::Uuid::nil();
+        assert_eq!(serving_address(project, Some(r#"{"state":"serving","url":"http://127.0.0.1:9100"}"#)), Ok(Some("http://127.0.0.1:9100".into())));
+        assert_eq!(serving_address(project, None), Ok(None));
+        assert_eq!(serving_address(project, Some(r#"{"state":"unavailable","why":"its port is taken"}"#)), Ok(None));
+        assert!(serving_address(project, Some("not json")).unwrap_err().contains("stored address does not read back"));
+    }
 }

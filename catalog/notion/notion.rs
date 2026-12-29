@@ -66,8 +66,9 @@ pub fn paragraph_blocks(content: &str) -> Vec<Value> {
 
 /// The children a writing node sends: the `blocks` list when it holds
 /// any (full Notion block objects, power path), else `content` as
-/// paragraphs. Empty when neither holds anything: a new page may have
-/// no body.
+/// paragraphs. Never both: each node's rule refuses `content` given
+/// with a non-empty `blocks` before its body runs. Empty when neither
+/// holds anything: a new page may have no body.
 pub fn children_of(content: Option<&str>, blocks: Vec<Value>) -> Vec<Value> {
     if !blocks.is_empty() {
         return blocks;

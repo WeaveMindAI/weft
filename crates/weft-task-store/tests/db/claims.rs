@@ -13,9 +13,9 @@ use weft_task_store::tasks;
 
 use support::{claimed_task, setup};
 
-fn dispatcher_task(dedup: &str) -> tasks::NewTask {
-    tasks::NewTask {
-        kind: weft_task_store::TaskKind::RunNodeTest,
+fn dispatcher_task(dedup: &str) -> weft_task_wire::NewTask {
+    weft_task_wire::NewTask {
+        kind: weft_task_wire::TaskKind::RunNodeTest,
         project_id: Some(Uuid::from_u128(0x1)),
         dedup_key: Some(dedup.to_string()),
         run_id: None,
@@ -53,14 +53,14 @@ async fn partial_result_round_trips_on_the_task_row(pool: Pool) {
 async fn a_task_asked_under_its_callers_id_is_inserted_once(pool: Pool) {
     setup(&pool).await;
     let id = Uuid::now_v7();
-    let ask = || tasks::NewTask { dedup_key: None, payload: json!({ "version": "v1", "seed": true }), ..dispatcher_task("unused") };
+    let ask = || weft_task_wire::NewTask { dedup_key: None, payload: json!({ "version": "v1", "seed": true }), ..dispatcher_task("unused") };
     assert_eq!(tasks::enqueue_as(&pool, id, ask()).await.unwrap(), tasks::Enqueued::Inserted);
     assert_eq!(tasks::enqueue_as(&pool, id, ask()).await.unwrap(), tasks::Enqueued::Joined);
     pool.execute("UPDATE task SET status = 'complete', completed_at_unix = 1 WHERE id = $1", &[&id]).await.unwrap();
     assert_eq!(tasks::enqueue_as(&pool, id, ask()).await.unwrap(), tasks::Enqueued::Joined, "ended, and still the same ask");
-    let other = tasks::NewTask { payload: json!({ "version": "v2" }), ..ask() };
+    let other = weft_task_wire::NewTask { payload: json!({ "version": "v2" }), ..ask() };
     assert!(matches!(tasks::enqueue_as(&pool, id, other).await.unwrap(), tasks::Enqueued::Refused(why) if why.contains("another task")));
-    let tenant = tasks::NewTask { tenant_id: "tenant-2".into(), ..ask() };
+    let tenant = weft_task_wire::NewTask { tenant_id: "tenant-2".into(), ..ask() };
     assert!(matches!(tasks::enqueue_as(&pool, id, tenant).await.unwrap(), tasks::Enqueued::Refused(_)), "another tenant's ask");
     let count: i64 = pool.scalar("SELECT count(*) FROM task", &[]).await.unwrap();
     assert_eq!(count, 1);
@@ -112,12 +112,12 @@ async fn a_picker_whose_copy_is_stopping_claims_nothing(pool: Pool) {
     struct Unused;
     #[async_trait::async_trait]
     impl weft_task_store::TaskExecutor<()> for Unused {
-        async fn execute(&self, _: &(), task: &tasks::Task) -> anyhow::Result<serde_json::Value> {
+        async fn execute(&self, _: &(), task: &weft_task_wire::Task) -> anyhow::Result<serde_json::Value> {
             anyhow::bail!("a stopping copy ran {}", task.id)
         }
     }
     let registry = weft_task_store::TaskRegistry::<()>::every_kind(|_| Arc::new(Unused));
-    let stopping = weft_task_store::stopping::Stopping::new();
+    let stopping = weft_task_wire::stopping::Stopping::new();
     let picker = weft_task_store::dispatcher_picker_loop(store, (), registry, "disp-old".into(), stopping.clone());
     let waiting = tasks::enqueue(&pool, dispatcher_task("waiting")).await.unwrap();
     stopping.begin();
@@ -140,12 +140,12 @@ async fn a_dry_picker_prunes_and_looks_at_its_earliest_claim_lapse(pool: Pool) {
     struct Unused;
     #[async_trait::async_trait]
     impl weft_task_store::TaskExecutor<()> for Unused {
-        async fn execute(&self, _: &(), task: &tasks::Task) -> anyhow::Result<serde_json::Value> {
+        async fn execute(&self, _: &(), task: &weft_task_wire::Task) -> anyhow::Result<serde_json::Value> {
             anyhow::bail!("this test claims no task, yet {} ran", task.id)
         }
     }
     let registry = weft_task_store::TaskRegistry::<()>::every_kind(|_| Arc::new(Unused));
-    let picker = weft_task_store::dispatcher_picker_loop(store, (), registry, "disp-1".into(), weft_task_store::stopping::Stopping::new());
+    let picker = weft_task_store::dispatcher_picker_loop(store, (), registry, "disp-1".into(), weft_task_wire::stopping::Stopping::new());
     assert_eq!((picker.drain)().await.unwrap(), DrainStep::Done, "no claim out");
 
     let old = tasks::enqueue(&pool, dispatcher_task("old")).await.unwrap();
@@ -173,7 +173,7 @@ async fn a_dry_picker_prunes_and_looks_at_its_earliest_claim_lapse(pool: Pool) {
     pool.execute("UPDATE task SET completed_at_unix = completed_at_unix - $2 WHERE id = $1", &[&recent, &tasks::TERMINAL_RETENTION_SECS])
         .await
         .unwrap();
-    let tasks::DedupOutcome::Inserted(deduped) = tasks::enqueue_dedup(&pool, dispatcher_task("deduped")).await.unwrap() else {
+    let weft_task_wire::DedupOutcome::Inserted(deduped) = tasks::enqueue_dedup(&pool, dispatcher_task("deduped")).await.unwrap() else {
         panic!("a new task")
     };
     let plain = tasks::enqueue(&pool, dispatcher_task("plain")).await.unwrap();

@@ -18,7 +18,7 @@ variable "zone" {
 }
 
 variable "name" {
-  description = "Prefix of every resource this creates, so two installs can share a project."
+  description = "Prefix of every resource this creates. One Google project takes one weft install, whatever its name: every install labels what it starts for projects the same way, so two would delete each other's machines and disks."
   type        = string
   default     = "weft"
 }
@@ -187,7 +187,7 @@ variable "build_machine" {
 }
 
 variable "invalid_tokens_per_minute" {
-  description = "Refused tokens one address may present per minute on the token doors before every token door refuses it for the rest of the minute. 0 turns the block off."
+  description = "Refused tokens one address may present per minute on the token doors before every token door refuses it for the rest of the minute. Unknown operator keys on the management API are bounded the same way, counted apart. 0 turns the block off."
   type        = number
   default     = 30
 }

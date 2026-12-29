@@ -158,45 +158,6 @@ async fn a_health_look_that_fails_whole_fails_the_whole_pass() {
     assert!(all_failed.contains("the owned projects did not read"), "{all_failed}");
 }
 
-/// A host that cannot be listed: the copies-only listing step fails.
-struct UnlistableHost(std::sync::Arc<weft_platform_traits::FakeInfraHost>);
-
-#[async_trait::async_trait]
-impl weft_platform_traits::InfraHost for UnlistableHost {
-    fn check(&self, node: &weft_core::infra::ResolvedNode) -> Result<(), String> {
-        self.0.check(node)
-    }
-    async fn apply_unit(&self, node: &weft_core::infra::ResolvedNode, unit: &str) -> anyhow::Result<()> {
-        self.0.apply_unit(node, unit).await
-    }
-    async fn stop_unit(&self, node: &weft_core::infra::NodeRef, unit: &str) -> anyhow::Result<()> {
-        self.0.stop_unit(node, unit).await
-    }
-    async fn remove_unit(&self, node: &weft_core::infra::NodeRef, unit: &str) -> anyhow::Result<()> {
-        self.0.remove_unit(node, unit).await
-    }
-    async fn terminate(&self, node: &weft_core::infra::NodeRef, keep_disks: &[String]) -> anyhow::Result<()> {
-        self.0.terminate(node, keep_disks).await
-    }
-    async fn observe(&self, tenant: &str, project: uuid::Uuid) -> anyhow::Result<Vec<weft_platform_traits::UnitObservation>> {
-        self.0.observe(tenant, project).await
-    }
-    async fn copies(&self) -> anyhow::Result<Vec<weft_core::infra::NodeRef>> {
-        anyhow::bail!("the host did not list")
-    }
-    async fn endpoint(&self, node: &weft_core::infra::ResolvedNode, endpoint: &str) -> anyhow::Result<weft_platform_traits::EndpointAt> {
-        self.0.endpoint(node, endpoint).await
-    }
-    async fn logs(
-        &self,
-        node: &weft_core::infra::NodeRef,
-        unit: &str,
-        from: &weft_core::infra::wire::LogsFrom,
-    ) -> anyhow::Result<Vec<weft_core::infra::wire::LogStream>> {
-        self.0.logs(node, unit, from).await
-    }
-}
-
 /// A pass whose host listing fails sweeps nothing and fails as a whole:
 /// every sync says no listing went through (the broker keeps a retry only
 /// the listing could make ownable booked), its end reports why, which the
@@ -208,10 +169,9 @@ async fn a_pass_whose_listing_fails_fails_as_a_whole() {
     let rig = SupervisorTestRig::with_tenant("alice");
     rig.broker.add_project(P1);
     rig.broker.add_infra_node(P1, "db", "i-1", InfraNodeStatus::Running);
-    let mut state = rig.state.clone();
-    state.host = std::sync::Arc::new(UnlistableHost(rig.host.clone()));
+    rig.host.fail_copies_with("the host did not list");
 
-    let pass = weft_infra_supervisor::tick(&state).await;
+    let pass = weft_infra_supervisor::tick(&rig.state).await;
 
     assert!(pass.settled.is_empty(), "a pass that could not sweep settles nothing");
     let syncs: Vec<_> = rig
@@ -372,10 +332,36 @@ async fn a_failed_deletion_does_not_stop_the_sweep() {
     let held: Vec<String> = weft_platform_traits::InfraHost::copies(rig.host.as_ref())
         .await
         .unwrap()
+        .copies
         .into_iter()
         .map(|c| c.copy_id)
         .collect();
     assert_eq!(held, vec!["a-stuck".to_string()], "the orphan is deleted even though the stuck copy failed first");
+}
+
+/// A copy a person kept through a database reset belongs to no project
+/// any more, and the sweep still leaves it and its disks alone.
+#[tokio::test]
+async fn a_copy_kept_through_a_reset_is_never_swept() {
+    let rig = SupervisorTestRig::with_tenant("alice");
+    let copy = |copy_id: &str| weft_core::infra::NodeRef {
+        tenant: "alice".into(),
+        project: GONE,
+        node: "db".into(),
+        copy_id: copy_id.into(),
+    };
+    for copy_id in ["a-kept", "b-orphan"] {
+        rig.host.set_state(&copy(copy_id), "db", weft_platform_traits::UnitRunState::Ready);
+    }
+    weft_platform_traits::InfraHost::keep(rig.host.as_ref(), &copy("a-kept")).await.unwrap();
+    let before = rig.host.calls().len();
+
+    rig.tick_ownership().await.unwrap();
+
+    let terminated: Vec<HostCall> = rig.host.calls().into_iter().skip(before).collect();
+    assert_eq!(terminated, vec![HostCall::Terminate { copy_id: "b-orphan".into(), keep: vec![] }]);
+    let held = weft_platform_traits::InfraHost::copies(rig.host.as_ref()).await.unwrap();
+    assert_eq!(held.kept, vec![copy("a-kept")]);
 }
 
 /// A project a lifecycle command holds is not swept: its apply may be

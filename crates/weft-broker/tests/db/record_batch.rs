@@ -1,5 +1,5 @@
 //! Layer-3 contract tests for the one write of a worker's records
-//! (`weft_journal::record::record_batch`, the `weft_record_batch` function),
+//! (`weft_journal_store::record::record_batch`, the `weft_record_batch` function),
 //! against a REAL Postgres: a run born, carried on and ended by batches; a
 //! batch sent again changing nothing; a run two workers bore; a batch that
 //! does not follow on; two lanes of one worker writing side by side; the
@@ -14,7 +14,8 @@ use weft_task_store::db::{Client, JsonText, Pool};
 use weft_core::run_settings::{KeepFor, Keeping, RunSettings};
 use weft_dispatcher::store::{Lost, RunStore};
 use weft_journal::frame::{Batch, BatchHead, KeptSecret, RunHead};
-use weft_journal::record::{record_batch, Born, Fate, Written};
+use weft_journal::record::{Born, Fate, Written};
+use weft_journal_store::record::record_batch;
 use weft_journal::RunEvent;
 
 const PROJECT: uuid::Uuid = uuid::Uuid::from_u128(1);
@@ -23,7 +24,7 @@ const TENANT: &str = "t1";
 /// The schema, and the project the runs are born in: a birth for a
 /// project that is not there is refused.
 async fn schema(pool: &Pool) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     pool.execute(
         "INSERT INTO project (id, name, tenant_id, status, project_json, updated_at, project_json_version, resync_version, running_build_inputs_version) \
          VALUES ($1, 'p', $2, 'inactive', '{}', 0, $3, 1, 1)",
@@ -106,7 +107,7 @@ async fn send_on(db: &impl Client, writer: &str, lane: &str, parts: &[Part]) -> 
 }
 
 /// Write `parts` as [`send_on`] does; each run's whole answer, in order.
-async fn answers_on(db: &impl Client, writer: &str, lane: &str, parts: &[Part]) -> Vec<weft_journal::record::Recorded> {
+async fn answers_on(db: &impl Client, writer: &str, lane: &str, parts: &[Part]) -> Vec<weft_journal_store::record::Recorded> {
     answers_with(db, writer, lane, parts, Vec::new()).await
 }
 
@@ -117,7 +118,7 @@ async fn answers_with(
     lane: &str,
     parts: &[Part],
     programs: Vec<weft_journal::record::StoredProgram>,
-) -> Vec<weft_journal::record::Recorded> {
+) -> Vec<weft_journal_store::record::Recorded> {
     let encoded: Vec<Vec<Vec<u8>>> =
         parts.iter().map(|part| part.rows.iter().map(|row| weft_journal::stored::encode(row)).collect()).collect();
     let head = BatchHead {
@@ -436,7 +437,7 @@ async fn a_batch_writes_each_of_its_costs_once(pool: Pool) {
 
     assert_eq!(send(&pool, "w1", "w1:0", &paid).await, [Fate::AlreadyApplied]);
     let again = weft_journal::record::Written::of(&paid[0].rows[0]).costs;
-    weft_journal::costs::insert_in(&pool.get().await.unwrap(), run, 1, &again).await.unwrap();
+    weft_journal_store::costs::insert_in(&pool.get().await.unwrap(), run, 1, &again).await.unwrap();
     assert_eq!(cost_rows(&pool, run).await, landed, "a cost written again stays one row");
 
     // A batch under a stale epoch is refused, and nothing it carried lands.
@@ -585,14 +586,15 @@ async fn a_late_batch_after_the_lost_sweep_is_refused(pool: Pool) {
 /// went away, reads none.
 #[weft_db_macros::test]
 async fn the_worker_that_carries_on_a_lost_run_reads_its_last_workers_memory_note(pool: Pool) {
-    use weft_task_store::worker_door::{keep_memory_state, MemoryNote};
+    use weft_task_store::worker_door::keep_memory_state;
+    use weft_task_wire::worker_door::MemoryNote;
     schema(&pool).await;
     let store = weft_dispatcher::store::postgres::PostgresStore::from_pool(pool.clone());
     let run = weft_core::new_run_id();
     let conn = pool.get().await.unwrap();
     let claim = |owner: &'static str| {
         let conn = &conn;
-        async move { weft_journal::record::claim(conn, run, PROJECT, owner).await.unwrap().expect("claimed").lost_full }
+        async move { weft_journal_store::record::claim(conn, run, PROJECT, owner).await.unwrap().expect("claimed").lost_full }
     };
     driven_by_a_dead_worker(&pool, run).await;
     let note = MemoryNote { used_bytes: 990, limit_bytes: 1000, at_unix: 12 };
@@ -685,12 +687,12 @@ async fn a_given_up_run_books_its_open_charge_unknown(pool: Pool) {
 
     let mut conn = pool.get().await.unwrap();
     let tx = conn.transaction().await.unwrap();
-    let gave_up = weft_journal::record::give_up_in(&tx, run, "w1", "a write failed").await.unwrap();
+    let gave_up = weft_journal_store::record::give_up_in(&tx, run, "w1", "a write failed").await.unwrap();
     tx.commit().await.unwrap();
     drop(conn);
-    assert_eq!(gave_up, weft_journal::record::GaveUp::Ended(2));
+    assert_eq!(gave_up, weft_journal_store::record::GaveUp::Ended(2));
 
-    let events = weft_journal::record::read_page(&pool, run, None).await.unwrap().events(run).unwrap();
+    let events = weft_journal_store::record::read_page(&pool, run, None).await.unwrap().events(run).unwrap();
     let costs: Vec<&RunEvent> = events.iter().filter(|event| matches!(event, RunEvent::CostReported { .. })).collect();
     assert_eq!(costs.len(), 1, "{events:?}");
     assert!(
@@ -710,7 +712,8 @@ async fn a_given_up_run_books_its_open_charge_unknown(pool: Pool) {
 /// any of its rows by place.
 #[weft_db_macros::test]
 async fn a_record_reads_back_a_page_at_a_time(pool: Pool) {
-    use weft_journal::record::{read_first_row, read_page, read_rows, PAGE_BYTES, PAGE_ROWS};
+    use weft_journal::record::{PAGE_BYTES, PAGE_ROWS};
+    use weft_journal_store::record::{read_first_row, read_page, read_rows};
     schema(&pool).await;
     let empty = weft_core::new_run_id();
     assert!(read_page(&pool, empty, None).await.unwrap().rows.is_empty(), "a run with no record has no page");

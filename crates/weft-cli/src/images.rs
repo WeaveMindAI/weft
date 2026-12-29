@@ -1388,12 +1388,12 @@ ghcr.io/weavemindai/weft-runtime:deployhash
     #[test]
     fn refs_qualify_with_and_without_a_registry() {
         assert_eq!(
-            qualified_ref_with(Some("ghcr.io/weavemindai"), "weft-dispatcher", "abc123"),
-            "ghcr.io/weavemindai/weft-dispatcher:abc123"
+            qualified_ref_with(Some("ghcr.io/weavemindai"), "weft-runtime", "abc123"),
+            "ghcr.io/weavemindai/weft-runtime:abc123"
         );
         assert_eq!(
-            qualified_ref_with(None, "weft-dispatcher", "abc123"),
-            "weft-dispatcher:abc123"
+            qualified_ref_with(None, "weft-runtime", "abc123"),
+            "weft-runtime:abc123"
         );
     }
 
@@ -1425,19 +1425,19 @@ ghcr.io/weavemindai/weft-runtime:deployhash
     #[test]
     fn ref_splitting_handles_registries_and_refuses_untagged() {
         assert_eq!(
-            ref_repo_tag("ghcr.io/weavemindai/weft-dispatcher:abc").unwrap(),
-            ("weft-dispatcher", "abc")
+            ref_repo_tag("ghcr.io/weavemindai/weft-runtime:abc").unwrap(),
+            ("weft-runtime", "abc")
         );
         assert_eq!(
-            ref_repo_tag("localhost:5000/weft-dispatcher:abc").unwrap(),
-            ("weft-dispatcher", "abc")
+            ref_repo_tag("localhost:5000/weft-runtime:abc").unwrap(),
+            ("weft-runtime", "abc")
         );
-        assert_eq!(ref_repo_tag("weft-dispatcher:local").unwrap(), ("weft-dispatcher", "local"));
-        assert!(ref_repo_tag("myreg.example/weft-dispatcher").is_err());
-        assert!(ref_repo_tag("weft-dispatcher").is_err());
+        assert_eq!(ref_repo_tag("weft-runtime:local").unwrap(), ("weft-runtime", "local"));
+        assert!(ref_repo_tag("myreg.example/weft-runtime").is_err());
+        assert!(ref_repo_tag("weft-runtime").is_err());
         // A digest-pinned ref would split into a "tag" no listing line
         // ever equals, condemning the whole repo; refused instead.
-        assert!(ref_repo_tag("ghcr.io/weavemindai/weft-dispatcher@sha256:0011").is_err());
+        assert!(ref_repo_tag("ghcr.io/weavemindai/weft-runtime@sha256:0011").is_err());
     }
 
     /// Only weft's registry names of standard workers no install uses

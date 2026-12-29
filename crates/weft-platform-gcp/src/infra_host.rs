@@ -33,7 +33,7 @@ use weft_core::infra::{Container, EndpointTarget, Expose, Limits, NodeRef, Resol
 use weft_platform_traits::config::GcpPlatform;
 use weft_platform_traits::unit_agent::{UnitAssignment, HOST_APPLY, HOST_LOGS, HOST_OBSERVE};
 use weft_core::ports::UNIT_AGENT;
-use weft_platform_traits::{EndpointAt, InfraHost, UnitObservation, UnitRunState};
+use weft_platform_traits::{EndpointAt, HeldCopies, Holding, InfraHost, UnitObservation, UnitRunState, Unread};
 
 use crate::accounts::Access;
 use crate::api::{Google, COMPUTE};
@@ -120,6 +120,40 @@ fn agent_silent(last_start: Option<&str>, now: chrono::DateTime<chrono::Utc>, e:
     }
 }
 
+/// The label everything of a copy carries once a person kept the copy
+/// through a database reset ([`InfraHost::keep`]): `copies` hands such a
+/// copy back as kept, so the supervisor never sweeps it, and an apply of
+/// the copy takes the label off again.
+// SYNC: weft-kept <-> docs/src/running/cloud.md
+const KEPT_LABEL: &str = "weft-kept";
+
+/// What Compute Engine holds for one copy, as it listed each.
+struct HeldForCopy {
+    machines: Vec<Value>,
+    addresses: Vec<Value>,
+    disks: Vec<Value>,
+}
+
+impl HeldForCopy {
+    /// Each by name, with the command that deletes it by hand.
+    fn holdings(&self, gcp: &GcpPlatform) -> Vec<Holding> {
+        let of = |kind: &'static str, noun: &'static str, place: String, holds_data: bool| {
+            move |r: &Value| Holding {
+                kind,
+                name: name_of(r).to_string(),
+                holds_data,
+                delete_by_hand: format!("gcloud compute {noun} delete {} {place} --project {}", name_of(r), gcp.project),
+            }
+        };
+        self.machines
+            .iter()
+            .map(of("machine", "instances", format!("--zone {}", gcp.zone), false))
+            .chain(self.addresses.iter().map(of("address", "addresses", format!("--region {}", gcp.region), false)))
+            .chain(self.disks.iter().map(of("disk", "disks", format!("--zone {}", gcp.zone), true)))
+            .collect()
+    }
+}
+
 pub struct ComputeInfraHost {
     google: Google,
     gcp: GcpPlatform,
@@ -182,6 +216,62 @@ impl ComputeInfraHost {
         }
     }
 
+    /// Everything Compute Engine holds for the copy whose resource base is
+    /// `copy`, by name: what a terminate removes, and what a person is
+    /// shown before one.
+    async fn held_for(&self, copy: &str) -> anyhow::Result<HeldForCopy> {
+        // Only a copy's own things carry `weft-copy`.
+        let labeled = format!("labels.weft-copy={copy}");
+        Ok(HeldForCopy {
+            machines: self.machines(&[("weft-copy", copy)]).await?,
+            addresses: self.list(&self.region_base(), "addresses", &labeled).await?,
+            disks: self.list(&self.zone_base(), "disks", &labeled).await?,
+        })
+    }
+
+    /// Put [`KEPT_LABEL`] on `resource` (at `url`, under `base`), or take
+    /// it off, when it is not so already.
+    async fn mark_kept(&self, url: &str, base: &str, resource: &Value, kept: bool) -> anyhow::Result<()> {
+        if label(resource, KEPT_LABEL).is_some() == kept {
+            return Ok(());
+        }
+        let name = name_of(resource);
+        let fingerprint = resource
+            .get("labelFingerprint")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("'{name}' was read without its label fingerprint"))?;
+        let mut labels = resource.get("labels").and_then(Value::as_object).cloned().unwrap_or_default();
+        if kept {
+            labels.insert(KEPT_LABEL.to_string(), json!("reset"));
+        } else {
+            labels.remove(KEPT_LABEL);
+        }
+        let op = self.google.post(&format!("{url}/setLabels"), &json!({ "labelFingerprint": fingerprint, "labels": labels })).await?;
+        self.google.wait(base, op).await?;
+        Ok(())
+    }
+
+    /// Remove `held`, everything Compute Engine holds for the copy whose
+    /// resource base is `copy`, but the disks named in `keep_disks`.
+    async fn remove_held(&self, copy: &str, held: HeldForCopy, keep_disks: &[String]) -> anyhow::Result<()> {
+        for name in held.machines.iter().map(name_of) {
+            if let Some(op) = self.google.delete(&self.instance_url(name)).await? {
+                self.wait(op).await?;
+            }
+        }
+        // Every unit's address, once no machine has it.
+        for name in held.addresses.iter().map(name_of) {
+            self.release(name).await?;
+        }
+        let keep: Vec<String> = keep_disks.iter().map(|d| names::unit_disk(copy, d)).collect();
+        for name in held.disks.iter().map(name_of).filter(|name| !keep.iter().any(|k| k == name)) {
+            if let Some(op) = self.google.delete(&format!("{}/disks/{name}", self.zone_base())).await? {
+                self.wait(op).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn ensure_disks(&self, node: &ResolvedNode, unit: &ResolvedUnit) -> anyhow::Result<Vec<String>> {
         let base = node.node.resource_base();
         let mut attached = Vec::new();
@@ -192,7 +282,10 @@ impl ComputeInfraHost {
             }
             let name = names::unit_disk(&base, &v.name);
             let url = format!("{}/disks/{name}", self.zone_base());
-            if self.google.get_opt(&url).await?.is_none() {
+            // A disk a person kept through a reset is this copy's again.
+            if let Some(disk) = self.google.get_opt(&url).await? {
+                self.mark_kept(&url, &self.zone_base(), &disk, false).await?;
+            } else {
                 let body = json!({
                     "name": name,
                     "sizeGb": size_gb(size)?.to_string(),
@@ -223,7 +316,11 @@ impl ComputeInfraHost {
         let name = names::unit_address(&node.resource_base(), unit);
         let url = self.address_url(&name);
         let address = match self.google.get_opt(&url).await? {
-            Some(address) => address,
+            Some(address) => {
+                // One a person kept through a reset is this copy's again.
+                self.mark_kept(&url, &self.region_base(), &address, false).await?;
+                address
+            }
             None => {
                 let mut body = json!({
                     "name": name,
@@ -426,7 +523,9 @@ impl ComputeInfraHost {
                 .await?;
             self.wait(op).await?;
         }
-        if label(machine, "weft-unit-hash") != Some(&unit.hash[..unit.hash.len().min(63)]) {
+        // Its labels are written whole, so a machine a person kept through
+        // a reset loses that mark here: it is this copy's again.
+        if label(machine, "weft-unit-hash") != Some(&unit.hash[..unit.hash.len().min(63)]) || label(machine, KEPT_LABEL).is_some() {
             let fingerprint = machine
                 .get("labelFingerprint")
                 .and_then(Value::as_str)
@@ -860,24 +959,33 @@ impl InfraHost for ComputeInfraHost {
 
     async fn terminate(&self, node: &NodeRef, keep_disks: &[String]) -> anyhow::Result<()> {
         let copy = node.resource_base();
-        for m in self.machines(&[("weft-copy", &copy)]).await? {
-            if let Some(op) = self.google.delete(&self.instance_url(name_of(&m))).await? {
-                self.wait(op).await?;
-            }
+        let held = self.held_for(&copy).await?;
+        self.remove_held(&copy, held, keep_disks).await
+    }
+
+    // Decided and removed from one listing: nothing made between the two
+    // can go unseen.
+    async fn terminate_listed(&self, node: &NodeRef, listed: &[Holding]) -> anyhow::Result<()> {
+        let copy = node.resource_base();
+        let held = self.held_for(&copy).await?;
+        weft_platform_traits::refuse_unlisted(node, &held.holdings(&self.gcp), listed)?;
+        self.remove_held(&copy, held, &[]).await
+    }
+
+    async fn holdings(&self, node: &NodeRef) -> anyhow::Result<Vec<Holding>> {
+        Ok(self.held_for(&node.resource_base()).await?.holdings(&self.gcp))
+    }
+
+    async fn keep(&self, node: &NodeRef) -> anyhow::Result<()> {
+        let held = self.held_for(&node.resource_base()).await?;
+        for m in &held.machines {
+            self.mark_kept(&self.instance_url(name_of(m)), &self.zone_base(), m, true).await?;
         }
-        // Every unit's address, once no machine has it.
-        for a in self.list(&self.region_base(), "addresses", &format!("labels.weft-copy={copy}")).await? {
-            self.release(name_of(&a)).await?;
+        for a in &held.addresses {
+            self.mark_kept(&self.address_url(name_of(a)), &self.region_base(), a, true).await?;
         }
-        let keep: Vec<String> = keep_disks.iter().map(|d| names::unit_disk(&copy, d)).collect();
-        for d in self.list(&self.zone_base(), "disks", &format!("labels.weft-copy={copy}")).await? {
-            let name = name_of(&d);
-            if keep.iter().any(|k| k == name) {
-                continue;
-            }
-            if let Some(op) = self.google.delete(&format!("{}/disks/{name}", self.zone_base())).await? {
-                self.wait(op).await?;
-            }
+        for d in &held.disks {
+            self.mark_kept(&format!("{}/disks/{}", self.zone_base(), name_of(d)), &self.zone_base(), d, true).await?;
         }
         Ok(())
     }
@@ -916,20 +1024,33 @@ impl InfraHost for ComputeInfraHost {
         Ok(out)
     }
 
-    async fn copies(&self) -> anyhow::Result<Vec<NodeRef>> {
-        // A machine or disk that cannot be read as part of a copy cannot be
-        // judged, so it is left alone and logged as an error naming it, so a
-        // person can look; failing the whole listing would stop every
-        // other copy's sweep. (`observe`, which asks about one project,
-        // fails loudly instead.)
+    async fn copies(&self) -> anyhow::Result<HeldCopies> {
+        // A machine, disk or address that cannot be read as part of a
+        // copy cannot be judged, so it is handed back by name beside the
+        // copies; failing the whole listing would stop every other
+        // copy's sweep. (`observe`, which asks about one project, fails
+        // loudly instead.)
         let mut seen = BTreeMap::new();
+        let mut unread = Vec::new();
+        // A copy is kept when everything of it carries the kept mark: one
+        // an apply took back in part is a project's again.
+        let mut kept = std::collections::BTreeSet::new();
+        let mut unmarked = std::collections::BTreeSet::new();
         for m in self.machines(&[]).await? {
             match assignment(&m) {
                 Ok(Some(a)) => {
+                    let among = if label(&m, KEPT_LABEL).is_some() { &mut kept } else { &mut unmarked };
+                    among.insert(a.node.node.copy_id.clone());
                     seen.insert(a.node.node.copy_id.clone(), a.node.node);
                 }
-                Ok(None) => {}
-                Err(e) => tracing::error!(machine = %name_of(&m), error = %e, "a machine's unit assignment does not read; leaving it alone"),
+                // A machine of the install's own (a build's) names no copy.
+                Ok(None) if label(&m, "weft-copy").is_none() => {}
+                Ok(None) => unread.push(Unread {
+                    kind: "machine",
+                    name: name_of(&m).to_string(),
+                    why: format!("it is labelled as part of a copy and carries no '{MD_UNIT}' metadata saying which unit it runs"),
+                }),
+                Err(e) => unread.push(Unread { kind: "machine", name: name_of(&m).to_string(), why: format!("{e:#}") }),
             }
         }
         // A terminated copy that kept disks has no machine left; its
@@ -942,12 +1063,15 @@ impl InfraHost for ComputeInfraHost {
         for (kind, r) in disks.iter().map(|d| ("disk", d)).chain(addresses.iter().map(|a| ("address", a))).filter(|(_, r)| label(r, "weft-copy").is_some()) {
             match described_copy(kind, r) {
                 Ok(copy) => {
+                    let among = if label(r, KEPT_LABEL).is_some() { &mut kept } else { &mut unmarked };
+                    among.insert(copy.copy_id.clone());
                     seen.entry(copy.copy_id.clone()).or_insert(copy);
                 }
-                Err(e) => tracing::error!(resource = %name_of(r), error = %e, "a copy's {kind} names no copy; leaving it alone"),
+                Err(e) => unread.push(Unread { kind, name: name_of(r).to_string(), why: format!("{e:#}") }),
             }
         }
-        Ok(seen.into_values().collect())
+        let (kept, copies) = seen.into_values().partition(|c| kept.contains(&c.copy_id) && !unmarked.contains(&c.copy_id));
+        Ok(HeldCopies { copies, kept, unread })
     }
 
     async fn endpoint(&self, node: &ResolvedNode, endpoint: &str) -> anyhow::Result<EndpointAt> {
@@ -1183,12 +1307,13 @@ mod tests {
         assert!(err.starts_with("address 'd' carries no description"), "{err}");
     }
 
-    /// A fake Compute Engine: the machines and addresses it holds by name,
-    /// and every call that changed one, in order.
+    /// A fake Compute Engine: the machines, addresses and disks it holds
+    /// by name, and every call that changed one, in order.
     #[derive(Default)]
     struct Compute {
         machines: BTreeMap<String, Value>,
         addresses: BTreeMap<String, Value>,
+        disks: BTreeMap<String, Value>,
         calls: Vec<String>,
     }
 
@@ -1213,6 +1338,7 @@ mod tests {
                     if a.get("address").is_none() {
                         a["address"] = json!(format!("10.10.0.{}", 10 + c.addresses.len()));
                     }
+                    a["labelFingerprint"] = json!("f");
                     c.calls.push(format!("reserve {name} at {}", a["address"].as_str().unwrap()));
                     c.addresses.insert(name, a);
                     (200, done)
@@ -1247,7 +1373,31 @@ mod tests {
                     }
                     None => gone,
                 },
-                ("GET", ["disks"]) => (200, json!({})),
+                ("GET", ["disks"]) => (200, json!({ "items": c.disks.values().collect::<Vec<_>>() })),
+                // Labels are written whole, on any of the three kinds.
+                ("POST", [kind @ ("instances" | "addresses" | "disks"), name, "setLabels"]) => {
+                    let c = &mut *c;
+                    let of = match *kind {
+                        "instances" => &mut c.machines,
+                        "addresses" => &mut c.addresses,
+                        _ => &mut c.disks,
+                    };
+                    match of.get_mut(*name) {
+                        Some(r) => {
+                            r["labels"] = body["labels"].clone();
+                            c.calls.push(format!("label {name}{}", if body["labels"].get(KEPT_LABEL).is_some() { " kept" } else { "" }));
+                            (200, done)
+                        }
+                        None => gone,
+                    }
+                }
+                ("DELETE", ["disks", name]) => match c.disks.remove(*name) {
+                    Some(_) => {
+                        c.calls.push(format!("delete disk {name}"));
+                        (200, done)
+                    }
+                    None => gone,
+                },
                 _ => panic!("the fake Compute Engine has no {method} {path}"),
             }
         })
@@ -1279,7 +1429,7 @@ mod tests {
             build_machine: None,
             alerts: true,
         };
-        let google = Google::new(std::sync::Arc::new(crate::metadata::MetadataTokens::with_access_token("test-token")));
+        let google = Google::new(std::sync::Arc::new(weft_process::MetadataTokens::with_access_token("test-token")));
         ComputeInfraHost { google, gcp, install: weft_core::infra::Install::default_install(), broker_url: "https://b".into(), api }
     }
 
@@ -1377,7 +1527,93 @@ mod tests {
         assert_eq!(calls(&compute), Vec::<String>::new(), "removing a removed unit does nothing");
         place(&host, &db_on("e2-small")).await;
         calls(&compute);
+        let disk = names::unit_disk(&copy().resource_base(), "data");
+        compute.lock().disks.insert(disk.clone(), json!({ "name": disk }));
+        let held = host.holdings(&copy()).await.unwrap();
+        assert_eq!(
+            held,
+            [
+                Holding { kind: "machine", delete_by_hand: format!("gcloud compute instances delete {machine} --zone r-a --project p"), name: machine.clone(), holds_data: false },
+                Holding { kind: "address", delete_by_hand: format!("gcloud compute addresses delete {address} --region r --project p"), name: address.clone(), holds_data: false },
+                Holding { kind: "disk", delete_by_hand: format!("gcloud compute disks delete {disk} --zone r-a --project p"), name: disk.clone(), holds_data: true },
+            ],
+            "what a terminate removes, by name, the disk marked as holding data"
+        );
         host.terminate(&copy(), &[]).await.unwrap();
-        assert_eq!(calls(&compute), vec![format!("delete {machine}"), format!("release {address}")]);
+        assert_eq!(
+            calls(&compute),
+            vec![format!("delete {machine}"), format!("release {address}"), format!("delete disk {}", names::unit_disk(&copy().resource_base(), "data"))]
+        );
+    }
+
+    /// A disk that carries a copy's label and no description naming the
+    /// copy cannot be placed: the listing hands it back by name beside the
+    /// copies it reads, so a caller that must know everything can stop.
+    #[tokio::test]
+    async fn the_listing_hands_back_what_it_cannot_read_as_part_of_a_copy() {
+        let compute = Shared::default();
+        let host = host_on(compute.clone()).await;
+        place(&host, &db_on("e2-small")).await;
+        compute.lock().disks.insert("stray".into(), json!({ "name": "stray", "labels": { "weft-copy": "wn-gone" } }));
+        // A machine labelled as a copy's that says no unit is the same; one
+        // with no copy label is the install's own and names nothing.
+        compute.lock().machines.insert("lost".into(), json!({ "name": "lost", "labels": { "weft-copy": "wn-gone" } }));
+        compute.lock().machines.insert("builder".into(), json!({ "name": "builder", "labels": {} }));
+        let held = host.copies().await.unwrap();
+        assert_eq!(held.copies, [copy()]);
+        let unread: Vec<(&str, &str)> = held.unread.iter().map(|u| (u.kind, u.name.as_str())).collect();
+        assert_eq!(unread, [("machine", "lost"), ("disk", "stray")]);
+    }
+
+    /// A copy a person kept through a reset: everything of it carries the
+    /// mark, the listing hands it back as kept and no longer as a copy to
+    /// sweep, and an apply of the copy takes the mark off what it touches.
+    #[tokio::test]
+    async fn a_kept_copy_is_listed_as_kept_until_an_apply_takes_it_back() {
+        let compute = Shared::default();
+        let host = host_on(compute.clone()).await;
+        place(&host, &db_on("e2-small")).await;
+        let machine = names::unit_machine(&copy().resource_base(), "main");
+        let address = names::unit_address(&copy().resource_base(), "main");
+        let disk = names::unit_disk(&copy().resource_base(), "data");
+        compute.lock().disks.insert(
+            disk.clone(),
+            json!({ "name": disk, "labelFingerprint": "f", "labels": { "weft-copy": copy().resource_base() }, "description": serde_json::to_string(&copy()).unwrap() }),
+        );
+        calls(&compute);
+        host.keep(&copy()).await.unwrap();
+        assert_eq!(calls(&compute), vec![format!("label {machine} kept"), format!("label {address} kept"), format!("label {disk} kept")]);
+        let held = host.copies().await.unwrap();
+        assert_eq!((held.copies, held.kept), (vec![], vec![copy()]), "nothing sweeps a kept copy");
+        host.keep(&copy()).await.unwrap();
+        assert_eq!(calls(&compute), Vec::<String>::new(), "keeping a kept copy changes nothing");
+        // The project is deployed again: the machine and its address are
+        // its own again, and so is the copy, whatever this apply did not
+        // touch.
+        place(&host, &db_on("e2-small")).await;
+        let labelled: Vec<String> = calls(&compute).into_iter().filter(|c| c.starts_with("label ")).collect();
+        assert_eq!(labelled, vec![format!("label {address}"), format!("label {machine}")]);
+        let held = host.copies().await.unwrap();
+        assert_eq!((held.copies, held.kept), (vec![copy()], vec![]));
+    }
+
+    /// A terminate on a list a person was shown removes nothing when the
+    /// copy holds something that list lacks, and names it; on the list of
+    /// what is there, it removes all of it.
+    #[tokio::test]
+    async fn a_terminate_on_a_shown_list_leaves_a_copy_that_holds_more() {
+        let compute = Shared::default();
+        let host = host_on(compute.clone()).await;
+        place(&host, &db_on("e2-small")).await;
+        let shown = host.holdings(&copy()).await.unwrap();
+        let disk = names::unit_disk(&copy().resource_base(), "made-since");
+        compute.lock().disks.insert(disk.clone(), json!({ "name": disk }));
+        calls(&compute);
+        let refused = host.terminate_listed(&copy(), &shown).await.unwrap_err();
+        assert!(format!("{refused:#}").contains(&format!("disk {disk} (HOLDS DATA)")), "{refused:#}");
+        assert_eq!(calls(&compute), Vec::<String>::new(), "nothing of the copy was removed");
+        let shown = host.holdings(&copy()).await.unwrap();
+        host.terminate_listed(&copy(), &shown).await.unwrap();
+        assert!(calls(&compute).contains(&format!("delete disk {disk}")));
     }
 }

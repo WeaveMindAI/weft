@@ -86,7 +86,7 @@ fn outcome(imported: &weft_core::migrate::ImportedConnections, id: uuid::Uuid) -
 /// install's own key needs the target to hold it.
 #[weft_db_macros::test]
 async fn a_connection_copies_with_its_id_and_its_secret(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let own = connect(&pool, Door::Own, "tok-1", Some(PROJECT)).await;
     let shared = connect(&pool, Door::Shared, "unused", None).await;
     let born: chrono::DateTime<chrono::Utc> = pool.scalar("SELECT created_at FROM access_grant WHERE id = $1", &[&own]).await.unwrap();
@@ -145,7 +145,7 @@ async fn a_connection_copies_with_its_id_and_its_secret(pool: Pool) {
 /// alone, naming the one it has.
 #[weft_db_macros::test]
 async fn an_account_the_target_has_already_is_not_copied_twice(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let id = connect(&pool, Door::Own, "tok-1", None).await;
     let app = json!({ "label": "app", "client_id": "cid", "client_secret": "s" });
     let exclusive = json!({ "grants": "exclusive" });
@@ -170,7 +170,7 @@ async fn an_account_the_target_has_already_is_not_copied_twice(pool: Pool) {
 /// again; an import that fails part way writes nothing.
 #[weft_db_macros::test]
 async fn a_failed_import_keeps_its_key_and_writes_nothing(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     connect(&pool, Door::Own, "tok-1", None).await;
     let all = Selection { all: true, ..Default::default() };
     let (_, key, sealed) = sealed_for(&pool, TARGET, &all).await;
@@ -185,7 +185,7 @@ async fn a_failed_import_keeps_its_key_and_writes_nothing(pool: Pool) {
 /// connection a node published stays behind, saying why.
 #[weft_db_macros::test]
 async fn an_export_holds_to_the_selection(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let first = connect(&pool, Door::Own, "tok-1", Some(PROJECT)).await;
     let second = connect(&pool, Door::Own, "tok-2", None).await;
     pool.execute("UPDATE access_grant SET published_by_node = 'db' WHERE id = $1", &[&second]).await.unwrap();
@@ -210,7 +210,7 @@ async fn an_export_holds_to_the_selection(pool: Pool) {
 /// keys past their time go as the next one is made.
 #[weft_db_macros::test]
 async fn a_transfer_key_is_its_tenants_and_expires(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     connect(&pool, Door::Own, "tok-1", None).await;
     let all = Selection { all: true, ..Default::default() };
     let (_, key, sealed) = sealed_for(&pool, TARGET, &all).await;
@@ -229,7 +229,7 @@ async fn a_transfer_key_is_its_tenants_and_expires(pool: Pool) {
 /// travels with every connection that copies.
 #[weft_db_macros::test]
 async fn a_local_only_connection_is_not_copied_to_a_cloud(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let agent: AccessSpec = serde_json::from_value(json!({
         "service": "agent",
         "label": "Agent",
@@ -287,7 +287,7 @@ async fn a_local_only_connection_is_not_copied_to_a_cloud(pool: Pool) {
 /// already there.
 #[weft_db_macros::test]
 async fn a_connection_from_before_ways_copies_with_its_one_way(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
     let id = connect(&pool, Door::Own, "tok-old", None).await;
     // The row as that weft wrote it: version 3 of the recipe (its fields
     // on the acquisition) and no way.

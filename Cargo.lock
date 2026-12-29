@@ -4589,7 +4589,9 @@ dependencies = [
  "uuid",
  "weft-core",
  "weft-db-macros",
+ "weft-jwt",
  "weft-task-store",
+ "weft-task-wire",
  "weft-workspace-hack",
 ]
 
@@ -4636,7 +4638,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tower",
- "tower-http 0.7.1",
  "tracing",
  "url",
  "uuid",
@@ -4646,9 +4647,13 @@ dependencies = [
  "weft-db-macros",
  "weft-dispatcher",
  "weft-journal",
+ "weft-journal-store",
+ "weft-jwt",
  "weft-platform-traits",
+ "weft-process",
  "weft-providers",
  "weft-task-store",
+ "weft-task-wire",
  "weft-workspace-hack",
 ]
 
@@ -4672,8 +4677,8 @@ dependencies = [
  "uuid",
  "weft-core",
  "weft-journal",
- "weft-platform-traits",
- "weft-task-store",
+ "weft-process",
+ "weft-task-wire",
  "weft-workspace-hack",
 ]
 
@@ -4759,7 +4764,6 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "axum",
  "base64 0.23.1",
  "bytes",
  "chrono",
@@ -4774,14 +4778,12 @@ dependencies = [
  "http-body-util",
  "indexmap",
  "inventory",
- "jsonwebtoken",
  "lru 0.19.2",
  "p256",
  "percent-encoding",
  "regex",
  "reqwest",
  "reqwest-middleware",
- "ring",
  "rustls-native-certs",
  "serde",
  "serde_json",
@@ -4843,10 +4845,12 @@ dependencies = [
  "weft-compiler",
  "weft-core",
  "weft-db-macros",
- "weft-dispatcher",
  "weft-journal",
+ "weft-journal-store",
  "weft-platform-traits",
+ "weft-process",
  "weft-task-store",
+ "weft-task-wire",
  "weft-workspace-hack",
 ]
 
@@ -4918,10 +4922,9 @@ dependencies = [
  "weft-broker-client",
  "weft-core",
  "weft-journal",
- "weft-platform-gcp",
- "weft-platform-traits",
+ "weft-process",
  "weft-providers",
- "weft-task-store",
+ "weft-task-wire",
  "weft-workspace-hack",
 ]
 
@@ -4942,8 +4945,8 @@ dependencies = [
  "uuid",
  "weft-broker-client",
  "weft-core",
- "weft-infra-supervisor",
  "weft-platform-traits",
+ "weft-process",
  "weft-workspace-hack",
 ]
 
@@ -4954,8 +4957,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
- "chrono",
- "futures",
  "serde",
  "serde_json",
  "thiserror",
@@ -4963,9 +4964,35 @@ dependencies = [
  "tracing",
  "uuid",
  "weft-core",
- "weft-task-store",
+ "weft-task-wire",
  "weft-workspace-hack",
  "zstd",
+]
+
+[[package]]
+name = "weft-journal-store"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "serde_json",
+ "tracing",
+ "uuid",
+ "weft-core",
+ "weft-journal",
+ "weft-task-store",
+ "weft-workspace-hack",
+]
+
+[[package]]
+name = "weft-jwt"
+version = "0.2.0"
+dependencies = [
+ "jsonwebtoken",
+ "ring",
+ "serde",
+ "serde_json",
+ "weft-workspace-hack",
 ]
 
 [[package]]
@@ -5000,7 +5027,9 @@ dependencies = [
  "weft-broker-client",
  "weft-core",
  "weft-platform-traits",
+ "weft-process",
  "weft-task-store",
+ "weft-task-wire",
  "weft-workspace-hack",
 ]
 
@@ -5039,7 +5068,9 @@ dependencies = [
  "url",
  "uuid",
  "weft-core",
+ "weft-jwt",
  "weft-platform-traits",
+ "weft-process",
  "weft-task-store",
  "weft-workspace-hack",
 ]
@@ -5070,7 +5101,9 @@ dependencies = [
  "weft-core",
  "weft-db-macros",
  "weft-platform-traits",
+ "weft-process",
  "weft-task-store",
+ "weft-task-wire",
  "weft-workspace-hack",
 ]
 
@@ -5095,6 +5128,23 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
+ "weft-core",
+ "weft-process",
+ "weft-workspace-hack",
+]
+
+[[package]]
+name = "weft-process"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "parking_lot 0.13.0",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
  "uuid",
  "weft-core",
  "weft-workspace-hack",
@@ -5134,6 +5184,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "reqwest",
  "serde_json",
+ "sha2",
  "tempfile",
  "tikv-jemallocator",
  "tokio",
@@ -5150,11 +5201,14 @@ dependencies = [
  "weft-dispatcher",
  "weft-infra-supervisor",
  "weft-journal",
+ "weft-journal-store",
  "weft-listener",
  "weft-platform-gcp",
  "weft-platform-local",
  "weft-platform-traits",
+ "weft-process",
  "weft-task-store",
+ "weft-task-wire",
  "weft-workspace-hack",
 ]
 
@@ -5187,10 +5241,29 @@ dependencies = [
  "uuid",
  "weft-core",
  "weft-db-macros",
+ "weft-journal",
  "weft-platform-traits",
- "weft-task-store",
+ "weft-process",
+ "weft-task-wire",
  "weft-workspace-hack",
  "zstd",
+]
+
+[[package]]
+name = "weft-task-wire"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "weft-core",
+ "weft-workspace-hack",
 ]
 
 [[package]]
@@ -5242,6 +5315,7 @@ dependencies = [
  "serde_core",
  "serde_json",
  "sha2",
+ "signature",
  "slab",
  "smallvec",
  "spin",
@@ -5249,6 +5323,7 @@ dependencies = [
  "subtle",
  "syn 2.0.119",
  "syn 3.0.10",
+ "thiserror",
  "time",
  "tokio",
  "tokio-rustls",

@@ -19,13 +19,15 @@
 //!
 //! Idempotency under re-claim (a surrendered lease requeues the task; a
 //! lapsed one is rescued by `tasks::claim_next`): the run and the replica both
-//! derive from the task id. A report is persisted on the TASK row
-//! (`tasks::store_result_partial`) before anything else, so a re-claim
-//! reads it back and returns it with no call. A live test is called only
-//! on the task's FIRST claim (`task.attempts == 1`): a re-claim with no
-//! recorded report cannot know whether the prior claim's call ran the
-//! test (and spent money), so it fails loudly instead of ever spending
-//! twice.
+//! derive from the task id. Where the test stands is kept on the TASK row
+//! ([`Progress`], through `tasks::store_result_partial`). A live test
+//! writes that its call is about to be made just before making it, and
+//! every test writes its report before anything else, trying that write
+//! again in place while the database does not take it. So a re-claim
+//! that finds the report returns it with no call, one that finds nothing
+//! makes the call (nothing ran), and one that finds a live call begun
+//! with no report cannot know whether the test ran (and spent money), so
+//! it fails loudly instead of ever spending twice.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -33,8 +35,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
-use weft_task_store::RunNodeTestPayload;
+use weft_task_wire::tasks::Task;
+use weft_task_wire::RunNodeTestPayload;
 
 use crate::state::DispatcherState;
 
@@ -59,6 +61,40 @@ struct LiveTest<'a> {
     fixtures: &'a std::collections::BTreeMap<String, String>,
 }
 
+/// Where a test stands, kept on its task's row between claims.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(tag = "at", rename_all = "snake_case")]
+enum Progress {
+    /// A live test's call to the test server is about to be made.
+    Calling,
+    /// The test ran: its report.
+    Reported { report: Value },
+}
+
+/// What a claim does with what an earlier claim left on the row.
+#[derive(Debug, PartialEq)]
+enum Next {
+    /// The test already ran: its report is the answer.
+    Answer(Value),
+    /// Make the call; a live one says so on the row first.
+    Call { mark: bool },
+}
+
+/// What this claim of a test does, from what the row keeps. How many
+/// times the task was claimed says nothing: a task given back before its
+/// call (the database busy, a dispatcher stopping) ran nothing.
+fn next(stored: Option<Progress>, live: bool) -> Result<Next> {
+    match stored {
+        Some(Progress::Reported { report }) => Ok(Next::Answer(report)),
+        Some(Progress::Calling) if live => anyhow::bail!(
+            "an earlier try of this live test began its call to the test server and recorded no report; the test may or \
+             may not have run (and spent money), so it is not run again by itself. Run the test again"
+        ),
+        // A test that spends nothing writes no mark, and runs again freely.
+        Some(Progress::Calling) | None => Ok(Next::Call { mark: live }),
+    }
+}
+
 pub struct RunNodeTestExecutor;
 
 #[async_trait]
@@ -73,34 +109,67 @@ impl TaskExecutor<DispatcherState> for RunNodeTestExecutor {
         let replica = format!("node-test-{}", task.id.simple());
         let run_id: Option<weft_core::RunId> = payload.live_connection.as_ref().map(|_| task.id);
 
-        // Re-claim fast path: a prior claim already has the report on
-        // the TASK row.
-        if let Some(report) = weft_task_store::tasks::stored_result(&state.pg_pool, task.id).await? {
-            return Ok(report);
-        }
-        if run_id.is_some() && task.attempts > 1 {
-            anyhow::bail!(
-                "a prior claim of this live test task recorded no report; the test may or may \
-                 not have run (and spent money), so it will not be re-run automatically. Re-run \
-                 the test"
-            );
-        }
-
-        let report = call_test_server(state, &payload, &replica, run_id).await?;
-        // Persist the report on the TASK row: a re-claim returns it through
-        // the fast path at the top.
-        weft_task_store::tasks::store_result_partial(&state.pg_pool, task.id, state.replica.as_str(), &report).await?;
+        let stored = weft_task_store::tasks::stored_result(&state.pg_pool, task.id)
+            .await?
+            .map(serde_json::from_value::<Progress>)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("{}: {e}", UNREADABLE))?;
+        let mark = match next(stored, run_id.is_some())? {
+            Next::Answer(report) => return Ok(report),
+            Next::Call { mark } => mark.then_some(task.id),
+        };
+        let report = call_test_server(state, &payload, &replica, run_id, mark).await?;
+        keep_report(state, task.id, &report).await?;
         Ok(report)
     }
 }
 
+/// Keep `progress` on the task's row.
+async fn keep(state: &DispatcherState, task: uuid::Uuid, progress: &Progress) -> Result<()> {
+    weft_task_store::tasks::store_result_partial(&state.pg_pool, task, state.replica.as_str(), &serde_json::to_value(progress)?).await
+}
+
+/// Keep the report of a test that ran, so a later claim answers it
+/// instead of running the test again. A database that does not take the
+/// write is asked again in place, for as long as this claim lives: the
+/// test ran (a live one spent money), and giving the task back with no
+/// report would throw that away.
+async fn keep_report(state: &DispatcherState, task: uuid::Uuid, report: &Value) -> Result<()> {
+    let reported = Progress::Reported { report: report.clone() };
+    loop {
+        match keep(state, task, &reported).await {
+            Ok(()) => return Ok(()),
+            Err(e) if weft_task_store::db::database_did_not_take(&e) => {
+                tracing::warn!(target: "weft_dispatcher::run_node_test", %task, error = %format!("{e:#}"), "the test ran and the database did not take its report; writing it again");
+                tokio::time::sleep(weft_core::time_scale::scaled(REPORT_WRITE_AGAIN)).await;
+            }
+            Err(e) => {
+                tracing::error!(target: "weft_dispatcher::run_node_test", %task, %report, error = %format!("{e:#}"), "the test ran and its report could not be kept");
+                return Err(e.context("the test ran, and its report could not be kept on its task"));
+            }
+        }
+    }
+}
+
+/// What the task says when what it kept of its test does not read as a
+/// [`Progress`]: a weft before this one kept the bare report there, and a
+/// test that was under way across the update cannot be picked up.
+const UNREADABLE: &str = "what the task keeps of its test does not read (a weft before this one may have stored it): run the test again";
+
+/// How long a report's write the database did not take waits before it
+/// is made again.
+const REPORT_WRITE_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Call the project's test server at the payload's image for one test
-/// and read its report.
+/// and read its report. With `mark` (a live test's task), the row says
+/// the call is about to be made just before it is, once everything that
+/// can fail before it has passed.
 async fn call_test_server(
     state: &DispatcherState,
     payload: &RunNodeTestPayload,
     replica: &str,
     run_id: Option<weft_core::RunId>,
+    mark: Option<uuid::Uuid>,
 ) -> Result<Value> {
     let target = weft_platform_traits::WorkerTarget {
         tenant: payload.tenant.clone(),
@@ -122,12 +191,15 @@ async fn call_test_server(
             fixtures: &payload.fixtures,
         }),
     };
+    if let Some(task) = mark {
+        keep(state, task, &Progress::Calling).await?;
+    }
     // No limit on the call: it runs the node's own code, as long as the
     // test the person wrote takes.
     let resp = state
         .http
         .post(format!("{}/_weft/test", endpoint.base_url.trim_end_matches('/')))
-        .header(weft_platform_traits::WORKER_AUTH_HEADER, endpoint.auth_value())
+        .header(weft_process::WORKER_AUTH_HEADER, endpoint.auth_value())
         .json(&request)
         .send()
         .await
@@ -182,6 +254,29 @@ mod tests {
         assert!(require_fixture_safe("WEFT_NODE_TEST_lower", "x").is_err());
         assert!(require_fixture_safe("WEFT_NODE_TEST_X", "two\nlines").is_err());
         assert!(require_fixture_safe("WEFT_NODE_TEST_X", "").is_err());
+    }
+
+    /// A live test is never called twice, and what decides is whether its
+    /// call was begun, never how often its task was claimed: a task given
+    /// back before the call ran nothing and makes it; one whose call
+    /// began with no report fails; one with its report answers it. What
+    /// the row keeps reads back as it was written.
+    #[test]
+    fn a_live_test_runs_again_only_when_its_call_never_began() {
+        assert_eq!(next(None, true).unwrap(), Next::Call { mark: true });
+        assert_eq!(next(None, false).unwrap(), Next::Call { mark: false });
+        assert_eq!(next(Some(Progress::Calling), false).unwrap(), Next::Call { mark: false });
+        let began = next(Some(Progress::Calling), true).unwrap_err().to_string();
+        assert!(began.contains("began its call") && began.contains("may not have run"), "{began}");
+        let report = serde_json::json!({ "passed": false });
+        for live in [true, false] {
+            assert_eq!(next(Some(Progress::Reported { report: report.clone() }), live).unwrap(), Next::Answer(report.clone()));
+        }
+        for progress in [Progress::Calling, Progress::Reported { report: report.clone() }] {
+            let kept = serde_json::to_value(&progress).unwrap();
+            assert_eq!(serde_json::from_value::<Progress>(kept).unwrap(), progress);
+        }
+        assert_eq!(serde_json::to_value(Progress::Calling).unwrap(), serde_json::json!({ "at": "calling" }));
     }
 
     /// The request the test server reads: a live run carries its

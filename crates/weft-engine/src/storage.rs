@@ -120,20 +120,26 @@ fn http_err(context: &str, e: reqwest::Error) -> WeftError {
     WeftError::NodeFailed(format!("storage: {context}: {e}"))
 }
 
-/// Whether a storage answer says the store holds no such file, for good:
+/// Whether the bucket's answer says it holds no such object, for good:
 /// never there (404), or lost (410). Any other refusal may pass.
 fn is_gone(status: reqwest::StatusCode) -> bool {
     matches!(status, reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE)
 }
 
-/// A refusal of a storage call, as the node sees it.
-fn refusal(context: &str, status: reqwest::StatusCode, body: String) -> WeftError {
+/// A refusal of a storage call, as the node sees it. `gone` is the
+/// broker's mark on its answer that the store holds no file at the key
+/// asked for ([`weft_core::storage::FILE_GONE_HEADER`]): the one refusal
+/// a node can tell apart ([`WeftError::FileGone`]). A 404 without it (an
+/// address the broker does not serve, a broker from before the mark, an
+/// upload not in flight, the bucket's own) is a plain failure.
+fn refusal(context: &str, status: reqwest::StatusCode, gone: bool, body: String) -> WeftError {
     if status == weft_broker_client::protocol::UNREADABLE_SHAPE {
         return WeftError::NodeFailed(weft_broker_client::WorkerOutdated { path: context.to_string(), said: body }.to_string());
     }
     match status.as_u16() {
-        // The broker says in its own words what is missing (a file and
-        // what deleted it, or an upload that is not in flight).
+        404 if gone => weft_core::storage::file_gone(&body),
+        // The broker says in its own words what is missing (an upload
+        // that is not in flight).
         404 if !body.is_empty() => WeftError::NodeFailed(format!("storage: {body}")),
         404 => WeftError::NodeFailed(format!("storage: {context}: not found")),
         401 | 403 => WeftError::NodeFailed(format!("storage denied: {body}")),
@@ -150,6 +156,9 @@ struct Reply {
     /// `upload/complete`'s "still landing" mark
     /// ([`weft_core::storage::COMPLETING_HEADER`]).
     completing: bool,
+    /// The "no file at this key" mark
+    /// ([`weft_core::storage::FILE_GONE_HEADER`]).
+    gone: bool,
     body: bytes::Bytes,
 }
 
@@ -159,7 +168,7 @@ impl Reply {
     }
 
     fn refusal(&self, context: &str) -> WeftError {
-        refusal(context, self.status, self.text())
+        refusal(context, self.status, self.gone, self.text())
     }
 
     /// The answer's JSON, or the refusal it is.
@@ -300,10 +309,11 @@ impl WorkerStorage {
                 .map_err(|e| http_err(what, e))?;
             let status = resp.status();
             let completing = resp.headers().contains_key(weft_core::storage::COMPLETING_HEADER);
+            let gone = resp.headers().contains_key(weft_core::storage::FILE_GONE_HEADER);
             let body = resp.bytes().await.map_err(|e| {
                 WeftError::NodeFailed(format!("storage: {what}: {status}, and its body could not be read: {e}"))
             })?;
-            Ok(Reply { status, completing, body })
+            Ok(Reply { status, completing, gone, body })
         })
         .await
     }
@@ -341,7 +351,7 @@ impl WorkerStorage {
     /// bucket, the Range applied there so a partial read never buffers the
     /// whole object anywhere.
     async fn bucket_read(&self, url: &str, range: Option<ByteRange>) -> WeftResult<ByteStream> {
-        self.bucket_get(url, range).await?.map_err(|(status, body)| refusal("download from bucket", status, body))
+        self.bucket_get(url, range).await?.map_err(|(status, body)| refusal("download from bucket", status, false, body))
     }
 
     /// [`Self::bucket_read`], a refusal by the bucket answered as its
@@ -719,18 +729,18 @@ impl WorkerStorageOps for WorkerStorage {
 
     async fn content(&self, key: &str) -> WeftResult<Option<Vec<u8>>> {
         let what = "read a program's content";
-        // The broker answers from the file's row, so its 404 is the store
-        // saying the content is not there; the bucket's, that its bytes are
-        // not.
+        // The broker answers from the file's row: its marked 404 is the
+        // store saying the content is not there, its 410 that the bytes
+        // are lost; the bucket's, that its bytes are not there.
         let reply = self.send(None, &format!("/v1/storage/download-url/{key}"), what, |http, url| http.get(url)).await?;
-        if is_gone(reply.status) {
+        if (reply.status == reqwest::StatusCode::NOT_FOUND && reply.gone) || reply.status == reqwest::StatusCode::GONE {
             return Ok(None);
         }
         let DownloadUrlResponse { url, .. } = reply.answer(what)?;
         let stream = match self.bucket_get(&url, None).await? {
             Ok(stream) => stream,
             Err((status, _)) if is_gone(status) => return Ok(None),
-            Err((status, body)) => return Err(refusal("download from bucket", status, body)),
+            Err((status, body)) => return Err(refusal("download from bucket", status, false, body)),
         };
         let bytes = weft_core::storage::collect_stream(stream)
             .await
@@ -842,10 +852,10 @@ impl WorkerStorageOps for WorkerStorage {
 /// canonical storage key, behind the same tenant wall the broker enforces
 /// (`check_key_access`). Dumb: state in a map, no business logic beyond the
 /// wall and a file's deadline.
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 pub use fake::FakeWorkerStorage;
 
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 mod fake {
     use super::*;
     use parking_lot::Mutex;
@@ -992,7 +1002,7 @@ mod fake {
             let mut files = self.files.lock();
             let (meta, stored) = files
                 .get_mut(key)
-                .ok_or_else(|| WeftError::NodeFailed(format!("storage file not found: {key}")))?;
+                .ok_or_else(|| weft_core::storage::file_gone(&weft_core::storage::gone_message(key)))?;
             if expected_version.is_some_and(|v| v != meta.version) {
                 return Ok(weft_core::storage::ReplaceOutcome::Stale);
             }
@@ -1019,7 +1029,7 @@ mod fake {
                 .lock()
                 .get(key)
                 .cloned()
-                .ok_or_else(|| WeftError::NodeFailed(format!("storage file not found: {key}")))?;
+                .ok_or_else(|| weft_core::storage::file_gone(&weft_core::storage::gone_message(key)))?;
             let bytes = match range {
                 None => bytes,
                 Some(r) => {
@@ -1051,7 +1061,7 @@ mod fake {
                 .lock()
                 .remove(key)
                 .map(|_| ())
-                .ok_or_else(|| WeftError::NodeFailed(format!("storage file not found: {key}")))
+                .ok_or_else(|| weft_core::storage::file_gone(&weft_core::storage::gone_message(key)))
         }
 
         async fn list(&self, _run_id: RunId, scope: &StorageScope) -> WeftResult<Vec<StoredFileMeta>> {
@@ -1071,7 +1081,7 @@ mod fake {
             let mut files = self.files.lock();
             let (meta, _) = files
                 .get_mut(key)
-                .ok_or_else(|| WeftError::NodeFailed(format!("storage file not found: {key}")))?;
+                .ok_or_else(|| weft_core::storage::file_gone(&weft_core::storage::gone_message(key)))?;
             meta.keep_ttl_secs = ttl.secs();
             Ok(())
         }
@@ -1083,7 +1093,7 @@ mod fake {
                 .lock()
                 .get(key)
                 .map(|(meta, _)| meta.clone())
-                .ok_or_else(|| WeftError::NodeFailed(format!("storage file not found: {key}")))?;
+                .ok_or_else(|| weft_core::storage::file_gone(&weft_core::storage::gone_message(key)))?;
             let ttl = ttl_secs.unwrap_or(weft_core::storage::DEFAULT_LINK_SECS);
             // The fake install is reached by nobody outside: its outside
             // link is the install's own address, which the internet does
@@ -1110,7 +1120,7 @@ mod fake {
                 .lock()
                 .get(key)
                 .cloned()
-                .ok_or_else(|| WeftError::NodeFailed(format!("storage file not found: {key}")))?;
+                .ok_or_else(|| weft_core::storage::file_gone(&weft_core::storage::gone_message(key)))?;
             self.put(run_id, scope, identity, &meta.mime_type, &meta.filename, keep, Some(meta.size_bytes), weft_core::storage::bytes_stream(bytes))
                 .await
         }
@@ -1187,7 +1197,7 @@ mod claim_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_platform_traits::identity::FixedToken("t".into())), "r1");
+        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_process::identity::FixedToken("t".into())), "r1");
         (WorkerStorage::new(format!("http://{addr}"), token), asked)
     }
 
@@ -1227,7 +1237,38 @@ mod busy_tests {
     use weft_broker_client::protocol::NOT_DONE;
 
     fn reply(status: reqwest::StatusCode, body: &str) -> WeftResult<Reply> {
-        Ok(Reply { status, completing: false, body: bytes::Bytes::from(body.to_string()) })
+        Ok(Reply { status, completing: false, gone: false, body: bytes::Bytes::from(body.to_string()) })
+    }
+
+    /// A file is gone only when the broker's 404 carries its mark: the
+    /// node then gets the typed failure, in the broker's words. The same
+    /// 404 without the mark (an address the broker does not serve, a
+    /// broker from before the mark, an upload not in flight), the same
+    /// words under another status, and the bucket's own 404 are plain
+    /// failures, whatever they say.
+    #[test]
+    fn only_a_marked_404_is_a_file_that_is_gone() {
+        let said = "File 't/run/r1/f1' is no longer available.";
+        let gone = refusal("link", reqwest::StatusCode::NOT_FOUND, true, said.to_string());
+        assert!(matches!(&gone, WeftError::FileGone(m) if m == &format!("storage: {said}")), "{gone:?}");
+        assert_eq!(gone.to_string(), format!("node failed: storage: {said}"));
+
+        let marked = Reply { status: reqwest::StatusCode::NOT_FOUND, completing: false, gone: true, body: bytes::Bytes::from(said) };
+        assert!(matches!(marked.done("delete"), Err(WeftError::FileGone(_))));
+        assert!(matches!(marked.answer::<serde_json::Value>("link"), Err(WeftError::FileGone(_))));
+
+        for (status, gone, body) in [
+            (reqwest::StatusCode::NOT_FOUND, false, said),
+            (reqwest::StatusCode::NOT_FOUND, false, ""),
+            (reqwest::StatusCode::NOT_FOUND, false, "nothing was uploaded"),
+            (reqwest::StatusCode::GONE, true, said),
+            (reqwest::StatusCode::SERVICE_UNAVAILABLE, true, said),
+            (reqwest::StatusCode::INTERNAL_SERVER_ERROR, false, said),
+            (reqwest::StatusCode::FORBIDDEN, false, said),
+        ] {
+            let other = refusal("link", status, gone, body.to_string());
+            assert!(matches!(other, WeftError::NodeFailed(_)), "{status} gone={gone} {body:?}: {other:?}");
+        }
     }
 
     /// Only the broker's own "nothing was done" is sent again; a 503 that
@@ -1278,7 +1319,7 @@ mod busy_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_platform_traits::identity::FixedToken("t".into())), "r1");
+        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_process::identity::FixedToken("t".into())), "r1");
         WorkerStorage::new(format!("http://{addr}"), token)
     }
 
@@ -1371,7 +1412,7 @@ mod abort_tests {
                 }),
             );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_platform_traits::identity::FixedToken("t".into())), "r1");
+        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_process::identity::FixedToken("t".into())), "r1");
         WorkerStorage::new(format!("http://{addr}"), token)
     }
 

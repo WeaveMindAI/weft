@@ -90,6 +90,14 @@ export function displayStreamPath(
   return `/events/project/${projectId}/displays?${params.join('&')}`;
 }
 
+/** Whether a refusal of the display stream is nothing to tell the person:
+ *  a 404 is a project the install has not built yet, or a run that is
+ *  gone. The stream stays closed and asks nothing until the project's
+ *  events connect or the person refreshes. */
+export function displaysWaitQuietly(status: number): boolean {
+  return status === 404;
+}
+
 /** The nodes that showed their own display (infra or trigger) under
  *  `previous` and no longer get it from that same route under `next`:
  *  a node whose type changed, an infra node that lost its endpoint, a

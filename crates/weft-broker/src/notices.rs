@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use weft_task_store::db::{Client as _, Pool};
-use weft_platform_traits::{Alarm, CoreRole};
+use weft_platform_traits::Alarm;
+use weft_process::CoreRole;
 
 /// How long the broker gathers before it speaks.
 const GATHER: Duration = Duration::from_millis(10);
@@ -44,7 +45,7 @@ struct Pending {
     /// The earliest erase time of the runs ended since the last notice.
     keep_until: Option<i64>,
     /// Writers that bore a run running with no live lease of their own
-    /// (`weft_journal::record::Recorded::unwatched`).
+    /// (`weft_journal_store::record::Recorded::unwatched`).
     unwatched: BTreeSet<String>,
 }
 

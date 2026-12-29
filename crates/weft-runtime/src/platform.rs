@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use weft_platform_traits::config::{InstallConfig, ObjectStoreSettings, PlatformConfig};
-use weft_platform_traits::{Alarm, CallerIdentity, IdentityTokens, ImageBuilder, InfraHost, Runner, Vantage};
+use weft_platform_traits::{Alarm, ImageBuilder, InfraHost, Runner, Vantage};
+use weft_process::{CallerIdentity, IdentityTokens};
 
 /// What every role of this process takes from the platform.
 pub struct Parts {
@@ -61,7 +62,7 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
                     weft_dispatcher::working_copies::PostgresWorkingCopyStore::new(pool.clone()),
                 ))?),
                 identity.clone(),
-                Arc::new(weft_platform_traits::SystemClock),
+                Arc::new(weft_process::SystemClock),
                 weft_platform_local::LocalRunnerConfig {
                     // A worker is a process on the machine.
                     broker_url: config.role_addresses(Vantage::Machine).broker,
@@ -107,7 +108,7 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
             let processes = Arc::new(weft_platform_local::ProcessUnits::new(
                 Arc::new(weft_platform_local::MachineProcesses),
                 needs.clone(),
-                Arc::new(weft_platform_traits::SystemClock),
+                Arc::new(weft_process::SystemClock),
                 kept_ports,
                 weft_platform_local::ProcessUnitsConfig {
                     dir: weft_platform_local::InstallLayout::new(local.data_dir.clone()).process_units(),
@@ -175,7 +176,7 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
         }
         PlatformConfig::Gcp(gcp) => {
             let gcp: &weft_platform_traits::config::GcpPlatform = gcp;
-            let tokens = Arc::new(weft_platform_gcp::MetadataTokens::new());
+            let tokens = Arc::new(weft_process::MetadataTokens::new());
             let google = weft_platform_gcp::Google::new(tokens.clone());
             Ok(Parts {
                 runner: Arc::new(weft_platform_gcp::CloudRunRunner::new(
@@ -188,12 +189,7 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
                 )),
                 images: Arc::new(weft_platform_gcp::CloudBuildImages::new(google.clone(), gcp.clone())?),
                 needs: Arc::new(weft_platform_gcp::ImageNeeds),
-                host: Arc::new(weft_platform_gcp::ComputeInfraHost::new(
-                    google.clone(),
-                    gcp.clone(),
-                    config.install.clone(),
-                    config.role_addresses(Vantage::Private).broker,
-                )),
+                host: Arc::new(gcp_host(&google, gcp, config)),
                 alarm: Arc::new(weft_platform_gcp::CloudTasksAlarm::new(google.clone(), gcp.clone(), config.role_addresses(Vantage::Public))),
                 frontends: Arc::new(weft_platform_gcp::CloudRunFrontends::new(google.clone(), gcp.clone())),
                 domains: Arc::new(weft_platform_gcp::LoadBalancerDomains::new(google.clone(), gcp.clone())),
@@ -207,6 +203,38 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
                 tokens,
                 background: Vec::new(),
             })
+        }
+    }
+}
+
+fn gcp_host(google: &weft_platform_gcp::Google, gcp: &weft_platform_traits::config::GcpPlatform, config: &InstallConfig) -> weft_platform_gcp::ComputeInfraHost {
+    weft_platform_gcp::ComputeInfraHost::new(google.clone(), gcp.clone(), config.install.clone(), config.role_addresses(Vantage::Private).broker)
+}
+
+/// What a database reset takes of the platform: what lists and removes
+/// the things weft started for projects, and nothing that starts any. It
+/// runs before the install's roles are deployed, so it is built without
+/// the secret their runner derives a worker's from. Cloud installs only:
+/// a local install's wipe is `./setup.sh`'s.
+pub fn for_reset(config: &InstallConfig) -> anyhow::Result<(Arc<dyn Runner>, Arc<dyn InfraHost>)> {
+    match &config.platform {
+        // `./setup.sh` stops the runtime and removes what the database
+        // gave a meaning to (`scripts/lib/weft-cleanup.sh`, `weft_wipe_database`).
+        PlatformConfig::Local(_) => anyhow::bail!(
+            "on a local install, run ./setup.sh: it offers to wipe a database an older weft built, with the infra and \
+             stored files of its projects"
+        ),
+        PlatformConfig::Gcp(gcp) => {
+            let gcp: &weft_platform_traits::config::GcpPlatform = gcp;
+            let google = weft_platform_gcp::Google::new(Arc::new(weft_process::MetadataTokens::new()));
+            let runner = weft_platform_gcp::CloudRunRunner::for_removal(
+                google.clone(),
+                gcp.clone(),
+                config.role_addresses(Vantage::Private).broker,
+                config.install.clone(),
+                config.edge,
+            );
+            Ok((Arc::new(runner), Arc::new(gcp_host(&google, gcp, config))))
         }
     }
 }

@@ -986,7 +986,10 @@ async fn clean_runs(
             }
             let project_id = clean_run(state, actor.tenant(), run.run_id)
                 .await
-                .map_err(|e| (e.status(), format!("delete run {}: {}", run.run_id, e.message())))?;
+                .map_err(|e| (e.status(), format!("delete run {}: {}", run.run_id, e.message())))
+                // A `503` says nothing ran, which stops being true with
+                // the first run this clean cancelled or deleted.
+                .map_err(|e| if outcome.cancelled + outcome.deleted > 0 { crate::api::after_writes(e) } else { e })?;
             swept_projects.insert(project_id);
             outcome.deleted += 1;
         }
@@ -1066,12 +1069,12 @@ pub async fn delete(state: &DispatcherState, actor: &Actor, run_id: RunId) -> Re
 /// Cost records of the project's runs, filtered: the rows of `run_cost`
 /// (one per cost a run's record reports) the filter reaches, in the order
 /// the runs started and each run's record's, every filter in the query
-/// (`weft_journal::costs::list`). A cost's instance is its run's, born
+/// (`weft_journal_store::costs::list`). A cost's instance is its run's, born
 /// with the run and never changed.
 pub async fn costs(state: &DispatcherState, actor: &Actor, project_id: uuid::Uuid, filter: &CostFilter) -> Result<Vec<CostRecord>, Refused> {
     actor.may_act_on(state, project_id).await?;
     let registered = state.registered(project_id).await.map_err(failed("project"))?;
-    weft_journal::costs::list(&state.pg_pool, project_id, registered.as_ref().map(|registered| &*registered.program), filter).await.map_err(failed("costs"))
+    weft_journal_store::costs::list(&state.pg_pool, project_id, registered.as_ref().map(|registered| &*registered.program), filter).await.map_err(failed("costs"))
 }
 
 // ----- a program's calls on runs ------------------------------------------
@@ -1579,7 +1582,7 @@ mod db_tests {
 
     use weft_core::program::KeptValue;
     use weft_core::record_ref::{Step, ValueRef};
-    use weft_journal::record::{Appended, Queued, Then};
+    use weft_journal_store::record::{Appended, Queued, Then};
     use weft_journal::RunEvent;
     use weft_task_store::db::Pool;
 
@@ -1622,7 +1625,7 @@ mod db_tests {
     /// inherited the value from.
     #[weft_db_macros::test]
     async fn the_values_a_run_and_its_seeded_run_name_read_back_off_the_record(pool: Pool) {
-        weft_task_store::apply_groups(&pool, crate::app::DISPATCHER_GROUPS).await.unwrap();
+        weft_task_store::db::testing::with_groups(&pool, crate::app::DISPATCHER_GROUPS).await;
         let store = PostgresStore::from_pool(pool.clone());
         let project = uuid::Uuid::new_v4();
         let definition = serde_json::from_value(serde_json::json!({ "id": project, "nodes": [], "edges": [] })).unwrap();

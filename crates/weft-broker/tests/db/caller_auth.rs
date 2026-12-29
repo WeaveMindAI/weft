@@ -22,7 +22,7 @@ use weft_core::AccessSpec;
 const TENANT: &str = "tenant-a";
 
 async fn schema(pool: &Pool) {
-    weft_task_store::apply_groups(pool, &[&weft_access_store::GROUP]).await.expect("schema");
+    weft_task_store::db::testing::with_groups(pool, &[&weft_access_store::GROUP]).await;
 }
 
 /// A fresh held copy of the verifiers with nothing kept yet, so every

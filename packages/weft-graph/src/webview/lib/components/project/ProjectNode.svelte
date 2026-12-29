@@ -399,14 +399,13 @@
 	// collapsed for regular nodes.
 	const expanded = $derived(unconnectedAccess || ((data.config?.expanded as boolean) ?? false));
 	
-	// Resize end: save the new dimensions (width/height only; `expanded` is
-	// unchanged so we don't resend it). The host classifies resize vs collapse
-	// by whether `expanded` actually changes value, so this stays a resize.
+	// Resize end: `resized` carries the size and the place the handle left
+	// the box at (a handle on the top or the left edge moves the box too).
 	function handleResizeEnd(_event: unknown, params: ResizeParams) {
 		if (data.onUpdate) {
 			data.onUpdate({
 				config: { ...data.config, width: params.width, height: params.height },
-				resized: true,
+				resized: { x: params.x, y: params.y, width: params.width, height: params.height },
 			});
 		}
 	}
@@ -1427,26 +1426,9 @@
 		const currentExpanded = (data.config?.expanded as boolean) ?? false;
 		if (data.onUpdate) {
 			if (currentExpanded) {
-				// Collapsing - save current dimensions before collapsing (if node has been resized)
-				// These will be restored when expanding again
-				const currentWidth = nodeElement?.offsetWidth;
-				const currentHeight = nodeElement?.offsetHeight;
-				const existingWidth = (data.config?.width as number) || undefined;
-				const existingHeight = (data.config?.height as number) || undefined;
-				
-				// Only save if we have actual dimensions and they're different from min size
-				if (currentWidth && currentHeight && currentWidth > 200) {
-					data.onUpdate({ 
-						config: { 
-							...data.config, 
-							expanded: false,
-							width: existingWidth || currentWidth,
-							height: existingHeight || currentHeight,
-						} 
-					});
-				} else {
-					data.onUpdate({ config: { ...data.config, expanded: false } });
-				}
+				// Only the fold is the person's: a size is saved by the
+				// resize handle alone, and kept through a close.
+				data.onUpdate({ config: { ...data.config, expanded: false } });
 			} else {
 				// Expanding - just set expanded to true, dimensions will be applied by buildNodes
 				data.onUpdate({ config: { ...data.config, expanded: true } });

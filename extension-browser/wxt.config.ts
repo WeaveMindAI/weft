@@ -31,7 +31,12 @@ export default defineConfig({
   manifest: ({ browser, manifestVersion }) => ({
     name: 'Weft tasks',
     description: 'Human-in-the-loop task manager for weft projects',
-    permissions: ['storage', 'notifications', 'alarms'],
+    // `idle` says whether the computer has had input lately. With a
+    // focused browser window (the windows API, which needs no permission)
+    // that is "somebody is using the browser", the only time the
+    // background asks the installs for waiting tasks. No store shows a
+    // warning for `idle` (nor for `storage` and `alarms`).
+    permissions: ['storage', 'notifications', 'alarms', 'idle'],
     // No fixed host access. Each runtime's host is requested from the
     // user at the moment they add its token (popup, `permissions.request`)
     // and handed back when the last token on that host is removed, so the

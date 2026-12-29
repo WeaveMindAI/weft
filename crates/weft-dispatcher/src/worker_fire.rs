@@ -24,7 +24,7 @@ pub(crate) async fn fire(state: &DispatcherState, tenant: &str, project: uuid::U
         let answer = state
             .http
             .post(format!("{}/_weft/fire", base_url.trim_end_matches('/')))
-            .header(weft_platform_traits::WORKER_AUTH_HEADER, auth)
+            .header(weft_process::WORKER_AUTH_HEADER, auth)
             .json(fire)
             .send()
             .await
@@ -32,19 +32,10 @@ pub(crate) async fn fire(state: &DispatcherState, tenant: &str, project: uuid::U
                 state.runner.call_ended(&target, weft_platform_traits::WorkerCall::no_answer(&e));
                 anyhow::anyhow!("call the worker at {base_url}: {e}")
             })?;
-        let status = answer.status();
-        let call = weft_platform_traits::WorkerCall::answered(status, answer.headers());
-        state.runner.call_ended(&target, call);
-        if call.platform_refused() {
-            anyhow::bail!("the platform refused weft's call to the worker at {base_url} ({status}): weft's account may not invoke it");
-        }
-        Ok(answer)
+        state.runner.call_ended(&target, weft_platform_traits::WorkerCall::answered(answer.status(), answer.headers()));
+        weft_platform_traits::taken(answer, &base_url).await
     };
-    // This worker's door may wait this long for a free slot before it
-    // decides (the settings it was started with): its answer is waited
-    // for longer than that.
-    let within = weft_core::door_fire::first_line_within(std::time::Duration::from_secs(target.settings.max_queue_wait_seconds));
     // The endpoint is held while the run the fire started goes: a platform
     // that stops idle workers never stops this one under it.
-    weft_core::door_fire::hand_over(send, &fire.token, endpoint, within).await
+    weft_core::door_fire::hand_over(send, &fire.token, endpoint).await
 }

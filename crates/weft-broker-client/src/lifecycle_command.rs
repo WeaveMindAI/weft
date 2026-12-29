@@ -300,7 +300,7 @@ pub fn commands_overlap(a: &str, b: &str) -> String {
 /// asks (`weft_task_store::infra_command::ask_for_look`). The claimers
 /// wake on a command issued, whoever waits on a command's outcome on its
 /// completion.
-pub use weft_task_store::infra_command::{look_payload, INFRA_COMMAND_CHANNEL};
+pub use weft_task_wire::infra_command::{look_payload, INFRA_COMMAND_CHANNEL};
 
 /// The loop the broker books a supervisor's next pass under
 /// (`role_loop_due`, role `supervisor`), as it answers the supervisor's
@@ -329,7 +329,7 @@ impl<'a> InfraCommandSignal<'a> {
     /// not know, which concerns nobody here.
     // SYNC: the payload shapes <-> the `infra_command_notify` function in
     //       crates/weft-dispatcher/src/infra_lifecycle_command.rs (GROUP),
-    //       and weft_task_store::infra_command::look_payload
+    //       and weft_task_wire::infra_command::look_payload
     pub fn parse(payload: &'a str) -> Option<Self> {
         if let Some(project_id) = payload.strip_prefix("issued:") {
             return Some(Self::Issued { project_id });
@@ -349,7 +349,7 @@ impl<'a> InfraCommandSignal<'a> {
 /// concerns only whoever waits on that one command. The broker's held
 /// claim, the dispatcher's claimer and the waker that rings a sleeping
 /// supervisor all wait on this.
-pub const ISSUED_WAKE: weft_task_store::drain::WakeOn = weft_task_store::drain::WakeOn {
+pub const ISSUED_WAKE: weft_task_wire::wake::WakeOn = weft_task_wire::wake::WakeOn {
     channel: INFRA_COMMAND_CHANNEL,
     concerns: |payload| matches!(InfraCommandSignal::parse(payload), Some(InfraCommandSignal::Issued { .. })),
 };
@@ -358,7 +358,7 @@ pub const ISSUED_WAKE: weft_task_store::drain::WakeOn = weft_task_store::drain::
 /// health: something running its infra said how it stands changed. Its
 /// health is otherwise looked at only while something is not settled, so
 /// infra that runs fine costs no look at all.
-pub const LOOK_WAKE: weft_task_store::drain::WakeOn = weft_task_store::drain::WakeOn {
+pub const LOOK_WAKE: weft_task_wire::wake::WakeOn = weft_task_wire::wake::WakeOn {
     channel: INFRA_COMMAND_CHANNEL,
     concerns: |payload| matches!(InfraCommandSignal::parse(payload), Some(InfraCommandSignal::Look { .. })),
 };

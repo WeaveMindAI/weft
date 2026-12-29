@@ -19,7 +19,7 @@ use weft_broker::runtime_store::{
 };
 use weft_core::storage::key::CallerAuth;
 use weft_core::storage::{bytes_stream, ByteRange, KeepTtl, PartAsk, StorageScope, StoredFileMeta};
-use weft_platform_traits::clock::{Clock, FakeClock};
+use weft_process::clock::{Clock, FakeClock};
 use weft_platform_traits::object_store::fake::FakeObjectStore;
 use weft_platform_traits::{CopyProgress, ObjectStore, PresignAudience};
 use weft_task_store::db::{Client as _, Pool, Session, Transaction};
@@ -82,9 +82,7 @@ fn big() -> TestEntitlements {
 }
 
 async fn store(pool: &Pool) -> (Arc<RuntimeStore>, Arc<FakeObjectStore>, Arc<FakeClock>) {
-    weft_task_store::apply_groups(pool, &[&weft_broker::runtime_store::GROUP, &weft_task_store::unanswered::GROUP])
-        .await
-        .unwrap();
+    weft_task_store::db::testing::with_groups(pool, &[&weft_broker::runtime_store::GROUP, &weft_task_store::unanswered::GROUP]).await;
     // Every write of a failure (a reap the bucket refused) reads these.
     weft_task_store::unanswered::judged_run_columns(pool).await.unwrap();
     let clock = FakeClock::new();

@@ -259,7 +259,7 @@ pub trait ProjectStoreOps: Send + Sync {
         &self,
         id: uuid::Uuid,
         plan: &crate::task_kinds::resync::ResyncPlan,
-        task: weft_task_store::tasks::NewTask,
+        task: weft_task_wire::tasks::NewTask,
     ) -> anyhow::Result<Option<uuid::Uuid>>;
 
     /// The resync the project holds under way (`project.resync` while its
@@ -1302,7 +1302,7 @@ impl ProjectStoreOps for PostgresProjectStore {
         // files on disk. Under the project row's removal, in its
         // transaction: no run was born since the project was marked
         // removing, and none is born after this commits
-        // (`weft_record_batch`, `weft_journal::record::insert_queued_in`
+        // (`weft_record_batch`, `weft_journal_store::record::insert_queued_in`
         // refuse both), so none outlives the project.
         let (erased, mut signals) = crate::store::postgres::erase_project_runs(&tx, id).await?;
         tracing::info!(target: "weft_dispatcher::project", project_id = %id, runs = erased, "erasing the project's runs");
@@ -1320,7 +1320,7 @@ impl ProjectStoreOps for PostgresProjectStore {
         signals.extend(crate::store::postgres::remove_project_signals(&tx, id).await?);
         tx.execute(
             "DELETE FROM task WHERE project_id = $1 AND kind <> $2",
-            &[&id, &weft_task_store::TaskKind::CancelCall.as_str()],
+            &[&id, &weft_task_wire::TaskKind::CancelCall.as_str()],
         )
         .await?;
         weft_task_store::unanswered::forget_project(&tx, id).await?;
@@ -1474,7 +1474,7 @@ impl ProjectStoreOps for PostgresProjectStore {
         &self,
         id: uuid::Uuid,
         plan: &crate::task_kinds::resync::ResyncPlan,
-        task: weft_task_store::tasks::NewTask,
+        task: weft_task_wire::tasks::NewTask,
     ) -> anyhow::Result<Option<uuid::Uuid>> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
@@ -1516,7 +1516,7 @@ impl ProjectStoreOps for PostgresProjectStore {
                      LIMIT 1) \
                  SELECT p.resync, p.resync_version, p.resync_driver, EXISTS (SELECT 1 FROM driving), (SELECT progress FROM driving) \
                  FROM project p WHERE p.id = $1 AND p.transition = 'resyncing' AND p.resync IS NOT NULL",
-                &[&id, &weft_task_store::TaskKind::Resync.as_str()],
+                &[&id, &weft_task_wire::TaskKind::Resync.as_str()],
             )
             .await?;
         row.map(|(json, version, driver, driven, progress)| {

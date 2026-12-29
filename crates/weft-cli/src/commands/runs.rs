@@ -4,6 +4,7 @@
 
 use anyhow::Context;
 use weft_core::program::RunPage;
+use weft_platform_local::images::Spares;
 
 use super::{utc_time, Ctx};
 
@@ -362,6 +363,7 @@ pub async fn clean(
     keep_days: Option<u32>,
     all: bool,
     images: bool,
+    keep_workers: bool,
     build_cache: bool,
     project: Option<String>,
     narrow: CleanNarrowing,
@@ -369,7 +371,7 @@ pub async fn clean(
 ) -> anyhow::Result<()> {
     if images || build_cache {
         if images {
-            clean_build_images(&ctx, all).await?;
+            clean_build_images(&ctx, all, keep_workers).await?;
         }
         if build_cache {
             clean_build_cache().await?;
@@ -522,7 +524,7 @@ pub async fn clean(
 ///      an install no longer on this machine.
 ///   6. With `--all` only: the images an install no longer on this
 ///      machine held under its own names.
-async fn clean_build_images(ctx: &Ctx, all: bool) -> anyhow::Result<()> {
+async fn clean_build_images(ctx: &Ctx, all: bool, keep_workers: bool) -> anyhow::Result<()> {
     // The scope, settled BEFORE any layer runs: a scoped clean that cannot
     // name its project must delete nothing, not run the global layers and
     // report the error afterwards.
@@ -554,7 +556,11 @@ async fn clean_build_images(ctx: &Ctx, all: bool) -> anyhow::Result<()> {
         for kind in SharedImageKind::ALL {
             layer(kind.layer(), unused_image_sweep(&data, kind).await);
         }
-        layer("unused worker programs and shared build crates", unused_worker_files(&weft_platform_local::MachineLayout::new(&data)));
+        let spared = weft_platform_local::images::keep_size().map(|room| spared_in_a_full_clean(room, keep_workers));
+        layer(
+            "unused worker programs and shared build crates",
+            spared.and_then(|spared| unused_worker_files(&weft_platform_local::MachineLayout::new(&data), spared)),
+        );
         layer("unused compile caches", unused_compile_cache_sweep(&data).await);
         layer("compile caches of removed installs", removed_install_cache_sweep(&data).await);
         layer("images of removed installs", removed_install_image_sweep(&data).await);
@@ -642,7 +648,25 @@ pub async fn clean_build_plane() -> anyhow::Result<()> {
     for kind in SharedImageKind::BUILD_PLANE {
         unused_image_sweep(&data, kind).await?;
     }
-    unused_worker_files(&weft_platform_local::MachineLayout::new(&data))
+    // A routine sweep (setup.sh runs it after every start): the workers
+    // the machine spared stay, within the size this shell names if it
+    // names one.
+    let spared = weft_platform_local::images::keep_size()?.map_or(Spares::Leave, Spares::Within);
+    unused_worker_files(&weft_platform_local::MachineLayout::new(&data), spared)
+}
+
+/// What `weft clean --images --all` does with the unused workers the
+/// machine spared: a shell that names a size for them
+/// (`WEFT_KEEP_WORKERS_GB`, the e2e runner's) keeps what fits in it;
+/// `--keep-workers` (setup.sh's) leaves them as they are; asked for by
+/// hand with neither, they go with the rest and the machine spares none
+/// from then on.
+fn spared_in_a_full_clean(room: Option<u64>, keep_workers: bool) -> Spares {
+    match (room, keep_workers) {
+        (Some(room), _) => Spares::Within(room),
+        (None, true) => Spares::Leave,
+        (None, false) => Spares::Drop,
+    }
 }
 
 /// The files host builds leave on the machine that nothing uses any more:
@@ -651,13 +675,23 @@ pub async fn clean_build_plane() -> anyhow::Result<()> {
 /// programs), and the shared crates no program left on the machine was
 /// built from (the sources of a package since edited, the workspace of a
 /// weft since updated). Needs no running install.
-fn unused_worker_files(machine: &weft_platform_local::MachineLayout) -> anyhow::Result<()> {
+///
+/// The unused workers the machine spared (`WEFT_KEEP_WORKERS_GB`) go,
+/// stay, or stay while they fit, as `spared` says.
+fn unused_worker_files(machine: &weft_platform_local::MachineLayout, spared: Spares) -> anyhow::Result<()> {
     let installs: Vec<String> = super::daemon::Install::every_on(machine.root())?.iter().map(|i| i.id.label_value().to_string()).collect();
-    let workers = weft_platform_local::images::reclaim_workers(&machine.workers(), &installs)?;
-    if workers.is_empty() {
-        println!("no unused worker programs");
+    let workers = weft_platform_local::images::reclaim_workers(&machine.workers(), &installs, spared)?;
+    if workers.removed.is_empty() {
+        println!("no unused worker programs to remove");
     } else {
-        println!("removed {} unused worker program(s)", workers.len());
+        println!("removed {} unused worker program(s)", workers.removed.len());
+    }
+    if workers.spared > 0 {
+        println!(
+            "kept {} unused worker program(s) ({} MB) for the next build of each; `weft clean --images --all` by hand removes them",
+            workers.spared,
+            workers.spared_bytes / (1024 * 1024),
+        );
     }
     match weft_platform_local::host_build::reclaim_shared_crates(machine)? {
         None => println!("a build is staging its shared crates; they are left for the next clean"),
@@ -994,8 +1028,19 @@ async fn clean_build_cache() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::event_line;
+    use super::{event_line, spared_in_a_full_clean, Spares};
     use serde_json::json;
+
+    /// By hand, a full clean takes the workers the machine spared; a
+    /// shell that names a size keeps what fits in it, whatever else is
+    /// said; and `--keep-workers` alone leaves them as they are.
+    #[test]
+    fn a_full_clean_drops_the_spared_workers_unless_told_to_keep_them() {
+        assert_eq!(spared_in_a_full_clean(None, false), Spares::Drop);
+        assert_eq!(spared_in_a_full_clean(None, true), Spares::Leave);
+        assert_eq!(spared_in_a_full_clean(Some(10), false), Spares::Within(10));
+        assert_eq!(spared_in_a_full_clean(Some(10), true), Spares::Within(10));
+    }
 
     /// The compact line cuts a long value at the summary width on a
     /// character boundary; `full` prints it whole; and everything the

@@ -34,38 +34,42 @@ impl Node for KeenableSearchNode {
         let site: Option<String> = ctx.inputs.opt("site")?;
 
         let keenable = Keenable::open(&ctx, account.as_ref()).await?;
-        let results = search(&keenable, &query, num_results, site.as_deref(), max_text_chars).await?;
+        let (results, truncated) =
+            search(&keenable, &query, num_results, site.as_deref(), max_text_chars).await?;
         let count = results.len() as f64;
         ctx.pulse_downstream(
-            NodeOutput::new().set("results", json!(results)).set("count", count),
+            NodeOutput::new()
+                .set("results", json!(results))
+                .set("count", count)
+                .set("truncated", truncated),
         )
         .await
     }
 }
 
 /// One search: the request, then the results shaped and fitted to a
-/// wire.
+/// wire, with whether any result's text was cut on the way.
 pub async fn search(
     keenable: &Keenable,
     query: &str,
     num_results: u64,
     site: Option<&str>,
     max_text_chars: usize,
-) -> WeftResult<Vec<Value>> {
+) -> WeftResult<(Vec<Value>, bool)> {
     let answer = keenable
         .post("search", &search_body(query, num_results, site), "keenable: search")
         .await?;
-    let mut results = results_from(&answer, max_text_chars);
+    let (mut results, capped) = results_from(&answer, max_text_chars);
     // A page text of a script that takes several bytes a character
     // weighs more than its count of characters: the longest texts
     // are shortened further until the results fit a wire.
-    fit_texts(&mut results, "text").map_err(|fixed| {
+    let cut = fit_texts(&mut results, "text").map_err(|fixed| {
         weft::node_error(format!(
             "the results weigh {} without any page text; lower `numResults`",
             weft::storage::wire_weight_said(fixed)
         ))
     })?;
-    Ok(results)
+    Ok((results, capped || cut.contains(&true)))
 }
 
 /// The search request. `site` rides only when it is set, so without it
@@ -80,19 +84,26 @@ pub fn search_body(query: &str, num_results: u64, site: Option<&str>) -> Value {
 
 /// Each result shaped to the declared fields. Keenable leaves a
 /// result's `description` empty and puts the page text in `snippet`,
-/// which is cut at `max_text_chars` here.
-pub fn results_from(answer: &Value, max_text_chars: usize) -> Vec<Value> {
-    answer["results"]
+/// which is cut at `max_text_chars` here; the flag says whether any
+/// text was.
+pub fn results_from(answer: &Value, max_text_chars: usize) -> (Vec<Value>, bool) {
+    let mut any_cut = false;
+    let results = answer["results"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|r| {
-            let text = r["snippet"].as_str().map(|s| cap_text(s, max_text_chars).0);
+            let text = r["snippet"].as_str().map(|s| {
+                let (kept, cut) = cap_text(s, max_text_chars);
+                any_cut |= cut;
+                kept
+            });
             json!({
                 "title": r["title"],
                 "url": r["url"],
                 "text": text,
             })
         })
-        .collect()
+        .collect();
+    (results, any_cut)
 }

@@ -10,12 +10,14 @@
 # Every build path follows automatically because they all install
 # rustup with `--default-toolchain none` and let this file select.
 #
-# Held below 1.101: from there Cargo keeps a crate's build output in
-# `build/<crate>/` and no longer in `deps/` and `.fingerprint/`, which the
-# worker builds read (`weft-compiler`'s `build.rs` and `weft-cache-gc.sh`,
-# `weft-platform-local`'s `cargo_cache.rs`): every worker compile fails.
+# What reads Cargo's build folder goes by the layout of 1.101 and later
+# (a crate's build output under `build/<crate>/<hash>/`): `weft-compiler`'s
+# `build.rs` and `weft-cache-gc.sh`, `weft-platform-local`'s
+# `cargo_cache.rs`, `deploy/docker/worker-builder-base-split.sh` and
+# `scripts/run-e2e.sh`. `crates/weft-cli/tests/cargo_layout.rs` builds a
+# tiny workspace with the pinned Cargo and fails if a later one moves it.
 [toolchain]
-channel = "1.99.1"
+channel = "1.101.0"
 profile = "minimal"
 # On top of the minimal profile: clippy for the CI gate and local lint
 # runs, rustfmt for formatting. Installed for THIS pinned toolchain;

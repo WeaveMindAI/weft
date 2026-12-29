@@ -2,7 +2,7 @@
   "name": "weft-extension",
   "description": "Human-in-the-loop task manager for weft projects",
   "private": true,
-  "version": "1.0.91",
+  "version": "1.0.93",
   "packageManager": "pnpm@10.34.10",
   "type": "module",
   "scripts": {
@@ -24,6 +24,7 @@
     "zip:edge": "wxt zip -b edge",
     "zip:all": "pnpm zip && pnpm zip:firefox && pnpm zip:safari && pnpm zip:opera && pnpm zip:edge",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "vitest run",
     "postinstall": "wxt prepare"
   },
   "pnpm": {
@@ -49,6 +50,7 @@
     "tslib": "^2.9.1",
     "typescript": "^5.9.3",
     "vite": "^8.4.6",
+    "vitest": "^5.1.2",
     "wxt": "^0.21.5"
   }
 }

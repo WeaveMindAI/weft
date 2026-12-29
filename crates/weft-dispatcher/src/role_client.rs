@@ -7,8 +7,8 @@
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
-use weft_platform_traits::identity::{IdentityTokens, ROLE_HEADER};
-use weft_platform_traits::CoreRole;
+use weft_process::identity::{IdentityTokens, ROLE_HEADER};
+use weft_process::CoreRole;
 
 /// One role as the dispatcher reaches it: its internal address, the
 /// dispatcher's identity for it, and the process's shared HTTP client
@@ -68,7 +68,7 @@ mod tests {
     use super::*;
 
     fn client() -> RoleClient {
-        let tokens: Arc<dyn IdentityTokens> = Arc::new(weft_platform_traits::FixedToken("t".into()));
+        let tokens: Arc<dyn IdentityTokens> = Arc::new(weft_process::FixedToken("t".into()));
         RoleClient::new(CoreRole::Broker, "http://127.0.0.1:9000/".into(), tokens, weft_core::net::http_client().build().unwrap())
     }
 

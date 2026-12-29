@@ -54,3 +54,10 @@ output "database_check" {
     job             = "${var.name}-database-history"
   }
 }
+
+output "database_reset" {
+  description = "What the database history step's job needs on top of database_check when it resets the database: the secret holding the install config this run writes, so the job can list and remove what the install started for its projects. It reads nothing but that secret, which the step's targeted apply creates, so it is written on an install this version was never applied to."
+  value = {
+    config_secret = google_secret_manager_secret.reset_config.secret_id
+  }
+}

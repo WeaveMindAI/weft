@@ -296,74 +296,6 @@ export function renameLayoutSubtree(layoutCode: string, oldKey: string, newKey: 
   return rewriteVerbEntries(builder, SIMPLIFIED_LAYOUT_VERB, reKey);
 }
 
-// ── Container containment floors ─────────────────────────────────────────
-//
-// A container's drawn box must visually enclose its children, including
-// children that are themselves containers (a Loop inside a Group). Nothing
-// in the incremental edit path grows a parent when a large child lands
-// inside it (only a full ELK pass recomputes sizes), so the renderer floors
-// each expanded container's size by its children's extents, recursively
-// bottom-up. Pure geometry: positions are parent-relative, sizes come from
-// the layout entries (with caller-supplied defaults for unmeasured nodes).
-
-export interface ContainmentItem {
-  id: string;
-  /// Parent container id (undefined = top level).
-  parentId?: string;
-  /// True for an EXPANDED container (collapsed containers are leaf chips).
-  container: boolean;
-  /// Parent-relative position.
-  x: number;
-  y: number;
-  /// Drawn size, when known (layout entry / config). Defaults apply otherwise.
-  w?: number;
-  h?: number;
-}
-
-/** Effective minimum (w, h) per expanded container so every child fits inside
- *  with `margin` to spare on the right/bottom. A container's own saved size
- *  wins when larger. Children at negative coordinates are not compensated
- *  (the box can only grow right/down; a full auto-organize repacks those). */
-export function computeContainmentFloors(
-  items: ContainmentItem[],
-  defaults: { w: number; h: number },
-  margin: { right: number; bottom: number },
-): Map<string, { w: number; h: number }> {
-  const childrenOf = new Map<string, ContainmentItem[]>();
-  for (const item of items) {
-    if (!item.parentId) continue;
-    const list = childrenOf.get(item.parentId);
-    if (list) list.push(item);
-    else childrenOf.set(item.parentId, [item]);
-  }
-  const floors = new Map<string, { w: number; h: number }>();
-  const visiting = new Set<string>(); // cycle guard: malformed parent chains stay finite
-  const effectiveSize = (item: ContainmentItem): { w: number; h: number } => {
-    if (item.container) {
-      const cached = floors.get(item.id);
-      if (cached) return cached;
-      if (visiting.has(item.id)) return { w: item.w ?? defaults.w, h: item.h ?? defaults.h };
-      visiting.add(item.id);
-      let w = item.w ?? defaults.w;
-      let h = item.h ?? defaults.h;
-      for (const child of childrenOf.get(item.id) ?? []) {
-        const cs = effectiveSize(child);
-        w = Math.max(w, child.x + cs.w + margin.right);
-        h = Math.max(h, child.y + cs.h + margin.bottom);
-      }
-      visiting.delete(item.id);
-      const size = { w, h };
-      floors.set(item.id, size);
-      return size;
-    }
-    return { w: item.w ?? defaults.w, h: item.h ?? defaults.h };
-  };
-  for (const item of items) {
-    if (item.container) effectiveSize(item);
-  }
-  return floors;
-}
-
 // ── Reversible layout edits ──────────────────────────────────────────────
 //
 // Layout mutations are SEMANTIC ops (not text patches) so they're reversible
@@ -385,24 +317,64 @@ export type LayoutOp =
   // Without this it could never round-trip the engine's op-based layout fold.
   | { op: 'setView'; mode: ViewMode };
 
-/** Apply a layout op batch to `layoutCode`, returning the new layoutCode. */
+/** Apply a layout op batch to `layoutCode`, returning the new layoutCode.
+ *
+ *  The text is parsed and written once for each run of entry ops on one
+ *  view, never once per op: a batch that places every box of a 300-node
+ *  graph is 300 map writes around one parse, where one parse per op made it
+ *  90,000 line matches, on every read of a layout with such a batch still
+ *  in flight. */
 export function applyLayoutOps(layoutCode: string, ops: LayoutOp[]): string {
   let code = layoutCode;
-  for (const op of ops) {
-    if (op.op === 'setEntry') {
-      // An op's entry is the COMPLETE description of the key: every absent
-      // field is a clear (`?? null`), never a preserve, so a diff that
-      // dropped a size round-trips (undo of a resize restores "no explicit
-      // size" instead of resurrecting the resized one).
-      const e = op.entry;
-      code = updateLayoutEntry(code, op.id, e.x, e.y, e.w ?? null, e.h ?? null, e.expanded ?? null, e.configOpen ?? null, op.verb ?? LAYOUT_VERB);
-    } else if (op.op === 'removeEntry') {
-      code = removeLayoutEntry(code, op.id, op.verb ?? LAYOUT_VERB);
-    } else {
+  let i = 0;
+  while (i < ops.length) {
+    const op = ops[i];
+    if (op.op === 'setView') {
       code = setViewMode(code, op.mode);
+      i++;
+      continue;
     }
+    const verb = op.verb ?? LAYOUT_VERB;
+    let end = i;
+    const run: Array<Exclude<LayoutOp, { op: 'setView' }>> = [];
+    for (; end < ops.length; end++) {
+      const next = ops[end];
+      if (next.op === 'setView' || (next.verb ?? LAYOUT_VERB) !== verb) break;
+      run.push(next);
+    }
+    code = rewriteVerbEntries(code, verb, (map) => {
+      for (const o of run) {
+        if (o.op === 'removeEntry') {
+          delete map[o.id];
+          continue;
+        }
+        // An op's entry is the COMPLETE description of the key: every absent
+        // field is a clear, never a preserve, so a diff that dropped a size
+        // round-trips (undo of a resize restores "no explicit size" instead
+        // of resurrecting the resized one).
+        map[o.id] = wholeEntry(o.id, o.entry);
+      }
+    });
+    i = end;
   }
   return code;
+}
+
+/** A copy of `e` holding only what the format can write. A size is one
+ *  fact: half of one would be dropped SILENTLY at serialization, so it is
+ *  refused here (the rule `updateLayoutEntry` holds its callers to). */
+function wholeEntry(scopedId: string, e: LayoutEntry): LayoutEntry {
+  if ((e.w === undefined) !== (e.h === undefined)) {
+    throw new Error(
+      `layout entry '${scopedId}': width and height must be set or cleared together (got w=${e.w}, h=${e.h})`,
+    );
+  }
+  const entry: LayoutEntry = { x: e.x, y: e.y };
+  if (e.w !== undefined) entry.w = e.w;
+  if (e.h !== undefined) entry.h = e.h;
+  if (e.expanded !== undefined) entry.expanded = e.expanded;
+  if (e.configOpen !== undefined) entry.configOpen = e.configOpen;
+  return entry;
 }
 
 /** The ops that transform `from` into `to` (a layout diff). This is how the

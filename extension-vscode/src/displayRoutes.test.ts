@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { displayedNodeOf, displayRoutesOf, displayStreamPath, ownDisplaysLost, type DisplayRoute } from './displayRoutes';
+import { displayedNodeOf, displayRoutesOf, displaysWaitQuietly, displayStreamPath, ownDisplaysLost, type DisplayRoute } from './displayRoutes';
 import type { ParseResponse } from '../../packages/weft-graph/src/protocol';
 
 /** A parse holding `nodes`, with an empty catalog: every role comes
@@ -87,5 +87,12 @@ describe('the nodes that lose their own display', () => {
       ['kept', { source: 'infra', node: 'kept' }],
     ]);
     expect(ownDisplaysLost(previous, next)).toEqual(['box', 'door', 'gone', 'moved']);
+  });
+});
+
+describe('a refused display stream', () => {
+  it('says nothing for a project not built yet, and speaks for any other refusal', () => {
+    expect(displaysWaitQuietly(404)).toBe(true);
+    expect([401, 403, 410].map(displaysWaitQuietly)).toEqual([false, false, false]);
   });
 });

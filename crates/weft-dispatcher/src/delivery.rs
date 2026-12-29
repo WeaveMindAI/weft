@@ -26,8 +26,10 @@ use std::time::Duration;
 
 use anyhow::Context;
 use weft_core::RunId;
+use weft_platform_traits::NotTaken;
 use weft_task_store::db::{self, Client, FromRow, Pool, Row};
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn};
+use weft_task_store::drain::{DrainLoop, DrainStep};
+use weft_task_wire::wake::WakeOn;
 
 use crate::state::DispatcherState;
 
@@ -81,11 +83,24 @@ pub const RETRY_WAITS: [i64; 2] = [5, 20];
 pub const REFUSALS_TO_END: i16 = RETRY_WAITS.len() as i16 + 1;
 
 /// How many hand-offs that got no answer stop a run's tries: it stays
-/// queued, untaken, until something that can fix it happens (a worker of
-/// its project comes alive, a build of the project registers, its worker
-/// levers change), each of which starts its tries again.
+/// queued, untaken, until something that can fix it happens. A build of
+/// the project registering or its worker levers changing starts its tries
+/// again from none. A worker of its project coming alive gives it ONE try,
+/// and its count goes on: a few such tries in a row that reach nobody
+/// ([`UNREACHED_TO_END_RETURNS`]) and a worker coming alive no longer
+/// takes it.
 // SYNC: UNREACHED_TO_STOP <-> the 3 in worker_lease_workers_back_notify (crate::store::postgres::GROUP)
 pub const UNREACHED_TO_STOP: i16 = RETRY_WAITS.len() as i16 + 1;
+
+/// The `unreached` of a stopped run from which a worker of its project
+/// coming alive no longer takes it: the tries that stopped it, then one
+/// per return of a worker, as many returns as a stopped trigger queue
+/// gets (`weft_task_wire::parked_fires::WORKER_BACK_RESTARTS`, where the
+/// number and its reason are). Without it, a worker that comes alive and
+/// dies before it serves would have the run handed out, and the program
+/// started, again and again on an install nobody uses. Past it, a build
+/// of the project or `weft workers set` still takes the run.
+pub const UNREACHED_TO_END_RETURNS: i16 = UNREACHED_TO_STOP + weft_task_wire::parked_fires::WORKER_BACK_RESTARTS as i16;
 
 /// One queued run taken for delivery.
 #[derive(Debug)]
@@ -143,35 +158,47 @@ pub fn drain_loop(state: DispatcherState) -> DrainLoop {
 /// a worker of its project came alive in the second they stopped or later
 /// (`worker_lease.alive_since`, whole seconds like the stop: a worker
 /// alive in that same second may have come up after the stop, so it
-/// counts), whose tries start again, their busy stretch with them, while
-/// `run.waited_on_workers` (its workers failed it) stays until it is
-/// claimed. A delivery that never comes back (its process died) leaves its mark to
-/// run out, and the run is taken again then.
+/// counts; if it came up before, that costs one of the few tries a
+/// return gets and no more, which is what makes counting it safe). Such a
+/// run gets one try and keeps its count, so a try that reaches nobody
+/// stops it again at once ([`unreached`]), and from
+/// [`UNREACHED_TO_END_RETURNS`] a worker coming alive takes it no more.
+/// Its busy stretch starts again, while `run.waited_on_workers` (its
+/// workers failed it) stays until it is claimed. A stopped run is told
+/// from one out for that try by `run.waits`, which every give-back sets:
+/// a delivery that never comes back (its process died) leaves its mark to
+/// run out, and the run is taken again then, stopped or not.
 pub async fn take(pool: &Pool, now: i64, limit: i64) -> anyhow::Result<Vec<Delivery>> {
     Ok(pool
         .all(
             "UPDATE run SET delivered_until = $1::bigint + $2::bigint, waits = FALSE, \
-                 unreached = CASE WHEN unreached >= $4 THEN 0 ELSE unreached END, \
                  busy_since = CASE WHEN unreached >= $4 THEN NULL ELSE busy_since END \
              WHERE run_id IN ( \
                  SELECT r.run_id FROM run r \
                  WHERE r.state = 'queued' \
                    AND ((r.unreached < $4 AND (r.delivered_until IS NULL OR r.delivered_until < $1)) \
-                        OR (r.unreached >= $4 AND EXISTS (SELECT 1 FROM worker_lease l \
-                                                          WHERE l.project_id = r.project_id AND l.alive_since >= r.delivered_until))) \
+                        OR (r.unreached >= $4 AND NOT r.waits AND r.delivered_until < $1) \
+                        OR (r.unreached >= $4 AND r.waits AND r.unreached < $5 \
+                            AND EXISTS (SELECT 1 FROM worker_lease l \
+                                        WHERE l.project_id = r.project_id AND l.alive_since >= r.delivered_until))) \
                  ORDER BY r.started_at LIMIT $3 FOR UPDATE SKIP LOCKED) \
              RETURNING run_id, project_id, tenant_id, binary_hash, definition_hash",
-            &[&now, &delivery_lease_secs(), &limit, &UNREACHED_TO_STOP],
+            &[&now, &delivery_lease_secs(), &limit, &UNREACHED_TO_STOP, &UNREACHED_TO_END_RETURNS],
         )
         .await?)
 }
 
 /// When the earliest queued run still tried is due to be handed out again
 /// (unix seconds): one out with a delivery whose lease runs out, or one
-/// waiting to be tried again. A run whose tries stopped is due on no clock.
+/// waiting to be tried again. A run whose tries stopped is due on no
+/// clock; one past the stop that is out for the try a worker's return
+/// gave it is due when that delivery's lease runs out, like any other.
 pub async fn next_hand_out(pool: &Pool) -> anyhow::Result<Option<i64>> {
     Ok(pool
-        .scalar::<Option<i64>>("SELECT MIN(delivered_until) FROM run WHERE state = 'queued' AND unreached < $1", &[&UNREACHED_TO_STOP])
+        .scalar::<Option<i64>>(
+            "SELECT MIN(delivered_until) FROM run WHERE state = 'queued' AND (unreached < $1 OR NOT waits)",
+            &[&UNREACHED_TO_STOP],
+        )
         .await?)
 }
 
@@ -191,11 +218,20 @@ pub fn busy_wait_cap_secs() -> i64 {
 /// Give back a queued run whose worker is still starting, to be handed
 /// out again once [`starting_wait_secs`] passed, joining the same
 /// bring-up, counting no try. Not announced: the loop looks again when
-/// the earliest such wait runs out.
+/// the earliest such wait runs out. A run past the stop
+/// ([`UNREACHED_TO_STOP`]), out for the one try a worker's return gave
+/// it, is no longer tried on a clock: that try is spent and counted, and
+/// it stops again as of now, so the worker that is starting takes it once
+/// it is alive ([`take`]). A worker that keeps starting and never serves
+/// then uses up the returns a stopped run gets instead of going round for
+/// ever.
 pub async fn wait_for_worker(pool: &Pool, run_id: RunId) -> anyhow::Result<()> {
     pool.execute(
-        "UPDATE run SET delivered_until = $2, waits = TRUE WHERE run_id = $1 AND state = 'queued'",
-        &[&run_id, &(crate::lease::now_unix() + starting_wait_secs())],
+        "UPDATE run SET waits = TRUE, \
+             unreached = CASE WHEN unreached >= $3::smallint THEN unreached + 1 ELSE unreached END, \
+             delivered_until = CASE WHEN unreached >= $3::smallint THEN EXTRACT(EPOCH FROM NOW())::BIGINT ELSE $2::bigint END \
+         WHERE run_id = $1 AND state = 'queued'",
+        &[&run_id, &(crate::lease::now_unix() + starting_wait_secs()), &UNREACHED_TO_STOP],
     )
     .await?;
     Ok(())
@@ -206,15 +242,19 @@ pub async fn wait_for_worker(pool: &Pool, run_id: RunId) -> anyhow::Result<()> {
 /// clears). It is handed out again after a pause as long as the stretch
 /// so far, at least [`busy_wait_secs`] and at most
 /// [`busy_wait_cap_secs`], and for as long as the workers answer busy: it
-/// is real work waiting for room. Answers how long the stretch has lasted,
-/// in seconds, `None` when it is no longer queued.
+/// is real work waiting for room. A run past the stop
+/// ([`UNREACHED_TO_STOP`]) that a worker answers was reached: its count of
+/// tries that reached nobody starts again, so it is tried on its clock
+/// like any other. Answers how long the stretch has lasted, in seconds,
+/// `None` when it is no longer queued.
 pub async fn busy(pool: &Pool, run_id: RunId) -> anyhow::Result<Option<i64>> {
     Ok(pool
         .scalar_opt(
             "UPDATE run SET busy_since = COALESCE(busy_since, $2::bigint), waits = TRUE, waited_on_workers = TRUE, \
+                 unreached = CASE WHEN unreached >= $5::smallint THEN 0 ELSE unreached END, \
                  delivered_until = $2::bigint + LEAST(GREATEST($2::bigint - COALESCE(busy_since, $2::bigint), $3::bigint), $4::bigint) \
              WHERE run_id = $1 AND state = 'queued' RETURNING $2::bigint - busy_since",
-            &[&run_id, &crate::lease::now_unix(), &busy_wait_secs(), &busy_wait_cap_secs()],
+            &[&run_id, &crate::lease::now_unix(), &busy_wait_secs(), &busy_wait_cap_secs(), &UNREACHED_TO_STOP],
         )
         .await?)
 }
@@ -241,14 +281,17 @@ fn busy_for_words(secs: i64, with: &BusyWith) -> String {
 /// Count one more refusal of a queued run by its workers: it is given back
 /// to be tried again after the wait that refusal earns ([`RETRY_WAITS`]).
 /// Answers how many refusals it has now, `None` when it is no longer
-/// queued; the [`REFUSALS_TO_END`]th ends it ([`refused_cause`]).
+/// queued; the [`REFUSALS_TO_END`]th ends it ([`refused_cause`]). A run
+/// past the stop ([`UNREACHED_TO_STOP`]) that is refused was answered: as
+/// for [`busy`], its count of tries that reached nobody starts again.
 pub async fn refused(pool: &Pool, run_id: RunId) -> anyhow::Result<Option<i16>> {
     Ok(pool
         .scalar_opt(
             "UPDATE run SET refusals = refusals + 1, waits = TRUE, waited_on_workers = TRUE, \
+                 unreached = CASE WHEN unreached >= $4::smallint THEN 0 ELSE unreached END, \
                  delivered_until = $2::bigint + (($3::bigint[])[LEAST(refusals + 1, array_length($3::bigint[], 1))]) \
              WHERE run_id = $1 AND state = 'queued' RETURNING refusals",
-            &[&run_id, &crate::lease::now_unix(), &RETRY_WAITS.map(weft_core::time_scale::scaled_secs).to_vec()],
+            &[&run_id, &crate::lease::now_unix(), &RETRY_WAITS.map(weft_core::time_scale::scaled_secs).to_vec(), &UNREACHED_TO_STOP],
         )
         .await?)
 }
@@ -258,8 +301,11 @@ pub async fn refused(pool: &Pool, run_id: RunId) -> anyhow::Result<Option<i16>> 
 /// wait that try earns ([`RETRY_WAITS`]), and the [`UNREACHED_TO_STOP`]th
 /// stops its tries, its `delivered_until` then saying when on the
 /// database's clock (the clock a worker's `alive_since` is on), until
-/// something that can fix it starts them again ([`take`],
-/// [`retry_stopped`], `crate::project_store::ProjectStoreOps::set_worker_overrides`).
+/// something that can fix it happens: a worker coming alive gives it one
+/// more try ([`take`]), which counted here stops it again at once, and
+/// [`retry_stopped`] or
+/// `crate::project_store::ProjectStoreOps::set_worker_overrides` start
+/// its tries again from none.
 /// Answers how many it has now, `None` when it is no longer queued (its
 /// worker claimed it before the call broke).
 pub async fn unreached(pool: &Pool, run_id: RunId) -> anyhow::Result<Option<i16>> {
@@ -289,7 +335,7 @@ pub async fn retry_stopped(conn: &impl Client, project_id: uuid::Uuid) -> anyhow
         )
         .await?;
     if retried > 0 {
-        weft_journal::record::notify_queued_in(conn, project_id).await?;
+        weft_journal_store::record::notify_queued_in(conn, project_id).await?;
     }
     Ok(())
 }
@@ -635,6 +681,13 @@ impl GiveBack {
             GiveBack::WorkerBusy(busy.with.clone())
         } else if let Some(refusal) = e.downcast_ref::<Refusal>() {
             GiveBack::Refused(refusal.by)
+        } else if let Some(said) = weft_platform_traits::HandOverNotTaken::of(e) {
+            match said {
+                NotTaken::WorkerBusy => GiveBack::WorkerBusy(BusyWith::Room),
+                NotTaken::WorkerRefused => GiveBack::Refused(RefusedBy::Worker),
+                NotTaken::PlatformRefused => GiveBack::Refused(RefusedBy::Platform),
+                NotTaken::NoAnswer => GiveBack::NotDelivered,
+            }
         } else if weft_platform_traits::runner::PlatformRefused::is(e) {
             GiveBack::Refused(RefusedBy::Platform)
         } else {
@@ -702,37 +755,6 @@ impl std::fmt::Display for WorkerBusy {
 
 impl std::error::Error for WorkerBusy {}
 
-/// What an answer to a hand-off that is not a success says about the run.
-#[derive(Debug, PartialEq, Eq)]
-enum NotTaken {
-    /// The worker's own busy `503` (`weft_engine::busy`, a worker stopping).
-    WorkerBusy,
-    /// The worker answered any other error: a no from it.
-    WorkerRefused,
-    /// The platform answered a client error in the worker's place (its
-    /// `403`: weft's account may not invoke it): a no from it.
-    PlatformRefused,
-    /// The platform answered in the worker's place that it could not
-    /// serve the call now (`429` with no copy free, `502`/`503`/`504`
-    /// while scaling, `404` for a service gone, `408`): no answer from
-    /// the workers.
-    NoAnswer,
-}
-
-impl NotTaken {
-    fn of(call: weft_platform_traits::WorkerCall) -> Self {
-        use weft_platform_traits::WorkerCall;
-        match call {
-            WorkerCall::Answered { status: 503, from_worker: true } => NotTaken::WorkerBusy,
-            WorkerCall::Answered { from_worker: true, .. } => NotTaken::WorkerRefused,
-            WorkerCall::Answered { status, from_worker: false } if (400..500).contains(&status) && !matches!(status, 404 | 408 | 429) => {
-                NotTaken::PlatformRefused
-            }
-            WorkerCall::Answered { .. } | WorkerCall::NoAnswer { .. } => NotTaken::NoAnswer,
-        }
-    }
-}
-
 /// Call the project's workers for one run, which runs the program
 /// `definition_hash` names, and hold the call until the worker answers.
 // SYNC: the run call <-> weft_core::door_fire::RunDelivery, crates/weft-engine/src/worker.rs (run_handler)
@@ -746,7 +768,8 @@ async fn run_on_worker(
     // quota, an invalid request) is a no, kept typed through the context;
     // any other failure to give one (its API timing out or failing) is no
     // answer. Below, an answer that is not a success is read by who gave
-    // it and what it says ([`NotTaken`]).
+    // it and what it says (`weft_platform_traits::taken`), the way an
+    // event's hand-over reads it.
     let endpoint = state
         .runner
         .endpoint(target, weft_platform_traits::Patience::Brief)
@@ -757,7 +780,7 @@ async fn run_on_worker(
     let resp = state
         .http
         .post(format!("{}/_weft/run/{run_id}", endpoint.base_url.trim_end_matches('/')))
-        .header(weft_platform_traits::WORKER_AUTH_HEADER, endpoint.auth_value())
+        .header(weft_process::WORKER_AUTH_HEADER, endpoint.auth_value())
         .json(&weft_core::door_fire::RunDelivery { definition_hash: definition_hash.to_string() })
         .send()
         .await
@@ -765,28 +788,8 @@ async fn run_on_worker(
             state.runner.call_ended(target, weft_platform_traits::WorkerCall::no_answer(&e));
             anyhow::anyhow!("call the worker at {}: {e}", endpoint.base_url)
         })?;
-    let status = resp.status();
-    let call = weft_platform_traits::WorkerCall::answered(status, resp.headers());
-    state.runner.call_ended(target, call);
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_else(|e| format!("(its body could not be read: {e})"));
-        let at = &endpoint.base_url;
-        return Err(match NotTaken::of(call) {
-            NotTaken::WorkerBusy => WorkerBusy { why: format!("the worker at {at} is busy ({status}): {body}"), with: BusyWith::Room }.into(),
-            NotTaken::WorkerRefused => Refusal { by: RefusedBy::Worker, why: format!("the worker answered {status}: {body}") }.into(),
-            NotTaken::PlatformRefused if call.platform_refused() => Refusal {
-                by: RefusedBy::Platform,
-                why: format!("the platform refused weft's call to the worker at {at} ({status}): weft's account may not invoke it"),
-            }
-            .into(),
-            NotTaken::PlatformRefused => Refusal {
-                by: RefusedBy::Platform,
-                why: format!("the platform refused weft's call to the worker at {at} ({status}): {body}"),
-            }
-            .into(),
-            NotTaken::NoAnswer => anyhow::anyhow!("the platform could not serve weft's call to the worker at {at} now ({status}): {body}"),
-        });
-    }
+    state.runner.call_ended(target, weft_platform_traits::WorkerCall::answered(resp.status(), resp.headers()));
+    let resp = weft_platform_traits::taken(resp, &endpoint.base_url).await?;
     let answer: weft_core::door_fire::RunAnswer = resp.json().await.map_err(|e| anyhow::anyhow!("read the worker's answer: {e}"))?;
     // Held until here: a platform that stops idle workers itself counts
     // this hold, so the worker was never stopped under the call.
@@ -820,6 +823,13 @@ mod tests {
         assert_eq!(GiveBack::of(&platform), GiveBack::Refused(RefusedBy::Platform), "the platform refusing to bring a worker up is its no");
         let wont = anyhow::Error::new(weft_platform_traits::WorkerWontStart { why: "it exited".into() }).context("endpoint");
         assert_eq!(GiveBack::of(&wont), GiveBack::WontStart, "a build whose worker cannot start, found through a context");
+        // What a worker's answer said (`weft_platform_traits::taken`), the
+        // same reading an event's hand-over gets.
+        let said = |said| anyhow::Error::new(weft_platform_traits::HandOverNotTaken { said, why: "answered".into() }).context("deliver");
+        assert_eq!(GiveBack::of(&said(NotTaken::WorkerBusy)), GiveBack::WorkerBusy(super::BusyWith::Room));
+        assert_eq!(GiveBack::of(&said(NotTaken::WorkerRefused)), GiveBack::Refused(RefusedBy::Worker));
+        assert_eq!(GiveBack::of(&said(NotTaken::PlatformRefused)), GiveBack::Refused(RefusedBy::Platform));
+        assert_eq!(GiveBack::of(&said(NotTaken::NoAnswer)), GiveBack::NotDelivered);
         assert_eq!(GiveBack::of(&anyhow::anyhow!("call the worker at http://w: timed out")), GiveBack::NotDelivered);
         assert_eq!(GiveBack::of(&anyhow::anyhow!("pool timed out")), GiveBack::NotDelivered, "this side's own read failing");
     }

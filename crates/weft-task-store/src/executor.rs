@@ -18,7 +18,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Pool;
-use crate::tasks::{claim_duration_secs, claim_heartbeat_interval, Task};
+use crate::tasks::{claim_duration_secs, claim_heartbeat_interval};
+use weft_task_wire::Task;
 
 #[async_trait]
 pub trait TaskExecutor<Ctx: Send + Sync>: Send + Sync {
@@ -27,7 +28,7 @@ pub trait TaskExecutor<Ctx: Send + Sync>: Send + Sync {
 
 /// The executor of every task kind.
 pub struct TaskRegistry<Ctx: Send + Sync> {
-    inner: HashMap<crate::kinds::TaskKind, Arc<dyn TaskExecutor<Ctx>>>,
+    inner: HashMap<weft_task_wire::TaskKind, Arc<dyn TaskExecutor<Ctx>>>,
     _phantom: PhantomData<Ctx>,
 }
 
@@ -44,9 +45,9 @@ impl<Ctx: Send + Sync> TaskRegistry<Ctx> {
     /// The registry holding `executor_for(kind)` for every kind. Give it a
     /// function with an exhaustive `match`: a kind added with no executor
     /// is then a compile error, never a task failed at run time.
-    pub fn every_kind(executor_for: impl Fn(crate::kinds::TaskKind) -> Arc<dyn TaskExecutor<Ctx>>) -> Self {
+    pub fn every_kind(executor_for: impl Fn(weft_task_wire::TaskKind) -> Arc<dyn TaskExecutor<Ctx>>) -> Self {
         Self {
-            inner: crate::kinds::TaskKind::VARIANTS.iter().map(|&kind| (kind, executor_for(kind))).collect(),
+            inner: weft_task_wire::TaskKind::VARIANTS.iter().map(|&kind| (kind, executor_for(kind))).collect(),
             _phantom: PhantomData,
         }
     }
@@ -54,7 +55,7 @@ impl<Ctx: Send + Sync> TaskRegistry<Ctx> {
     /// The executor of the kind stored as `kind` on a row, `None` for a tag
     /// this build does not know (a row another weft version wrote).
     pub fn get(&self, kind: &str) -> Option<Arc<dyn TaskExecutor<Ctx>>> {
-        self.inner.get(&crate::kinds::TaskKind::parse(kind)?).cloned()
+        self.inner.get(&weft_task_wire::TaskKind::parse(kind)?).cloned()
     }
 }
 
@@ -66,7 +67,7 @@ impl<Ctx: Send + Sync> TaskRegistry<Ctx> {
 pub const DISPATCHER_PICKER_CONCURRENCY: usize = 8;
 
 /// A task that became claimable.
-pub static DISPATCHER_READY: &[crate::drain::WakeOn] = &[crate::drain::WakeOn::any(crate::tasks::TASK_READY_CHANNEL)];
+pub static DISPATCHER_READY: &[weft_task_wire::wake::WakeOn] = &[weft_task_wire::wake::WakeOn::any(crate::tasks::TASK_READY_CHANNEL)];
 
 /// The dispatcher's picker as a drain loop: each pass claims one task and
 /// runs it on a task of its own (under the concurrency cap), until none
@@ -76,9 +77,9 @@ pub static DISPATCHER_READY: &[crate::drain::WakeOn] = &[crate::drain::WakeOn::a
 /// nothing read too, or sleeps until a task is announced when no claim is
 /// out.
 ///
-/// Once its copy is stopping (`stopping`, `crate::stopping`), it claims
+/// Once its copy is stopping (`stopping`, `weft_task_wire::stopping`), it claims
 /// nothing more, and each task it still runs gets
-/// [`crate::stopping::GRACE`] to finish before it is given back to be
+/// [`weft_task_wire::stopping::GRACE`] to finish before it is given back to be
 /// claimed again elsewhere; each is counted in flight until its ending is
 /// written.
 pub fn dispatcher_picker_loop<Ctx>(
@@ -86,7 +87,7 @@ pub fn dispatcher_picker_loop<Ctx>(
     ctx: Ctx,
     registry: TaskRegistry<Ctx>,
     replica: String,
-    stopping: crate::stopping::Stopping,
+    stopping: weft_task_wire::stopping::Stopping,
 ) -> crate::drain::DrainLoop
 where
     Ctx: Send + Sync + Clone + 'static,
@@ -132,7 +133,7 @@ async fn run_dispatcher_task<Ctx>(
     registry: TaskRegistry<Ctx>,
     replica: String,
     task: Task,
-    stopping: crate::stopping::Stopping,
+    stopping: weft_task_wire::stopping::Stopping,
 ) where
     Ctx: Send + Sync + Clone + 'static,
 {
@@ -274,7 +275,7 @@ enum LeaseLoss {
     /// `pending` for any process (including us) to claim again.
     Unrenewable,
     /// This copy of the dispatcher is stopping and the task outlived the
-    /// grace it was given (`crate::stopping`): it did not fail, so it is
+    /// grace it was given (`weft_task_wire::stopping`): it did not fail, so it is
     /// surrendered for a running copy to run again.
     Stopping,
 }
@@ -361,8 +362,10 @@ enum Verdict {
     /// It did not fail, but this process could not prove it was entitled
     /// to run it to the end: `tasks::surrender`, back to `pending` for the
     /// next claim. A store that did not answer in time must never
-    /// terminalize work that did not fail.
-    Surrender,
+    /// terminalize work that did not fail. `rest` is a pause before the
+    /// row goes back, for work the database did not take: given back at
+    /// once, the picker would claim it straight into the same database.
+    Surrender { rest: Option<std::time::Duration> },
     /// Another claimant owns the row: nothing is written, since any write
     /// from here would race its run.
     StandDown,
@@ -375,7 +378,11 @@ enum Verdict {
 ///     work stopped because a lease it ran under could not be shown held
 ///     (`crate::locks::lease_lost`): that is the store not answering in
 ///     time, one layer up from the task's own claim, so it gets the same
-///     answer as `LeaseLost(Unrenewable)`: surrender, tried again.
+///     answer as `LeaseLost(Unrenewable)`: surrender, tried again. So
+///     does work the database did not take (`crate::db::database_did_not_take`:
+///     busy or out of reach) and work an executor says could not be done
+///     now ([`NotNow`]), after a rest ([`database_rest`]): nothing of
+///     the task is to blame, and it goes through once the database answers.
 ///   - `Finished(Err(panic))`: fail with a "panic: ..." prefix so clients
 ///     can flag it visibly. Without this layering, a panicking executor
 ///     would ride the spawned task's JoinError up and get discarded, and
@@ -387,17 +394,58 @@ fn verdict(outcome: ExecOutcome, task_id: uuid::Uuid, kind: &str) -> Verdict {
         ExecOutcome::Finished(Ok(Ok(result))) => Verdict::Complete(result),
         ExecOutcome::Finished(Ok(Err(e))) if crate::locks::lease_lost(&e) => {
             tracing::warn!(target: "weft_task_store::executor", id = %task_id, kind = %kind, error = %format!("{e:#}"), "a lease the task ran under was lost; giving the task back");
-            Verdict::Surrender
+            Verdict::Surrender { rest: None }
         }
-        ExecOutcome::Finished(Ok(Err(e))) => Verdict::Fail(format!("{e:#}")),
+        ExecOutcome::Finished(Ok(Err(e))) if not_now(&e) => {
+            tracing::warn!(target: "weft_task_store::executor", id = %task_id, kind = %kind, error = %format!("{e:#}"), "the task's work could not be done now and none of it ran; giving the task back after a rest");
+            Verdict::Surrender { rest: Some(database_rest()) }
+        }
+        ExecOutcome::Finished(Ok(Err(e))) if crate::db::database_did_not_take(&e) => {
+            tracing::warn!(target: "weft_task_store::executor", id = %task_id, kind = %kind, error = %format!("{e:#}"), "the database did not take the task's work; giving the task back after a rest");
+            Verdict::Surrender { rest: Some(database_rest()) }
+        }
+        ExecOutcome::Finished(Ok(Err(e))) => {
+            let error = format!("{e:#}");
+            tracing::error!(target: "weft_task_store::executor", id = %task_id, kind = %kind, %error, "task failed for good; nothing runs it again");
+            Verdict::Fail(error)
+        }
         ExecOutcome::Finished(Err(panic)) => {
             let panic_msg = panic_message(&panic);
             tracing::error!(target: "weft_task_store::executor", id = %task_id, kind = %kind, panic = %panic_msg, "task panicked; writing tasks::fail");
             Verdict::Fail(format!("panic: {panic_msg}"))
         }
-        ExecOutcome::LeaseLost(LeaseLoss::Unrenewable | LeaseLoss::Stopping) => Verdict::Surrender,
+        ExecOutcome::LeaseLost(LeaseLoss::Unrenewable | LeaseLoss::Stopping) => Verdict::Surrender { rest: None },
         ExecOutcome::LeaseLost(LeaseLoss::Stolen) => Verdict::StandDown,
     }
+}
+
+/// Work that could not be done now, through nothing of the task's own,
+/// and of which nothing ran: its task goes back after a rest
+/// ([`database_rest`]) and is tried again. For an executor that hears it
+/// as an answer with no error to carry (a step that answered the
+/// install's own `503`, `weft_core::install::asks_again`); one that holds
+/// the database's error returns that instead.
+#[derive(Debug)]
+pub struct NotNow(pub String);
+
+impl std::fmt::Display for NotNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotNow {}
+
+/// Whether `e` is, or wraps, a [`NotNow`].
+pub fn not_now(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| cause.downcast_ref::<NotNow>().is_some())
+}
+
+/// How long a task the database did not take rests before it goes back
+/// for the next claim. The claim is still this process's meanwhile; one
+/// that lapses in the rest is rescued like any other.
+fn database_rest() -> std::time::Duration {
+    weft_core::time_scale::scaled(std::time::Duration::from_secs(5))
 }
 
 /// Persist the verdict for one task ([`verdict`]).
@@ -434,7 +482,10 @@ async fn finalize_task(
                 "lease stolen by another claimant; it owns the task, standing down"
             );
         }
-        Verdict::Surrender => {
+        Verdict::Surrender { rest } => {
+            if let Some(rest) = rest {
+                tokio::time::sleep(rest).await;
+            }
             // Until the surrender lands, this process still holds the task,
             // so nothing else may pick it up: it is tried again for as long
             // as the store does not answer.
@@ -567,11 +618,30 @@ mod tests {
         let id = uuid::Uuid::nil();
         let lost = anyhow::Error::new(crate::locks::LeaseLost("stopped work under the lease 'signal_mount/t'".into()))
             .context("arm signal s");
-        assert!(matches!(verdict(ExecOutcome::Finished(Ok(Err(lost))), id, "register_signal"), Verdict::Surrender));
-        assert!(matches!(verdict(ExecOutcome::LeaseLost(LeaseLoss::Unrenewable), id, "register_signal"), Verdict::Surrender));
+        assert!(matches!(verdict(ExecOutcome::Finished(Ok(Err(lost))), id, "register_signal"), Verdict::Surrender { rest: None }));
+        assert!(matches!(verdict(ExecOutcome::LeaseLost(LeaseLoss::Unrenewable), id, "register_signal"), Verdict::Surrender { rest: None }));
         assert!(matches!(verdict(ExecOutcome::LeaseLost(LeaseLoss::Stolen), id, "register_signal"), Verdict::StandDown));
-        assert!(matches!(verdict(ExecOutcome::LeaseLost(LeaseLoss::Stopping), id, "activate"), Verdict::Surrender), "a stopping copy gives it back");
+        assert!(matches!(verdict(ExecOutcome::LeaseLost(LeaseLoss::Stopping), id, "activate"), Verdict::Surrender { rest: None }), "a stopping copy gives it back");
         let failed = verdict(ExecOutcome::Finished(Ok(Err(anyhow::anyhow!("no such run")))), id, "register_signal");
         assert!(matches!(&failed, Verdict::Fail(msg) if msg == "no such run"), "{failed:?}");
+    }
+
+    /// Work the database did not take (too busy to give a connection, or
+    /// out of reach) is no failure of the task: it goes back after a rest,
+    /// however deep in the error the cause sits. An error the database
+    /// answered with still fails it.
+    #[test]
+    fn work_the_database_did_not_take_goes_back_after_a_rest() {
+        let id = uuid::Uuid::nil();
+        for why in [crate::db::NoConnection::Busy, crate::db::NoConnection::Unreachable] {
+            let not_taken = anyhow::Error::new(crate::db::Error::NoConnection { why, refused: None }).context("answer").context("fire of s");
+            let given_back = verdict(ExecOutcome::Finished(Ok(Err(not_taken))), id, "fire_signal");
+            assert!(matches!(given_back, Verdict::Surrender { rest: Some(_) }), "{why:?}: {given_back:?}");
+        }
+        let refused = verdict(ExecOutcome::Finished(Ok(Err(anyhow::anyhow!("answer: relation does not exist")))), id, "fire_signal");
+        assert!(matches!(refused, Verdict::Fail(_)), "{refused:?}");
+        let not_now = anyhow::Error::new(NotNow("the install could not read who owns this project right now".into())).context("program call");
+        let given_back = verdict(ExecOutcome::Finished(Ok(Err(not_now))), id, "program_call");
+        assert!(matches!(given_back, Verdict::Surrender { rest: Some(_) }), "{given_back:?}");
     }
 }

@@ -627,8 +627,8 @@ async fn say_load(state: &ListenerState, say: Say) -> anyhow::Result<Option<Say>
             if let_go.is_empty() {
                 return Ok(None);
             }
+            stop_and_hand_on(state, &let_go).await;
             for token in &let_go {
-                crate::kinds::stop_here(state, token);
                 said.remove(token);
             }
             (u32::try_from(renewed(held_here(state), &[]).len()).unwrap_or(u32::MAX), let_go)
@@ -716,15 +716,15 @@ async fn bring_up(state: &ListenerState, row: SignalRowWire, mode: StartMode) ->
 
 /// Give up every claim this process holds (it is stopping), so another
 /// holder takes them at once. Each connection stops here first, so no
-/// signal is ever connected from two holders at once; what it arranged
+/// signal is ever connected from two holders at once, and what it read
+/// and had not handed on goes to its trigger's queue while the claim is
+/// still held ([`stop_and_hand_on`]); what it arranged
 /// outside stays, for the next holder. The broker lets go of every claim
 /// under this process's name, including any a look took that never came
 /// up here. Once it has, the holder's `check` is withdrawn; a claim the
 /// broker could not let go of is left to the check.
 async fn let_go(state: &ListenerState, check: Option<HeldCheck>) {
-    for token in held_here(state) {
-        crate::kinds::stop_here(state, &token);
-    }
+    stop_and_hand_on(state, &held_here(state)).await;
     if let Err(e) = state.signals.let_go(&SignalLetGoRequest { replica: state.config.replica.clone() }).await {
         tracing::warn!(target: "weft_listener::hold", error = %format!("{e:#}"), "could not give up this holder's claims; its check frees them when it goes off");
         return;
@@ -733,6 +733,97 @@ async fn let_go(state: &ListenerState, check: Option<HeldCheck>) {
         if let Err(e) = state.holders.liveness.withdraw(&check).await {
             tracing::warn!(target: "weft_listener::hold", error = %format!("{e:#}"), "could not withdraw this holder's check; it goes off and finds nothing to free");
         }
+    }
+}
+
+/// How long a holder letting claims go waits for the events it read and
+/// has not handed on yet to reach their triggers' queues
+/// (`crate::event_queue::EventQueues::hand_on`). Under the time a platform
+/// leaves a stopping holder (`weft_runtime` holds [`LET_GO_WITHIN`] to
+/// that), with room for the release itself.
+pub const HAND_ON_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a holder told to stop takes at most to let go: the events it
+/// hands on ([`HAND_ON_WITHIN`]) and the release of its claims.
+pub const LET_GO_WITHIN: std::time::Duration = std::time::Duration::from_secs(HAND_ON_WITHIN.as_secs() + 3);
+
+/// The stop of a process that holds every held connection itself, next to
+/// the broker it parks events through (a local install's one process).
+/// Such a process must let go BEFORE its own stop begins: once it does,
+/// its broker winds down, and an event still in a queue here would have
+/// nowhere to go. So the process's stop waits on [`Self::let_go`] first,
+/// while everything is still fully up.
+pub struct StopsLast {
+    asked: tokio::sync::watch::Sender<bool>,
+    life: tokio::sync::watch::Sender<Life>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Life {
+    /// No holder runs here (yet, or ever: a process that holds nothing).
+    None,
+    Holding,
+    LetGo,
+}
+
+impl StopsLast {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { asked: tokio::sync::watch::channel(false).0, life: tokio::sync::watch::channel(Life::None).0 })
+    }
+
+    /// Hold every held connection ([`Share::Every`]) until [`Self::let_go`]
+    /// asks, then let go as any holder does ([`run`]'s end: the queued
+    /// events handed on, then the claims, which the next start of the
+    /// process takes again). Counted as holding from the call itself. The
+    /// answer ends only when the hold loop ended without being asked,
+    /// which whoever supervises it treats as the loop dying.
+    pub fn hold(self: &Arc<Self>, state: ListenerState) -> impl std::future::Future<Output = ()> + Send + 'static {
+        self.life.send_replace(Life::Holding);
+        let (stops, mut asked) = (self.clone(), self.asked.subscribe());
+        async move {
+            let stop = async move {
+                // The sender lives as long as `stops`, held below.
+                let _ = asked.wait_for(|asked| *asked).await;
+            };
+            run(state, Share::Every, stop).await;
+            stops.life.send_replace(Life::LetGo);
+            if *stops.asked.borrow() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Ask the holder here to let go and wait until it has, at most
+    /// [`LET_GO_WITHIN`], and no longer than `hurried` (a second signal
+    /// to stop): what the process's stop waits on before it begins. At
+    /// once when no holder runs here. A holder that starts after this
+    /// lets go as soon as it has looked.
+    pub async fn let_go(&self, hurried: impl std::future::Future<Output = ()>) {
+        self.asked.send_replace(true);
+        let mut life = self.life.subscribe();
+        tokio::select! {
+            _ = life.wait_for(|life| *life != Life::Holding) => {}
+            () = hurried => tracing::warn!(target: "weft_listener::hold", "told to stop a second time: stopping without waiting for the events read and not yet handed on"),
+            () = tokio::time::sleep(LET_GO_WITHIN) => tracing::error!(target: "weft_listener::hold", "this process's holder did not let go in time; stopping, and an event it read and had not handed on is lost"),
+        }
+    }
+}
+
+/// Stop the connections of `tokens` here, then have the events read on
+/// them and not handed on yet put in their triggers' queues, before the
+/// caller lets the claims go: the one order for a hand-over and for a
+/// stop, since the install takes an event only from the holder that
+/// still claims its signal. What could not be handed on in time is lost
+/// with the claim, and said.
+pub async fn stop_and_hand_on(state: &ListenerState, tokens: &[String]) {
+    for token in tokens {
+        crate::kinds::stop_here(state, token);
+    }
+    for (token, left) in state.queues.hand_on(tokens, HAND_ON_WITHIN).await {
+        tracing::error!(
+            target: "weft_listener::hold", %token, events = left,
+            "a holder is letting go of a signal whose events it could not hand on in time; they were acknowledged to their source and are lost"
+        );
     }
 }
 
@@ -815,6 +906,26 @@ pub fn from_wire(said: Option<&HeldServing>) -> ServingState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process with no holder stops at once; one whose holder is still
+    /// letting go waits for it, but no longer than a second signal.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_the_holder_here_and_a_second_signal_cuts_it_short() {
+        let none = StopsLast::new();
+        tokio::time::timeout(Duration::from_millis(1), none.let_go(std::future::pending())).await.expect("no holder here: at once");
+
+        let holding = StopsLast::new();
+        holding.life.send_replace(Life::Holding);
+        let stuck = tokio::time::timeout(Duration::from_secs(1), holding.let_go(std::future::pending())).await;
+        assert!(stuck.is_err(), "a holder still letting go is waited for");
+        assert!(*holding.asked.borrow(), "and was asked to");
+        tokio::time::timeout(Duration::from_millis(1), holding.let_go(std::future::ready(()))).await.expect("a second signal: at once");
+        let started = tokio::time::Instant::now();
+        holding.let_go(std::future::pending()).await;
+        assert_eq!(started.elapsed(), LET_GO_WITHIN, "and never longer than a holder gets");
+        holding.life.send_replace(Life::LetGo);
+        tokio::time::timeout(Duration::from_millis(1), holding.let_go(std::future::pending())).await.expect("let go: at once");
+    }
     use weft_platform_traits::{AlarmLiveness, FakeAlarm};
 
     /// A holder whose pushes work keeps one check ahead and withdraws

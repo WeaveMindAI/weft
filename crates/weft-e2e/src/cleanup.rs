@@ -20,7 +20,9 @@
 //!     ([`crate::project::fixture_copies_dir`]);
 //!   - and, once those are gone, `weft clean --images --all`, which is NOT
 //!     limited to e2e: it removes every worker program no project of the
-//!     install references (yours included, once nothing runs them), and
+//!     install references (yours included, once nothing runs them; under
+//!     the e2e runner, which sets `WEFT_KEEP_WORKERS_GB`, the most
+//!     recently used of them stay up to that size for the next run), and
 //!     the builder bases, node-test images, runtime images, standard
 //!     workers and worker compile caches that no install on the machine
 //!     records using, and every image and compile cache of an install no

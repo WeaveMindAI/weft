@@ -18,7 +18,7 @@
       "accepts": [
         "wire"
       ],
-      "description": "The conversation so far (an LLM node's or another Chat Message's `historyFile` output, or a stored file holding `[]`). The message is added to this file in place. Unwired, a new conversation file is started."
+      "description": "The conversation so far (an LLM node's or another Chat Message's `historyFile` output, or a stored file holding `[]`). The message is added to this file in place. Unwired, a new conversation file is started. A file a run receives is deleted with that run: in a conversation that outlives the run, the text stays and a note replaces each such attachment. To keep one as long as the project, pass it through a KeepFile node before `media`."
     },
     {
       "name": "role",
@@ -39,7 +39,7 @@
     {
       "name": "media",
       "type": "Media | List[Media | Null]",
-      "description": "Media attached to this message: one stored image, audio clip, or video, or a list of them (a null in the list is no media, so a loop's gathered list goes in as it comes)."
+      "description": "Media attached to this message: one stored image, audio clip, or video, or a list of them (a null in the list is no media, so a loop's gathered list goes in as it comes). A file a run receives is deleted with that run: in a conversation that outlives the run, the text stays and a note replaces the attachment. To keep it as long as the project, pass it through a KeepFile node first."
     },
     {
       "name": "toolCallId",

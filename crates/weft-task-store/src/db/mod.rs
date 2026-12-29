@@ -22,7 +22,6 @@
 
 mod client;
 mod session;
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod testing;
 mod text;
 mod tls;
@@ -199,6 +198,27 @@ pub fn database_unreachable(e: &anyhow::Error) -> bool {
         Some(e) => unreachable(e),
         None => cause.downcast_ref::<tokio_postgres::Error>().is_some_and(connection_lost),
     })
+}
+
+/// Whether `e` failed because the database did not take the call: too
+/// busy to give it a connection ([`busy`]), or out of reach
+/// ([`database_unreachable`]), anywhere in its chain. Nothing of the call
+/// itself is to blame, and the same call goes through once the database
+/// answers. A call that got no connection is said as what kept it
+/// (`crate::throttle::no_connection`: a busy database as capacity, an
+/// unreachable one as unreachable), so every wait on the database that
+/// goes through here is in the log, at most once a minute.
+/// The one place that decides it: for an answer, for a wait, and for a
+/// task given back instead of failed (`crate::executor`).
+// SYNC: database_did_not_take <-> crates/weft-core/src/install.rs (asks_again)
+pub fn database_did_not_take(e: &anyhow::Error) -> bool {
+    if !(database_busy(e) || database_unreachable(e)) {
+        return false;
+    }
+    if let Some(why) = database_no_connection(e) {
+        crate::throttle::no_connection(why);
+    }
+    true
 }
 
 /// Why the database refused to open a connection, when waiting may help:

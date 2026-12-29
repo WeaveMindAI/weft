@@ -1,7 +1,7 @@
 {
   "type": "NotionCreatePage",
   "label": "Notion: Create Page",
-  "description": "Create a page under a parent page, with plain text (one paragraph per line) or raw Notion blocks as its body, or with only a title when both are left empty. Emits the new page's id and link.",
+  "description": "Create a page under a parent page, with plain text (one paragraph per line) or raw Notion blocks as its body (one of the two, never both), or with only a title when both are left empty. Emits the new page's id and link.",
   "tags": [
     "notion",
     "page"
@@ -49,7 +49,7 @@
     {
       "name": "blocks",
       "type": "List[JsonDict]",
-      "description": "Raw Notion block objects; overrides content when set."
+      "description": "Raw Notion block objects, in place of `content`: giving both is refused."
     }
   ],
   "outputs": [
@@ -61,6 +61,17 @@
       "name": "url",
       "type": "String",
       "description": "The new page's link."
+    }
+  ],
+  "validate": [
+    {
+      "when": { "kind": "all", "of": [{ "kind": "value", "field": "blocks", "count": { "min": 1 } }, { "kind": "value", "field": "content", "nonempty": true }] },
+      "then": {
+        "message": "NotionCreatePage '{id}' is given both `content` and `blocks`, and it writes one or the other, never both: remove one. To write text and blocks together, put the text in `blocks` too, as paragraph blocks.",
+        "level": "structural",
+        "severity": "error",
+        "field": "content"
+      }
     }
   ]
 }

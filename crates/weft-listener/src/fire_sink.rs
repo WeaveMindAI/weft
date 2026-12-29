@@ -21,24 +21,16 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use weft_broker_client::BrokerSignalClient;
-use weft_core::door_fire::{DoorFire, Fired};
-use weft_task_store::tasks::NewTask;
-use weft_task_store::{TaskKind, TaskStoreClient};
+use weft_core::door_fire::{DoorFire, Fired, WaitsOn};
+use weft_task_wire::tasks::NewTask;
+use weft_task_wire::{TaskKind, TaskStoreClient};
 
 /// The worker doors a listener hands events to.
 #[async_trait]
 pub trait WorkerDoors: Send + Sync {
-    /// Hand `fire` to the worker door of `project` at `address`, waiting
-    /// `within` for the worker to say what it made of it
-    /// (`weft_core::door_fire::first_line_within`). The call stays open
-    /// (on a task of its own) while a run it started goes.
-    async fn fire(&self, project: uuid::Uuid, address: &str, fire: &DoorFire, within: std::time::Duration) -> Result<Fired>;
-}
-
-/// How long the listener waits for `door` to say what it made of an
-/// event: longer than the door itself may wait for a free slot.
-fn door_answers_within(door: &weft_broker_client::protocol::FireDoor) -> std::time::Duration {
-    weft_core::door_fire::first_line_within(std::time::Duration::from_secs(door.waits_secs))
+    /// Hand `fire` to the worker door of `project` at `address`. The call
+    /// stays open (on a task of its own) while a run it started goes.
+    async fn fire(&self, project: uuid::Uuid, address: &str, fire: &DoorFire) -> Result<Fired>;
 }
 
 /// [`WorkerDoors`] over HTTP, with each project's worker key
@@ -57,18 +49,19 @@ impl HttpWorkerDoors {
 
 #[async_trait]
 impl WorkerDoors for HttpWorkerDoors {
-    async fn fire(&self, project: uuid::Uuid, address: &str, fire: &DoorFire, within: std::time::Duration) -> Result<Fired> {
+    async fn fire(&self, project: uuid::Uuid, address: &str, fire: &DoorFire) -> Result<Fired> {
         let key = weft_core::caller_token::worker_door_key(&self.secret, project);
         let send = async {
-            Ok(self
+            let answer = self
                 .http
                 .post(format!("{}/_weft/fire", address.trim_end_matches('/')))
-                .header(weft_platform_traits::WORKER_AUTH_HEADER, weft_platform_traits::worker_auth_value(&key))
+                .header(weft_process::WORKER_AUTH_HEADER, weft_process::worker_auth_value(&key))
                 .json(fire)
                 .send()
-                .await?)
+                .await?;
+            weft_platform_traits::taken(answer, address).await
         };
-        weft_core::door_fire::hand_over(send, &fire.token, (), within).await
+        weft_core::door_fire::hand_over(send, &fire.token, ()).await
     }
 }
 
@@ -84,6 +77,18 @@ pub enum Delivered {
     NoRoom,
     /// This copy no longer holds the signal: another holder took it.
     NotHeld,
+}
+
+/// Where an entry's event is handed.
+#[derive(Debug, Clone, Copy)]
+pub enum HandTo<'a> {
+    /// Its project's worker, and its trigger's queue when the worker does
+    /// not take it.
+    Worker,
+    /// Straight into its trigger's queue, for the reason given: whoever
+    /// fires it cannot wait for the worker, and the queue is where it is
+    /// kept until a worker has room.
+    Queue { why: &'a str },
 }
 
 /// What makes two fires of one signal the same event.
@@ -134,7 +139,8 @@ impl FireSignalSink {
     /// under; the event is not taken once the row is not held under it.
     ///
     /// `identity` makes two fires the same event: a retry of the same
-    /// event is born once, and two distinct events are two runs.
+    /// event is born once, and two distinct events are two runs. `to` says
+    /// where an entry's event is handed ([`HandTo`]).
     pub async fn fire(
         &self,
         token: &str,
@@ -142,6 +148,7 @@ impl FireSignalSink {
         held_by: Option<&str>,
         payload: Value,
         identity: FireIdentity<'_>,
+        to: HandTo<'_>,
     ) -> Result<Delivered> {
         let fire_id = fire_id(token, identity);
         let Some(target) = self.signals.fire_target(token).await? else {
@@ -159,12 +166,10 @@ impl FireSignalSink {
             return self.enqueue_answer(token, tenant_id, held_by, run_id, payload, fire_id).await;
         }
         let fire = DoorFire { token: token.to_string(), fire_id, payload, caller: None, held_by: held_by.map(str::to_string), attempts: 0, released: false };
-        let unreached = match &target.door {
-            None => "its project serves no address now".to_string(),
-            // The door may wait this long for a free slot before it
-            // decides (its project's setting, said with its address): its
-            // answer is waited for longer than that.
-            Some(door) => match self.doors.fire(target.project_id, &door.address, &fire, door_answers_within(door)).await {
+        let (unreached, on) = match (to, target.address.as_deref()) {
+            (HandTo::Queue { why }, _) => (why.to_string(), WaitsOn::Room),
+            (HandTo::Worker, None) => ("its project serves no address now".to_string(), WaitsOn::Failure),
+            (HandTo::Worker, Some(address)) => match self.doors.fire(target.project_id, address, &fire).await {
                 Ok(Fired::NotHeld) => return Ok(Delivered::NotHeld),
                 Ok(Fired::QueueFull { reason }) => {
                     tracing::warn!(target: "weft_listener::fire_sink", %token, %reason, "an event had to wait and its trigger's queue is full; it is not taken");
@@ -190,27 +195,29 @@ impl FireSignalSink {
                 // Only a caller is refused, and an event a listener
                 // picked up has none.
                 Ok(Fired::Refused { reason, .. }) => anyhow::bail!("the worker refused an event nobody called: {reason}"),
-                Err(e) => format!("{e:#}"),
+                Err(e) => (format!("{e:#}"), weft_platform_traits::event_waits_on(&e)),
             },
         };
-        self.park(fire, &unreached).await
+        self.park(fire, &unreached, on).await
     }
 
     /// Put an entry's event whose worker could not be reached in its
     /// trigger's queue, so the install hands it to the
     /// worker once it is back (`weft_task_store::parked_fires`). Its id is
     /// the fire's: if the worker did take it before the call failed, handing
-    /// it over again finds the run already born. A worker out of reach is
-    /// a failed hand-over: tried again shortly a few times, then it stops
-    /// (`weft_task_store::parked_fires::Turn::next`).
-    async fn park(&self, fire: DoorFire, unreached: &str) -> Result<Delivered> {
+    /// it over again finds the run already born. What it waits `on` is the
+    /// worker's answer read (`weft_platform_traits::event_waits_on`): a
+    /// busy worker is waited on for room; one out of reach is a failed
+    /// hand-over, tried again shortly a few times, then it stops
+    /// (`weft_task_wire::parked_fires::Turn::next`).
+    async fn park(&self, fire: DoorFire, unreached: &str, on: WaitsOn) -> Result<Delivered> {
         let held_by = fire.held_by.clone();
-        let parked = weft_task_store::parked_fires::waiting(
+        let parked = weft_task_wire::parked_fires::waiting(
             fire.fire_id,
             fire.payload,
             None,
             0,
-            weft_task_store::parked_fires::WaitsOn::Failure,
+            on,
             unreached,
         );
         let token = fire.token;
@@ -219,10 +226,10 @@ impl FireSignalSink {
             // Another holder took the signal: it serves its own events.
             DoorParked::NotHeld => return Ok(Delivered::NotHeld),
             DoorParked::Parked => {
-                tracing::info!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event's worker could not be reached; it waits in its trigger's queue");
+                tracing::info!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event was not handed to its worker; it waits in its trigger's queue");
             }
             DoorParked::QueueFull => {
-                tracing::warn!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event's worker could not be reached and its trigger's queue is full; it is not taken");
+                tracing::warn!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event was not handed to its worker and its trigger's queue is full; it is not taken");
                 return Ok(Delivered::NoRoom);
             }
             DoorParked::Gone | DoorParked::TakesNoWork => {
@@ -251,7 +258,7 @@ impl FireSignalSink {
                 dedup_key: Some(format!("fire:{fire_id}")),
                 run_id: Some(run_id),
                 tenant_id: tenant_id.to_string(),
-                payload: serde_json::to_value(weft_task_store::kinds::FireSignalPayload {
+                payload: serde_json::to_value(weft_task_wire::kinds::FireSignalPayload {
                     token: token.to_string(),
                     run_id,
                     value,

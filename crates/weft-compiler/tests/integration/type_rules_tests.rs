@@ -6,34 +6,29 @@
 //! optional inputs needs, and the words `file` and `asset` as plain
 //! values.
 
-use weft_catalog::{stdlib_root, FsCatalog};
 use weft_compiler::enrich::enrich_collecting;
 use weft_compiler::enrich::EnrichPolicy;
 use weft_compiler::validate::validate;
 use weft_compiler::weft_compiler::IncludeMode;
-use crate::rig::compile_with_mode;
+use crate::rig::{compile_with_mode, stdlib};
 use weft_compiler::{CompileFs, Diagnostic};
 use weft_core::weft_type::WeftType;
-
-fn catalog() -> FsCatalog {
-    FsCatalog::discover(&stdlib_root().expect("stdlib root")).expect("stdlib catalog")
-}
 
 /// Compile, enrich and validate `source` read from `fs`: every message
 /// any stage produced, with the project.
 fn check_in(source: &str, fs: CompileFs) -> (weft_core::ProjectDefinition, Vec<String>, Vec<Diagnostic>) {
-    let catalog = catalog();
+    let catalog = stdlib();
     let mut project = match compile_with_mode(source, uuid::Uuid::new_v4(), fs, IncludeMode::Full, None) {
         Ok(project) => project,
         Err(errors) => panic!("compile failed: {errors:?}"),
     };
     let enrich_errors = catalog
         .type_registry()
-        .scoped(|| enrich_collecting(&mut project, &catalog, EnrichPolicy::Strict))
+        .scoped(|| enrich_collecting(&mut project, catalog, EnrichPolicy::Strict))
         .into_iter()
         .map(|e| e.message)
         .collect();
-    let diagnostics = validate(&project, &catalog);
+    let diagnostics = validate(&project, catalog);
     (project, enrich_errors, diagnostics)
 }
 

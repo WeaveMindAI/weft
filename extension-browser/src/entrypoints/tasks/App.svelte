@@ -12,6 +12,7 @@
     type FormField,
     type PendingTask,
   } from '../../lib/api';
+  import { badgeCount, showBadge, waitingCount } from '../../lib/badge';
   import { singleFlight } from '../../lib/single-flight';
   import ChatHistory from './ChatHistory.svelte';
 
@@ -148,6 +149,8 @@
     const focusedToken = currentTask?.token ?? null;
     try {
       const result = await fetchPendingTasks({ timeoutMs: 10000 });
+      // The icon says what this list says, from the same answer.
+      void showBadge(badgeCount(result));
       allTasks = result.tasks;
       configuredCount = result.configured.length;
       // A task absent from the list is only PROVEN gone when every
@@ -356,6 +359,9 @@
     const wasFocused = currentIndex === idx;
     const remaining = allTasks.filter((t) => t.token !== token);
     allTasks = remaining;
+    // One fewer waiting: the icon says so now, not at the next fetch
+    // (which, on a browser with no timer, is the next time a page opens).
+    void showBadge(waitingCount(remaining));
     if (remaining.length === 0) {
       currentIndex = -1;
       justFinished = true;

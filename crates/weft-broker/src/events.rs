@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::Router;
 use base64::Engine as _;
-use weft_core::jwt::jwk::JwkSet;
+use weft_jwt::jwk::JwkSet;
 use serde_json::Value;
 
 use weft_core::access::events::{check_jwks_url, read_path, EventsSpec, Handshake, VerifyKind};
@@ -35,7 +35,7 @@ use weft_broker_client::protocol::{
 use crate::handlers::{internal, unavailable_or_internal};
 use crate::auth::{AuthedCaller, Role};
 use crate::state::BrokerState;
-use weft_core::wire_shape::Json;
+use crate::wire_shape::Json;
 
 type ApiError = (StatusCode, String);
 
@@ -780,7 +780,7 @@ async fn verify_identity_token(
     issuers: &[String],
     jwks_url: &str,
 ) -> Result<IdentityClaims, VerifyError> {
-    let mut validation = weft_core::jwt::Validation::new(weft_core::jwt::Algorithm::RS256);
+    let mut validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
     validation.set_audience(audiences);
     validation.set_issuer(issuers);
     decode_jwt(token, &validation, jwks_url).await
@@ -793,13 +793,13 @@ async fn verify_identity_token(
 /// claims is theirs.
 pub(crate) async fn decode_jwt<T: serde::de::DeserializeOwned>(
     token: &str,
-    validation: &weft_core::jwt::Validation,
+    validation: &weft_jwt::Validation,
     jwks_url: &str,
 ) -> Result<T, VerifyError> {
     // Checked here, on the address about to be fetched: a gated route's
     // comes off its connection's stored values, unknown until now.
     check_jwks_url(jwks_url).map_err(VerifyError::UnusableKeyAddress)?;
-    let header = weft_core::jwt::decode_header(token)
+    let header = weft_jwt::decode_header(token)
         .map_err(|e| VerifyError::BadIdentityToken(format!("unreadable header: {e}")))?;
     let kid = header
         .kid
@@ -811,9 +811,9 @@ pub(crate) async fn decode_jwt<T: serde::de::DeserializeOwned>(
     let jwk = jwks
         .find(&kid)
         .ok_or_else(|| VerifyError::BadIdentityToken("unknown signing key".into()))?;
-    let key = weft_core::jwt::DecodingKey::from_jwk(jwk)
+    let key = weft_jwt::DecodingKey::from_jwk(jwk)
         .map_err(|e| VerifyError::BadIdentityToken(format!("unusable key: {e}")))?;
-    let data = weft_core::jwt::decode::<T>(token, &key, validation)
+    let data = weft_jwt::decode::<T>(token, &key, validation)
         .map_err(|e| VerifyError::BadIdentityToken(format!("{e}")))?;
     Ok(data.claims)
 }
@@ -945,7 +945,7 @@ mod tests {
     /// to be fetched, before anything of the token is read.
     #[tokio::test]
     async fn an_http_key_address_is_refused_before_any_fetch() {
-        let validation = weft_core::jwt::Validation::new(weft_core::jwt::Algorithm::RS256);
+        let validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
         let err = decode_jwt::<Value>("not.a.token", &validation, "http://issuer.example/jwks.json").await.unwrap_err();
         assert!(matches!(err, VerifyError::UnusableKeyAddress(_)), "{err}");
     }

@@ -1,5 +1,5 @@
-// The guard on a node's display, shared by every host so they cannot
-// fork on what a renderable item is.
+// The guard on a node's display: the one rule for what a renderable
+// item is, for the extension and the webview alike.
 //
 // Both producers (an infra node's container, the listener kind holding
 // a trigger's signal) serve the same shape on `/live`, and the

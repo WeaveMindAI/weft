@@ -22,8 +22,8 @@ use weft_core::signal as core_signal;
 use weft_core::signal::listener_protocol::StartMode;
 use weft_task_store::db::Client as _;
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
-use weft_task_store::RegisterSignalPayload;
+use weft_task_wire::tasks::Task;
+use weft_task_wire::RegisterSignalPayload;
 
 use crate::state::DispatcherState;
 
@@ -905,7 +905,7 @@ mod tests {
     /// it, so the wait's token names no row and no two branches share one.
     #[test]
     fn each_branch_of_a_wait_has_a_token_of_its_own() {
-        let payload = weft_task_store::RegisterSignalPayload {
+        let payload = weft_task_wire::RegisterSignalPayload {
             run_id: weft_core::RunId::from_u128(1),
             node_id: "answerIt".into(),
             frames: Default::default(),

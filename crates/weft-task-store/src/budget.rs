@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use crate::db::{Client, Session};
-use weft_platform_traits::CoreRole;
+use weft_process::CoreRole;
 
 /// Connections kept back for whoever else opens the database: a person's
 /// `psql`, a migration the install workflow runs, a test's own pool, the

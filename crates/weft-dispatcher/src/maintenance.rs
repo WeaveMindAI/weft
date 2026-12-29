@@ -274,7 +274,7 @@ async fn lift_under_way(pool: &Pool) -> anyhow::Result<Option<uuid::Uuid>> {
     Ok(pool
         .scalar_opt(
             "SELECT id FROM task WHERE kind = $1 AND status IN ('pending', 'claimed') LIMIT 1",
-            &[&weft_task_store::TaskKind::MaintenanceLift.as_str()],
+            &[&weft_task_wire::TaskKind::MaintenanceLift.as_str()],
         )
         .await?)
 }
@@ -404,7 +404,7 @@ pub async fn follow(
         .scalar_opt("SELECT kind FROM task WHERE id = $1", &[&task])
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read the task: {e}")))?;
-    if kind.as_deref() != Some(weft_task_store::TaskKind::MaintenanceLift.as_str()) {
+    if kind.as_deref() != Some(weft_task_wire::TaskKind::MaintenanceLift.as_str()) {
         return Err((StatusCode::NOT_FOUND, format!("no lift {task} to follow (a finished one is forgotten after an hour)")));
     }
     let outcome = weft_task_store::terminal::wait_for_terminal_before(&state.pg_pool, &state.signals, task, hold.hold(&state.stopping))

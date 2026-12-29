@@ -278,8 +278,9 @@ fn validate(documents: &[&Document]) -> anyhow::Result<()> {
 
 /// The version each column was last carried to, read without a lock: the
 /// one thing a boot with nothing to do pays. The ledger is the schema
-/// guard's own table, so it is there once the schema is.
-async fn recorded(db: &impl Client) -> anyhow::Result<HashMap<(String, String), Version>> {
+/// guard's own table, so it is there once the schema is. It also holds
+/// the columns a carry of its own brought forward ([`record_carried`]).
+pub async fn recorded(db: &impl Client) -> anyhow::Result<HashMap<(String, String), Version>> {
     Ok(db
         .all::<(String, String, Version)>("SELECT table_name, column_name, version FROM weft_document_version", &[])
         .await?
@@ -554,10 +555,19 @@ async fn record(tx: &Transaction<'_>, document: &Document) -> anyhow::Result<()>
             .await
             .map_err(|e| e.context(format!("{}: re-derive what other columns hold of it", document.name())))?;
     }
+    record_carried(tx, document.table, document.column, document.version()).await
+}
+
+/// Write down that `table.column` was carried to `version`, in the
+/// transaction that carried it. For a [`Document`] the boot does this
+/// itself; a column no document's steps can carry (a sealed one, which
+/// only the code holding its key reads) is brought forward by a carry of
+/// its own, which records it here so no later boot walks the rows again.
+pub async fn record_carried(tx: &Transaction<'_>, table: &str, column: &str, version: Version) -> anyhow::Result<()> {
     tx.execute(
         "INSERT INTO weft_document_version (table_name, column_name, version) VALUES ($1, $2, $3) \
          ON CONFLICT (table_name, column_name) DO UPDATE SET version = EXCLUDED.version",
-        &[&document.table, &document.column, &document.version()],
+        &[&table, &column, &version],
     )
     .await?;
     Ok(())

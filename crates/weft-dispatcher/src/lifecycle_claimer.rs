@@ -28,7 +28,8 @@
 use anyhow::Result;
 use weft_broker_client::lifecycle_command::ISSUED_WAKE;
 use weft_task_store::db::{self, Client as _, Pool};
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn, SAFETY_POLL_INTERVAL};
+use weft_task_store::drain::{DrainLoop, DrainStep, SAFETY_POLL_INTERVAL};
+use weft_task_wire::wake::WakeOn;
 
 use crate::infra_lifecycle_command::InfraLifecycleVerb;
 use crate::state::DispatcherState;

@@ -24,19 +24,19 @@ use weft_listener::ListenerConfig;
 struct FakeTasks;
 
 #[async_trait::async_trait]
-impl weft_task_store::TaskStoreClient for FakeTasks {
+impl weft_task_wire::TaskStoreClient for FakeTasks {
 
     async fn enqueue_dedup(
         &self,
-        _: weft_task_store::tasks::NewTask,
-    ) -> anyhow::Result<weft_task_store::tasks::DedupOutcome> {
+        _: weft_task_wire::tasks::NewTask,
+    ) -> anyhow::Result<weft_task_wire::tasks::DedupOutcome> {
         unreachable!("an entry's event never becomes a task")
     }
     async fn wait_for_terminal(
         &self,
         _: uuid::Uuid,
         _: std::time::Duration,
-    ) -> anyhow::Result<weft_task_store::tasks::TaskOutcome> {
+    ) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
         unreachable!("not used by the serving side")
     }
 }
@@ -170,7 +170,7 @@ async fn spawn_broker_with(values: Value) -> String {
     .route(
             "/v1/signal/fire_target",
             // This project's door may wait two minutes for a free slot.
-            post(|| async { axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": false, "door": { "address": "http://worker.test", "waits_secs": 120 } })) }),
+            post(|| async { axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": false, "address": "http://worker.test" })) }),
         );
     tokio::spawn(async move { axum::serve(listener, weft_broker_client::line::server::with_line(app)).await.unwrap() });
     format!("http://{addr}")
@@ -218,9 +218,9 @@ fn listener_state(run_id: &str, broker_base: String, doors: Arc<FakeDoors>) -> L
         weft_broker_client::BrokerLink::new(
             broker_base,
             weft_broker_client::TokenSource::role(
-                Arc::new(weft_platform_traits::FixedToken("test-token".into())),
+                Arc::new(weft_process::FixedToken("test-token".into())),
                 format!("test-listener-{run_id}"),
-                weft_platform_traits::CoreRole::Listener,
+                weft_process::CoreRole::Listener,
             ),
         ),
         Arc::new(weft_platform_traits::FakeAlarm::new()),
@@ -443,15 +443,6 @@ async fn run_scenario() {
         assert_eq!(fires[0].payload, Value::String("* 4 EXISTS".into()));
         assert_eq!(fires[0].token, Value::String(sig_token.clone()));
     }
-    // The listener waits for the worker's answer longer than the door it
-    // calls may wait for a free slot (120 seconds for this project, said
-    // with its address): at the door's own limit it would give up, and
-    // queue the event, at the moment the door starts the run.
-    let door_waits = std::time::Duration::from_secs(120);
-    let within = doors.within.lock().unwrap()[0];
-    assert_eq!(within, weft_core::door_fire::first_line_within(door_waits));
-    assert!(within > door_waits, "{within:?}");
-
     // A steady-state line that does not match stays quiet.
     peer.downlink.send("* OK still here".into()).await.unwrap();
     peer.downlink.send("* 5 RECENT".into()).await.unwrap();
@@ -597,15 +588,12 @@ async fn a_connection_needing_a_reconnect_stops_the_held_signal() {
 #[derive(Default)]
 struct FakeDoors {
     fired: Mutex<Vec<weft_core::door_fire::DoorFire>>,
-    /// How long each hand-over was given to hear the worker's answer.
-    within: Mutex<Vec<std::time::Duration>>,
     failing: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl weft_listener::fire_sink::WorkerDoors for FakeDoors {
-    async fn fire(&self, _: uuid::Uuid, address: &str, fire: &weft_core::door_fire::DoorFire, within: std::time::Duration) -> anyhow::Result<weft_core::door_fire::Fired> {
-        self.within.lock().unwrap().push(within);
+    async fn fire(&self, _: uuid::Uuid, address: &str, fire: &weft_core::door_fire::DoorFire) -> anyhow::Result<weft_core::door_fire::Fired> {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("no worker answers at {address}");
         }

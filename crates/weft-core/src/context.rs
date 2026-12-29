@@ -119,7 +119,7 @@ pub use crate::node::ERROR_PORT;
 
 /// The message a failed body hands to [`ERROR_PORT`] if it is caught,
 /// or `None` for a failure that is never caught. An outcome of the
-/// firing (a [`WeftError::NodeFailed`], a [`WeftError::Runtime`], a
+/// firing (a [`WeftError::NodeFailed`], a [`WeftError::FileGone`], a [`WeftError::Runtime`], a
 /// wait it gave up, [`WeftError::WaitGaveUp`], or a need the machine
 /// lost since the program was checked, [`WeftError::NeedMissing`]) may
 /// be caught; a bad config, input or type, a suspension and a cancel
@@ -132,7 +132,7 @@ pub use crate::node::ERROR_PORT;
 /// infra apply), and `handle_node_failure` routes it like any other.
 pub fn catchable_message(error: &WeftError) -> Option<String> {
     match error {
-        WeftError::NodeFailed(message) | WeftError::WaitGaveUp(message) => Some(message.clone()),
+        WeftError::NodeFailed(message) | WeftError::FileGone(message) | WeftError::WaitGaveUp(message) => Some(message.clone()),
         WeftError::Runtime(error) => Some(format!("{error:#}")),
         WeftError::NeedMissing(_) => Some(error.to_string()),
         WeftError::Config(_)
@@ -2767,21 +2767,62 @@ impl StorageHandle {
         ty: &WeftType,
         policy: crate::storage::media::ExternalizePolicy,
     ) -> WeftResult<serde_json::Value> {
-        use crate::storage::media::MediaForm;
-        crate::storage::media::map_stored_files(value, ty, |slot| async move {
-            let external = match policy.form(slot.kind) {
-                // Url is a PREFERENCE: a link only helps the consumer
-                // when the open internet can fetch it, so the slot
-                // falls back to inline bytes when the link is not public.
-                MediaForm::Url => self.external_file(&slot.handle).await?.url,
-                MediaForm::Inline => {
-                    let (meta, bytes) = self.get_bytes(&slot.handle).await?;
-                    crate::storage::media::data_url(&meta.mime_type, &bytes)
-                }
+        crate::storage::media::map_stored_files(value, ty, |slot| async move { self.external_slot(&slot, policy).await }).await
+    }
+
+    /// [`Self::externalize`] for a value that names files stored long
+    /// ago (a document kept across runs, whose files may have been
+    /// deleted since): a file the store no longer holds
+    /// ([`WeftError::FileGone`]) does not fail the call. Its slot is left
+    /// as it is, the stored-file value still in it, and it comes back in
+    /// the list, each distinct file once, so the caller decides what
+    /// stands in its place before the value goes anywhere, or fails with
+    /// the file's own failure. Any other failure (storage refusing, or
+    /// not answering) fails the call.
+    pub async fn externalize_existing(
+        &self,
+        value: &serde_json::Value,
+        ty: &WeftType,
+        policy: crate::storage::media::ExternalizePolicy,
+    ) -> WeftResult<(serde_json::Value, Vec<crate::storage::media::GoneFile>)> {
+        use crate::storage::media::{classify_media_slot, GoneFile, MediaSlotContent, StoredSlot};
+        let mut external = std::collections::HashMap::new();
+        let mut gone = Vec::new();
+        for slot in crate::storage::media::media_slots(value, ty) {
+            let (handle, kind) = match classify_media_slot(&slot).map_err(WeftError::Input)? {
+                MediaSlotContent::Stored { handle, kind } => (handle, kind),
+                MediaSlotContent::DataUrl { .. } | MediaSlotContent::ExternalUrl(_) => continue,
             };
-            Ok(serde_json::Value::String(external))
-        })
-        .await
+            let file = StoredSlot { handle, kind, value: slot };
+            match self.external_slot(&file, policy).await {
+                Ok(material) => {
+                    external.insert(file.value.to_string(), material);
+                }
+                Err(failure @ WeftError::FileGone(_)) => gone.push(GoneFile { file, failure }),
+                Err(failure) => return Err(failure),
+            }
+        }
+        Ok((crate::storage::media::substitute_media(value, ty, &external), gone))
+    }
+
+    /// One stored file in the external form `policy` picks for its kind.
+    async fn external_slot(
+        &self,
+        slot: &crate::storage::media::StoredSlot,
+        policy: crate::storage::media::ExternalizePolicy,
+    ) -> WeftResult<serde_json::Value> {
+        use crate::storage::media::MediaForm;
+        let external = match policy.form(slot.kind) {
+            // Url is a PREFERENCE: a link only helps the consumer
+            // when the open internet can fetch it, so the slot
+            // falls back to inline bytes when the link is not public.
+            MediaForm::Url => self.external_file(&slot.handle).await?.url,
+            MediaForm::Inline => {
+                let (meta, bytes) = self.get_bytes(&slot.handle).await?;
+                crate::storage::media::data_url(&meta.mime_type, &bytes)
+            }
+        };
+        Ok(serde_json::Value::String(external))
     }
 
     /// The inverse of [`Self::externalize`]: bring every media slot of
@@ -3255,6 +3296,7 @@ mod caught_failure_tests {
     fn every_kind() -> Vec<(WeftError, bool)> {
         vec![
             (WeftError::NodeFailed("x".into()), true),
+            (WeftError::FileGone("x".into()), true),
             (WeftError::WaitGaveUp("x".into()), true),
             (WeftError::Runtime(anyhow::anyhow!("x")), true),
             (WeftError::NeedMissing("x".into()), true),
@@ -3658,6 +3700,9 @@ mod value_bag_tests {
         async fn storage_put_from_url(&self, _: &crate::storage::StorageScope, _: Option<&str>, _: &str, _: Option<&str>, _: Option<&str>, _: Option<crate::storage::KeepTtl>) -> WeftResult<Value> { unreachable!() }
         async fn storage_get(&self, key: &str, _: Option<crate::storage::ByteRange>) -> WeftResult<(crate::storage::StoredFileMeta, crate::storage::ByteStream)> {
             self.note(format!("get {key}"));
+            if key.ends_with("/gone") {
+                return Err(crate::storage::file_gone(&crate::storage::gone_message(key)));
+            }
             // `stalled`: a store that sends one chunk and then nothing.
             if key == "stalled" {
                 let first = futures::stream::once(async { Ok(bytes::Bytes::from_static(b"p")) });
@@ -3684,6 +3729,14 @@ mod value_bag_tests {
         async fn storage_keep(&self, _: &str, _: crate::storage::KeepTtl) -> WeftResult<()> { unreachable!() }
         async fn storage_link(&self, key: &str, ttl_secs: Option<u64>, reach: crate::storage::LinkReach) -> WeftResult<crate::storage::LinkAnswer> {
             self.note(format!("link {key} {ttl_secs:?} {reach:?}"));
+            // `<...>/gone`: a file the store no longer holds; `<...>/down`:
+            // a store that does not answer.
+            if key.ends_with("/gone") {
+                return Err(crate::storage::file_gone(&crate::storage::gone_message(key)));
+            }
+            if key.ends_with("/down") {
+                return Err(WeftError::NodeFailed(format!("storage: link: error sending request for {key}")));
+            }
             let link = match reach {
                 crate::storage::LinkReach::Internal => crate::storage::FileLink { url: format!("http://store/{key}"), public: false },
                 crate::storage::LinkReach::Container => crate::storage::FileLink { url: format!("http://containers/{key}"), public: false },
@@ -3896,6 +3949,37 @@ mod value_bag_tests {
             .unwrap();
         let s = out.as_str().unwrap();
         assert!(s.starts_with("data:image/png;base64,"), "{s}");
+    }
+
+    /// A value naming files stored long ago: the ones still there come
+    /// out external, a file the store no longer holds comes back in the
+    /// list with its slot untouched and its own failure, whichever form
+    /// its kind takes, and a store that does not answer fails the call.
+    #[tokio::test]
+    async fn externalize_existing_hands_back_the_files_that_are_gone() {
+        use crate::storage::media::{ExternalizePolicy, MediaForm};
+        let image = |key: &str| crate::storage::StoredFile::from(&probe_meta(key)).to_value();
+        let ty = WeftType::parse("List[Image]").unwrap();
+        let storage = probe_ctx(Arc::new(StorageProbeHandle::new(true))).storage(crate::storage::StorageScope::Project);
+        let gone = image("run/r1/gone");
+        let value = json!([image("project/p1/img1"), gone, gone]);
+
+        for policy in [ExternalizePolicy::urls(), ExternalizePolicy { image: MediaForm::Inline, ..ExternalizePolicy::urls() }] {
+            let (out, missing) = storage.externalize_existing(&value, &ty, policy).await.unwrap();
+            assert!(out[0].is_string(), "{out}");
+            assert_eq!((&out[1], &out[2]), (&gone, &gone), "the slot keeps its stored-file value");
+            assert_eq!(missing.len(), 1, "each distinct file once");
+            assert_eq!(missing[0].file.value, gone);
+            assert_eq!(missing[0].file.kind, crate::weft_type::FileKind::Image);
+            assert!(matches!(&missing[0].failure, WeftError::FileGone(said) if said.starts_with("storage: File 'run/r1/gone' is no longer available")), "{:?}", missing[0].failure);
+        }
+
+        let failed = storage.externalize(&value, &ty, ExternalizePolicy::urls()).await.unwrap_err();
+        assert!(matches!(failed, WeftError::FileGone(_)), "the plain verb fails with the file's failure: {failed:?}");
+
+        let down = json!([gone, image("project/p1/down")]);
+        let failed = storage.externalize_existing(&down, &ty, ExternalizePolicy::urls()).await.unwrap_err();
+        assert!(matches!(&failed, WeftError::NodeFailed(said) if said.contains("error sending request")), "{failed:?}");
     }
 
     /// A file value whose handle is a url (what `@asset("https://...")`

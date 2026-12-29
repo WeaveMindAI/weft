@@ -36,7 +36,7 @@ use weft_core::{AccessSpec, AppRegistration};
 use crate::app_provider::{resolve_shared_app, AppProvider};
 use crate::auth::control_plane;
 use crate::state::BrokerState;
-use weft_core::wire_shape::Json;
+use crate::wire_shape::Json;
 
 type ApiError = (StatusCode, String);
 
@@ -396,7 +396,8 @@ fn substitute_permissions(payload: &Value, permissions: &[String]) -> Value {
 }
 
 /// POST /v1/access/admin/oauth/complete: the code-for-token exchange
-/// (plus the spec's test call) behind the browser consent.
+/// (plus the spec's test call) behind the browser consent, or the
+/// provider's refusal of it, parked the same way.
 async fn oauth_complete(
     State(state): State<Arc<BrokerState>>,
     headers: HeaderMap,
@@ -405,7 +406,7 @@ async fn oauth_complete(
     control_plane(&state, &headers).await?;
     // The state is claimed, the connection written and the result parked
     // one statement at a time.
-    weft_access_store::complete_oauth(&state.pool, &req.state, &req.code)
+    weft_access_store::complete_oauth(&state.pool, &req.state, &req.said)
         .await
         .map(Json)
         .map_err(crate::handlers::store_err_after_writes)

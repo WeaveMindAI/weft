@@ -105,46 +105,6 @@ impl RoomWait {
     }
 }
 
-#[cfg(test)]
-mod room_tests {
-    use super::RoomWait;
-    use std::time::Duration;
-
-    async fn told(room: &RoomWait) -> bool {
-        tokio::time::timeout(Duration::from_millis(50), room.made()).await.is_ok()
-    }
-
-    /// The queue can be found full, drained and announced as having room
-    /// before the task learns its offer was refused. That telling is the
-    /// one the task waits for, so it is there when the task listens. A
-    /// telling during an offer that found room is nobody's.
-    #[tokio::test]
-    async fn room_made_while_an_offer_is_under_way_is_heard_by_the_task_it_was_refused() {
-        let room = RoomWait::default();
-        assert!(!room.waits(), "a task that offers nothing is never told");
-        room.make();
-        assert!(!told(&room).await);
-
-        room.offering();
-        assert!(room.waits(), "the process sees the offer under way");
-        room.make();
-        // The offer comes back refused, and the task listens.
-        assert!(told(&room).await, "told of the room made during its offer");
-        assert!(!told(&room).await, "once");
-
-        room.offering();
-        room.make();
-        room.asked();
-        assert!(!told(&room).await, "an offer that found room has nothing to ask again");
-
-        room.offering();
-        assert!(!told(&room).await, "refused, and no room yet");
-        room.make();
-        assert!(told(&room).await);
-        assert!(!room.waits());
-    }
-}
-
 /// Which registrations of a token a stop reaches. A token can be
 /// registered again (a resume's token is fixed), so a stop sent for one
 /// registration can arrive after a newer one came up under the same
@@ -750,4 +710,44 @@ pub async fn rehydrate(
         }
     }
     Ok(failed)
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::RoomWait;
+    use std::time::Duration;
+
+    async fn told(room: &RoomWait) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), room.made()).await.is_ok()
+    }
+
+    /// The queue can be found full, drained and announced as having room
+    /// before the task learns its offer was refused. That telling is the
+    /// one the task waits for, so it is there when the task listens. A
+    /// telling during an offer that found room is nobody's.
+    #[tokio::test]
+    async fn room_made_while_an_offer_is_under_way_is_heard_by_the_task_it_was_refused() {
+        let room = RoomWait::default();
+        assert!(!room.waits(), "a task that offers nothing is never told");
+        room.make();
+        assert!(!told(&room).await);
+
+        room.offering();
+        assert!(room.waits(), "the process sees the offer under way");
+        room.make();
+        // The offer comes back refused, and the task listens.
+        assert!(told(&room).await, "told of the room made during its offer");
+        assert!(!told(&room).await, "once");
+
+        room.offering();
+        room.make();
+        room.asked();
+        assert!(!told(&room).await, "an offer that found room has nothing to ask again");
+
+        room.offering();
+        assert!(!told(&room).await, "refused, and no room yet");
+        room.make();
+        assert!(told(&room).await);
+        assert!(!room.waits());
+    }
 }

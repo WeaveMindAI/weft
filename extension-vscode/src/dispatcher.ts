@@ -16,8 +16,9 @@ export interface SseSubscription {
 export const INSTALL_ANSWER_HEADER = 'x-weft-install';
 
 export class SseRefused extends Error {
-    constructor(url: string, readonly status: number, readonly fromInstall: boolean) {
-        super(`SSE ${url}: ${status}`);
+    /** `said` is the answer's own words, when it had any. */
+    constructor(url: string, readonly status: number, readonly fromInstall: boolean, readonly said = '') {
+        super(`SSE ${url}: ${status}${said ? ` (${said})` : ''}`);
     }
 }
 
@@ -50,7 +51,8 @@ function subscribeSse(
                 signal: controller.signal,
             });
             if (!res.ok || !res.body) {
-                throw new SseRefused(url, res.status, res.headers.has(INSTALL_ANSWER_HEADER));
+                const said = res.ok ? '' : (await res.text()).trim().slice(0, 300);
+                throw new SseRefused(url, res.status, res.headers.has(INSTALL_ANSWER_HEADER), said);
             }
             if (!closed) onOpen?.();
             const reader = res.body.getReader();

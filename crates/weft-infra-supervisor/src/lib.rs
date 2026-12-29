@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use weft_platform_traits::clock::Clock;
+use weft_process::clock::Clock;
 use weft_platform_traits::InfraHost;
 
 pub mod broker_ops;
@@ -29,7 +29,6 @@ pub mod inside;
 pub mod lifecycle;
 pub mod ownership;
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod testing;
 
 /// Cloneable state threaded through the loops.
