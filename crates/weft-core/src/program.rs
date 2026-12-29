@@ -488,8 +488,7 @@ pub struct CleanRequest {
 }
 
 /// One run, as the runs listing shows it.
-// SYNC: RunSummary <-> weavemind/website/src/routes/(app)/executions/+page.ts (Execution),
-//       extension-vscode/src/sidebar/runs.ts (RunSummary)
+// SYNC: RunSummary <-> extension-vscode/src/sidebar/runs.ts (RunSummary)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSummary {
@@ -535,8 +534,7 @@ pub struct RunSummary {
 /// One page of runs plus the total number matching the same filters
 /// (ignoring limit/offset), so a consumer can render page controls without a
 /// second count round-trip.
-// SYNC: RunPage <-> extension-vscode/src/sidebar/runs.ts (RunPage),
-//       weavemind/website/src/routes/(app)/executions/+page.ts (ExecutionPage, in the weavemind repo)
+// SYNC: RunPage <-> extension-vscode/src/sidebar/runs.ts (RunPage)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunPage {

@@ -88,24 +88,12 @@ function toTemplate(entry: CatalogEntry): NodeTemplate {
 }
 
 // Reactive registry. Svelte 5's $state proxy tracks property
-// mutations; components that read NODE_TYPE_CONFIG[type] or call
-// getAllNodes() inside $derived get re-run when registerCatalog
-// adds entries.
+// mutations; components that read NODE_TYPE_CONFIG[type] inside
+// $derived get re-run when registerCatalog adds entries.
 const registry: Record<string, NodeTemplate> = $state({});
 
 export const NODE_TYPE_CONFIG = registry;
 
-/** Reactive view over the registry. Svelte rejects exporting
- *  $derived directly from a module (runtime scope doesn't exist
- *  outside components) so we export accessors instead. Call inside
- *  a $derived to track updates. */
-export function getAllNodes(): NodeTemplate[] {
-	return Object.values(registry);
-}
-
-export function getAllNodeTypes(): string[] {
-	return Object.keys(registry);
-}
 
 /** The service recipe for `service`, from whichever access node
  *  declares it (each service's recipe lives on exactly one access

@@ -1,5 +1,5 @@
 // The `weft` command a lifecycle verb from the graph runs. The webview
-// says what the person picked (`LifecycleAction`); every host spells it
+// says what the person picked (`LifecycleAction`); the extension spells it
 // as the CLI's verb and flags through here, so the flags exist once.
 
 import type { InstanceTarget, LifecycleAction, TakeDownChoice } from './protocol';

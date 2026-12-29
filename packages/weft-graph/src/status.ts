@@ -1,9 +1,8 @@
 // THE one parse of the dispatcher's
 // `/projects/{id}/status` payload (identical whether it arrives via
-// `weft status --json` on the CLI or a direct HTTP fetch). Every host
-// (the VS Code extension, a browser-based editor) builds its
-// `ActionAvailability` snapshot AND its `BackendSnapshot` through
-// here, so the mapping can never fork between them.
+// `weft status --json` on the CLI or a direct HTTP fetch). The VS Code
+// extension builds its `ActionAvailability` snapshot AND its
+// `BackendSnapshot` through here, so the two can never disagree.
 
 import type {
   ActionAvailability,
@@ -100,7 +99,7 @@ export function parseTransition(raw: unknown): ProjectTransition {
 
 /// The honest snapshot for a project the dispatcher doesn't know yet
 /// (first graph open, post-wipe): empty verb list (starter verbs light
-/// from graph shape), everything at rest. Hosts return this instead of
+/// from graph shape), everything at rest. Returned instead of
 /// faking a verb list when the status fetch 404s.
 export function emptyActionAvailability(): ActionAvailability {
   return {
@@ -211,7 +210,7 @@ export function parseRunning(raw: RawStatusPayload): GoingRun[] {
 }
 
 /// The bar before any status has arrived: nothing offered, nothing
-/// running. Every host starts from this one value.
+/// running.
 export function idleActionBarState(): ActionBarState {
   return {
     backend: backendFromSnapshot(emptyActionAvailability()),

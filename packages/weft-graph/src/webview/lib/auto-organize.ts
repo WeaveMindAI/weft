@@ -5,10 +5,10 @@
 
 import ELK from 'elkjs/lib/elk.bundled.js';
 import type { NodeInstance, Edge } from './types';
-import { isContainerNodeType, isLoopNodeType, containerHasConfigStrip, acceptsLiteral, declaredHomeValue } from './types';
-import { CONFIG_STRIP_BAR_PX, containerPaddingPx, expandedContainerMinPx } from './constants/container-layout';
+import { isContainerNodeType, acceptsLiteral } from './types';
+import { GROUP_PORT_GAP_PX, GROUP_PORT_ROW_PX, containerPaddingPx, expandedContainerMinPx } from './constants/container-layout';
 import { outputRows } from './utils/input-field';
-import { configStripOpenPx, containerStripFields } from './utils/config-strip';
+import { configStripPx as stripPxOf } from './utils/container-chrome';
 import { measureTextWidth, stripFonts } from './utils/measure-text';
 import { ERROR_PORT, SHOULD_FLOW_PORT, SHOULD_NOT_FLOW_PORT, isGatePort } from '../../protocol';
 
@@ -26,6 +26,9 @@ export async function autoOrganize(
 	// The width each expanded container draws at before this layout (its
 	// `boxWidth`), which its config strip wraps its text in.
 	boxWidths?: Map<string, number>,
+	// The size a person gave an open container by hand: it comes out at
+	// least that big, and the boxes around it are placed for that.
+	chosenSizes?: ReadonlyMap<string, { width: number; height: number }>,
 ): Promise<AutoOrganizeResult> {
 	const positions = new Map<string, { x: number; y: number }>();
 	// The width each container's strip is measured at: the one it draws at
@@ -318,27 +321,28 @@ export async function autoOrganize(
 	 *  padding and side-port Y offsets add this so children never sit on
 	 *  the strip. */
 	function configStripPx(nodeId: string): number {
-		// In simplified view the config strip is not drawn (GroupNode gates it
-		// on !data.simplified), so it occupies zero vertical space. Reserving the
-		// open-strip height here would push the first child row down by ~220px with
-		// nothing to fill it: the phantom top gap above a simplified loop's body.
-		if (simplified) return 0;
 		const node = projectNodes.find(n => n.id === nodeId);
-		const literals = (node as { portLiterals?: Record<string, unknown> } | undefined)?.portLiterals;
-		if (!node || !containerHasConfigStrip(node.nodeType, literals, node.metadataPorts, node.metadataInputs)) return 0;
-		const configOpen = (node.config as Record<string, unknown> | undefined)?.configOpen === true;
-		if (!configOpen) return CONFIG_STRIP_BAR_PX;
-		// The open strip worked out from its content at the width the box
-		// draws at, the same way and at the same width GroupNode sizes it
-		// (`configStripOpenPx`), so the reserved space is the strip drawn.
-		const width = stripWidths.get(nodeId) ?? expandedContainerMinPx(false).w;
-		return configStripOpenPx({
-			scope: nodeId,
-			fields: containerStripFields(nodeId, isLoopNodeType(node.nodeType), literals ?? {}, node.inputs ?? []),
-			valueOf: (field) => declaredHomeValue(literals, node.config, field),
-			metadataPorts: node.metadataPorts,
-			metadataInputs: node.metadataInputs,
-		}, width, measureTextWidth, stripFonts());
+		if (!node) return 0;
+		// At the width the box draws at, the same way GroupNode and the
+		// arrangement size it (`stripPxOf`), so the room kept is the strip
+		// drawn.
+		return stripPxOf(
+			{
+				id: nodeId,
+				nodeType: node.nodeType,
+				inputs: node.inputs ?? [],
+				outputs: node.outputs ?? [],
+				portLiterals: (node as { portLiterals?: Record<string, unknown> }).portLiterals,
+				config: node.config as Record<string, unknown> | undefined,
+				metadataPorts: node.metadataPorts,
+				metadataInputs: node.metadataInputs,
+			},
+			simplified,
+			(node.config as Record<string, unknown> | undefined)?.configOpen === true,
+			stripWidths.get(nodeId) ?? expandedContainerMinPx(false).w,
+			measureTextWidth,
+			stripFonts(),
+		);
 	}
 
 	function paddingForGroup(groupId: string): string {
@@ -346,10 +350,10 @@ export async function autoOrganize(
 	}
 
 	// Port Y position constants (must match CSS in GroupNode.svelte and ProjectNode.svelte)
-	// Expanded group: ports start at top:40px + 4px padding, each ~30px tall with 6px gap
+	// Expanded group: ports start at top:40px + 4px padding, one row
+	// (`GROUP_PORT_ROW_PX`) apart.
 	const GROUP_PORT_START_Y = 44;  // top(40) + padding(4)
-	const GROUP_PORT_HEIGHT = 30;   // label row + dots
-	const GROUP_PORT_GAP = 6;
+	const GROUP_PORT_HEIGHT = GROUP_PORT_ROW_PX - GROUP_PORT_GAP_PX;   // label row + dots
 	// Regular/collapsed node: header ~50px, then ports ~25px each with ~1px gap
 	const NODE_PORT_START_Y = 58;   // accent(2) + header(32) + content-padding(16) + label-area(8)
 	const NODE_PORT_HEIGHT = 25;    // PORT_ROW_HEIGHT from ProjectNode.svelte
@@ -363,7 +367,7 @@ export async function autoOrganize(
 	/** Compute port Y position for expanded groups (side ports). Loop
 	 *  containers push side ports down by the config-strip height. */
 	function groupPortY(nodeId: string, portIndex: number): number {
-		return GROUP_PORT_START_Y + configStripPx(nodeId) + portIndex * (GROUP_PORT_HEIGHT + GROUP_PORT_GAP) + GROUP_PORT_HEIGHT / 2;
+		return GROUP_PORT_START_Y + configStripPx(nodeId) + portIndex * GROUP_PORT_ROW_PX + GROUP_PORT_HEIGHT / 2;
 	}
 
 	/** Get the actual measured port Y, falling back to computed position if DOM isn't available (e.g. during streaming). */
@@ -761,7 +765,11 @@ export async function autoOrganize(
 			// container draws at (a smaller floor let a one-node simplified loop
 			// come out below what its CSS drew, spilling past its parent). Never
 			// the measured DOM size: that would block shrinking.
-			const { w: minW, h: minH } = expandedContainerMinPx(simplified);
+			// A size the person chose by hand is a floor too.
+			const floor = expandedContainerMinPx(simplified);
+			const chosen = chosenSizes?.get(scopeId);
+			const minW = Math.max(floor.w, chosen?.width ?? 0);
+			const minH = Math.max(floor.h, chosen?.height ?? 0);
 			// Port positions on the east side need a reference width.
 			// Use a large value; ELK will place the east ports at the final computed width.
 			const portRefW = 400;
@@ -790,7 +798,7 @@ export async function autoOrganize(
 					// ELK grows the box and keeps FIXED_POS ports where placed.
 					// Height for the clamp: the group's own ports hug the header,
 					// so the min height bounds them fine.
-					ports: elkPorts(scopeId, inputs, outputs, portRefW, minH, true),
+					ports: elkPorts(scopeId, inputs, outputs, portRefW, floor.h, true),
 					children: elkChildren,
 					edges: anchoredEdges,
 				}],

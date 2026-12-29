@@ -738,3 +738,50 @@ not a smaller version of this one.
 [Update Notice Warning] If we touch `catalog/api/socket/`,
 `crates/weft-engine/src/caller_conn.rs` or the holders
 (`crates/weft-listener/src/hold.rs`), revisit this entry.
+
+## To discuss: the install tells the browser when a task appears (web push)
+
+The browser extension learns about a waiting task by asking: every 30
+seconds, while somebody is using the browser, it asks each install it holds
+a token for (`extension-browser/src/entrypoints/background.ts`, the rule
+in `src/lib/presence.ts`). Each ask reads the database, so an install
+stays awake through the whole workday of everybody who has the extension
+open, whether or not anything is waiting. The other direction would be
+the install telling the browser: when a node starts waiting on a person,
+the dispatcher sends one message to the browser's push service, which
+wakes the extension, and nothing asks at all.
+
+**What it needs.**
+- A key pair per install (VAPID), the public half handed to the
+  extension when a token is added.
+- A stored subscription per token and browser: the address the browser's
+  push service gave the extension, and its keys.
+- One route, where the extension leaves and removes that subscription.
+- One outbound call per waiting task, at the moment the signal is
+  registered, to the push service's address.
+- An install that can reach the internet. One that cannot keeps asking
+  as it does today, which costs nothing there: a local database does not
+  sleep.
+
+**What it buys.** An install that sleeps through the workday. It wakes
+for the task itself, never for the question "is there a task?".
+
+**Not decided.**
+- Whether the outbound call belongs on the path that registers a waiting
+  signal, or on a queued task behind it (a push service that is slow or
+  down must not hold up the run that is waiting).
+- What a failed or refused push does: a subscription the push service
+  says is gone has to be dropped, and the extension then has to notice
+  it is no longer told anything.
+- Whether the push carries the task (title, token) or only "look now",
+  after which the extension asks once. The second keeps task content
+  away from the push service.
+- Whether the icon's count stays right with no asking: a task answered
+  elsewhere would need a push too.
+- Which browsers let an extension take a push without showing a
+  notification for each one, and what Safari offers at all. Not checked
+  yet.
+- Whether the timer goes away wherever push works, or stays beside it.
+
+[Update Notice Warning] If we touch `extension-browser/src/lib/presence.ts`
+or `crates/weft-dispatcher/src/api/signal.rs`, revisit this entry.

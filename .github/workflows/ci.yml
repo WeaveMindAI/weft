@@ -433,6 +433,7 @@ jobs:
           workspace: extension-browser
       - run: pnpm -C extension-browser exec tsc --noEmit
       - run: pnpm -C extension-browser check
+      - run: pnpm -C extension-browser test
 
   # The name the main ruleset requires (see the `rust` job).
   editor:

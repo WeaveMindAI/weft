@@ -33,7 +33,8 @@
 		isResizing = false;
 		if (data.onUpdate) {
 			data.onUpdate({
-				config: { ...data.config, width: params.width, height: params.height }
+				config: { ...data.config, width: params.width, height: params.height },
+				resized: { x: params.x, y: params.y, width: params.width, height: params.height },
 			});
 		}
 	}

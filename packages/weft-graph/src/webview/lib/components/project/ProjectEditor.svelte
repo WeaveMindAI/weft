@@ -60,7 +60,6 @@
 		hasInfraInGraph = false,
 		hasTriggersInGraph = false,
 		runState,
-		autoOrganizeOnMount = false,
 		displayByNode,
 		onOpenInclude = () => {},
 		callPath = [],
@@ -100,7 +99,6 @@
 		hasInfraInGraph?: boolean;
 		hasTriggersInGraph?: boolean;
 		runState?: import('../../types').RunState;
-		autoOrganizeOnMount?: boolean;
 		/// What each node is showing, keyed by node id. Consumed by the
 		/// nodes that have a display: an infra node serving `/live`, and
 		/// a trigger (its kind serves one through the listener).
@@ -133,7 +131,6 @@
 		{hasInfraInGraph}
 		{hasTriggersInGraph}
 		{runState}
-		{autoOrganizeOnMount}
 		{displayByNode}
 		{onOpenInclude}
 		{callPath}

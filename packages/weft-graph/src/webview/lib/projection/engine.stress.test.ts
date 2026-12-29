@@ -202,7 +202,8 @@ function expectConverged(): void {
 	expect(shape(engine.truth.project)).toBe(shape(host.server));
 	expect(shape(engine.visibleProject())).toBe(shape(engine.truth.project));
 	expect(engine.layoutLog).toHaveLength(0);
-	expect(engine.layoutCode).toBe(engine.layoutBase);
+	// The file holds the saved layout, whatever the editor drew by itself.
+	if (host.layoutSaves.length > 0) expect(host.layoutSaves.at(-1)).toBe(engine.layoutBase);
 }
 
 describe('model host scenarios (real incident shapes)', () => {
@@ -334,14 +335,13 @@ describe('seeded random walks', () => {
 				}
 			},
 			() => {
-				// A reflow that DROPS a random node's line (auto-organize can
-				// emit a smaller set): exercises removeEntry ops through the
+				// An arrangement that DROPS a random node's line (auto-organize
+				// can emit a smaller set): exercises removeEntry ops through the
 				// ownership/peel machinery, which upserts alone never reach.
 				const ids = visibleNodes();
 				if (ids.length === 0) return;
 				const dropped = pick(ids);
-				engine.persistLayoutEdit((l) =>
-					l.split('\n').filter(line => !line.startsWith(dropped + ' ')).join('\n'));
+				engine.recordEdit([], (l) => l.split('\n').filter(line => !line.startsWith(dropped + ' ')).join('\n'));
 			},
 			() => engine.undo(),
 			() => engine.redo(),
