@@ -81,11 +81,8 @@ echo "running against $DATABASE_URL"
 # runs the binaries one after another). Each test makes its own database,
 # so nothing they share needs them in order.
 # The whole workspace is BUILT every time, and the crate, file and name
-# narrow only what RUNS: a build of some crates alone turns on different
-# features of the crates under them (a `test-helpers` one crate's tests
-# ask for, `serve` on the task store), so cargo would compile a second
-# copy of most of the workspace instead of reusing the one every other
-# test run builds. The `db` profile adds the rest of the selection: only
+# narrow only what RUNS, so this run reuses what every other test run
+# builds instead of compiling a second copy of most of the workspace. The `db` profile adds the rest of the selection: only
 # the database tests.
 nextest_args=(--profile db --workspace)
 selection=""

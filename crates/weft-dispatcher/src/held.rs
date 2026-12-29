@@ -1,6 +1,6 @@
 //! The rows a live call reads on every request, held in this process's
 //! memory and read again the moment the database says they changed
-//! (`weft_task_store::held_copy`): a tenant's routes, the install's
+//! (`weft_task_wire::held_copy`): a tenant's routes, the install's
 //! domains, a project's worker levers, which of its infra copies are up,
 //! the connections the install picked for it and what its instances
 //! provide.
@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use weft_core::install::Domain;
-use weft_task_store::held_copy::{Changed, HeldCopy};
+use weft_task_wire::held_copy::{Changed, HeldCopy};
 use weft_task_store::pg_signal::PgSignalWatch;
 
 /// Announced with a tenant's id when one of its routes changes.
@@ -72,12 +72,12 @@ impl Held {
         Ok(Self {
             // A tenant with no route is not kept: a made-up tenant name
             // (a scanner's) would otherwise push real ones out.
-            routes: HeldCopy::follow(signals, ROUTES_CHANNEL, KEPT, |tenant| Changed::Key(tenant.to_string()), |routes: &Vec<crate::api::signal::HeldRoute>| !routes.is_empty())?,
-            domains: HeldCopy::follow(signals, crate::domains::DOMAINS_CHANNEL, 1, |_| Changed::Everything, |_| true)?,
-            worker_overrides: HeldCopy::follow(signals, WORKER_SETTINGS_CHANNEL, KEPT, project_of, |_| true)?,
-            infra_status: HeldCopy::follow(signals, INFRA_STATUS_CHANNEL, KEPT, project_of, |_| true)?,
-            picks: HeldCopy::follow(signals, ACCESS_CHANNEL, KEPT, |payload| access_changed(payload, |project, key: &uuid::Uuid| *key == project), |_| true)?,
-            instance_values: HeldCopy::follow(signals, ACCESS_CHANNEL, KEPT, |payload| access_changed(payload, |project, key: &(uuid::Uuid, weft_core::instance::InstanceId)| key.0 == project), |_| true)?,
+            routes: HeldCopy::following(signals.subscribe_on(ROUTES_CHANNEL)?, ROUTES_CHANNEL, KEPT, |tenant| Changed::Key(tenant.to_string()), |routes: &Vec<crate::api::signal::HeldRoute>| !routes.is_empty()),
+            domains: HeldCopy::following(signals.subscribe_on(crate::domains::DOMAINS_CHANNEL)?, crate::domains::DOMAINS_CHANNEL, 1, |_| Changed::Everything, |_| true),
+            worker_overrides: HeldCopy::following(signals.subscribe_on(WORKER_SETTINGS_CHANNEL)?, WORKER_SETTINGS_CHANNEL, KEPT, project_of, |_| true),
+            infra_status: HeldCopy::following(signals.subscribe_on(INFRA_STATUS_CHANNEL)?, INFRA_STATUS_CHANNEL, KEPT, project_of, |_| true),
+            picks: HeldCopy::following(signals.subscribe_on(ACCESS_CHANNEL)?, ACCESS_CHANNEL, KEPT, |payload| access_changed(payload, |project, key: &uuid::Uuid| *key == project), |_| true),
+            instance_values: HeldCopy::following(signals.subscribe_on(ACCESS_CHANNEL)?, ACCESS_CHANNEL, KEPT, |payload| access_changed(payload, |project, key: &(uuid::Uuid, weft_core::instance::InstanceId)| key.0 == project), |_| true),
         })
     }
 }

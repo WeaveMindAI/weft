@@ -6,12 +6,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-weft-core = { workspace = true, features = ["server", "jwt"] }
+weft-core = { workspace = true }
+weft-jwt = { workspace = true }
+weft-process = { workspace = true }
+weft-task-wire = { workspace = true }
+weft-journal-store = { workspace = true }
 weft-journal = { workspace = true }
-weft-task-store = { workspace = true, features = ["serve"] }
+weft-task-store = { workspace = true }
 weft-access-store = { workspace = true }
 weft-providers = { workspace = true }
-weft-broker-client = { path = "../weft-broker-client", features = ["line-server"] }
+weft-broker-client = { path = "../weft-broker-client" }
 weft-platform-traits = { workspace = true }
 
 tokio = { workspace = true }
@@ -32,7 +36,7 @@ sha2 = { workspace = true }
 hmac = { workspace = true }
 # The events receive surface: raw push bodies travel base64 in the
 # dispatcher's forward, and Google-issued identity tokens are verified
-# against the published key set (`weft_core::jwt`).
+# against the published key set (`weft_jwt`).
 base64 = { workspace = true }
 url = { workspace = true }
 getrandom = { workspace = true }
@@ -42,9 +46,6 @@ weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-# The database tests build their tables with `apply_groups`.
-weft-task-store = { workspace = true, features = ["migrate", "test-helpers"] }
-weft-platform-traits = { workspace = true, features = ["test-helpers"] }
 futures = { workspace = true }
 # The access-apps file provider's tests write real files.
 tempfile = { workspace = true }

@@ -161,8 +161,8 @@ impl LineWatch {
 }
 
 /// The line watch: the broker pushes every cancel of this process's project
-/// down its line (`weft_task_store::runs::CANCEL_CHANNEL`), and every answer
-/// handed to one of its runs (`weft_task_store::parked_fires::PARKED_FIRE_CHANNEL`).
+/// down its line (`weft_task_wire::runs::CANCEL_CHANNEL`), and every answer
+/// handed to one of its runs (`weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL`).
 /// An answer is passed on to the run's drive, which reads its own
 /// ([`crate::context::RunTold::Answered`]). For a cancel of a run driven
 /// here, and when the line may have missed some (it opened again after a
@@ -194,18 +194,18 @@ pub(crate) fn spawn_line_watch(watch: LineWatch) -> tokio::task::JoinHandle<()> 
                 _ = &mut changed => continue,
                 next = heard.next() => next,
             };
-            use weft_task_store::pg_signal::Heard;
+            use weft_task_wire::pg_signal::Heard;
             match next {
                 Ok(Heard::Signal { channel, payload })
-                    if channel == weft_task_store::runs::CANCEL_CHANNEL || channel == weft_task_store::parked_fires::PARKED_FIRE_CHANNEL =>
+                    if channel == weft_task_wire::runs::CANCEL_CHANNEL || channel == weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL =>
                 {
                     // An event waiting for its trigger names its project
                     // alone: it is for no run.
-                    let Some((project, run_id)) = weft_task_store::runs::parse_run_payload(&payload) else { continue };
+                    let Some((project, run_id)) = weft_task_wire::runs::parse_run_payload(&payload) else { continue };
                     if project != watch.project_id || !watch.cancels.contains(run_id) {
                         continue;
                     }
-                    if channel == weft_task_store::runs::CANCEL_CHANNEL {
+                    if channel == weft_task_wire::runs::CANCEL_CHANNEL {
                         look_again(&watch).await;
                     } else {
                         let _ = watch.told.send(crate::context::RunTold::Answered(run_id));

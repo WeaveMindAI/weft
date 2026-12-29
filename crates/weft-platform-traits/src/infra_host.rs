@@ -189,7 +189,6 @@ pub struct EndpointAt {
     pub same_network: Option<String>,
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
     use parking_lot::Mutex;

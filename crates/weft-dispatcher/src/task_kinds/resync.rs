@@ -68,7 +68,7 @@ use serde_json::Value;
 use weft_core::activation::{ActivationKey, ActivationScope, OwnerTriggers};
 use weft_core::instance::Owner;
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
+use weft_task_wire::tasks::Task;
 
 use crate::api::project::Unrunnable;
 use crate::state::DispatcherState;
@@ -441,14 +441,14 @@ impl ResyncState {
 
 /// The task that drives `project_id`'s resync under `driver`: one at a
 /// time per drive.
-pub fn task(tenant: &str, project_id: uuid::Uuid, driver: uuid::Uuid) -> weft_task_store::tasks::NewTask {
-    weft_task_store::tasks::NewTask {
-        kind: weft_task_store::TaskKind::Resync,
+pub fn task(tenant: &str, project_id: uuid::Uuid, driver: uuid::Uuid) -> weft_task_wire::tasks::NewTask {
+    weft_task_wire::tasks::NewTask {
+        kind: weft_task_wire::TaskKind::Resync,
         project_id: Some(project_id),
         dedup_key: Some(driver.to_string()),
         run_id: None,
         tenant_id: tenant.to_string(),
-        payload: serde_json::to_value(weft_task_store::ResyncPayload { driver }).expect("a resync payload serializes"),
+        payload: serde_json::to_value(weft_task_wire::ResyncPayload { driver }).expect("a resync payload serializes"),
     }
 }
 
@@ -459,7 +459,7 @@ pub struct ResyncExecutor;
 impl TaskExecutor<DispatcherState> for ResyncExecutor {
     async fn execute(&self, state: &DispatcherState, task: &Task) -> Result<Value> {
         let id = task.project_id.ok_or_else(|| anyhow::anyhow!("a resync task names no project"))?;
-        let weft_task_store::ResyncPayload { driver } = serde_json::from_value(task.payload.clone())?;
+        let weft_task_wire::ResyncPayload { driver } = serde_json::from_value(task.payload.clone())?;
         let mut tries = Tries::default();
         let progress = TaskProgress::new(state.pg_pool.clone(), task.id);
         loop {

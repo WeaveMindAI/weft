@@ -10,7 +10,8 @@ use serde_json::json;
 use weft_task_store::db::Pool;
 
 use weft_task_store::tasks;
-use weft_task_store::{PostgresTaskStoreClient, TaskStatus, TaskStoreClient};
+use weft_task_store::PostgresTaskStoreClient;
+use weft_task_wire::{TaskStatus, TaskStoreClient};
 
 use support::{claimed_task, setup, signals};
 
@@ -18,9 +19,9 @@ use support::{claimed_task, setup, signals};
 /// that ends before this was woken, not timed out.
 const WOKEN: Duration = Duration::from_secs(10);
 
-fn task(dedup: &str) -> tasks::NewTask {
-    tasks::NewTask {
-        kind: weft_task_store::TaskKind::RegisterSignal,
+fn task(dedup: &str) -> weft_task_wire::NewTask {
+    weft_task_wire::NewTask {
+        kind: weft_task_wire::TaskKind::RegisterSignal,
         project_id: None,
         dedup_key: Some(dedup.to_string()),
         run_id: None,
@@ -118,7 +119,7 @@ async fn a_project_scoped_wait_sees_only_its_own_projects_task(pool: Pool) {
     setup(&pool).await;
     let watch = signals(&pool).await;
     let owner = uuid::Uuid::from_u128(1);
-    let id = tasks::enqueue(&pool, tasks::NewTask { project_id: Some(owner), ..task("scoped") })
+    let id = tasks::enqueue(&pool, weft_task_wire::NewTask { project_id: Some(owner), ..task("scoped") })
         .await
         .expect("enqueue");
 

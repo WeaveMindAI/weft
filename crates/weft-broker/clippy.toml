@@ -1,4 +1,4 @@
-# Every call the broker reads goes through `weft_core::wire_shape::Json`
+# Every call the broker reads goes through `crate::wire_shape::Json`
 # (or `Query`), which answers a call in a shape this weft does not read (a
 # worker an older weft built) the one way every worker's client
 # understands.
@@ -12,6 +12,6 @@
 # frame, a file's contents), and a JSON part inside it is answered through
 # `crate::wire::UnreadableShapes::refuse`, as `crate::records` does.
 disallowed-types = [
-    { path = "axum::Json", reason = "read and answer bodies with `weft_core::wire_shape::Json` (see `crate::wire`)" },
-    { path = "axum::extract::Query", reason = "read a query string with `weft_core::wire_shape::Query` (see `crate::wire`)" },
+    { path = "axum::Json", reason = "read and answer bodies with `crate::wire_shape::Json` (see `crate::wire`)" },
+    { path = "axum::extract::Query", reason = "read a query string with `crate::wire_shape::Query` (see `crate::wire`)" },
 ]

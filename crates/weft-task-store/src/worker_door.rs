@@ -6,28 +6,12 @@
 //! one last tick that says so, and its lease lapses: it owns no run then,
 //! and it ticks again before it takes one. A worker whose runs only wait on
 //! something outside them stops ticking too, after a last tick that vouches
-//! for it until the earliest of those waits gives up ([`lease_until`]), so
+//! for it until the earliest of those waits gives up (`weft_task_wire::worker_door::lease_until`), so
 //! its lease holds that long. A worker's live lease is half of what says a
 //! run is being worked on ([`crate::in_flight_sql!`]), and what it drives
 //! is what a drain waits for.
 
-/// How long a worker's lease (`worker_lease`) holds without a tick, at
-/// this install's pace: a few missed ticks, so a busy second never reads
-/// as a dead worker. A run its lapsed lease owned is lost.
-pub const WORKER_LEASE_SECS: i64 = 15;
-
-/// Until when (unix seconds) a tick at `now` keeps a worker's lease: one
-/// lease length (`lease_secs`, [`WORKER_LEASE_SECS`] at this install's
-/// pace), or, for the last tick of a worker whose runs only wait on
-/// something outside them, until `vouch_until` (the earliest moment one of
-/// those waits gives up, and a lease length). A vouch is held to the
-/// longest a wait can hold (`weft_core::run_settings::MAX_HOLD_SECS`), and
-/// one shorter than a lease length changes nothing.
-pub fn lease_until(now: i64, lease_secs: i64, vouch_until: Option<i64>) -> i64 {
-    let renewed = now.saturating_add(lease_secs);
-    let longest = renewed.saturating_add(i64::from(weft_core::run_settings::MAX_HOLD_SECS));
-    vouch_until.map_or(renewed, |vouch| vouch.clamp(renewed, longest))
-}
+use weft_task_wire::worker_door::MemoryNote;
 
 /// The one rule for a worker being alive: its lease (`worker_lease` under
 /// the alias `$lease`) is ahead of the database's clock. Every reader of a
@@ -53,7 +37,7 @@ macro_rules! worker_alive {
 /// vouched for (the look at lapsed leases was booked for the longer one);
 /// and by the broker when a worker bore a run before its lease was ever
 /// written, which it learns from the record's answer
-/// (`weft_journal::record::Recorded::unwatched`, `weft_broker::notices`).
+/// (`weft_journal_store::record::Recorded::unwatched`, `weft_broker::notices`).
 /// A `NOTIFY` of its own rather than the announcement
 /// outbox: the tick does not poke the outbox's flusher, and a notification
 /// this rare costs the commit order nothing.
@@ -67,25 +51,6 @@ pub const LEASES_KEPT_SECS: i64 = 3600;
 /// How long the counts of a minute are kept after it began: `weft status`
 /// reads the refusals of this minute and the one before.
 pub const COUNTS_KEPT_SECS: i64 = 180;
-
-/// A worker's memory note: its memory is nearly full (`weft_engine::busy`),
-/// since the reading it crossed the line at. Kept on its own lease row
-/// while it lasts and taken off once the memory has room again: every
-/// tick that writes the row carries it (`weft_door_tick`), and a crossing
-/// tells it at once to a row already there ([`keep_memory_state`]). So a
-/// note on a worker that went away says it went away full: the lost-run
-/// sweep copies it onto each run it takes from that worker
-/// (`run.lost_memory_full_at`), and the worker that claims the run reads
-/// it with its claim (`weft_journal::record::Claimed`) and says the worker
-/// ran out of memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct MemoryNote {
-    /// How many bytes it used, and of how many, when it crossed.
-    pub used_bytes: u64,
-    pub limit_bytes: u64,
-    /// When it crossed (unix seconds, on the worker's own clock).
-    pub at_unix: u64,
-}
 
 /// Keep the memory state of worker `replica` of `project` on its lease
 /// row, when it has one: `full` while its memory is nearly full, `None`
@@ -113,7 +78,7 @@ pub fn memory_columns(full: Option<&MemoryNote>) -> anyhow::Result<(Option<i64>,
     })
 }
 
-/// The memory note a claim reads (`weft_journal::record::claim`), from
+/// The memory note a claim reads (`weft_journal_store::record::claim`), from
 /// the run's copy of the lease row of the worker it was lost by
 /// (`run.lost_memory_full_at`): its columns, all set or all NULL.
 pub fn memory_note_of(at: Option<i64>, used: Option<i64>, limit: Option<i64>) -> anyhow::Result<Option<MemoryNote>> {
@@ -302,19 +267,3 @@ concat!(        r#"CREATE OR REPLACE FUNCTION weft_door_tick(
     seed: &[],
     data_steps: &[],
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A tick keeps the lease one length; a vouch keeps it until then, held
-    /// to the longest a wait can hold, and never shorter than a tick.
-    #[test]
-    fn a_vouch_keeps_the_lease_until_then_within_the_longest_hold() {
-        let longest = i64::from(weft_core::run_settings::MAX_HOLD_SECS);
-        assert_eq!(lease_until(1_000, 15, None), 1_015);
-        assert_eq!(lease_until(1_000, 15, Some(5_000)), 5_000);
-        assert_eq!(lease_until(1_000, 15, Some(1_001)), 1_015, "a vouch shorter than a lease changes nothing");
-        assert_eq!(lease_until(1_000, 15, Some(i64::MAX)), 1_015 + longest, "held to the longest hold");
-    }
-}

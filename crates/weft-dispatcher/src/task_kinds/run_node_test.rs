@@ -33,8 +33,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
-use weft_task_store::RunNodeTestPayload;
+use weft_task_wire::tasks::Task;
+use weft_task_wire::RunNodeTestPayload;
 
 use crate::state::DispatcherState;
 
@@ -127,7 +127,7 @@ async fn call_test_server(
     let resp = state
         .http
         .post(format!("{}/_weft/test", endpoint.base_url.trim_end_matches('/')))
-        .header(weft_platform_traits::WORKER_AUTH_HEADER, endpoint.auth_value())
+        .header(weft_process::WORKER_AUTH_HEADER, endpoint.auth_value())
         .json(&request)
         .send()
         .await

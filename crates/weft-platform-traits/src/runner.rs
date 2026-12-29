@@ -15,6 +15,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use weft_core::workers::WorkerSettings;
+use weft_process::worker::{worker_auth_value, WORKER_ANSWER_HEADER};
 
 /// Everything the platform needs to run one project's workers at one
 /// image. A project can have several images live at once (a new build
@@ -43,37 +44,6 @@ pub trait ProjectFolders: Send + Sync {
     /// `project`'s folder on this machine; `None` when it has none here.
     async fn folder(&self, project: uuid::Uuid) -> anyhow::Result<Option<std::path::PathBuf>>;
 }
-
-/// The exit code a worker ends with when it cannot listen on its port
-/// because another program holds it, after printing
-/// [`WORKER_PORT_TAKEN_LINE`]: how a runner that started it on a port it
-/// was asked for tells a taken port ([`PortTaken`]) from any other end.
-/// The worker's own bind (`weft_engine::listen`) prints and exits with these.
-pub const WORKER_PORT_TAKEN_EXIT: i32 = 98;
-
-/// The line a worker prints, followed by its address, when its port is
-/// held by another program, just before it exits with
-/// [`WORKER_PORT_TAKEN_EXIT`].
-pub const WORKER_PORT_TAKEN_LINE: &str = "weft worker: the port is held by another program:";
-
-/// The header weft's own calls to a worker carry their credential in.
-///
-/// Not `Authorization`: a live caller's request is forwarded to the worker
-/// with its headers intact (they are the program's data), and a caller's
-/// own `Authorization` must reach the program untouched. Not Cloud Run's
-/// `X-Serverless-Authorization` either: a project's service takes calls
-/// from anybody, and the platform reads that one as its own. The worker
-/// takes it out of every call before the program sees it.
-// SYNC: WORKER_AUTH_HEADER <-> crates/weft-engine/src/worker.rs (WeftCredential::admits_headers)
-pub const WORKER_AUTH_HEADER: &str = "x-weft-worker-key";
-
-/// The header a worker's server sets on every answer it gives, so weft
-/// can tell an answer from the program (a route's own 404 included) from
-/// one the platform gave in its place (Cloud Run's 404 for a service that
-/// is gone, a proxy's 502). Only an answer without it can say the address
-/// is gone ([`WorkerCall::address_is_gone`]).
-// SYNC: WORKER_ANSWER_HEADER <-> crates/weft-engine/src/worker.rs (mark_worker_answer)
-pub const WORKER_ANSWER_HEADER: &str = "x-weft-worker";
 
 /// How one call to a worker's address ended, as far as the address goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,22 +224,10 @@ pub struct WorkerEndpoint {
 }
 
 impl WorkerEndpoint {
-    /// The value of [`WORKER_AUTH_HEADER`] on a call to this worker.
+    /// The value of `weft_process::WORKER_AUTH_HEADER` on a call to this worker.
     pub fn auth_value(&self) -> String {
         worker_auth_value(&self.bearer)
     }
-}
-
-/// The value of [`WORKER_AUTH_HEADER`] on a call carrying the worker key
-/// `key`.
-pub fn worker_auth_value(key: &str) -> String {
-    format!("Bearer {key}")
-}
-
-/// The worker key a [`WORKER_AUTH_HEADER`] value carries (the reverse of
-/// [`worker_auth_value`]).
-pub fn worker_auth_key(value: &str) -> Option<&str> {
-    value.strip_prefix("Bearer ")
 }
 
 impl std::fmt::Debug for WorkerEndpoint {
@@ -359,7 +317,6 @@ pub trait Runner: Send + Sync {
     async fn forget_image(&self, image: &str) -> anyhow::Result<()>;
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
     use parking_lot::Mutex;

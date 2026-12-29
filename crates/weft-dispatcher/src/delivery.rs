@@ -27,7 +27,8 @@ use std::time::Duration;
 use anyhow::Context;
 use weft_core::RunId;
 use weft_task_store::db::{self, Client, FromRow, Pool, Row};
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn};
+use weft_task_store::drain::{DrainLoop, DrainStep};
+use weft_task_wire::wake::WakeOn;
 
 use crate::state::DispatcherState;
 
@@ -289,7 +290,7 @@ pub async fn retry_stopped(conn: &impl Client, project_id: uuid::Uuid) -> anyhow
         )
         .await?;
     if retried > 0 {
-        weft_journal::record::notify_queued_in(conn, project_id).await?;
+        weft_journal_store::record::notify_queued_in(conn, project_id).await?;
     }
     Ok(())
 }
@@ -757,7 +758,7 @@ async fn run_on_worker(
     let resp = state
         .http
         .post(format!("{}/_weft/run/{run_id}", endpoint.base_url.trim_end_matches('/')))
-        .header(weft_platform_traits::WORKER_AUTH_HEADER, endpoint.auth_value())
+        .header(weft_process::WORKER_AUTH_HEADER, endpoint.auth_value())
         .json(&weft_core::door_fire::RunDelivery { definition_hash: definition_hash.to_string() })
         .send()
         .await

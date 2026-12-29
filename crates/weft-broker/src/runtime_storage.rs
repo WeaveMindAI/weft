@@ -69,7 +69,7 @@ use weft_task_store::db::Client as _;
 use crate::auth::control_plane;
 use crate::runtime_store::RuntimeStoreError;
 use crate::state::BrokerState;
-use weft_core::wire_shape::{Json, Query};
+use crate::wire_shape::{Json, Query};
 
 /// The run claim a worker stamps on every storage call, so the broker scopes
 /// the op to that run. (The file's scope / mime / filename / keep travel
@@ -1643,7 +1643,7 @@ mod db_tests {
     use weft_task_store::db::{self, Client as _, Conn, Pool};
     use weft_core::storage::key::{self, CallerAuth};
     use weft_core::storage::StorageScope;
-    use weft_platform_traits::clock::FakeClock;
+    use weft_process::clock::FakeClock;
     use weft_platform_traits::object_store::fake::FakeObjectStore;
     use weft_platform_traits::object_store::{GetLink, ObjectEntry};
     use weft_platform_traits::{CopyProgress, ObjectStore, PresignAudience};
@@ -1830,7 +1830,7 @@ mod db_tests {
 #[cfg(test)]
 mod scope_query_tests {
     use axum::extract::FromRequestParts;
-    use weft_core::wire_shape::AnswersUnreadable;
+    use crate::wire_shape::AnswersUnreadable;
 
     use super::{HeaderMap, IntoResponse, Query, Response, ScopeQuery, StatusCode, StorageScope};
 

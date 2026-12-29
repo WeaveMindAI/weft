@@ -1078,7 +1078,7 @@ fn signal_wake(token: &str, generation: i64, set_again: u32, at_unix_ms: i64, bo
         at_unix_ms,
         generation,
         queue: weft_platform_traits::WakeQueue::Triggers,
-        role: weft_platform_traits::CoreRole::Listener,
+        role: weft_process::CoreRole::Listener,
         path: WAKE_PATH.to_string(),
         body,
     }

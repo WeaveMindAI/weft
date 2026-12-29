@@ -21,7 +21,7 @@ pub async fn signals(pool: &Pool) -> Arc<PgSignalWatch> {
 /// The task `replica` claims next (`tasks::claim_next`), `None` when
 /// nothing is claimable.
 #[allow(dead_code)]
-pub async fn claimed_task(pool: &Pool, replica: &str) -> anyhow::Result<Option<tasks::Task>> {
+pub async fn claimed_task(pool: &Pool, replica: &str) -> anyhow::Result<Option<weft_task_wire::Task>> {
     Ok(match tasks::claim_next(pool, replica).await? {
         tasks::Claim::Task(task) => Some(task),
         tasks::Claim::Dry { .. } => None,

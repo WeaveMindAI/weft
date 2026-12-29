@@ -1066,12 +1066,12 @@ pub async fn delete(state: &DispatcherState, actor: &Actor, run_id: RunId) -> Re
 /// Cost records of the project's runs, filtered: the rows of `run_cost`
 /// (one per cost a run's record reports) the filter reaches, in the order
 /// the runs started and each run's record's, every filter in the query
-/// (`weft_journal::costs::list`). A cost's instance is its run's, born
+/// (`weft_journal_store::costs::list`). A cost's instance is its run's, born
 /// with the run and never changed.
 pub async fn costs(state: &DispatcherState, actor: &Actor, project_id: uuid::Uuid, filter: &CostFilter) -> Result<Vec<CostRecord>, Refused> {
     actor.may_act_on(state, project_id).await?;
     let registered = state.registered(project_id).await.map_err(failed("project"))?;
-    weft_journal::costs::list(&state.pg_pool, project_id, registered.as_ref().map(|registered| &*registered.program), filter).await.map_err(failed("costs"))
+    weft_journal_store::costs::list(&state.pg_pool, project_id, registered.as_ref().map(|registered| &*registered.program), filter).await.map_err(failed("costs"))
 }
 
 // ----- a program's calls on runs ------------------------------------------
@@ -1578,7 +1578,7 @@ mod db_tests {
 
     use weft_core::program::KeptValue;
     use weft_core::record_ref::{Step, ValueRef};
-    use weft_journal::record::{Appended, Queued, Then};
+    use weft_journal_store::record::{Appended, Queued, Then};
     use weft_journal::RunEvent;
     use weft_task_store::db::Pool;
 

@@ -8,7 +8,7 @@
 //! first out: it takes the head under `FOR UPDATE SKIP LOCKED` in its own
 //! transaction, hands it over (an entry's event to the worker's door, an
 //! answer to its run), and removes it, or stamps it with what it waits on
-//! next (`weft_task_store::parked_fires::Turn`) and stops: one trigger's
+//! next (`weft_task_wire::parked_fires::Turn`) and stops: one trigger's
 //! events never overtake each other. Two drains never hand one event over,
 //! and a drain that dies mid-way leaves its head to the next.
 //!
@@ -35,7 +35,8 @@ use axum::http::StatusCode;
 use weft_core::door_fire::{UnclockedWait, WaitsOn};
 use weft_task_store::db::{self, Client as _};
 use weft_task_store::drain::DrainStep;
-use weft_task_store::parked_fires::{take_head, take_head_now, Head, Turn};
+use weft_task_store::parked_fires::{take_head, take_head_now, Head};
+use weft_task_wire::parked_fires::Turn;
 
 use crate::api::signal::Landed;
 use crate::state::DispatcherState;
@@ -55,7 +56,7 @@ pub(crate) enum Due {
 /// SQL true for a row `alias` of `parked_fire` that waits on `on`
 /// (`parked_fire.waits_for`).
 pub(crate) fn waits_on_sql(alias: &str, on: UnclockedWait) -> String {
-    // SYNC: the spelling <-> weft_task_store::parked_fires::WaitsFor (`<kind>: <reason>`)
+    // SYNC: the spelling <-> weft_task_wire::parked_fires::WaitsFor (`<kind>: <reason>`)
     format!("{alias}.waits_for LIKE '{}: %'", on.as_str())
 }
 

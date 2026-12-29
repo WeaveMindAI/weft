@@ -1075,7 +1075,7 @@ async fn write_or_end(
 /// per-message waits are unbounded, but the author can bound the TOTAL
 /// session via `max_session_secs` to cap a multiplexing process's RAM/abuse.
 /// Uses the injected clock so the rig can advance it deterministically.
-fn session_deadline(clock: &Arc<dyn weft_platform_traits::Clock>, cap_secs: u64) -> futures::future::BoxFuture<'static, ()> {
+fn session_deadline(clock: &Arc<dyn weft_process::Clock>, cap_secs: u64) -> futures::future::BoxFuture<'static, ()> {
     let clock = clock.clone();
     Box::pin(async move {
         if cap_secs == 0 {
@@ -1343,7 +1343,7 @@ pub struct ConnServerState {
     /// Gives birth to the run of a call the door let in.
     pub starter: Arc<dyn LiveStarter>,
     /// Worker clock (for the now()-based session deadline / heartbeat).
-    pub clock: Arc<dyn weft_platform_traits::Clock>,
+    pub clock: Arc<dyn weft_process::Clock>,
     /// Fires the per-run cancel flag (cancel-on-disconnect for a
     /// caller-tied run). Looked up by run.
     pub canceller: Arc<dyn RunCanceller>,
@@ -1777,7 +1777,7 @@ fn relayed_by_weft(weft_hop: &crate::worker::WeftCredential, headers: &mut axum:
     let caller = headers.remove(relay_hop::CALLER_ADDRESS);
     let host = headers.remove(relay_hop::CALLER_HOST);
     let route_prefix = headers.remove(relay_hop::ROUTE_PREFIX);
-    headers.remove(weft_platform_traits::WORKER_AUTH_HEADER);
+    headers.remove(weft_process::WORKER_AUTH_HEADER);
     if !by_weft {
         return Ok(None);
     }
@@ -1949,7 +1949,7 @@ fn decode_http_body(data_type: DataType, raw: &[u8]) -> Result<Option<InboundMes
 /// it runs, and its end answers a `500` saying so (`run_ended`). Every
 /// failure is answered as the plain failure and the run's id, whatever went
 /// wrong (`failure_response`).
-async fn answer_http(mut here: RunHere, heartbeat_secs: u64, clock: Arc<dyn weft_platform_traits::Clock>) -> Response {
+async fn answer_http(mut here: RunHere, heartbeat_secs: u64, clock: Arc<dyn weft_process::Clock>) -> Response {
     let outbound = here.outbound.clone();
     let mut explicit: Option<ResponseHead> = None;
     // The session cap (a configured `max_session_secs`; none never
@@ -2198,7 +2198,7 @@ struct SocketPump {
     inbound: Arc<InboundLog>,
     config: CallerRuntimeConfig,
     heartbeat_secs: u64,
-    clock: Arc<dyn weft_platform_traits::Clock>,
+    clock: Arc<dyn weft_process::Clock>,
     canceller: Arc<dyn RunCanceller>,
     run_id: RunId,
 }
@@ -2679,7 +2679,7 @@ mod tests {
     /// bound on a live exchange.
     #[tokio::test]
     async fn session_deadline_fires_only_when_capped() {
-        use weft_platform_traits::{Clock, FakeClock};
+        use weft_process::{Clock, FakeClock};
         let clock: Arc<dyn Clock> = FakeClock::new();
         // cap=0 means no cap: the future must still be pending after a poll.
         let mut never = session_deadline(&clock, 0);
@@ -2865,7 +2865,7 @@ mod tests {
             door: crate::door::fake::door(broker),
             weft_hop: crate::worker::WeftCredential::of(&weft_core::caller_token::ProjectSecret::of(b"install", uuid::Uuid::from_u128(7))),
             starter: Arc::new(RecordingStarter::default()),
-            clock: weft_platform_traits::FakeClock::new(),
+            clock: weft_process::FakeClock::new(),
             canceller: canceller.clone(),
         };
         (state, canceller)
@@ -2882,7 +2882,7 @@ mod tests {
         let key = secret.worker_door_key();
         let hop = |credential: &str| {
             let mut headers = axum::http::HeaderMap::new();
-            headers.insert(weft_platform_traits::WORKER_AUTH_HEADER, format!("Bearer {credential}").parse().unwrap());
+            headers.insert(weft_process::WORKER_AUTH_HEADER, format!("Bearer {credential}").parse().unwrap());
             headers.insert(relay_hop::CALLER_ADDRESS, "203.0.113.9".parse().unwrap());
             headers.insert(relay_hop::CALLER_HOST, "api.example.com".parse().unwrap());
             headers.insert(relay_hop::ROUTE_PREFIX, "/connect/acme".parse().unwrap());
@@ -3006,7 +3006,7 @@ mod tests {
         request: LiveRequest,
         body: &str,
         program: F,
-    ) -> (RunHere, Arc<dyn weft_platform_traits::Clock>, Arc<RecordingCanceller>)
+    ) -> (RunHere, Arc<dyn weft_process::Clock>, Arc<RecordingCanceller>)
     where
         F: FnOnce(Arc<LiveCallerConnection>) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -3589,7 +3589,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
         let run_id = here.run_id;
-        let response = answer_http(here, 0, weft_platform_traits::SystemClock::new()).await;
+        let response = answer_http(here, 0, weft_process::SystemClock::new()).await;
         assert_eq!(response.status(), StatusCode::OK, "the status line was out already");
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8(bytes.to_vec()).unwrap();
@@ -3617,7 +3617,7 @@ mod tests {
             inbound: inbound.expect("a websocket connection has an inbound log"),
             config: cfg,
             heartbeat_secs: 0,
-            clock: weft_platform_traits::SystemClock::new(),
+            clock: weft_process::SystemClock::new(),
             canceller: canceller.clone(),
             run_id,
         };
@@ -3870,7 +3870,7 @@ mod tests {
             inbound: inbound.expect("a websocket connection has an inbound log"),
             config: cfg,
             heartbeat_secs: 0,
-            clock: weft_platform_traits::SystemClock::new(),
+            clock: weft_process::SystemClock::new(),
             canceller,
             run_id,
         };

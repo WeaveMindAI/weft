@@ -73,7 +73,6 @@ pub fn copies_wanted(held: u64, per_copy: NonZeroU32, target_percent: NonZeroU8,
 }
 
 /// Records every resize.
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
 

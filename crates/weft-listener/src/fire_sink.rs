@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 use weft_broker_client::BrokerSignalClient;
 use weft_core::door_fire::{DoorFire, Fired};
 use weft_core::signal::listener_protocol::ProcessTarget;
-use weft_task_store::tasks::NewTask;
-use weft_task_store::{TaskKind, TaskStoreClient};
+use weft_task_wire::tasks::NewTask;
+use weft_task_wire::{TaskKind, TaskStoreClient};
 
 /// The worker doors a listener hands events to.
 #[async_trait]
@@ -57,7 +57,7 @@ impl WorkerDoors for HttpWorkerDoors {
             Ok(self
                 .http
                 .post(format!("{}/_weft/fire", address.trim_end_matches('/')))
-                .header(weft_platform_traits::WORKER_AUTH_HEADER, weft_platform_traits::worker_auth_value(&key))
+                .header(weft_process::WORKER_AUTH_HEADER, weft_process::worker_auth_value(&key))
                 .json(fire)
                 .send()
                 .await?)
@@ -172,15 +172,15 @@ impl FireSignalSink {
     /// the fire's: if the worker did take it before the call failed, handing
     /// it over again finds the run already born. A worker out of reach is
     /// a failed hand-over: tried again shortly a few times, then it stops
-    /// (`weft_task_store::parked_fires::Turn::next`).
+    /// (`weft_task_wire::parked_fires::Turn::next`).
     async fn park(&self, fire: DoorFire, unreached: &str) -> Result<Delivered> {
         let held_by = fire.held_by.clone();
-        let parked = weft_task_store::parked_fires::waiting(
+        let parked = weft_task_wire::parked_fires::waiting(
             fire.fire_id,
             fire.payload,
             None,
             0,
-            weft_task_store::parked_fires::WaitsOn::Failure,
+            weft_core::door_fire::WaitsOn::Failure,
             unreached,
         );
         let token = fire.token;
@@ -220,7 +220,7 @@ impl FireSignalSink {
                 dedup_key: Some(format!("fire:{fire_id}")),
                 run_id: Some(run_id),
                 tenant_id: tenant_id.to_string(),
-                payload: serde_json::to_value(weft_task_store::kinds::FireSignalPayload {
+                payload: serde_json::to_value(weft_task_wire::kinds::FireSignalPayload {
                     token: token.to_string(),
                     run_id,
                     value,

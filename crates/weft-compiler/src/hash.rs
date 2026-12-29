@@ -29,8 +29,7 @@
 //!       implementation (re)compiles the worker.
 //!     - worker build environment: the worker crate closure
 //!       (`codegen::worker_workspace_crates`: the workspace crates a
-//!       worker actually links, less what a crate leaves out of workers,
-//!       like the database's migration history:
+//!       worker actually links, each one whole but its `tests/`:
 //!       `build::worker_crate_entries`), `Cargo.toml`, `Cargo.lock`,
 //!       `rust-toolchain.toml`, and for a worker image the builder-base
 //!       Dockerfile and its scripts. Any engine or toolchain change
@@ -208,10 +207,8 @@ mod fs_hashes {
             .map_err(|e| anyhow::anyhow!("worker crate closure: {e}"))?;
         for name in &closure {
             // Same enumerator as the stager (`stage_worker_workspace`):
-            // hashed bytes and staged bytes must stay equal, and neither the
-            // crate-root `tests/` dir nor what a crate lists as left out of
-            // workers (weft-task-store's `migrations/`) reaches a worker
-            // build.
+            // hashed bytes and staged bytes must stay equal, and the
+            // crate-root `tests/` dir reaches no worker build.
             let entries =
                 crate::build::worker_crate_entries(&weft_root.join("crates").join(name))
                     .map_err(|e| anyhow::anyhow!("enumerate crate {name}: {e}"))?;
@@ -258,7 +255,7 @@ mod fs_hashes {
         // and files the slice copies, and `build::write_once` never rewrites a
         // slice already there, so without the bump every machine keeps the
         // slice the old code wrote.
-        hasher.update(b"weft-worker-workspace-v2\n");
+        hasher.update(b"weft-worker-workspace-v3\n");
         hash_worker_workspace(&mut hasher, weft_root)?;
         Ok(hex(&hasher.finalize()).chars().take(16).collect())
     }
@@ -1072,31 +1069,25 @@ mod fs_hashes {
             assert_eq!(compute_stock_binary_hash(root, &other_base).unwrap(), image_stock, "the base's sources name it, not its ref");
         }
 
-        /// The database's migration history is no part of a worker: a new
-        /// file under a crate's `left_out_of_workers` folder moves neither the
-        /// worker's name nor what its build is given, while an edit to a
-        /// source file of the same crate moves the name. A listed folder the
-        /// crate does not hold is refused.
+        /// A crate no worker links is no part of a worker: a new file in it
+        /// moves neither the worker's name nor what its build is given,
+        /// while an edit to a source file of a crate the worker links moves
+        /// the name.
         #[test]
-        fn a_migration_names_no_new_worker_and_a_source_edit_does() {
+        fn a_crate_no_worker_links_names_no_new_worker_and_a_source_edit_does() {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
             std::fs::write(
                 root.join("Cargo.toml"),
-                "[workspace]\nmembers = []\n\n[workspace.dependencies]\nweft-task-store = { path = \"crates/weft-task-store\" }\n",
+                "[workspace]\nmembers = []\n\n[workspace.dependencies]\nweft-task-wire = { path = \"crates/weft-task-wire\" }\n",
             )
             .unwrap();
             std::fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
-            for name in ["weft-engine", "weft-core", "weft-broker-client", "weft-task-store"] {
+            for name in ["weft-engine", "weft-core", "weft-broker-client", "weft-task-wire", "weft-task-store"] {
                 let dir = root.join("crates").join(name);
                 std::fs::create_dir_all(dir.join("src")).unwrap();
-                let deps = if name == "weft-engine" { "\n[dependencies]\nweft-task-store = { workspace = true }\n" } else { "" };
-                let metadata = if name == "weft-task-store" {
-                    "\n[package.metadata.weft]\nleft_out_of_workers = [\"migrations\"]\n"
-                } else {
-                    ""
-                };
-                std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{deps}{metadata}")).unwrap();
+                let deps = if name == "weft-engine" { "\n[dependencies]\nweft-task-wire = { workspace = true }\n" } else { "" };
+                std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{deps}")).unwrap();
                 std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
             }
             let store = root.join("crates/weft-task-store");
@@ -1106,21 +1097,18 @@ mod fs_hashes {
             let staged = |at: &str| {
                 let dest = temp.path().join(at);
                 crate::build::stage_worker_workspace(root, &dest).unwrap();
-                dest.join("crates/weft-task-store")
+                dest.join("crates")
             };
             let before = compute_worker_workspace_key(root).unwrap();
-            assert!(!staged("staged-before").join("migrations").exists(), "the history is not given to a worker build");
+            assert!(!staged("staged-before").join("weft-task-store").exists(), "the database crate is not given to a worker build");
 
             std::fs::write(store.join("migrations/task/20990101T000000_task_more.sql"), "ALTER TABLE task ADD x INT;\n").unwrap();
-            assert_eq!(compute_worker_workspace_key(root).unwrap(), before, "a migration names no new worker");
-
             std::fs::write(store.join("src/lib.rs"), "pub fn f() { let _ = 1; }\n").unwrap();
-            assert_ne!(compute_worker_workspace_key(root).unwrap(), before, "a source edit does");
-            assert!(staged("staged-after").join("src/lib.rs").is_file());
+            assert_eq!(compute_worker_workspace_key(root).unwrap(), before, "a crate no worker links names no new worker");
 
-            std::fs::remove_dir_all(store.join("migrations")).unwrap();
-            let refused = compute_worker_workspace_key(root).unwrap_err().to_string();
-            assert!(refused.contains("left_out_of_workers names 'migrations'"), "{refused}");
+            std::fs::write(root.join("crates/weft-task-wire/src/lib.rs"), "pub fn f() { let _ = 1; }\n").unwrap();
+            assert_ne!(compute_worker_workspace_key(root).unwrap(), before, "a source edit does");
+            assert!(staged("staged-after").join("weft-task-wire/src/lib.rs").is_file());
         }
 
         #[test]

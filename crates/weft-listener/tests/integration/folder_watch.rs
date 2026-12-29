@@ -22,11 +22,11 @@ use weft_listener::{Holders, ListenerConfig, ListenerState};
 struct FakeTasks;
 
 #[async_trait::async_trait]
-impl weft_task_store::TaskStoreClient for FakeTasks {
-    async fn enqueue_dedup(&self, _: weft_task_store::tasks::NewTask) -> anyhow::Result<weft_task_store::tasks::DedupOutcome> {
+impl weft_task_wire::TaskStoreClient for FakeTasks {
+    async fn enqueue_dedup(&self, _: weft_task_wire::tasks::NewTask) -> anyhow::Result<weft_task_wire::tasks::DedupOutcome> {
         unreachable!("an entry's event never becomes a task")
     }
-    async fn wait_for_terminal(&self, _: uuid::Uuid, _: std::time::Duration) -> anyhow::Result<weft_task_store::tasks::TaskOutcome> {
+    async fn wait_for_terminal(&self, _: uuid::Uuid, _: std::time::Duration) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
         unreachable!("not used by the serving side")
     }
 }
@@ -148,9 +148,9 @@ pub(crate) fn listener_state(broker_base: String, doors: Arc<FakeDoors>, holders
         weft_broker_client::BrokerLink::new(
             broker_base,
             weft_broker_client::TokenSource::role(
-                Arc::new(weft_platform_traits::FixedToken("test-token".into())),
+                Arc::new(weft_process::FixedToken("test-token".into())),
                 replica,
-                weft_platform_traits::CoreRole::Listener,
+                weft_process::CoreRole::Listener,
             ),
         ),
         Arc::new(weft_platform_traits::FakeAlarm::new()),

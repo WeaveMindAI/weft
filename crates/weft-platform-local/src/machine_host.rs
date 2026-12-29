@@ -179,7 +179,7 @@ mod tests {
         let units = Arc::new(ProcessUnits::new(
             processes.clone(),
             Arc::new(weft_platform_traits::FakeMachineNeeds::new()),
-            weft_platform_traits::FakeClock::new(),
+            weft_process::FakeClock::new(),
             ports,
             ProcessUnitsConfig {
                 dir: dir.path().join("infra-processes"),

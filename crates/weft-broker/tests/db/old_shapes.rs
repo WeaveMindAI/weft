@@ -9,7 +9,7 @@ use axum::http::{Request, StatusCode};
 use serde_json::json;
 use tower::ServiceExt;
 
-use weft_platform_traits::identity::{IdentityRefused, Principal};
+use weft_process::identity::{IdentityRefused, Principal};
 use weft_task_store::db::Pool;
 
 const WORKER_TOKEN: &str = "worker-token";
@@ -19,7 +19,7 @@ pub(crate) const CORE_TOKEN: &str = "core-token";
 struct OneWorker;
 
 #[async_trait::async_trait]
-impl weft_platform_traits::CallerIdentity for OneWorker {
+impl weft_process::CallerIdentity for OneWorker {
     async fn verify(&self, bearer: &str, _audiences: &[String]) -> Result<Principal, IdentityRefused> {
         match bearer {
             WORKER_TOKEN => Ok(Principal::Worker { tenant: "tenant-a".into(), project: uuid::Uuid::from_u128(7) }),
@@ -69,7 +69,7 @@ pub(crate) async fn broker_state_on(pool: Pool, object_store: Arc<dyn weft_platf
             line_max_age: None,
             dispatcher_alarm: None,
             supervisor_booking: None,
-            stopping: weft_task_store::stopping::Stopping::new(),
+            stopping: weft_task_wire::stopping::Stopping::new(),
         },
     )
     .expect("the broker builds")

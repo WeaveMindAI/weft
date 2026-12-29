@@ -228,7 +228,7 @@ async fn a_claim_lives_until_let_go_or_the_check(pool: Pool) {
     assert_eq!(tokens(&hold(&pool, "h2", &[], None, &[]).await.unwrap().taken), vec!["sse"]);
     let lost = hold(&pool, "h1", &holding(&["sse"]), None, &[]).await.unwrap();
     assert!(lost.kept.is_empty() && lost.ended.is_empty(), "lost to another holder, not ended: {lost:?}");
-    let fire = |held_by: Option<&str>| weft_task_store::kinds::FireSignalPayload {
+    let fire = |held_by: Option<&str>| weft_task_wire::kinds::FireSignalPayload {
         token: "sse".into(),
         run_id: weft_core::RunId::from_u128(1),
         value: serde_json::json!({}),

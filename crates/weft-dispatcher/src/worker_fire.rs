@@ -24,7 +24,7 @@ pub(crate) async fn fire(state: &DispatcherState, tenant: &str, project: uuid::U
         let answer = state
             .http
             .post(format!("{}/_weft/fire", base_url.trim_end_matches('/')))
-            .header(weft_platform_traits::WORKER_AUTH_HEADER, auth)
+            .header(weft_process::WORKER_AUTH_HEADER, auth)
             .json(fire)
             .send()
             .await

@@ -52,7 +52,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::roles::CoreRole;
+use weft_process::CoreRole;
 
 /// One wake: call `role` at `path` with `body`, at `at_unix_ms` (posting
 /// [`WakeCall`]).
@@ -299,7 +299,6 @@ fn earlier_deliveries(headers: &reqwest::header::HeaderMap, header: &str) -> any
         .ok_or_else(|| anyhow::anyhow!("the wake's {header} header is {value:?}, not a count of earlier deliveries"))
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
     use parking_lot::Mutex;

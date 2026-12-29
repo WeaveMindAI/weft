@@ -17,7 +17,7 @@ use weft_dispatcher::authenticator::authorize_run;
 use weft_dispatcher::store::postgres::PostgresStore;
 use weft_dispatcher::store::{RunListQuery, RunStore, SignalToken, TokenStore};
 use weft_dispatcher::tenant::TenantId;
-use weft_journal::record::Queued;
+use weft_journal_store::record::Queued;
 use weft_journal::RunEvent;
 use weft_task_store::db::Pool;
 

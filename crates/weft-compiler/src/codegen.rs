@@ -1013,7 +1013,7 @@ fn base_runtime_deps() -> BTreeMap<String, toml::Value> {
 
 /// The workspace crates a generated worker names directly: the seeds of the
 /// worker crate closure (`worker_workspace_crates`).
-const WORKER_ENGINE_CRATES: [&str; 3] = ["weft-engine", "weft-core", "weft-broker-client"];
+pub const WORKER_ENGINE_CRATES: [&str; 3] = ["weft-engine", "weft-core", "weft-broker-client"];
 
 /// The COMPLETE project-INDEPENDENT dependency set every generated worker carries:
 /// the runtime baseline (`base_runtime_deps`) plus the engine path deps
@@ -1462,9 +1462,10 @@ mod registry;
 #[global_allocator]
 static GLOBAL: weft_engine::Jemalloc = weft_engine::Jemalloc;
 
-// SYNC: the worker's environment <-> crates/weft-platform-local/src/runner.rs,
-//       crates/weft-platform-gcp/src/runner.rs (what each sets),
-//       crates/weft-engine/src/test_runner.rs (Args::Serve run_cap_secs reads WEFT_RUN_CAP_SECS too),
+// SYNC: the worker's environment <-> crates/weft-process/src/worker.rs (the names, and
+//       WorkerEnv: what whoever starts a worker sets),
+//       crates/weft-core/src/caller_token.rs (ProjectSecret::from_env),
+//       crates/weft-cli/src/commands/daemon.rs (edge_config),
 //       crates/weft-core/src/needs.rs (NEEDS_FROM_ENV, read by the engine's process settings)
 #[derive(Debug, Parser)]
 #[command(name = "weft-project-worker", version)]
@@ -1875,13 +1876,13 @@ pub(crate) mod tests {
                 "weft-engine".to_string(),
                 "weft-journal".to_string(),
                 "weft-node-derive".to_string(),
-                // A worker on Cloud Run mints its own identity tokens
-                // (`weft_platform_gcp::MetadataTokens`, never the control
-                // side, which stays behind the crate's `control` feature).
-                "weft-platform-gcp".to_string(),
-                "weft-platform-traits".to_string(),
+                // The worker's identity and the headers it shares with
+                // whoever starts it.
+                "weft-process".to_string(),
                 "weft-providers".to_string(),
-                "weft-task-store".to_string(),
+                // The task kinds and channel names it shares with the
+                // database crate, with no driver.
+                "weft-task-wire".to_string(),
             ],
             "worker crate closure changed; confirm the new set is really \
              worker-linked, then update this pin"

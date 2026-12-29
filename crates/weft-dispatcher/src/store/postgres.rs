@@ -12,7 +12,7 @@ use weft_task_store::db::{self, Client, FromRow, Pool};
 
 use weft_core::RunId;
 
-use weft_journal::record::{Appended, Queued, Then};
+use weft_journal_store::record::{Appended, Queued, Then};
 use weft_journal::RunEvent;
 use crate::store::{
     Answered, BakeStore, CancelWrite, LogEntry, Lost, RunListQuery, RunOwner, RunStore, SignalRegistration, SignalStore,
@@ -176,7 +176,7 @@ pub(crate) async fn answer_in(
     let run: Option<Option<RunId>> = tx.scalar_opt("SELECT run_id FROM signal WHERE token = $1 AND is_resume", &[&token]).await?;
     let Some(run) = run else { return Ok(Answered::Gone) };
     let run_id = run.with_context(|| format!("the wait {token} names no run"))?;
-    let locked = weft_journal::record::lock_in(tx, run_id).await?;
+    let locked = weft_journal_store::record::lock_in(tx, run_id).await?;
     let Some(wait) = wait_rows_in(tx, run_id, token).await? else { return Ok(Answered::Gone) };
     if from == AnswerFrom::Sender {
         // An answer queued while the run's trigger was not live is the
@@ -211,7 +211,7 @@ pub(crate) async fn answer_in(
         return Ok(Answered::Reached { consumed });
     }
     let resolved = RunEvent::wait_answered(run_id, waited, answer, crate::lease::now_unix() as u64);
-    match weft_journal::record::append_locked_in(tx, run_id, &locked, std::slice::from_ref(&resolved), weft_journal::record::DISPATCHER, Then::Queued).await? {
+    match weft_journal_store::record::append_locked_in(tx, run_id, &locked, std::slice::from_ref(&resolved), weft_journal::record::DISPATCHER, Then::Queued).await? {
         Appended::At(_) => Ok(Answered::Reached { consumed }),
         other => anyhow::bail!("run {run_id} was locked with no owner, yet its answer was not written: {other:?}"),
     }
@@ -263,13 +263,13 @@ pub(crate) enum AnswerFrom {
 async fn cancel_unowned_in(
     tx: &impl Client,
     run_id: RunId,
-    locked: &weft_journal::record::Locked,
+    locked: &weft_journal_store::record::Locked,
     program: Option<&weft_core::ProjectDefinition>,
     cause: &weft_core::run::CancelCause,
 ) -> anyhow::Result<usize> {
     let now = crate::lease::now_unix() as u64;
     let read = crate::api::run::CancelRead::new(run_id, program.cloned().map(std::sync::Arc::new));
-    let read = weft_journal::record::fold_pages(|after| weft_journal::record::read_page(tx, run_id, after), None, read, move |read: &mut crate::api::run::CancelRead, page| {
+    let read = weft_journal::record::fold_pages(|after| weft_journal_store::record::read_page(tx, run_id, after), None, read, move |read: &mut crate::api::run::CancelRead, page| {
         let rows = page.decode(run_id).map_err(anyhow::Error::msg)?;
         rows.iter().for_each(|row| read.apply(&row.event));
         Ok(())
@@ -277,7 +277,7 @@ async fn cancel_unowned_in(
     .await?;
     let (writes, owed) = read.into_ending(cause, now);
     let node_cancellations = writes.iter().filter(|write| matches!(write, RunEvent::NodeCancelled { .. })).count();
-    match weft_journal::record::append_locked_in(tx, run_id, locked, &writes, weft_journal::record::DISPATCHER, Then::Stays).await? {
+    match weft_journal_store::record::append_locked_in(tx, run_id, locked, &writes, weft_journal::record::DISPATCHER, Then::Stays).await? {
         Appended::At(_) => {}
         other => anyhow::bail!("run {run_id} was locked with no owner, yet its cancel was not written: {other:?}"),
     }
@@ -563,13 +563,13 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
         // What `ctx.costs()` narrows by: a project's costs, an instance's,
         // since a moment.
         r#"CREATE INDEX IF NOT EXISTS run_cost_by_instance ON run_cost (project_id, instance_id, at_unix)"#,
-        // Write costs (`weft_journal::costs::CostColumns`, its arrays
+        // Write costs (`weft_journal_store::costs::CostColumns`, its arrays
         // aligned, the call paths flattened by cost ordinal) onto the runs
         // they name, each once: a cost already there, written by a write
         // sent again, stays as it is, and a cost whose run is not there (a
         // run its batch did not take: `weft_record_batch` names it NULL)
         // goes nowhere.
-        // SYNC: weft_record_costs's parameters <-> weft_journal::costs::CostColumns
+        // SYNC: weft_record_costs's parameters <-> weft_journal_store::costs::CostColumns
         r#"CREATE OR REPLACE FUNCTION weft_record_costs(
                 p_run UUID[], p_seq INTEGER[], p_cost_id TEXT[], p_idx INTEGER[], p_node TEXT[], p_service TEXT[],
                 p_model TEXT[], p_amount DOUBLE PRECISION[], p_paid_by TEXT[], p_paid_by_instance TEXT[], p_at BIGINT[],
@@ -602,7 +602,7 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
         // a worker of the same project revealing it (`project_id` is the
         // scope). It lives exactly as long as the record of the run that
         // made it (`erase_run_ids`).
-        // SYNC: run_secret's columns <-> weft_journal::record::record_batch (p_secret_*), weft_broker's reveal (records.rs)
+        // SYNC: run_secret's columns <-> weft_journal_store::record::record_batch (p_secret_*), weft_broker's reveal (records.rs)
         r#"CREATE TABLE IF NOT EXISTS run_secret (
             secret_id UUID PRIMARY KEY,
             project_id UUID NOT NULL,
@@ -982,7 +982,7 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
             UNIQUE (run_id, tag)
         )"#,
         r#"CREATE INDEX IF NOT EXISTS idx_run_tag_tag ON run_tag(tag)"#,
-        // THE write of a worker's records (`weft_journal::record::record_batch`):
+        // THE write of a worker's records (`weft_journal_store::record::record_batch`):
         // one call, one transaction, for every run of one batch of one of
         // the worker's writer lanes. Synced to disk only when somebody
         // waits on it (`p_durable`, a durable run at a commit point); a
@@ -1029,7 +1029,7 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
         // under a writer with no live lease (`o_unwatched`: nothing has
         // woken the look at lapsed holds for that worker yet), in the order
         // given. The writer's lease is read only when a run was inserted.
-        // SYNC: weft_record_batch's parameters and answer <-> weft_journal::record::record_batch
+        // SYNC: weft_record_batch's parameters and answer <-> weft_journal_store::record::record_batch
         concat!(r#"CREATE OR REPLACE FUNCTION weft_record_batch(
                 p_writer TEXT, p_tenant TEXT, p_lane TEXT, p_now BIGINT, p_delivered_until BIGINT, p_durable BOOLEAN,
                 p_ids UUID[], p_epochs INTEGER[], p_first INTEGER[], p_last INTEGER[],
@@ -1217,7 +1217,7 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
     data_steps: &[weft_task_store::DataStep {
         table: "run",
         until: weft_task_store::Until::Dropped("cost_micro_usd"),
-        work: weft_task_store::StepWork::Code(weft_journal::costs::carry_from_records),
+        work: weft_task_store::StepWork::Code(weft_journal_store::costs::carry_from_records),
     }],
 };
 
@@ -1302,7 +1302,7 @@ impl RunStore for PostgresStore {
     async fn append(&self, run_id: RunId, events: &[RunEvent], then: Then) -> anyhow::Result<Appended> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        let appended = weft_journal::record::append_unowned_in(&tx, run_id, events, weft_journal::record::DISPATCHER, then).await?;
+        let appended = weft_journal_store::record::append_unowned_in(&tx, run_id, events, weft_journal::record::DISPATCHER, then).await?;
         tx.commit().await?;
         if matches!(appended, Appended::At(_)) {
             // The write announced its row (and its ending, its storage
@@ -1313,19 +1313,19 @@ impl RunStore for PostgresStore {
     }
 
     async fn record_page(&self, run_id: RunId, after: Option<i32>) -> anyhow::Result<weft_journal::record::RawRecord> {
-        weft_journal::record::read_page(&self.pool, run_id, after).await
+        weft_journal_store::record::read_page(&self.pool, run_id, after).await
     }
 
     async fn written_past(&self, past: &[(RunId, Option<i32>)]) -> anyhow::Result<Vec<RunId>> {
-        weft_journal::record::written_past(&self.pool, past).await
+        weft_journal_store::record::written_past(&self.pool, past).await
     }
 
     async fn record_first_row(&self, run_id: RunId) -> anyhow::Result<Option<weft_journal::record::RunLogRow>> {
-        weft_journal::record::read_first_row(&self.pool, run_id).await
+        weft_journal_store::record::read_first_row(&self.pool, run_id).await
     }
 
     async fn record_rows(&self, run_id: RunId, seqs: &[i32]) -> anyhow::Result<weft_journal::record::RawRecord> {
-        weft_journal::record::read_rows(&self.pool, run_id, seqs).await
+        weft_journal_store::record::read_rows(&self.pool, run_id, seqs).await
     }
 
     async fn queue_run(&self, queued: Queued<'_>, for_activation: bool) -> anyhow::Result<bool> {
@@ -1337,7 +1337,7 @@ impl RunStore for PostgresStore {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
         // Its project's row is checked by the insert itself.
-        if !weft_journal::record::insert_queued_in(&tx, &queued).await? {
+        if !weft_journal_store::record::insert_queued_in(&tx, &queued).await? {
             return Ok(false);
         }
         // A trigger setup is queued only while the activation that asked
@@ -1370,7 +1370,7 @@ impl RunStore for PostgresStore {
         let tx = conn.transaction().await?;
         // The run's row first: the one lock every writer of a run takes,
         // in the same order.
-        let locked = weft_journal::record::lock_in(&tx, run_id).await?;
+        let locked = weft_journal_store::record::lock_in(&tx, run_id).await?;
         // The wake signals go: a fire that resolves its signal row after
         // this commits finds nothing to wake. The run is cancelled, so each
         // wait's last call is queued with them.
@@ -1386,8 +1386,8 @@ impl RunStore for PostgresStore {
                 tx.execute(
                     "SELECT pg_notify($1, $2), weft_tell($3, $4, 'cancel')",
                     &[
-                        &weft_task_store::runs::CANCEL_CHANNEL,
-                        &weft_task_store::runs::run_payload(locked.project_id, run_id),
+                        &weft_task_wire::runs::CANCEL_CHANNEL,
+                        &weft_task_wire::runs::run_payload(locked.project_id, run_id),
                         &locked.project_id,
                         &run_id,
                     ],
@@ -1416,7 +1416,7 @@ impl RunStore for PostgresStore {
     ) -> anyhow::Result<Lost> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        let Some(mut locked) = weft_journal::record::lock_in(&tx, run_id).await? else { return Ok(Lost::NotLost) };
+        let Some(mut locked) = weft_journal_store::record::lock_in(&tx, run_id).await? else { return Ok(Lost::NotLost) };
         if locked.owner.is_none() || locked.state != "running" {
             return Ok(Lost::NotLost);
         }
@@ -1459,8 +1459,8 @@ impl RunStore for PostgresStore {
         let lost = if durable {
             locked.state = "queued".into();
             // The answers handed to it while it ran go on its record now.
-            if !weft_journal::record::resolve_handed_in(&tx, run_id, &locked, weft_journal::record::DISPATCHER).await? {
-                weft_journal::record::notify_queued_in(&tx, locked.project_id).await?;
+            if !weft_journal_store::record::resolve_handed_in(&tx, run_id, &locked, weft_journal::record::DISPATCHER).await? {
+                weft_journal_store::record::notify_queued_in(&tx, locked.project_id).await?;
             }
             Lost::Requeued
         } else {
@@ -1665,8 +1665,8 @@ impl RunStore for PostgresStore {
         &self,
         project_id: uuid::Uuid,
         tag: &str,
-    ) -> anyhow::Result<Vec<weft_journal::tags::TaggedRun>> {
-        Ok(weft_journal::tags::live_tagged_runs(&self.pool, project_id, tag).await?)
+    ) -> anyhow::Result<Vec<weft_journal_store::tags::TaggedRun>> {
+        Ok(weft_journal_store::tags::live_tagged_runs(&self.pool, project_id, tag).await?)
     }
 
     async fn settled_run_ids_for_project(
@@ -1759,7 +1759,7 @@ impl SignalStore for PostgresStore {
         // anything), and none for a run already ended, whose ending found
         // no signal to take down.
         if let Some(run) = sig.run_id.filter(|_| sig.is_resume) {
-            match weft_journal::record::lock_in(&tx, run).await? {
+            match weft_journal_store::record::lock_in(&tx, run).await? {
                 None => anyhow::bail!("run {run} has no record, so its wait '{}' cannot be registered", sig.node_id),
                 Some(locked) if locked.state == "ended" => {
                     anyhow::bail!("run {run} ended before its wait '{}' could be registered", sig.node_id)
@@ -1885,7 +1885,7 @@ impl SignalStore for PostgresStore {
         // (`answer_in`), so the two never hold the rows crosswise.
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
-        weft_journal::record::lock_in(&tx, run_id).await?;
+        weft_journal_store::record::lock_in(&tx, run_id).await?;
         let rows: Vec<SignalRow> =
             tx.all(SIGNAL_DELETE_WAITS_OF_RUN_RETURNING, &[&tokens, &run_id]).await.context("signal_withdraw: read the signal rows")?;
         tx.commit().await?;
@@ -2015,7 +2015,7 @@ impl TokenStore for PostgresStore {
 
 /// Take every wait of `run_id` down in the caller's transaction, and when
 /// the run was `cancelled`, queue the last call of each wait that carries
-/// one (`weft_task_store::TaskKind::CancelCall`) in the same commit, so the
+/// one (`weft_task_wire::TaskKind::CancelCall`) in the same commit, so the
 /// outside service hears of the cancel even if this process dies right
 /// after. THE removal of a run's waits: the cancel and the ending of a run
 /// that held waits both come through here, so a wait is told of its run's
@@ -2037,7 +2037,7 @@ async fn remove_run_waits_in(
 }
 
 /// Queue, in the caller's transaction, the last call of each of `waits`
-/// that carries one (`weft_task_store::TaskKind::CancelCall`), for waits
+/// that carries one (`weft_task_wire::TaskKind::CancelCall`), for waits
 /// just taken down because their run was cancelled. Answers how many it
 /// queued (a call already queued for the same wait is not queued again).
 async fn queue_cancel_calls_in(tx: &impl Client, waits: &[SignalRegistration]) -> anyhow::Result<usize> {
@@ -2063,7 +2063,7 @@ async fn queue_cancel_calls_in(tx: &impl Client, waits: &[SignalRegistration]) -
 }
 
 /// Queue `calls` of `project_id`'s run `run_id` for the listener to send
-/// (`weft_task_store::TaskKind::CancelCall`), in the caller's transaction,
+/// (`weft_task_wire::TaskKind::CancelCall`), in the caller's transaction,
 /// each keyed by its name so it is queued once. Answers how many it
 /// queued.
 async fn queue_call_requests_in(
@@ -2074,16 +2074,16 @@ async fn queue_call_requests_in(
 ) -> anyhow::Result<usize> {
     let mut queued = 0;
     for call in calls {
-        let task = weft_task_store::tasks::NewTask {
-            kind: weft_task_store::TaskKind::CancelCall,
+        let task = weft_task_wire::tasks::NewTask {
+            kind: weft_task_wire::TaskKind::CancelCall,
             project_id: Some(project_id),
-            dedup_key: Some(weft_task_store::kinds::cancel_call_key(&call.token)),
+            dedup_key: Some(weft_task_wire::kinds::cancel_call_key(&call.token)),
             run_id,
             tenant_id: call.tenant_id.clone(),
             payload: serde_json::to_value(call).context("a last call's payload")?,
         };
         let outcome = weft_task_store::tasks::enqueue_dedup_in(tx, task).await.context("queue a last call")?;
-        if matches!(outcome, weft_task_store::tasks::DedupOutcome::Inserted(_)) {
+        if matches!(outcome, weft_task_wire::tasks::DedupOutcome::Inserted(_)) {
             queued += 1;
         }
     }
@@ -2119,7 +2119,7 @@ async fn erase_run_ids(
         )
         .await?;
     tx.execute("DELETE FROM trigger_setup WHERE run_id = ANY($1)", &[&run_ids]).await?;
-    weft_journal::tags::delete_for_run_ids(tx, run_ids).await?;
+    weft_journal_store::tags::delete_for_run_ids(tx, run_ids).await?;
     let rows: Vec<SignalRow> = tx
         .all(SIGNAL_DELETE_RESUME_BY_RUN_IDS_RETURNING, &[&run_ids])
         .await
@@ -2182,7 +2182,7 @@ pub(crate) async fn erase_project_runs(tx: &impl Client, project_id: uuid::Uuid)
     let mut owed_calls = Vec::new();
     for (run_id, tenant_id) in unended {
         let owed = weft_journal::record::fold_pages(
-            |after| weft_journal::record::read_page(tx, run_id, after),
+            |after| weft_journal_store::record::read_page(tx, run_id, after),
             None,
             weft_journal::OwedCalls::default(),
             move |owed: &mut weft_journal::OwedCalls, page| {
@@ -2332,7 +2332,7 @@ pub async fn move_paused_runs(
     // The cut is kept only once a run names it, so a move that moved
     // nothing keeps no program nobody runs.
     if moved > 0 {
-        weft_journal::record::insert_cut_in(&tx, program).await.context("keep the cut the moved runs run")?;
+        weft_journal_store::record::insert_cut_in(&tx, program).await.context("keep the cut the moved runs run")?;
     }
     tx.commit().await?;
     Ok(moved)

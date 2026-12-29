@@ -208,14 +208,14 @@ async fn round(pool: &db::Pool, programs: &mut Programs<'_>, pending: Pending) -
     let ids = pending.waiting(&conn).await?;
     for run_id in &ids {
         let id = *run_id;
-        let first = weft_journal::record::RawRecord { rows: weft_journal::record::read_first_row(&conn, id).await?.into_iter().collect() };
+        let first = weft_journal::record::RawRecord { rows: weft_journal_store::record::read_first_row(&conn, id).await?.into_iter().collect() };
         let birth = weft_journal::on_blocking_pool(move || first.decode(id)).await;
         let built = match birth {
             Ok(birth) => {
                 let program = started_on(&conn, programs, id, birth.first().map(|row| &row.event)).await?;
                 // A row that does not read leaves the run unsearchable, as
                 // a record whose birth does not.
-                weft_journal::record::fold_pages(|after| weft_journal::record::read_page(&conn, id, after), None, Ok(Building::default()), move |entry: &mut Result<Building, String>, page| {
+                weft_journal::record::fold_pages(|after| weft_journal_store::record::read_page(&conn, id, after), None, Ok(Building::default()), move |entry: &mut Result<Building, String>, page| {
                     if let Ok(building) = entry {
                         match page.decode(id) {
                             Ok(rows) => {

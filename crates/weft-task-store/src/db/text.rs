@@ -184,6 +184,8 @@ impl JsonbSafe for u64 {}
 impl JsonbSafe for uuid::Uuid {}
 /// Hashes, and the names of the node types they are of.
 impl JsonbSafe for weft_core::project::hash::ProgramIdentity {}
+impl JsonbSafe for weft_journal::record::StoredProgram {}
+impl JsonbSafe for weft_journal::record::Born {}
 
 /// Names a person reads (scopes, the names of stored values, media types)
 /// kept as a `JSONB` list: each loses its NUL characters on the way, as

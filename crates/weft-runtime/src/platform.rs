@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use weft_platform_traits::config::{InstallConfig, ObjectStoreSettings, PlatformConfig};
-use weft_platform_traits::{Alarm, CallerIdentity, IdentityTokens, ImageBuilder, InfraHost, Runner, Vantage};
+use weft_platform_traits::{Alarm, ImageBuilder, InfraHost, Runner, Vantage};
+use weft_process::{CallerIdentity, IdentityTokens};
 
 /// What every role of this process takes from the platform.
 pub struct Parts {
@@ -61,7 +62,7 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
                     weft_dispatcher::working_copies::PostgresWorkingCopyStore::new(pool.clone()),
                 ))?),
                 identity.clone(),
-                Arc::new(weft_platform_traits::SystemClock),
+                Arc::new(weft_process::SystemClock),
                 weft_platform_local::LocalRunnerConfig {
                     // A worker is a process on the machine.
                     broker_url: config.role_addresses(Vantage::Machine).broker,
@@ -107,7 +108,7 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
             let processes = Arc::new(weft_platform_local::ProcessUnits::new(
                 Arc::new(weft_platform_local::MachineProcesses),
                 needs.clone(),
-                Arc::new(weft_platform_traits::SystemClock),
+                Arc::new(weft_process::SystemClock),
                 kept_ports,
                 weft_platform_local::ProcessUnitsConfig {
                     dir: weft_platform_local::InstallLayout::new(local.data_dir.clone()).process_units(),
@@ -175,7 +176,7 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
         }
         PlatformConfig::Gcp(gcp) => {
             let gcp: &weft_platform_traits::config::GcpPlatform = gcp;
-            let tokens = Arc::new(weft_platform_gcp::MetadataTokens::new());
+            let tokens = Arc::new(weft_process::MetadataTokens::new());
             let google = weft_platform_gcp::Google::new(tokens.clone());
             Ok(Parts {
                 runner: Arc::new(weft_platform_gcp::CloudRunRunner::new(

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use weft_core::live_event::ShownEvent;
 use weft_core::RunId;
-use weft_task_store::pg_signal::Heard;
+use weft_task_wire::pg_signal::Heard;
 
 use crate::events::EventBus;
 use crate::painting::{Painting, Sink};

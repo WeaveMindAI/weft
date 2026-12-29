@@ -180,7 +180,6 @@ impl KeptPorts {
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
 

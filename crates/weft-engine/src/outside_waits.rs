@@ -108,7 +108,7 @@ async fn answers_once_told(
 /// outside can end one of those waits), and when its hold gives up: its
 /// `holdSecs` after the last time anything moved in it.
 pub(crate) struct HoldClock<'a> {
-    clock: &'a dyn weft_platform_traits::Clock,
+    clock: &'a dyn weft_process::Clock,
     run_id: RunId,
     hold_secs: u32,
     /// When the run went quiet.
@@ -119,7 +119,7 @@ pub(crate) struct HoldClock<'a> {
 }
 
 impl<'a> HoldClock<'a> {
-    pub(crate) fn new(clock: &'a dyn weft_platform_traits::Clock, run_id: RunId, hold_secs: u32) -> Self {
+    pub(crate) fn new(clock: &'a dyn weft_process::Clock, run_id: RunId, hold_secs: u32) -> Self {
         Self { clock, run_id, hold_secs, quiet_since: None, quiet_until: None }
     }
 

@@ -19,7 +19,7 @@ use serde_json::Value;
 use weft_core::error::{WeftError, WeftResult};
 use weft_core::storage::{ByteRange, ByteStream, KeepTtl, StorageScope, StoredFileMeta};
 use weft_core::RunId;
-use weft_task_store::{InfraReader, TaskStoreClient};
+use weft_task_wire::{InfraReader, TaskStoreClient};
 
 use crate::context::{AccessBroker, RunSteeringClient};
 use crate::journal_writer::WorkerJournal;
@@ -50,14 +50,14 @@ impl<T: ?Sized> RecordFirst<T> {
 /// A task about a run (a signal it registers, a program it calls).
 #[async_trait]
 impl TaskStoreClient for RecordFirst<dyn TaskStoreClient> {
-    async fn enqueue_dedup(&self, spec: weft_task_store::tasks::NewTask) -> anyhow::Result<weft_task_store::tasks::DedupOutcome> {
+    async fn enqueue_dedup(&self, spec: weft_task_wire::tasks::NewTask) -> anyhow::Result<weft_task_wire::tasks::DedupOutcome> {
         if let Some(run_id) = spec.run_id {
             self.first(run_id).await?;
         }
         self.inner.enqueue_dedup(spec).await
     }
 
-    async fn wait_for_terminal(&self, task_id: uuid::Uuid, timeout: std::time::Duration) -> anyhow::Result<weft_task_store::tasks::TaskOutcome> {
+    async fn wait_for_terminal(&self, task_id: uuid::Uuid, timeout: std::time::Duration) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
         self.inner.wait_for_terminal(task_id, timeout).await
     }
 }
@@ -243,11 +243,11 @@ mod tests {
 
     #[async_trait]
     impl TaskStoreClient for SeeingTasks {
-        async fn enqueue_dedup(&self, spec: weft_task_store::tasks::NewTask) -> anyhow::Result<weft_task_store::tasks::DedupOutcome> {
+        async fn enqueue_dedup(&self, spec: weft_task_wire::tasks::NewTask) -> anyhow::Result<weft_task_wire::tasks::DedupOutcome> {
             self.seen.lock().unwrap().push(self.record.log(spec.run_id.expect("names a run")));
-            Ok(weft_task_store::tasks::DedupOutcome::Inserted(uuid::Uuid::nil()))
+            Ok(weft_task_wire::tasks::DedupOutcome::Inserted(uuid::Uuid::nil()))
         }
-        async fn wait_for_terminal(&self, _: uuid::Uuid, _: std::time::Duration) -> anyhow::Result<weft_task_store::tasks::TaskOutcome> {
+        async fn wait_for_terminal(&self, _: uuid::Uuid, _: std::time::Duration) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
             unimplemented!("not asked")
         }
     }
@@ -288,8 +288,8 @@ mod tests {
             let event = weft_journal::RunEvent::NodeStarted { run_id: run, node_id: "a".into(), frames: Vec::new(), at_unix: 0 };
             weft_journal::JournalClient::record_events(drive.as_ref(), &[birth, event], Some("w")).await.unwrap();
             tasks
-                .enqueue_dedup(weft_task_store::tasks::NewTask {
-                    kind: weft_task_store::kinds::TaskKind::RegisterSignal,
+                .enqueue_dedup(weft_task_wire::tasks::NewTask {
+                    kind: weft_task_wire::kinds::TaskKind::RegisterSignal,
                     project_id: None,
                     dedup_key: None,
                     run_id: Some(run),

@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use weft_core::activation::{ActivateRequest, ActivateResponse};
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
+use weft_task_wire::tasks::Task;
 
 use crate::activation_store::ClaimRefused;
 use crate::api::project::{ActivateAsker, ActivateError, Rearm};
@@ -115,9 +115,9 @@ impl TaskAsker {
 /// The `activate` task of project `project_id` carrying `payload`. Never
 /// deduplicated: two activates of the same triggers race for their claim,
 /// and the one that loses is refused as it always was.
-pub fn task(tenant: &str, project_id: uuid::Uuid, payload: &ActivatePayload) -> weft_task_store::tasks::NewTask {
-    weft_task_store::tasks::NewTask {
-        kind: weft_task_store::TaskKind::Activate,
+pub fn task(tenant: &str, project_id: uuid::Uuid, payload: &ActivatePayload) -> weft_task_wire::tasks::NewTask {
+    weft_task_wire::tasks::NewTask {
+        kind: weft_task_wire::TaskKind::Activate,
         project_id: Some(project_id),
         dedup_key: None,
         run_id: None,

@@ -173,7 +173,7 @@ pub(crate) async fn deactivate(
         true => {
             let not_started = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("the triggers are down; the wait for their runs could not start: {e:#}"));
             let tenant = state.projects.tenant_for(id).await.map_err(not_started)?.ok_or(StatusError::NotMyProject)?;
-            let payload = weft_task_store::TakeDownWaitPayload { triggers: weft_core::activation::by_owner(&taken.keys), tokens: taken.tokens.clone() };
+            let payload = weft_task_wire::TakeDownWaitPayload { triggers: weft_core::activation::by_owner(&taken.keys), tokens: taken.tokens.clone() };
             Some(weft_task_store::tasks::enqueue(&state.pg_pool, crate::task_kinds::take_down_wait::task(&tenant, id, &payload)).await.map_err(not_started)?)
         }
         false => None,
@@ -291,7 +291,7 @@ async fn fail_activates_not_started(state: &DispatcherState, id: uuid::Uuid, sco
         .pg_pool
         .all(
             "SELECT id, payload FROM task WHERE project_id = $1 AND kind = $2 AND status = 'pending'",
-            &[&id, &weft_task_store::TaskKind::Activate.as_str()],
+            &[&id, &weft_task_wire::TaskKind::Activate.as_str()],
         )
         .await?;
     let mut failed = 0;

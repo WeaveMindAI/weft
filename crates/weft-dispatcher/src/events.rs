@@ -206,10 +206,10 @@ impl Follower {
 /// why `publish` bounds their size; a recheck therefore has nothing to
 /// look at. Returns only when the process's signal watch stops, which crashes
 /// the process through its supervisor: cross-process fanout would be gone.
-async fn relay_sibling_events(mut heard: weft_task_store::pg_signal::Subscription, bus: EventBus) {
+async fn relay_sibling_events(mut heard: weft_task_wire::pg_signal::Subscription, bus: EventBus) {
     loop {
         match heard.next().await {
-            Ok(weft_task_store::pg_signal::Heard::Signal { channel, payload }) if channel == weft_task_store::runs::EVENTS_CHANNEL => {
+            Ok(weft_task_wire::pg_signal::Heard::Signal { channel, payload }) if channel == weft_task_store::runs::EVENTS_CHANNEL => {
                 match serde_json::from_str::<LiveEvent>(&payload) {
                     // An announced event carries no value at hand: the
                     // events announced this way name none.

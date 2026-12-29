@@ -22,8 +22,7 @@
 //! no-op impl that defers the failure to first use.
 //!
 //! `FakeObjectStore` is an in-memory drop-in for tests (a map plus a
-//! recorded call log), gated behind `test-helpers` so it never reaches a
-//! release binary.
+//! recorded call log).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -931,8 +930,6 @@ impl ObjectStore for S3ObjectStore {
 /// In-memory `ObjectStore` for tests: a map plus an append-only call log.
 /// Dumb by construction (no chunking, no logic), so a test asserts exactly
 /// "these keys were written / these calls were made" without a real bucket.
-/// Gated behind `test-helpers` so it never links into a release binary.
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
     use anyhow::bail;

@@ -6,7 +6,7 @@
 //! from the store (a removed project's unused versions) may still be
 //! answered by a process that read it before, which is harmless: nothing
 //! still in use names it. A copy of rows that do change
-//! (`weft_task_store::held_copy`) keeps them here too, and drops an entry
+//! (`weft_task_wire::held_copy`) keeps them here too, and drops an entry
 //! (`forget`) the moment its rows change.
 //!
 //! A cache is bounded by how many entries it holds ([`ContentCache::new`])

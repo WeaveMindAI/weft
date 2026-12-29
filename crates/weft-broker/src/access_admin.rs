@@ -36,7 +36,7 @@ use weft_core::{AccessSpec, AppRegistration};
 use crate::app_provider::{resolve_shared_app, AppProvider};
 use crate::auth::control_plane;
 use crate::state::BrokerState;
-use weft_core::wire_shape::Json;
+use crate::wire_shape::Json;
 
 type ApiError = (StatusCode, String);
 

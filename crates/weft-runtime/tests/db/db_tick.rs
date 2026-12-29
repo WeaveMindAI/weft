@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use weft_platform_traits::CoreRole;
+use weft_process::CoreRole;
 use weft_runtime::server::Tick;
 use weft_task_store::db::{Client as _, Pool};
 use weft_task_store::drain::{Pass, TickBody};

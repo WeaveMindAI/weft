@@ -18,7 +18,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use weft_task_store::db::Client as _;
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn};
+use weft_task_store::drain::{DrainLoop, DrainStep};
+use weft_task_wire::wake::WakeOn;
 use weft_task_store::locks::Leased;
 
 use crate::state::DispatcherState;
@@ -29,7 +30,7 @@ use crate::state::DispatcherState;
 pub const STORAGE_SWEEP_CHANNEL: &str = "weft_storage_sweep";
 
 const NOTHING: &[WakeOn] = &[];
-pub(crate) static ON_PARKED_FIRE: &[WakeOn] = &[WakeOn::any(weft_task_store::parked_fires::PARKED_FIRE_CHANNEL)];
+pub(crate) static ON_PARKED_FIRE: &[WakeOn] = &[WakeOn::any(weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL)];
 pub(crate) static ON_STORAGE_SWEEP: &[WakeOn] = &[WakeOn::any(STORAGE_SWEEP_CHANNEL)];
 /// A trigger's activation changing status, whether it takes work, or until
 /// when: a trigger taken down with `doorForMinutes` has a window to end.

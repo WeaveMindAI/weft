@@ -1,7 +1,7 @@
 //! Concrete task-kind executors. Each module here defines one
-//! `TaskExecutor` impl for one `weft_task_store::TaskKind`.
+//! `TaskExecutor` impl for one `weft_task_wire::TaskKind`.
 //!
-//! The kinds and their payloads live in `weft_task_store::kinds`, so a
+//! The kinds and their payloads live in `weft_task_wire::kinds`, so a
 //! producer in another crate (the listener's `FireSignal`, a broker
 //! caller) enqueues the same `TaskKind` and payload type the executor
 //! here reads; `crate::app::task_registry` maps every kind to its

@@ -8,7 +8,7 @@
 //! the moment the database says its rows changed: every write to those
 //! rows sends `pg_notify(channel, key)` from a trigger in the table's
 //! schema group, in the writing transaction, and the process's one
-//! [`PgSignalWatch`] hears it. A sibling replica that made the change
+//! watch (`weft_task_store::pg_signal::PgSignalWatch`) hears it. A sibling replica that made the change
 //! tells this one through the same notification, so every replica follows
 //! the rows.
 //!
@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use weft_core::content_cache::ContentCache;
 
-use crate::pg_signal::{Heard, PgSignalWatch, Subscription};
+use crate::pg_signal::{Heard, Subscription};
 
 /// Which entries a [`Changed::Matching`] drops, by key or by what each holds.
 pub type EntryFilter<K, V> = Box<dyn Fn(&K, &V) -> bool + Send>;
@@ -70,23 +70,14 @@ where
     K: Hash + Eq + Clone + Send + Sync + 'static,
     V: Send + Sync + 'static,
 {
-    /// A copy of at most `capacity` keys, following `channel` on `signals`
-    /// from now on: `key_of` reads which key a notification's payload
-    /// names, and `keep` says whether a read is worth keeping. Refused when `signals` does not listen on `channel`, which
-    /// would leave the copy serving rows nothing follows.
-    pub fn follow(
-        signals: &PgSignalWatch,
-        channel: &'static str,
-        capacity: usize,
-        key_of: fn(&str) -> Changed<K, V>,
-        keep: fn(&V) -> bool,
-    ) -> anyhow::Result<Arc<Self>> {
-        signals.require(channel)?;
-        Ok(Self::following(signals.subscribe(), channel, capacity, key_of, keep))
-    }
-
-    /// [`Self::follow`] on any subscription (a test sends into its other
-    /// end).
+    /// A copy of at most `capacity` keys, following `channel` on
+    /// `subscription` from now on: `key_of` reads which key a
+    /// notification's payload names, and `keep` says whether a read is
+    /// worth keeping. A process's watch hands the subscription over only
+    /// when it listens on `channel`
+    /// (`weft_task_store::pg_signal::PgSignalWatch::subscribe_on`), since a
+    /// copy nothing follows would serve stale rows; a test sends into its
+    /// other end.
     pub fn following(
         subscription: Subscription,
         channel: &'static str,
@@ -224,7 +215,7 @@ where
             Ok(Heard::Recheck | Heard::Resumed | Heard::Lost) => copy.stop_following(),
             Err(e) => {
                 tracing::error!(
-                    target: "weft_task_store::held_copy",
+                    target: "weft_task_wire::held_copy",
                     channels = ?channels, error = %format!("{e:#}"),
                     "the copy of rows on this channel stopped following them; every read goes to the database from now on"
                 );

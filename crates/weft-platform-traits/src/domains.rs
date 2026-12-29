@@ -38,7 +38,6 @@ pub trait DomainHosting: Send + Sync {
 }
 
 /// Records every call and puts every door at one made-up address.
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
 

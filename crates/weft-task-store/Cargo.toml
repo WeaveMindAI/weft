@@ -5,27 +5,22 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[features]
-# The middleware that keeps a process's watch listening while it answers
-# a request (`pg_signal::keep_listening`), for the processes that serve.
-serve = ["dep:axum", "dep:http-body"]
-# Applying the schema: the runner (`schema_guard`), the document carrier
-# (`documents`), the migration generator, and the migration history the
-# build script embeds from `migrations/`. Only the roles that boot a
-# database turn it on; a worker never does, so its build neither reads nor
-# hashes `migrations/` (`[package.metadata.weft]` below).
-migrate = []
-# What a database test runs through (`db::testing`), for the crates whose
-# tests need a real Postgres (`#[weft_db_macros::test]`).
-test-helpers = []
+# The install's database: the pools, the schema runner and the migration
+# history it embeds from `migrations/`, the `LISTEN` watch, the task queue.
+# Only the roles that open the database and the tools around them link it.
+# No worker does (`weft_compiler`'s closure test holds that), so a change
+# here, a migration included, names no new worker. What a worker shares
+# with this crate is `weft-task-wire`.
 
 [dependencies]
 # Only for stamping a generated migration's file name with the date it was
 # written (`schema_guard::file_per_group`).
 chrono = { workspace = true }
 anyhow = { workspace = true }
-axum = { workspace = true, optional = true }
-http-body = { version = "1", optional = true }
+# The middleware that keeps a process's watch listening while it answers a
+# request (`pg_signal::keep_listening`).
+axum = { workspace = true }
+http-body = { version = "1" }
 async-trait = { workspace = true }
 # Rewriting a statement's text parameters without NUL (`db::text`).
 bytes = { workspace = true }
@@ -48,16 +43,18 @@ uuid = { workspace = true }
 # A column of documents stored compressed (`documents::Encoding::Zstd`).
 zstd = { workspace = true }
 weft-core = { workspace = true }
+# The task and payload types, the client traits, a waiter's view of the
+# watch: what this crate shares with a worker.
+weft-task-wire = { workspace = true }
+# The run-record types bound into JSONB (`db::JsonbSafe`).
+weft-journal = { workspace = true }
+# The clock a loop sleeps on and the role names.
+weft-process = { workspace = true }
 # What the outbox tells news through (`announce::tell_news_through`).
 weft-platform-traits = { workspace = true }
 weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 
 [dev-dependencies]
-# The tests drive `pg_signal::keep_listening`, which is behind `serve`, and
-# the schema, which is behind `migrate`. A dev-dependency on the crate
-# itself turns both on for every test build, so the ordinary run and the
-# database run build the same library.
-weft-task-store = { path = ".", features = ["serve", "migrate", "test-helpers"] }
 # Driving `pg_signal::keep_listening` in the database tests (`oneshot`).
 tower = { workspace = true, features = ["util"] }
 # `test-util` enables tokio's paused virtual clock (start_paused +
@@ -71,17 +68,6 @@ tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
 weft-db-macros = { workspace = true }
 # Hearing what the code under test logs (`tests/db/unanswered.rs`).
 tracing-subscriber = { workspace = true }
-# The fake alarm the booking tests read the wakes set and cancelled from.
-weft-platform-traits = { workspace = true, features = ["test-helpers"] }
-
-# Top-level entries a worker's copy of this crate leaves out
-# (weft_compiler::build::worker_crate_entries, which both stages a worker's
-# build and names it). `migrations/` is read only by the build script under
-# `migrate`, which no worker turns on: a database change is no worker
-# change. A worker build that reached for it would fail on the missing
-# folder, so the exclusion cannot silently drop what a worker compiles.
-[package.metadata.weft]
-left_out_of_workers = ["migrations"]
 
 [lints]
 workspace = true

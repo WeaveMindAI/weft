@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
-use weft_task_store::FireSignalPayload;
+use weft_task_wire::tasks::Task;
+use weft_task_wire::FireSignalPayload;
 
 use crate::state::DispatcherState;
 

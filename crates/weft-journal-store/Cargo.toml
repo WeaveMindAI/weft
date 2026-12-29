@@ -1,0 +1,27 @@
+[package]
+name = "weft-journal-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# A run's record in Postgres: the SQL that writes and reads `run`,
+# `run_log`, `run_cost` and `run_tag`. The dispatcher and the broker link
+# it; a worker never does (it links `weft-journal`, the record's types and
+# its fold, which hold no database driver).
+
+[dependencies]
+weft-core = { workspace = true }
+weft-journal = { workspace = true }
+weft-task-store = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+# The data step that fills the cost table hands the boot a boxed future
+# (`weft_task_store::StepCode`).
+futures = { workspace = true }
+weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
+
+[lints]
+workspace = true

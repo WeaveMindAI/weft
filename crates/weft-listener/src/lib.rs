@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use weft_broker_client::{BrokerLink, BrokerSignalClient};
 use weft_platform_traits::{Alarm, HolderLiveness, HolderNews};
-use weft_task_store::TaskStoreClient;
+use weft_task_wire::TaskStoreClient;
 
 use crate::fire_sink::FireSignalSink;
 use crate::registry::Registry;

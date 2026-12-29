@@ -307,7 +307,7 @@ pub fn sent_by_its_holder(sender: Option<&str>, held_by: &str) -> bool {
 pub async fn judge_held_fire(
     pool: &Pool,
     sender: Option<&str>,
-    fire: &weft_task_store::kinds::FireSignalPayload,
+    fire: &weft_task_wire::kinds::FireSignalPayload,
 ) -> anyhow::Result<HeldFire> {
     let Some(held_by) = fire.held_by.as_deref() else { return Ok(HeldFire::Taken) };
     if !sent_by_its_holder(sender, held_by) {

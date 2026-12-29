@@ -2,7 +2,7 @@
 //! fed by a stream, `ITERATIONS` iterations of nine events each (the
 //! default makes 270,000 events), each value `VALUE_BYTES` (a kilobyte by
 //! default), read the way a replay reads it (a page at a time,
-//! `weft_journal::record::read_page`'s rows, decoded), folded into the
+//! `weft_journal_store::record::read_page`'s rows, decoded), folded into the
 //! run's projection and every event written by reference as the replay
 //! writes it, then dropped. Prints the process's peak resident memory.
 //!

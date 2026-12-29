@@ -11,7 +11,7 @@ use weft_task_store::db::Client as _;
 /// How far past its lease a worker's runs are left alone before they are
 /// read as lost: a worker that missed a few ticks under load is not gone.
 pub(crate) fn lost_margin_secs() -> i64 {
-    weft_core::time_scale::scaled_secs(weft_task_store::worker_door::WORKER_LEASE_SECS)
+    weft_core::time_scale::scaled_secs(weft_task_wire::worker_door::WORKER_LEASE_SECS)
 }
 
 /// How many lost runs one read of a sweep finds; a full read is followed
@@ -37,7 +37,7 @@ pub(crate) use lost_run;
 /// sweep never write the run at once, and the epoch this raises refuses
 /// whichever of that owner's batches comes after. A worker whose runs only
 /// wait vouched for itself until their waits give up
-/// (`weft_task_store::worker_door::lease_until`), so its lease, and its
+/// (`weft_task_wire::worker_door::lease_until`), so its lease, and its
 /// runs, hold until then. Every lost run is looked at, in reads of
 /// [`LOST_BATCH`]; answers the ones that could not be let go of, each
 /// with why.

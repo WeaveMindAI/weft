@@ -28,4 +28,5 @@ mod start_feeders;
 mod test_crate_emit;
 mod type_rules_tests;
 mod validate_tests;
+mod worker_closure;
 mod worker_isolation;

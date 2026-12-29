@@ -5,7 +5,7 @@
 //! The request reaches the upstream as the caller sent it: method, path,
 //! query, headers and body. Only the hop's own headers are dropped, and
 //! weft's credential for the upstream rides a header of its own
-//! ([`weft_platform_traits::WORKER_AUTH_HEADER`]), so a caller's own
+//! ([`weft_process::WORKER_AUTH_HEADER`]), so a caller's own
 //! `Authorization` reaches the upstream untouched. The door says who the
 //! caller is and which address it used, since the upstream sees the door
 //! as its peer and its own address as the host: that is where it reads
@@ -43,7 +43,7 @@ impl Upstream {
         Ok(Self {
             what: "the worker",
             base_url: endpoint.base_url,
-            auth: Some((HeaderName::from_static(weft_platform_traits::WORKER_AUTH_HEADER), auth)),
+            auth: Some((HeaderName::from_static(weft_process::WORKER_AUTH_HEADER), auth)),
             hold: endpoint.hold,
         })
     }
@@ -102,7 +102,7 @@ impl Passed {
         if self.to_worker {
             !is_connection_header(name)
                 && name != axum::http::header::HOST
-                && name.as_str() != weft_platform_traits::WORKER_AUTH_HEADER
+                && name.as_str() != weft_process::WORKER_AUTH_HEADER
                 && !self.forwarded.iter().any(|(set, _)| set == name)
                 && !weft_core::net::relay_hop::ALL.contains(&name.as_str())
         } else {
@@ -173,7 +173,7 @@ const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
 fn is_hop_header(name: &HeaderName) -> bool {
     is_connection_header(name)
         || matches!(name.as_str(), "host" | X_FORWARDED_FOR | X_FORWARDED_HOST | X_FORWARDED_PROTO | weft_core::net::WEFT_FORWARDED_PROTO)
-        || name.as_str() == weft_platform_traits::WORKER_AUTH_HEADER
+        || name.as_str() == weft_process::WORKER_AUTH_HEADER
 }
 
 /// Headers about the connection itself, which each hop makes afresh.
@@ -396,7 +396,7 @@ mod tests {
         for kept in ["authorization", "cookie", "content-type", "content-length", "sec-websocket-protocol"] {
             assert!(!is_hop_header(&HeaderName::from_static(kept)), "{kept}");
         }
-        for dropped in ["host", "connection", "upgrade", "transfer-encoding", "x-forwarded-for", weft_platform_traits::WORKER_AUTH_HEADER] {
+        for dropped in ["host", "connection", "upgrade", "transfer-encoding", "x-forwarded-for", weft_process::WORKER_AUTH_HEADER] {
             assert!(is_hop_header(&HeaderName::from_static(dropped)), "{dropped}");
         }
     }

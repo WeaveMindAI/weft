@@ -1279,7 +1279,7 @@ mod tests {
             build_machine: None,
             alerts: true,
         };
-        let google = Google::new(std::sync::Arc::new(crate::metadata::MetadataTokens::with_access_token("test-token")));
+        let google = Google::new(std::sync::Arc::new(weft_process::MetadataTokens::with_access_token("test-token")));
         ComputeInfraHost { google, gcp, install: weft_core::infra::Install::default_install(), broker_url: "https://b".into(), api }
     }
 

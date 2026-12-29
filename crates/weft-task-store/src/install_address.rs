@@ -22,7 +22,7 @@ use std::sync::Arc;
 use weft_platform_traits::config::InternetAddress;
 
 use crate::db::{Client as _, Pool};
-use crate::held_copy::{Changed, HeldCopy};
+use weft_task_wire::held_copy::{Changed, HeldCopy};
 use crate::pg_signal::PgSignalWatch;
 
 /// Announced when a domain row comes, goes, or its certificate changes
@@ -47,7 +47,7 @@ impl InstallAddress {
     /// One following the domain rows on `signals`, which must listen on
     /// [`DOMAINS_CHANNEL`].
     pub fn follow(pool: Pool, signals: &PgSignalWatch, service: &str, internet: InternetAddress) -> anyhow::Result<Self> {
-        let domain = HeldCopy::follow(signals, DOMAINS_CHANNEL, 1, |_| Changed::Everything, |_| true)?;
+        let domain = HeldCopy::following(signals.subscribe_on(DOMAINS_CHANNEL)?, DOMAINS_CHANNEL, 1, |_| Changed::Everything, |_| true);
         Ok(Self::with_copy(pool, domain, service, internet))
     }
 

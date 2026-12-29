@@ -1,0 +1,34 @@
+[package]
+name = "weft-process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# What every process weft starts stands on, a worker included: the clock,
+# who it is and the token it presents (`identity`, `metadata`), which of
+# weft's roles it is (`role`), and what a worker is told at start and how
+# weft's calls to it are marked (`worker`). No platform's control side and
+# no database: a worker links this crate, so everything in it is something
+# a worker runs.
+
+[dependencies]
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+uuid = { workspace = true }
+# The metadata server's answers (`metadata`).
+reqwest = { workspace = true }
+# The token caches (`metadata`) and the fake clock.
+parking_lot = { workspace = true }
+# The HTTP client every weft process builds (`weft_core::net`), and what a
+# worker's environment carries (its project's secret, its settings).
+weft-core = { workspace = true }
+weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

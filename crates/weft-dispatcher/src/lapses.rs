@@ -47,7 +47,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use weft_task_store::db::{Client as _, Pool};
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn};
+use weft_task_store::drain::{DrainLoop, DrainStep};
+use weft_task_wire::wake::WakeOn;
 use weft_task_store::unanswered::{self, Callee};
 
 use crate::state::DispatcherState;

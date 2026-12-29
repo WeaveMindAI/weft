@@ -108,10 +108,10 @@ impl AgentBroker {
         let identity = match &self.identity {
             AgentIdentity::Minted(key) => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("system clock past UNIX_EPOCH").as_secs() as i64;
-                let principal = weft_platform_traits::Principal::InfraCopy { tenant: node.tenant.clone(), project: node.project, copy_id: node.copy_id.clone() };
-                format!("token:{}", key.mint(principal, now + AGENT_TOKEN_LIFE_SECS))
+                let principal = weft_process::Principal::InfraCopy { tenant: node.tenant.clone(), project: node.project, copy_id: node.copy_id.clone() };
+                weft_process::ProcessIdentity::Token(key.mint(principal, now + AGENT_TOKEN_LIFE_SECS)).to_env()
             }
-            AgentIdentity::Machine => "gcp-metadata".to_string(),
+            AgentIdentity::Machine => weft_process::ProcessIdentity::GcpMetadata.to_env(),
         };
         vec![(AGENT_BROKER_URL_ENV, self.url.clone()), (AGENT_IDENTITY_ENV, identity)]
     }
@@ -1565,8 +1565,8 @@ mod tests {
         let token = env[AGENT_IDENTITY_ENV].strip_prefix("token:").unwrap();
         let node = node_ref();
         assert_eq!(
-            weft_platform_traits::CallerIdentity::verify(key.as_ref(), token, &[]).await.unwrap(),
-            weft_platform_traits::Principal::InfraCopy { tenant: node.tenant, project: node.project, copy_id: node.copy_id }
+            weft_process::CallerIdentity::verify(key.as_ref(), token, &[]).await.unwrap(),
+            weft_process::Principal::InfraCopy { tenant: node.tenant, project: node.project, copy_id: node.copy_id }
         );
         let machine = AgentBroker { url: "http://broker".into(), identity: AgentIdentity::Machine };
         assert_eq!(machine.env(&node_ref())[1].1, "gcp-metadata");

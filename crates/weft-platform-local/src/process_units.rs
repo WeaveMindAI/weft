@@ -49,7 +49,8 @@ use weft_core::infra::wire::{LogLine, LogMark, LogStream, LogsFrom};
 use weft_core::infra::{EndpointTarget, Expose, NodeRef, Process, ProbeKind, ResolvedNode, ResolvedUnit};
 use weft_core::needs::System;
 use weft_platform_traits::unit_agent::{ProcessAgentState, ProcessSetup, PROCESS_AGENT_COMMAND};
-use weft_platform_traits::{Clock, EndpointAt, InfraHost, MachineNeeds, RestartCause, UnitObservation, UnitRestart, UnitRunState};
+use weft_platform_traits::{EndpointAt, InfraHost, MachineNeeds, RestartCause, UnitObservation, UnitRestart, UnitRunState};
+use weft_process::Clock;
 
 use crate::kept_ports::{KeptPorts, UnitPort};
 use crate::processes::{Processes, Signal, Spawn};
@@ -1089,7 +1090,8 @@ pub(crate) mod tests {
     use weft_core::infra::{Endpoint, EnvEntry, InfraSpec, ProcessPort, ProcessReadiness, Unit};
     use weft_core::needs::{Need, NeedStage, PackageManager};
     use weft_platform_traits::unit_agent::{ProcessExit, ProcessRun};
-    use weft_platform_traits::{FakeClock, FakeMachineNeeds};
+    use weft_platform_traits::FakeMachineNeeds;
+    use weft_process::FakeClock;
 
     struct Rig {
         dir: tempfile::TempDir,

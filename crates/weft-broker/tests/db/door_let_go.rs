@@ -52,7 +52,7 @@ async fn driven_by(pool: &Pool, owner: &str) -> weft_core::RunId {
         at_unix: 0,
     };
     let store = weft_dispatcher::store::postgres::PostgresStore::from_pool(pool.clone());
-    let queued = weft_journal::record::Queued {
+    let queued = weft_journal_store::record::Queued {
         events: std::slice::from_ref(&birth),
         tenant: TENANT,
         keep_for: weft_core::run_settings::KeepFor::WEFT_DEFAULT,
@@ -64,7 +64,7 @@ async fn driven_by(pool: &Pool, owner: &str) -> weft_core::RunId {
     };
     assert!(store.queue_run(queued, false).await.expect("queue the run"));
     let conn = pool.get().await.unwrap();
-    weft_journal::record::claim(&conn, run_id, PROJECT, owner).await.unwrap().expect("claimed");
+    weft_journal_store::record::claim(&conn, run_id, PROJECT, owner).await.unwrap().expect("claimed");
     run_id
 }
 
@@ -156,7 +156,7 @@ async fn a_run_asked_to_stop_is_queued_when_its_worker_parks_it(pool: Pool) {
         .unwrap()
         .expect("the session is open");
     let conn = pool.get().await.unwrap();
-    let claimed = weft_journal::record::claim(&conn, run_id, PROJECT, "w1").await.unwrap().expect("claimed again");
+    let claimed = weft_journal_store::record::claim(&conn, run_id, PROJECT, "w1").await.unwrap().expect("claimed again");
     assert_eq!(claimed.cancel_requested, Some(cause), "the claim carries the cancel");
 }
 

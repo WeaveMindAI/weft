@@ -204,9 +204,9 @@ impl HoldQuery {
     /// When the held read answers as it stands: once its hold is up, or
     /// as soon as this copy starts stopping, so the client asks again on
     /// a running copy instead of being cut off at the exit.
-    pub fn hold(&self, stopping: &weft_task_store::stopping::Stopping) -> weft_task_store::stopping::Deadline {
+    pub fn hold(&self, stopping: &weft_task_wire::stopping::Stopping) -> weft_task_wire::stopping::Deadline {
         let hold = std::time::Duration::from_millis(self.wait_ms).min(MAX_HOLD);
-        weft_task_store::stopping::Deadline::at(tokio::time::Instant::now() + hold).or_stop(stopping)
+        weft_task_wire::stopping::Deadline::at(tokio::time::Instant::now() + hold).or_stop(stopping)
     }
 }
 
