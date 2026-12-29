@@ -2640,6 +2640,11 @@ export interface InstallView {
 export const LOCAL_INSTALL = 'local';
 
 export type HostMessage =
+  /// Several messages in the order they were sent, delivered one after
+  /// the other within one task (`host.ts fanOut`), so no listener ever
+  /// sees this kind. A run's history arrives this way: the graph redraws
+  /// once for the lot.
+  | { kind: 'batch'; messages: HostMessage[] }
   | { kind: 'parseResult'; response: ParseResponse; source: string; layoutCode: string; freshMount?: boolean }
   | { kind: 'parseError'; error: string }
   /// Reply to `applyEdits` / `applyTextEdit`. Success carries the inverse text

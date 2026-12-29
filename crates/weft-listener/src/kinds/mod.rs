@@ -88,6 +88,9 @@ pub struct SpawnCtx {
     pub said: Arc<tokio::sync::Notify>,
     /// The credentials this process connects with, as the broker last said.
     pub reach: Arc<crate::reach::Reach>,
+    /// Where a kind that reads several signals' events off one connection
+    /// opens each signal's queue (`crate::event_queue`).
+    pub queues: Arc<crate::event_queue::EventQueues>,
 }
 
 /// Everything a kind needs to render what it is showing. Bundled
@@ -1022,6 +1025,7 @@ fn spawn_ctx(
         serving,
         said: state.holding.changed.clone(),
         reach: state.reach.clone(),
+        queues: state.queues.clone(),
     }
 }
 

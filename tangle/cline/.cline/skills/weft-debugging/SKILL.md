@@ -164,7 +164,7 @@ node and the wrong value.
    `1 fire stopped after failing to start a run, and holds the trigger's
    queue` means handing it to a worker failed three times (5 s, then 20 s
    apart), and every event behind it waits in order until `weft activate`,
-   a new build or a change of the worker settings tries again. A fire that
+   a new build, a change of the worker settings or the project's worker coming back tries again. A fire that
    waits for room (a limit reached) or for its trigger to come back on gets no line
    here. One waiting for room tries again by itself, waiting longer each
    time, up to 5 minutes; one waiting for its trigger is handed over when
@@ -237,7 +237,7 @@ node and the wrong value.
      they keep answering busy (which spends no try) is tried again after a
      pause that grows to a minute, for as long as they do; changing the
      project's worker settings (more memory, for a worker that stays busy)
-     tries every queued run afresh`: the run that ends is cancelled (item 5). It clears once
+     tries every queued run afresh; a worker coming up tries a run it could not reach once each time, three times in a row at most`: the run that ends is cancelled (item 5). It clears once
      none of the project's queued runs still waits on its workers (answered
      busy, refused, or not reached) and a run of the project has since left
      the queue: the last one that waited (it reached a worker, ended, or was

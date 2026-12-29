@@ -61,7 +61,6 @@ export function scopeFirings(box: ScopeBox): NodeFiring[] {
 			id: `${box.id}-synth-${framesKey}`,
 			nodeId: box.id,
 			status,
-			pulseId: `${box.id}-${framesKey}`,
 			startedAt,
 			completedAt: terminal ? Math.max(startedAt, ...ended) : undefined,
 			input: ports.input,
@@ -80,8 +79,6 @@ export function scopeFirings(box: ScopeBox): NodeFiring[] {
 			// figure alone would read as the full price.
 			costUnknown: related.some((e) => e.costUnknown),
 			credentialOwner: credentialOwner(related),
-			logs: [],
-			runId: '',
 			frames,
 			framesKey,
 		};

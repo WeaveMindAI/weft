@@ -40,11 +40,16 @@ export interface LiveSocketOptions {
 	onMessage(data: string): void;
 	/** A connection opened (the first, or a reconnect). */
 	onOpen?(): void;
-	/** A connection closed and another is coming in `retryInMs`. */
+	/** A connection closed, or could not be opened, and another is coming
+	 *  in `retryInMs`. A browser says nothing of why a socket did not open,
+	 *  so `reason` then names the address that was tried. */
 	onDrop?(drop: { code: number; reason: string; retryInMs: number }): void;
 	/** The conversation ended: the program closed it with
 	 *  [`CONVERSATION_OVER`], the route refused this caller (`status` is
-	 *  its answer), or `close()` was called. Nothing reconnects after this. */
+	 *  its answer), the address cannot be opened from this page at all
+	 *  (`url` is no address, or the browser refuses a socket there, as it
+	 *  does for a plain `ws://` address on an `https` page), or `close()`
+	 *  was called. Nothing reconnects after this. */
 	onEnd?(end: { code: number; reason: string; status?: number }): void;
 	/** Waits between reconnects, doubling from the first to the longest. */
 	retry?: { firstMs: number; longestMs: number };
@@ -62,12 +67,13 @@ export interface LiveSocket {
 	readonly session: string;
 }
 
-/** The route refused the caller itself (a revoked token, a route that is
- *  gone): asking again gets the same answer. */
+/** Asking again gets the same answer: the route refused the caller itself
+ *  (a revoked token, a route that is gone; `status` is its answer), or `url`
+ *  is no address. */
 class Refused extends Error {
 	constructor(
-		readonly status: number,
 		message: string,
+		readonly status?: number,
 	) {
 		super(message);
 	}
@@ -111,7 +117,15 @@ export function openLiveSocket(options: LiveSocketOptions): LiveSocket {
 			return;
 		}
 		if (ended) return;
-		const opened = new Ws(address);
+		let opened: WebSocket;
+		try {
+			opened = new Ws(address);
+		} catch (e) {
+			// The constructor throws only for an address the page may not open
+			// at all, which no later try changes.
+			end(0, `the browser refused to open a socket at ${address}: ${e instanceof Error ? e.message : String(e)}${insecureHint(address)}`);
+			return;
+		}
 		socket = opened;
 		let openedAt = 0;
 		opened.onopen = () => {
@@ -127,7 +141,7 @@ export function openLiveSocket(options: LiveSocketOptions): LiveSocket {
 				return;
 			}
 			if (openedAt > 0 && Date.now() - openedAt >= SETTLED_MS) wait = retry.firstMs;
-			again(event.code, event.reason);
+			again(event.code, event.reason || (openedAt === 0 ? `the socket at ${address} could not be opened` : ''));
 		};
 	}
 
@@ -158,18 +172,57 @@ async function socketAddress(
 	headers: Record<string, string> | undefined,
 	fetcher: typeof fetch,
 ): Promise<string> {
-	const withSession = new URL(url);
+	let withSession: URL;
+	try {
+		withSession = new URL(url);
+	} catch {
+		throw new Refused(`'${url}' is not an address a socket can open at; it has to be the route's whole address (https://.../connect/<tenant>/<project id>/<path>)`);
+	}
 	withSession.searchParams.set(SESSION_PARAM, session);
+	const plain = withSession.protocol === 'http:' || withSession.protocol === 'ws:';
+	if (!plain && withSession.protocol !== 'https:' && withSession.protocol !== 'wss:') {
+		throw new Refused(`'${url}' is not an address a socket can open at: it starts with http://, https://, ws:// or wss://`);
+	}
+	// Refused here, before anything is asked: the browser would refuse the
+	// socket in its constructor, and the `GET` below with a bare TypeError
+	// that reads like a network that is down.
+	if (plain && pageIsSecure() && !isLoopback(withSession.hostname)) {
+		throw new Refused(`${url} cannot be reached from this page${INSECURE_HINT}`);
+	}
 	if (!headers || Object.keys(headers).length === 0) return asSocketUrl(withSession.toString());
+	if (withSession.protocol === 'ws:' || withSession.protocol === 'wss:') {
+		throw new Refused(
+			`with \`headers\`, the socket's address is first asked for with a plain GET, which ${url} cannot take: give the route's http(s) address`,
+		);
+	}
 	const answer = await fetcher(withSession.toString(), { method: 'GET', headers });
 	// 408 and 429 say "not now" (a slow request, a rate limit), not "not you".
 	if (answer.status >= 400 && answer.status < 500 && answer.status !== 408 && answer.status !== 429) {
-		throw new Refused(answer.status, `the route refused this caller (${answer.status}): ${await answer.text()}`);
+		throw new Refused(`the route refused this caller (${answer.status}): ${await answer.text()}`, answer.status);
 	}
 	if (!answer.ok) throw new Error(`the route answered ${answer.status}: ${await answer.text()}`);
 	const ticket = (await answer.json()) as { url?: unknown };
 	if (typeof ticket.url !== 'string') throw new Error('the route answered no socket address');
 	return asSocketUrl(ticket.url);
+}
+
+const INSECURE_HINT =
+	'. This page is served over https, and a browser opens only a secure address from one: give the route an https address';
+
+function pageIsSecure(): boolean {
+	return (globalThis as { location?: { protocol?: string } }).location?.protocol === 'https:';
+}
+
+/** This machine itself, which a browser lets an `https` page reach
+ *  without TLS. */
+function isLoopback(hostname: string): boolean {
+	return hostname === 'localhost' || hostname.endsWith('.localhost') || /^127(\.\d+){3}$/.test(hostname) || hostname === '[::1]';
+}
+
+/** What to change when a page served over `https` was given a plain
+ *  `ws://` address, which a browser refuses to open from it. */
+function insecureHint(address: string): string {
+	return pageIsSecure() && address.startsWith('ws://') ? INSECURE_HINT : '';
 }
 
 function asSocketUrl(url: string): string {

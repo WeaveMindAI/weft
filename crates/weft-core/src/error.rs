@@ -14,6 +14,16 @@ pub enum WeftError {
     #[error("node failed: {0}")]
     NodeFailed(String),
 
+    /// A stored file the node asked storage for no longer exists: storage
+    /// answered, and said the file is not there (deleted with its run or
+    /// its project, at its deadline, or by hand). Never storage failing or
+    /// not answering, which is a [`WeftError::NodeFailed`]. It carries what
+    /// a person reads ([`crate::storage::file_gone`]) and is a node failure
+    /// in every other way: the same words, caught by a wired `_error`. The
+    /// variant is for a node that can go on without the file.
+    #[error("node failed: {0}")]
+    FileGone(String),
+
     /// Something the node's package declares it needs from the machine
     /// (a `[[needs]]` entry of its `deps.toml`, by its `name`) is missing
     /// where the worker runs: [`need_missing`]. The engine says it with
@@ -199,6 +209,21 @@ mod node_err_tests {
             "{e}"
         );
         assert!(matches!(node_error("boom"), WeftError::NodeFailed(m) if m == "boom"));
+    }
+
+    /// A file that is gone reads to a person exactly as a node failure
+    /// with the same words does, alone or under a context.
+    #[test]
+    fn a_gone_file_reads_as_a_node_failure() {
+        let gone = crate::storage::file_gone("File 'k' is no longer available.");
+        assert!(matches!(&gone, WeftError::FileGone(said) if said == "storage: File 'k' is no longer available."), "{gone:?}");
+        assert_eq!(gone.to_string(), WeftError::NodeFailed("storage: File 'k' is no longer available.".into()).to_string());
+        assert!(!gone.is_run_control());
+        let wrapped = Err::<(), _>(gone).node_err("reading the scan").unwrap_err();
+        assert!(
+            matches!(&wrapped, WeftError::NodeFailed(m) if m == "reading the scan: node failed: storage: File 'k' is no longer available."),
+            "{wrapped}"
+        );
     }
 
     #[test]

@@ -82,7 +82,7 @@ remove_docker_images_by_id() { # label ids [note] [warn_reason]
 #       (Install::service_name, systemd_unit_path, launchd_plist_path,
 #       pid_path, runtime_command, is_runtime_command_line)
 weft_stop_runtimes() {
-  local unit name plist pidfile dir pid
+  local unit name link plist pidfile dir pid
   if command -v systemctl >/dev/null 2>&1; then
     for unit in "${HOME}"/.config/systemd/user/weft*-runtime.service; do
       [[ -e "${unit}" ]] || continue
@@ -90,6 +90,14 @@ weft_stop_runtimes() {
       systemctl --user disable --now "${name}" >/dev/null 2>&1 || true
       rm -f "${unit}"
       ok "stopped and removed ${name}"
+    done
+    # The link enabling a unit made, where its unit is gone already: a
+    # `weft daemon remove` before it took the link too left one behind
+    # per removed install, and a disable cannot take the link of a unit
+    # it no longer finds.
+    for link in "${HOME}"/.config/systemd/user/default.target.wants/weft*-runtime.service; do
+      [[ -L "${link}" && ! -e "${link}" ]] || continue
+      rm -f "${link}"
     done
     systemctl --user daemon-reload >/dev/null 2>&1 || true
   fi

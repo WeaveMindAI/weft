@@ -2,18 +2,40 @@
 
 use serde_json::json;
 
-use weft::{fixture_spec, FakeRig, LiveRig, NodeTest, WeftResult};
+use weft::{fixture_spec, FakeRig, LiveRig, NodeManifest, NodeTest, WeftResult};
 
 use crate::testing::{
-    archive_page, unique_title, PARENT_PAGE_FIXTURE, PARENT_PAGE_LABEL,
+    archive_page, rule_refusal, unique_title, PARENT_PAGE_FIXTURE, PARENT_PAGE_LABEL,
 };
 
 use super::NotionCreatePageNode;
+
+/// `blocks` used to win silently over `content`, so the text was never
+/// written. The node's rule refuses the two together; either alone, and
+/// a blank `content` or an empty `blocks` beside the other, go ahead.
+fn content_with_blocks() -> WeftResult<()> {
+    let meta = NotionCreatePageNode.manifest();
+    let block = json!({ "object": "block", "type": "divider", "divider": {} });
+    let said = rule_refusal(&meta, json!({ "title": "t", "content": "a line", "blocks": [block] }))
+        .expect("both together are refused");
+    assert!(said.contains("both `content` and `blocks`") && said.contains("remove one"), "{said}");
+    for fine in [
+        json!({ "title": "t" }),
+        json!({ "title": "t", "content": "a line" }),
+        json!({ "title": "t", "blocks": [block] }),
+        json!({ "title": "t", "content": "a line", "blocks": [] }),
+        json!({ "title": "t", "content": " ", "blocks": [block] }),
+    ] {
+        assert_eq!(rule_refusal(&meta, fine.clone()), None, "{fine}");
+    }
+    Ok(())
+}
 
 pub fn tests() -> Vec<NodeTest> {
     vec![
         NodeTest::fake("creates_the_page_from_plain_text", creates),
         NodeTest::fake("a_title_only_page_has_no_body", title_only),
+        NodeTest::basic("content_and_blocks_together_are_refused", content_with_blocks),
         NodeTest::fake("a_refused_page_fails_the_run_when_error_is_unwired", refused_unwired),
         NodeTest::fake("a_refused_page_comes_out_on_error_when_it_is_wired", refused_wired),
         NodeTest::live("one_real_page_created_and_archived", "notion", live_create).with_fixture(

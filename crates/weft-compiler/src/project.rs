@@ -162,6 +162,12 @@ pub struct BuildSection {
 /// - `package_manager`: how needs are installed on the base image
 ///   (`apt`, `dnf`, `apk`, `brew`), deciding over the family read off its
 ///   name.
+/// - `distro`: which release the base image is, as the key a node's
+///   `deps.toml` names its packages by (`debian_13`, `ubuntu_24_04`),
+///   deciding over the release read off the image's tag. Needed when the
+///   tag names no release (`latest`, a digest) and a node's packages
+///   differ by release; checked when the project loads
+///   (`weft_core::needs::check_distro_key`).
 /// - `dockerfile_template`: path (relative to the project root)
 ///   to a user-provided Dockerfile template. When set, overrides the
 ///   built-in template entirely. Must use the same substitution
@@ -177,6 +183,8 @@ pub struct WorkerBuildSection {
     pub dockerfile_template: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_manager: Option<weft_core::needs::PackageManager>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distro: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +238,10 @@ impl Project {
             normalize_install_url(&target.url).map_err(|e| {
                 BuildError::Project(format!("{}: target '{name}': {e}", manifest_path.display()))
             })?;
+        }
+        if let Some(distro) = &manifest.build.worker.distro {
+            weft_core::needs::check_distro_key(distro)
+                .map_err(|e| BuildError::Project(format!("{}: [build.worker] distro: {e}", manifest_path.display())))?;
         }
         let project = Self { root: root.to_path_buf(), manifest };
         // The program lives in `src/` (see `main_weft`). A project written
@@ -414,9 +426,7 @@ pub fn base_catalog_dir(project_root: &Path) -> PathBuf {
 #[cfg(feature = "build")]
 pub fn seed_base_catalog(project_root: &Path) -> BuildResult<()> {
     let dest = base_catalog_dir(project_root);
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest).map_err(BuildError::Io)?;
-    }
+    clear_base_catalog(&dest).map_err(BuildError::Io)?;
     // Same node-tree exclude the build's staging copy uses, so a seed
     // source that ever carries a build/cache dir (a `target/`, a
     // `node_modules/`) doesn't get cloned into the user's `nodes/`.
@@ -427,18 +437,31 @@ pub fn seed_base_catalog(project_root: &Path) -> BuildResult<()> {
     )
 }
 
+/// Remove what sits at `dest` before the standard library is copied
+/// there. A symlink is removed as a link, live or dangling: what it
+/// points at (the checkout's `catalog/`, for a shipped example) is never
+/// touched, and the copy that follows is real files.
+#[cfg(feature = "build")]
+fn clear_base_catalog(dest: &Path) -> std::io::Result<()> {
+    // `symlink_metadata`, not `exists`: `exists` follows the link, so a
+    // dangling one reads as nothing there and the copy then fails on it.
+    match std::fs::symlink_metadata(dest) {
+        // `remove_dir_all` on a link removes the link itself.
+        Ok(_) => std::fs::remove_dir_all(dest),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// The source folder and the entry file inside it (`src/main.weft`).
 /// The editor host restates the pair to tell the entry file apart
 /// from a file opened on its own.
 // SYNC: SRC_DIR / ENTRY_FILE <-> extension-vscode/src/graphView.ts viewPlace
 pub const SRC_DIR: &str = "src";
 pub const ENTRY_FILE: &str = "main.weft";
-/// The shared node tree: the standard library under `base_catalog/`
-/// and any node several parts of the program use.
-// SYNC: NODES_DIR <-> extension-vscode/src/includePath.ts NODES_DIR
-pub const NODES_DIR: &str = "nodes";
-/// The standard library's folder inside [`NODES_DIR`].
-pub const BASE_CATALOG_DIR: &str = "base_catalog";
+/// The shared node tree and the standard library's folder inside it.
+/// Defined beside the rule for what a version covers, which names them.
+pub use weft_core::project::coverage::{BASE_CATALOG_DIR, NODES_DIR};
 /// The first segment of a marker path read from [`NODES_DIR`] wherever
 /// it is written: `@include("__catalog/base_catalog/computer/agent.weft")`
 /// names the same file from `src/main.weft`, from a file deep in `src/`,
@@ -596,6 +619,20 @@ mod find_tests {
         assert_eq!(p.unwrap().manifest.build.worker.base_image.as_deref(), Some("alpine:3.20"));
     }
 
+    /// `[build.worker] distro` is the key a node's packages are named by,
+    /// so a value that can be no such key is refused when the project
+    /// loads, naming the shape.
+    #[test]
+    fn a_distro_that_is_no_distro_key_is_refused_at_load() {
+        let (_d, p) = project_with("[build.worker]\ndistro = \"debian_13\"\n");
+        assert_eq!(p.unwrap().manifest.build.worker.distro.as_deref(), Some("debian_13"));
+        for bad in ["Debian 13", "debian", "default", "debian:13", "13"] {
+            let (_d, p) = project_with(&format!("[build.worker]\ndistro = \"{bad}\"\n"));
+            let err = p.expect_err(bad).to_string();
+            assert!(err.contains("[build.worker] distro") && err.contains("debian_13"), "{bad}: {err}");
+        }
+    }
+
     /// `Project::find` is three-way: a valid manifest loads, a missing manifest is
     /// `Ok(None)` (lenient), and a MALFORMED manifest is a loud `Err` (never
     /// silently degraded to no-project, which would render every node unknown).
@@ -662,5 +699,33 @@ mod find_tests {
             main_of("beta", same_id),
             "scaffold main.weft does not depend on the project name",
         );
+    }
+
+    /// `weft catalog update` on a linked `nodes/base_catalog` takes the
+    /// link away and leaves what it pointed at alone, live or dangling,
+    /// so the copy that follows lands as real files.
+    #[cfg(all(unix, feature = "build"))]
+    #[test]
+    fn clearing_a_linked_base_catalog_removes_the_link_only() {
+        let project = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("kept.txt"), "x").unwrap();
+        let dest = base_catalog_dir(project.path());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+
+        std::os::unix::fs::symlink(elsewhere.path(), &dest).unwrap();
+        clear_base_catalog(&dest).unwrap();
+        assert!(std::fs::symlink_metadata(&dest).is_err(), "the link is gone");
+        assert!(elsewhere.path().join("kept.txt").exists(), "what it pointed at is untouched");
+
+        std::os::unix::fs::symlink(project.path().join("gone"), &dest).unwrap();
+        clear_base_catalog(&dest).unwrap();
+        assert!(std::fs::symlink_metadata(&dest).is_err(), "a dangling link is gone too");
+
+        // Nothing there, and a real folder: both end with nothing there.
+        clear_base_catalog(&dest).unwrap();
+        std::fs::create_dir_all(dest.join("logic")).unwrap();
+        clear_base_catalog(&dest).unwrap();
+        assert!(!dest.exists());
     }
 }

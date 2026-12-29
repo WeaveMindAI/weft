@@ -29,7 +29,13 @@ use crate::state::DispatcherState;
 pub const STORAGE_SWEEP_CHANNEL: &str = "weft_storage_sweep";
 
 const NOTHING: &[WakeOn] = &[];
-pub(crate) static ON_PARKED_FIRE: &[WakeOn] = &[WakeOn::any(weft_task_store::parked_fires::PARKED_FIRE_CHANNEL)];
+/// An event parked, and a worker's lease coming alive (once per stretch
+/// of its work): a worker back takes the queues a failing hand-over to it
+/// stopped (`crate::parked_drain::worker_back_tokens`).
+pub(crate) static ON_PARKED_FIRE: &[WakeOn] = &[
+    WakeOn::any(weft_task_store::parked_fires::PARKED_FIRE_CHANNEL),
+    WakeOn::any(weft_task_store::worker_door::LEASE_ALIVE_CHANNEL),
+];
 pub(crate) static ON_STORAGE_SWEEP: &[WakeOn] = &[WakeOn::any(STORAGE_SWEEP_CHANNEL)];
 /// A trigger's activation changing status, whether it takes work, or until
 /// when: a trigger taken down with `doorForMinutes` has a window to end.
@@ -58,7 +64,8 @@ pub fn drain_loops(state: &DispatcherState) -> Vec<DrainLoop> {
         // Queued events whose trigger takes them, when their clock comes
         // due: a newly parked event wakes it at once; otherwise it sleeps
         // until the earliest head is due, which a head stamped elsewhere
-        // books (`crate::parked_drain::book`).
+        // books (`crate::parked_drain::book`). A worker coming alive
+        // wakes it too, for the queues a failed hand-over stopped.
         woken(state, ON_PARKED_FIRE, crate::parked_drain::PARKED_FIRES, "hand queued trigger events to their runs", |s| async move {
             crate::parked_drain::drain_due(&s).await
         }),

@@ -42,6 +42,14 @@ With `scope: run` it leaves the file where it is and only sets its deadline.
 If you would rather keep the whole run longer, set the trigger's `keepRunsFor`
 or run it with `weft run --keep-for`.
 
+A file that refers to other files does not keep them. A conversation kept in
+the project (an LLM node's `historyFile`, for one) holds the text of each turn
+and a reference to each attachment, and a photo somebody sent still belongs to
+the run it arrived in. When that run is deleted, the conversation carries on
+and the model reads a short note where the photo was. If you want the photo to
+last as long as the conversation, wire it through `KeepFile` before it is
+attached.
+
 ## Looking at them
 
 ```bash

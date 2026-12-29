@@ -477,7 +477,8 @@ fn waiting_words(waiting: &weft_core::program::WaitingFires) -> String {
         UnclockedWait::Infra => format!("{wait} until the infra the runs read is running again"),
         UnclockedWait::Picks => format!("{wait} until the install picks the connections the runs need"),
         UnclockedWait::Failure => "stopped after failing to start a run, and holds the trigger's queue; `weft activate`, a new \
-                                   build or a change of the worker settings tries again"
+                                   build or a change of the worker settings tries again, and so does the project's worker \
+                                   coming back, a few times in a row at most"
             .to_string(),
     };
     format!("; {fires} {until}: {}", waiting.reason)

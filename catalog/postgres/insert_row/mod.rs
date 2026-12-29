@@ -53,14 +53,23 @@ impl Node for PostgresInsertRowNode {
         // add to it. A column it could not read back is refused before
         // the row is written, and a stored value it could not read back
         // undoes the insert.
-        let rows = client.query_json(&sql, &[], &params, WrittenBy::Node).await?;
+        let answered = client.query_json(&sql, &[], &params, WrittenBy::Node).await?;
         // `RETURNING *` answers exactly one row for one inserted row;
         // none means the insert was discarded (a rule or trigger on
         // the table), and inventing an empty row would send a
         // downstream node something that was never stored.
-        let Some(row) = rows.into_iter().next() else {
+        if answered.count == 0 {
             weft::node_bail!(
                 "the insert stored no row: the table has a rule or trigger that discarded it"
+            );
+        }
+        // The insert has committed, and only a row that fits a wire was
+        // kept to send.
+        let Some(row) = answered.rows.into_iter().next() else {
+            weft::node_bail!(
+                "the row was stored, and it is too heavy to come back on `row`: a wire carries at \
+                 most 100 KB. Do the write with Postgres: Query instead, returning only the \
+                 columns you need (`RETURNING id`)"
             );
         };
         ctx.pulse_downstream(NodeOutput::new().set("row", row)).await

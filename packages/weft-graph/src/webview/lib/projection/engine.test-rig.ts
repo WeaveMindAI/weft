@@ -22,7 +22,7 @@ export function node(partial: Partial<NodeInstance> & { id: string; nodeType: st
 }
 
 export function project(nodes: NodeInstance[], edges: ProjectDefinition['edges'] = []): ProjectDefinition {
-	return { id: 'p1', nodes, edges, createdAt: '', updatedAt: '' };
+	return { id: 'p1', nodes, edges };
 }
 
 export function baseProject(): ProjectDefinition {

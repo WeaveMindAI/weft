@@ -72,7 +72,13 @@ Two more, for a [consumer] that manages [signal]s:
 `DELETE /signal/{signal token}` cancels the run behind a [signal] (answers
 204), and
 `DELETE /signal-token/signals` cancels every run the [api token] sees and
-drops its triggers (answers `{ runIdsCancelled, entrySignalsDropped }`).
+drops its triggers. It tries every project and answers
+`{ runIdsCancelled, entrySignalsDropped, failures }`:
+200 with `failures` empty when everything went, and the same body under
+409 or 500 when something stayed: `failures` then holds a
+`{ project, error }` for each project whose triggers stayed up and a
+`{ run, error }` for each run whose cancel failed. Read the body on those two statuses too: the counts
+say what did go.
 Both need an [api token] with **no tag scope** and full project view; a
 narrowed token gets 403, because a cancel reaches sibling questions of the
 same run that the token may not see. `GET /signal-token/health` answers

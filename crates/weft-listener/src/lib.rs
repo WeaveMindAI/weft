@@ -24,6 +24,7 @@
 
 pub mod config;
 pub mod event_context;
+pub mod event_queue;
 pub mod fire_sink;
 pub mod hold;
 pub mod kinds;
@@ -68,6 +69,8 @@ pub struct ListenerState {
     pub holders: HolderPlatform,
     /// Where this process connects and as whom, as the broker last said.
     pub reach: Arc<reach::Reach>,
+    /// The held signals' events on their way to their workers.
+    pub queues: Arc<event_queue::EventQueues>,
 }
 
 /// The platform's side of holding (`weft_platform_traits::holders`).
@@ -102,6 +105,7 @@ impl ListenerState {
             holding,
             holders,
             reach,
+            queues: Arc::default(),
         }
     }
 }

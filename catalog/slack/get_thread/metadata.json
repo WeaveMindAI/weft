@@ -1,7 +1,7 @@
 {
   "type": "SlackGetThread",
   "label": "Slack: Get Thread",
-  "description": "Reads a whole Slack thread, parent first then every reply, addressed by channel + the parent's ts. Over 10000 messages fails loudly.",
+  "description": "Reads a Slack thread, parent first then its replies, addressed by channel + the parent's ts. With `pageSize` left empty it reads the whole thread, and fails (catchable by `_error`) when the thread weighs more than the 100 KB a wire carries or runs past 10000 messages. For a thread that long, set `pageSize`: one call then reads one page of at most that many messages, and you read the next by wiring `nextPageToken` into the next call's `pageToken` while `hasMore` is true.",
   "tags": [
     "slack",
     "message",
@@ -58,6 +58,24 @@
       "required": true,
       "label": "Parent ts",
       "placeholder": "The thread's parent message ts"
+    },
+    {
+      "name": "pageSize",
+      "type": "Number",
+      "widget": {
+        "kind": "number",
+        "min": 1,
+        "max": 1000,
+        "step": 1
+      },
+      "label": "Page size",
+      "description": "Empty reads the whole thread at once. Set, one call reads one page of at most this many messages (Slack may send fewer, and holds an app outside its Marketplace created after May 29, 2025 to 15). A page that weighs more than the 100 KB a wire carries fails the node: lower this."
+    },
+    {
+      "name": "pageToken",
+      "type": "String",
+      "label": "Page token",
+      "description": "Where this page starts: empty for the first page, else the `nextPageToken` the previous call handed out (Slack's own cursor). Needs `pageSize`."
     }
   ],
   "outputs": [
@@ -65,12 +83,22 @@
       "name": "messages",
       "type": "List[JsonDict]",
       "narrowable": true,
-      "description": "As Slack returns them: text, user, ts, reactions, ..."
+      "description": "The thread's messages, or this page's when `pageSize` is set, as Slack returns them: text, user, ts, reactions, ..."
     },
     {
       "name": "count",
       "type": "Number",
-      "description": "Messages in the thread, parent included."
+      "description": "How many messages `messages` holds."
+    },
+    {
+      "name": "nextPageToken",
+      "type": "String",
+      "description": "Slack's cursor for the next page, to wire into the next call's `pageToken`; empty after the last page, and always when the whole thread was read."
+    },
+    {
+      "name": "hasMore",
+      "type": "Boolean",
+      "description": "True when Slack has a page after this one. Never true when the whole thread was read."
     }
   ]
 }

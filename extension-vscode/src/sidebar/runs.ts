@@ -15,6 +15,7 @@ import * as nodePath from 'path';
 import * as vscode from 'vscode';
 
 import { runWeftJson } from '../cli';
+import { RefreshPacer } from './refreshPacer';
 import type { DispatcherClient } from '../dispatcher';
 import type { WeftProject } from './projects';
 import {
@@ -200,12 +201,15 @@ export class RunsProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
     void this.refresh();
   }
 
-  /** Fed by the shared project event stream (extension.ts): every
-   *  event (RunStarted / RunCompleted / NodeStarted /
-   *  etc.) triggers a debounced list refresh. */
+  /** Fed by the shared project event stream (extension.ts), once per
+   *  event of any kind. A run's node events come many to the second, so
+   *  the list is read again at most once a second while they last, and
+   *  once after the last (`RefreshPacer`). */
   noteEvent(): void {
-    this.scheduleRefresh();
+    this.eventRefresh.note();
   }
+
+  private readonly eventRefresh = new RefreshPacer(() => void this.refresh());
 
   /** The newest run of `projectId` currently in the RUNNING
    *  state, from the last successfully fetched newest-first list.
@@ -234,6 +238,7 @@ export class RunsProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
    *  or fires after teardown. */
   dispose(): void {
     this.disposed = true;
+    this.eventRefresh.dispose();
     if (this.refreshDebounceTimer) clearTimeout(this.refreshDebounceTimer);
     this._onDidChange.dispose();
   }
@@ -316,10 +321,9 @@ export class RunsProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
       // CLI in that folder.
       if (this.mode === 'byVersion' && this.pinnedProject) {
         // The tree comes from a CLI PROCESS, so it gets a floor of its
-        // own. A refresh is debounced 250ms and every dispatcher event
-        // schedules one, so a single running run emitting node
-        // events was spawning `weft tree --json` about four times a
-        // second for as long as it ran. Inside the floor the last answer
+        // own, above the one second between two reads of the list
+        // (`noteEvent`): a running run's node events would otherwise
+        // spawn `weft tree --json` every second. Inside the floor the last answer
         // is reused and one more refresh is booked for when the floor
         // lifts, so the view still ends up current.
         const age = Date.now() - this.treeFetchedAt;

@@ -24,12 +24,12 @@
       "name": "historyFile",
       "type": "File",
       "accepts": ["wire"],
-      "description": "The conversation so far, in a stored file (a previous call's or a Chat Message's `historyFile` output, or a file holding `[]` stored in the project scope to start one later runs continue). This call's turn is added to the same file, in place. Unwired, the call starts from no conversation."
+      "description": "The conversation so far, in a stored file (a previous call's or a Chat Message's `historyFile` output, or a file holding `[]` stored in the project scope to start one later runs continue). This call's turn is added to the same file, in place. Unwired, the call starts from no conversation. A file a run receives is deleted with that run: in a conversation that outlives the run, the text stays and a note replaces each such attachment. To keep one as long as the project, pass it through a KeepFile node before `media`."
     },
     {
       "name": "media",
       "type": "Media | List[Media | Null]",
-      "description": "One stored image, audio clip, or video attached to this prompt, or a list of them (a null in the list is no media, so a loop's gathered list goes in as it comes)."
+      "description": "One stored image, audio clip, or video attached to this prompt, or a list of them (a null in the list is no media, so a loop's gathered list goes in as it comes). A file a run receives is deleted with that run: in a conversation that outlives the run, the text stays and a note replaces the attachment. To keep it as long as the project, pass it through a KeepFile node first."
     },
     {
       "name": "provider",

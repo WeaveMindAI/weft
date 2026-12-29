@@ -47,6 +47,58 @@ pub const MAX_WIRE_VALUE_BYTES: usize = 100 * 1024;
 // SYNC: COMPLETING_HEADER <-> packages/weft-connect/src/core/upload.ts COMPLETING_HEADER
 pub const COMPLETING_HEADER: &str = "x-weft-completing";
 
+/// The response header marking a 404 that means "the store holds no file
+/// at this key": the broker sets it on that refusal alone, so a worker
+/// tells a file that is gone ([`file_gone`]) from any other 404 (an
+/// address the broker does not serve, an upload not in flight) by the
+/// mark, never by the words beside it.
+pub const FILE_GONE_HEADER: &str = "x-weft-file-gone";
+
+/// What a person reads when the store holds no file at `key`: what can
+/// have deleted a file of its scope, and how to make one last. The row is
+/// gone with the file, so what removed it is not on record.
+pub fn gone_message(key: &str) -> String {
+    // An asset is uploaded by the build from the project's own source, so
+    // rebuilding puts it back and clears its countdown; KeepFile is for a
+    // file a NODE made, and the store refuses it on an asset.
+    let days = DEFAULT_KEEP_TTL_SECS / 86400;
+    match key::parse_key(key).map(|parsed| parsed.scope) {
+        Ok(key::KeyScope::Asset) => format!(
+            "File '{key}' is no longer available: it may have expired or been deleted. \
+             A file the project uploads expires after {days} days once nothing in the \
+             workflow references it any more, even if an older run is still waiting. \
+             Build and deploy the project again to upload it back, then start a new run."
+        ),
+        Ok(key::KeyScope::Run { .. }) => format!(
+            "File '{key}' is no longer available: it was deleted with its run (a run's files go \
+             when its record does: its keep time ran out, `weft clean`, `weft rm`), at its \
+             deadline, or by hand. To make a file last, keep it in the project (a Keep File node \
+             with `scope: project`, or a storage node with `scope: project`), or keep its runs \
+             longer (`keepRunsFor`, `weft run --keep-for`)."
+        ),
+        Ok(key::KeyScope::Project { .. } | key::KeyScope::Instance { .. }) => format!(
+            "File '{key}' is no longer available: it was deleted with its project (`weft rm`), \
+             at its deadline, or by hand. A file with no deadline lives as long as its project \
+             (a Keep File node with `ttlDays: 0` takes its deadline away)."
+        ),
+        Ok(key::KeyScope::Shared { .. }) => format!(
+            "File '{key}' is no longer available: it was deleted by hand or at its deadline. \
+             A file with no deadline lives until somebody deletes it (a Keep File node with \
+             `ttlDays: 0` takes its deadline away)."
+        ),
+        // A key that does not read as one: said plainly, with no made-up
+        // cause.
+        Err(_) => format!("File '{key}' is no longer available."),
+    }
+}
+
+/// The failure of a storage call on a file the store no longer holds,
+/// carrying what the store said ([`gone_message`]) as every storage
+/// failure reads.
+pub fn file_gone(said: &str) -> crate::error::WeftError {
+    crate::error::WeftError::FileGone(format!("storage: {said}"))
+}
+
 /// What `value` weighs on a wire: its compact JSON, in bytes. The one
 /// measure [`check_wire_value`] holds to [`MAX_WIRE_VALUE_BYTES`], so a
 /// node that bounds its own output with it can never disagree with the

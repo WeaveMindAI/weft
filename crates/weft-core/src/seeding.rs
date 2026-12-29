@@ -674,6 +674,19 @@ mod tests {
         runs(child, &spec, &planned)
     }
 
+    /// A stored program keeps the hash it was written under through an
+    /// upgrade that respells its JSON, so today's hash of its graph can
+    /// differ from the one its identity carries. Its slices are still
+    /// hashed, and they are the ones the same graph gives under any name.
+    #[test]
+    fn a_program_kept_under_an_older_hash_still_gets_its_slice_hashes() {
+        let project = program("b", WIRES);
+        let today = identity(&project);
+        let stored = ProgramIdentity { definition_hash: "the hash it was written under".into(), ..today.clone() };
+        assert_ne!(stored.definition_hash, crate::project::hash::compute_definition_hash(&project).unwrap());
+        assert_eq!(stored.slice_hashes(&project).unwrap(), today.slice_hashes(&project).unwrap());
+    }
+
     /// A start that runs again keeps what a reused result outside the run
     /// sent it, and a value the person handed it wins over that; the
     /// saved spec walks the same cut. A whole run that reuses an interior

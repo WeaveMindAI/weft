@@ -32,13 +32,8 @@ pub(crate) async fn fire(state: &DispatcherState, tenant: &str, project: uuid::U
                 state.runner.call_ended(&target, weft_platform_traits::WorkerCall::no_answer(&e));
                 anyhow::anyhow!("call the worker at {base_url}: {e}")
             })?;
-        let status = answer.status();
-        let call = weft_platform_traits::WorkerCall::answered(status, answer.headers());
-        state.runner.call_ended(&target, call);
-        if call.platform_refused() {
-            anyhow::bail!("the platform refused weft's call to the worker at {base_url} ({status}): weft's account may not invoke it");
-        }
-        Ok(answer)
+        state.runner.call_ended(&target, weft_platform_traits::WorkerCall::answered(answer.status(), answer.headers()));
+        weft_platform_traits::taken(answer, &base_url).await
     };
     // The endpoint is held while the run the fire started goes: a platform
     // that stops idle workers never stops this one under it.

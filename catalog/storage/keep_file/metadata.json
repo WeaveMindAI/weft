@@ -1,7 +1,7 @@
 {
   "type": "KeepFile",
   "label": "Keep File",
-  "description": "Make a stored file last longer. A run's file is deleted when its run is (once the run's record goes), a project's when the project is, and any file at its deadline if it has one. `scope: project` (default) copies the file into the project's files and emits the NEW reference, so it outlives the run that made it (how an upload in one request is served by the next). `scope: run` leaves the file where it is and only sets its deadline. Any run can read any file either way. For a file not yet in storage (a URL), use FetchToStorage.",
+  "description": "Make a stored file last longer. A run's file is deleted when its run is (once the run's record goes), a project's when the project is, and any file at its deadline if it has one. `scope: project` (default) copies the file into the project's files and emits the NEW reference, so it outlives the run that made it (how an upload in one request is served by the next, or a photo stays in a conversation that goes on across runs). `scope: run` leaves the file where it is and only sets its deadline. Any run can read any file either way. For a file not yet in storage (a URL), use FetchToStorage.",
   "tags": [
     "storage",
     "keep",

@@ -629,7 +629,6 @@
               id: `${e.nodeId}-${framesKey}-${now}`,
               nodeId: e.nodeId,
               status: state as NodeFiring['status'],
-              pulseId: `${e.nodeId}-${framesKey}-${now}`,
               startedAt: now,
               completedAt:
                 state === 'completed' || state === 'failed' || state === 'skipped' || state === 'cancelled'
@@ -637,8 +636,6 @@
                   : undefined,
               error: e.error,
               costUsd: 0,
-              logs: [],
-              runId: '',
               frames: e.frames,
               framesKey,
               input: e.input,

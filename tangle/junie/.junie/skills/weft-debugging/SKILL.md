@@ -191,7 +191,7 @@ node and the wrong value.
      one they keep answering busy (which spends no try) is tried again
      after a pause that grows to a minute, for as long as they do; changing
      the project's worker settings (more memory, for a worker that stays
-     busy) tries every queued run afresh`. Only an answer that says no is a refusal: from
+     busy) tries every queued run afresh; a worker coming up tries a run it could not reach once each time, three times in a row at most`. Only an answer that says no is a refusal: from
      the worker, any error but its busy `503`; from Cloud Run answering in
      its place, a `4xx` other than `404`, `408` or `429`; from Google Cloud
      asked to create the worker, a `400`, `401` or `403`, whose words end

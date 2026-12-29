@@ -82,10 +82,13 @@ impl Node for WebSearchNode {
                 })
             })
             .collect();
+        // Exa cut every text at `maxTextChars` and does not say which
+        // ones it cut, so a text that long is taken as cut.
+        let at_the_cap = include_text && results.iter().any(|r| reaches(&r["text"], max_text_chars));
         // A page text of a script that takes several bytes a character
         // weighs more than its count of characters: the longest texts
         // are shortened further until the results fit a wire.
-        fit_texts(&mut results, "text").map_err(|fixed| {
+        let cut = fit_texts(&mut results, "text").map_err(|fixed| {
             weft::node_error(format!(
                 "the results weigh {} without any page text; lower `numResults`",
                 weft::storage::wire_weight_said(fixed)
@@ -93,8 +96,16 @@ impl Node for WebSearchNode {
         })?;
         let count = results.len() as f64;
         ctx.pulse_downstream(
-            NodeOutput::new().set("results", json!(results)).set("count", count),
+            NodeOutput::new()
+                .set("results", json!(results))
+                .set("count", count)
+                .set("truncated", at_the_cap || cut.contains(&true)),
         )
         .await
     }
+}
+
+/// Whether `text` is at least `max_chars` characters long.
+fn reaches(text: &Value, max_chars: u64) -> bool {
+    text.as_str().is_some_and(|t| t.chars().count() as u64 >= max_chars)
 }

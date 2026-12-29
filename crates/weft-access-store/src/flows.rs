@@ -219,7 +219,19 @@ pub async fn delete_grant(
 #[derive(Debug, Serialize, Deserialize)]
 pub struct OAuthComplete {
     pub state: String,
-    pub code: String,
+    pub said: ProviderSaid,
+}
+
+/// What the provider's redirect brought back for a consent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSaid {
+    /// The person agreed: the code to exchange for tokens.
+    Code(String),
+    /// The sign-in was refused (the person clicked cancel, a
+    /// permission the provider will not give): the reason, in words
+    /// for the person who started it.
+    Refused(String),
 }
 
 /// The resolved app for a flow that needs one, or a loud error naming
@@ -1353,17 +1365,18 @@ pub async fn begin_oauth(
 /// Complete a parked consent: validate the state nonce, exchange the
 /// code, run captures + the test call, enforce ticked ⊆ granted, and
 /// write the grant (a new row, or an in-place rotation for an
-/// exclusive-class upgrade/re-consent). The outcome (success OR
-/// failure) is also parked in `access_connect_result` for the editor's
+/// exclusive-class upgrade/re-consent). A sign-in the provider refused
+/// takes the same claim and ends there, with the refusal as its
+/// failure. The outcome (success OR failure) is also parked in `access_connect_result` for the editor's
 /// poll, over the in-flight row the claim left there; an unknown state
 /// has nothing to park.
 // SYNC: the parked result_json <-> packages/weft-connect/src/core/wire.ts ConsentOutcome, crates/weft-cli/src/commands/connect.rs ConnectOutcome
 pub async fn complete_oauth(
     pool: &Pool,
     state: &str,
-    code: &str,
+    said: &ProviderSaid,
 ) -> anyhow::Result<CompletedConnect> {
-    let outcome = complete_oauth_inner(pool, state, code).await?;
+    let outcome = complete_oauth_inner(pool, state, said).await?;
     let result_json = match &outcome {
         Ok(done) => serde_json::json!({ "grant": done.grant }),
         Err(e) => serde_json::json!({ "error": e.to_string() }),
@@ -1447,7 +1460,7 @@ struct ClaimedConnect {
 async fn complete_oauth_inner(
     pool: &Pool,
     state: &str,
-    code: &str,
+    said: &ProviderSaid,
 ) -> anyhow::Result<anyhow::Result<CompletedConnect>> {
     // Claim the pending row (single use: DELETE .. RETURNING), and in the
     // same statement leave an in-flight result (JSON `null`) in its
@@ -1524,9 +1537,12 @@ async fn complete_oauth_inner(
             created_at,
         })
     })();
-    Ok(match claimed {
-        Ok(claimed) => finish_connect(pool, claimed, code).await,
-        Err(e) => Err(e),
+    Ok(match (claimed, said) {
+        (Ok(claimed), ProviderSaid::Code(code)) => finish_connect(pool, claimed, code).await,
+        // The claim above already took the pending row, so the refusal
+        // is parked where the poll reads and the link is spent.
+        (Ok(_), ProviderSaid::Refused(why)) => Err(AccessError::Invalid(why.clone()).into()),
+        (Err(e), _) => Err(e),
     })
 }
 

@@ -12,7 +12,7 @@ use weft_task_store::db::{self, Client as _, JsonText, Pool};
 
 use weft_access_store::{
     begin_oauth, complete_oauth, connect_direct, delete_grant, list_grants, lookup,
-    resolve_for_worker, take_connect_result, AccessError, GrantUser,
+    resolve_for_worker, take_connect_result, AccessError, GrantUser, ProviderSaid,
 };
 use weft_core::access::spec::Door;
 use weft_core::install::InstallKind;
@@ -290,7 +290,7 @@ async fn full_consent(
     let state = begin_consent(pool, tenant, spec, scopes, upgrade).await?;
     // While the consent is open, the poll reads pending.
     assert!(take_connect_result(pool, tenant, &state).await?.is_none());
-    let done = complete_oauth(pool, &state, "the-code").await?;
+    let done = complete_oauth(pool, &state, &ProviderSaid::Code("the-code".into())).await?;
     // The parked outcome is consumable exactly once, by the owning tenant.
     let parked = take_connect_result(pool, tenant, &state).await?;
     assert!(parked.is_some(), "outcome parked for the editor's poll");
@@ -511,6 +511,37 @@ async fn a_poll_on_a_state_with_nothing_live_answers_gone(pool: Pool) {
         assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Gone(_))), "{err}");
     }
     assert!(take_connect_result(&pool, TENANT_A, &started.state).await.unwrap().is_none());
+}
+
+/// A sign-in the provider refused ends the consent it belongs to: the
+/// poll reads the refusal once, and the link is spent. A refusal under
+/// a state nothing is pending under changes nothing.
+#[weft_db_macros::test]
+async fn a_refused_sign_in_ends_its_consent_with_the_reason(pool: Pool) {
+    weft_task_store::apply_groups(&pool, &[&weft_access_store::GROUP]).await.unwrap();
+    let fake = FakeProvider::new();
+    let base = fake.serve().await;
+    let spec = oauth_spec(&base, "coexisting");
+    let refused = ProviderSaid::Refused("the provider refused the sign-in: access_denied".into());
+
+    let unknown = complete_oauth(&pool, "no-such-state", &refused).await.unwrap_err();
+    assert!(matches!(unknown.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{unknown}");
+    let nothing = take_connect_result(&pool, TENANT_A, "no-such-state").await.unwrap_err();
+    assert!(matches!(nothing.downcast_ref::<AccessError>(), Some(AccessError::Gone(_))), "{nothing}");
+
+    let state = begin_consent(&pool, TENANT_A, &spec, &["read"], None).await.unwrap();
+    let err = complete_oauth(&pool, &state, &refused).await.unwrap_err();
+    assert!(err.to_string().contains("access_denied"), "{err}");
+    let parked = take_connect_result(&pool, TENANT_A, &state).await.unwrap();
+    assert_eq!(
+        parked,
+        Some(serde_json::json!({ "error": "the provider refused the sign-in: access_denied" })),
+        "the poll ends on the refusal instead of waiting out the consent"
+    );
+    // The link is spent: a code arriving under it afterwards connects nothing.
+    let late = complete_oauth(&pool, &state, &ProviderSaid::Code("the-code".into())).await.unwrap_err();
+    assert!(matches!(late.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{late}");
+    assert!(list_grants(&pool, TENANT_A, None, weft_access_store::GrantOwnerScope::Author).await.unwrap().is_empty(), "a refused sign-in connects nothing");
 }
 
 /// A permission the service marks `always` rides every consent on top
@@ -852,7 +883,7 @@ async fn two_upgrades_landing_at_once_both_keep_their_permissions(pool: Pool) {
         .into_iter()
         .map(|state| {
             let pool = pool.clone();
-            tokio::spawn(async move { complete_oauth(&pool, &state, "the-code").await })
+            tokio::spawn(async move { complete_oauth(&pool, &state, &ProviderSaid::Code("the-code".into())).await })
         })
         .collect();
     fake.token_arrived.acquire_many(2).await.unwrap().forget();
@@ -890,7 +921,7 @@ async fn two_first_sign_ins_landing_at_once_make_one_connection(pool: Pool) {
         .into_iter()
         .map(|state| {
             let pool = pool.clone();
-            tokio::spawn(async move { complete_oauth(&pool, &state, "the-code").await })
+            tokio::spawn(async move { complete_oauth(&pool, &state, &ProviderSaid::Code("the-code".into())).await })
         })
         .collect();
     fake.token_arrived.acquire_many(2).await.unwrap().forget();
@@ -1833,7 +1864,7 @@ async fn a_shared_app_connection_never_carries_the_operators_app_secret(pool: Po
     )
     .await
     .unwrap();
-    let done = complete_oauth(&pool, &started.state, "the-code").await.unwrap();
+    let done = complete_oauth(&pool, &started.state, &ProviderSaid::Code("the-code".into())).await.unwrap();
 
     // What the row STORES: the provider's answer only. The app's
     // client secret was used to exchange the code and never landed
@@ -2537,7 +2568,7 @@ async fn a_instances_consent_stays_in_their_project(pool: Pool) {
         let pool = pool.clone();
         async move {
             let started = begin_oauth(&pool, TENANT_A, req).await?;
-            anyhow::Ok(complete_oauth(&pool, &started.state, "the-code").await?.grant)
+            anyhow::Ok(complete_oauth(&pool, &started.state, &ProviderSaid::Code("the-code".into())).await?.grant)
         }
     };
 
@@ -2903,7 +2934,7 @@ async fn a_provider_naming_the_client_differently_gets_that_name_everywhere(pool
     assert_eq!(query.get("app").map(String::as_str), Some("cid"), "{keys:?}");
     let scopes: Vec<&str> = query.get("scope").map(|s| s.split([' ', ',']).collect()).unwrap_or_default();
     assert!(scopes.contains(&"read"), "the consent asks for every permission the connect carries: {scopes:?}");
-    let grant = complete_oauth(&pool, &started.state, "the-code").await.unwrap().grant;
+    let grant = complete_oauth(&pool, &started.state, &ProviderSaid::Code("the-code".into())).await.unwrap().grant;
     expire_now(&pool, grant.id).await;
 
     // The token calls' bodies carry the client secret and the tokens, so

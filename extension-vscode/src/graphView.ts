@@ -12,6 +12,7 @@
 
 import * as vscode from 'vscode';
 import type { DispatcherClient } from './dispatcher';
+import { HeldPosts } from './heldPosts';
 import { HttpError } from './dispatcher';
 import { ReconnectingStream } from './projectEvents';
 import type { LivePause } from './presence';
@@ -24,7 +25,7 @@ import { addressOf, groupOfCallPath } from '../../packages/weft-graph/src/run-sp
 import { typeReferencesFile } from '../../packages/weft-graph/src/protocol';
 import { isLiveDataItem } from '../../packages/weft-graph/src/live-data';
 import type { LiveRun } from './runFollower';
-import { displayedNodeOf, displayRoutesOf, displayStreamPath, infraNodeIdsOf, ownDisplaysLost, type DisplayRoute } from './displayRoutes';
+import { displayedNodeOf, displayRoutesOf, displaysWaitQuietly, displayStreamPath, infraNodeIdsOf, ownDisplaysLost, type DisplayRoute } from './displayRoutes';
 import * as nodePath from 'node:path';
 import { readProjectIdFromToml, readProjectNameFromToml, findProjectRoot } from './sidebar/projects';
 import { NODE_GLOBS } from './diagnostics';
@@ -201,6 +202,21 @@ export class GraphViewController {
     this.displayStream.onMessage((msg) => this.showDisplay(msg));
     // Whatever the new connection carries, it says from scratch.
     this.displayStream.onConnect(() => this.clearWaitDisplays());
+    this.displayStream.onRefused(({ status, said }) => {
+      if (displaysWaitQuietly(status)) return;
+      void vscode.window.showWarningMessage(
+        `Weft: what the nodes on the graph display stopped updating. The install refused it (${status}${said ? `: ${said}` : ''}). ` +
+          'It starts again when you refresh the runs list, or switch install or project.',
+      );
+    });
+  }
+
+  /** Ask again for the displays when the install refused them: something
+   *  may have changed its answer (the person asked for a refresh, the
+   *  project's events just connected, which is how the displays of a
+   *  project built for the first time start). */
+  retryDisplays(): void {
+    this.displayStream.retryRefused();
   }
 
   /** The followed run that has not ended, or undefined: the display
@@ -230,7 +246,7 @@ export class GraphViewController {
   setRunVersion(runId: string, version: string | null, diskVersion: string | null): void {
     this.runVersionFor = this.watchedProjectId;
     this.lastRunVersion = { kind: 'runVersion', runId, version, diskVersion };
-    void this.panel?.webview.postMessage(this.lastRunVersion satisfies HostMessage);
+    this.post(this.lastRunVersion);
   }
 
   /** Re-send the last version message, for a panel that has just mounted.
@@ -244,7 +260,7 @@ export class GraphViewController {
    *  same run, so the banner has to survive that. */
   resendRunVersion(): void {
     if (this.lastRunVersion && this.runVersionFor === this.watchedProjectId) {
-      void this.panel?.webview.postMessage(this.lastRunVersion satisfies HostMessage);
+      this.post(this.lastRunVersion);
     }
   }
 
@@ -260,12 +276,7 @@ export class GraphViewController {
     const runId = this.lastRunVersion.runId;
     this.lastRunVersion = undefined;
     this.runVersionFor = undefined;
-    void this.panel?.webview.postMessage({
-      kind: 'runVersion',
-      runId,
-      version: null,
-      diskVersion: null,
-    } satisfies HostMessage);
+    this.post({ kind: 'runVersion', runId, version: null, diskVersion: null });
   }
   private lastRunVersion: { kind: 'runVersion'; runId: string; version: string | null; diskVersion: string | null } | undefined;
   /// Which project `lastRunVersion` describes a run of.
@@ -334,7 +345,7 @@ export class GraphViewController {
   /// Tell the graph which installs it can show and which one it shows.
   setInstallView(view: InstallView): void {
     this.installView = view;
-    void this.panel?.webview.postMessage({ kind: 'installView', view } satisfies HostMessage);
+    this.post({ kind: 'installView', view });
   }
 
   /// Show `doc` as the project's graph on the install `remote` (a copy of
@@ -389,10 +400,29 @@ export class GraphViewController {
     this.loadVersionHandler = fn;
   }
 
-  /** Public so runFollower can push events into the panel. */
+  /// The followed run's events not handed to the webview yet
+  /// (`postRunEvent`).
+  private readonly heldRunEvents = new HeldPosts<HostMessage>((held) => {
+    void this.panel?.webview.postMessage(
+      (held.length === 1 ? held[0] : { kind: 'batch', messages: held }) satisfies HostMessage,
+    );
+  });
+
+  /** Send `msg` to the webview: the one door everything but a followed
+   *  run's events goes through. The run events still held go first, so
+   *  the webview gets everything in the order it was sent. */
   post(msg: HostMessage): void {
+    this.heldRunEvents.flush();
+    void this.panel?.webview.postMessage(msg);
+  }
+
+  /** Send one message of the run follower's. They are held until the
+   *  turn of the event loop ends and go as one message, so a run's
+   *  history, which arrives many events to a chunk, redraws the graph
+   *  once per chunk and not once per event. */
+  postRunEvent(msg: HostMessage): void {
     if (msg.kind === 'runReset') this.forgetRunVersion();
-    this.panel?.webview.postMessage(msg);
+    this.heldRunEvents.hold(msg);
   }
 
   /// Bring the panel forward as it is.
@@ -1211,7 +1241,7 @@ export class GraphViewController {
         check = { ok: false, refusal: err instanceof Error ? err.message : String(err) };
       }
     }
-    void this.panel?.webview.postMessage({ kind: 'runChecked', requestId, check } satisfies HostMessage);
+    this.post({ kind: 'runChecked', requestId, check });
   }
 
   /// Cancel a trigger setup under way (or give up a resync that
@@ -1281,6 +1311,14 @@ export class GraphViewController {
         void this.resyncSource(msg.requestId);
         break;
       case 'saveLayout':
+        // Another install's program is a read-only copy, and its layout is
+        // that version's: nothing is written there. The editor does not ask
+        // once it knows which install it shows; a save sent before that is
+        // settled here, unwritten.
+        if (this.remoteInstall) {
+          this.post({ kind: 'layoutSaved', requestId: msg.requestId });
+          break;
+        }
         // Ack ONLY on success: an un-acked save tells the editor its copy is
         // ahead of disk, so it keeps refusing stale layout echoes (correct
         // for a failed write too). The failure itself is surfaced here.
@@ -2193,13 +2231,7 @@ export class GraphViewController {
   private sendNavState(): void {
     const fileName = this.watchedDoc?.uri.fsPath.split(/[\\/]/).pop() ?? '';
     const { callPath, interactive } = this.viewPlace();
-    void this.panel?.webview.postMessage({
-      kind: 'navState',
-      depth: this.navStack.length,
-      fileName,
-      callPath,
-      interactive,
-    });
+    this.post({ kind: 'navState', depth: this.navStack.length, fileName, callPath, interactive });
     this.navHandler?.(groupOfCallPath(callPath));
   }
 

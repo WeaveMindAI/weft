@@ -79,7 +79,7 @@ impl Node for PostgresExecuteQueryNode {
         };
 
         let mut client = connect(&ctx, &account).await?;
-        let rows = match plan {
+        let answered = match plan {
             Plan::Query { sql, names } => client.query_json(&sql, &names, &bind(&names), WrittenBy::Author).await?,
             Plan::Script { head, last } => client.script_json(&head, &last).await?,
             Plan::Steps(steps) => {
@@ -89,16 +89,17 @@ impl Node for PostgresExecuteQueryNode {
             }
         };
         // A wire carries at most 100 KB, and the SQL is where the bound
-        // goes: said here, before the emission, with the fix.
-        if let Some(weight) = weft::storage::over_wire(&rows) {
+        // goes: said here, before the emission, with the fix. Only the
+        // rows that fit were ever kept (`Answered`).
+        if let Some(weight) = answered.over_wire() {
             weft::node_bail!(
                 "the query answered {} rows weighing {weight}. Add a `LIMIT` and read the rest a page \
                  at a time (`OFFSET`, or `WHERE id > $after` with the last id of the page before), \
                  or select only the columns you need. Anything the statement wrote stays written",
-                rows.len()
+                answered.count
             );
         }
-        emit(&ctx, rows).await
+        emit(&ctx, answered.rows).await
     }
 }
 

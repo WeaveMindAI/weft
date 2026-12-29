@@ -171,6 +171,27 @@ impl TryFrom<String> for WaitsFor {
 /// past the last, the event stops ([`WaitsOn::Failure`]).
 const FAILURE_RETRIES_SECS: [i64; 2] = [5, 20];
 
+/// How many times a worker of the project coming alive starts a stopped
+/// queue again when nothing is taken in between: three, as many as the
+/// hand-overs in a row that stop it. One worker that starts and does not
+/// take the event can be chance (a slow start, a machine under load);
+/// three in a row say the program cannot serve it, and each further try
+/// would start that program once more, for ever, on an install nobody
+/// uses. Past them only what a person does starts the queue again.
+pub const WORKER_BACK_RESTARTS: u32 = 3;
+
+/// The `failures` of a stopped head from which a worker coming alive no
+/// longer starts its queue again: the hand-overs that stopped it, then
+/// [`WORKER_BACK_RESTARTS`] more that each failed. The count is of
+/// failures in a row, so an event taken (the next head starts at none)
+/// or one that waited on anything else sets it back.
+pub const STOPPED_FOR_GOOD_AT: u32 = FAILURE_RETRIES_SECS.len() as u32 + 1 + WORKER_BACK_RESTARTS;
+
+/// What the reason of a head stopped for good ends with: shown on its
+/// trigger by `weft status`.
+pub const STOPPED_FOR_GOOD: &str = "a worker of the project came back several times and it failed each time, so a worker coming back \
+                                    no longer tries it: fix what fails, then run `weft activate`, or build the project again";
+
 /// When, and on what, a queued event is tried again: the columns a park
 /// writes and a drain stamps on a head it could not hand over.
 #[derive(Debug, Clone, PartialEq)]
@@ -191,7 +212,9 @@ impl Turn {
     ///     clock says);
     ///   - its instance, infra or picks: on that, never on a clock;
     ///   - a failure: [`FAILURE_RETRIES_SECS`] later, and past the last
-    ///     it stops until something that may fix it hands it over.
+    ///     it stops until something that may fix it hands it over; from
+    ///     [`STOPPED_FOR_GOOD_AT`] failures its reason says a worker
+    ///     coming back is no longer one of those.
     pub fn next(attempts: u32, failures: u32, on: WaitsOn, reason: &str, now: i64) -> Self {
         match on {
             WaitsOn::Room | WaitsOn::Trigger => {
@@ -203,6 +226,9 @@ impl Turn {
                 let failures = failures.saturating_add(1);
                 match usize::try_from(failures - 1).ok().and_then(|tried| FAILURE_RETRIES_SECS.get(tried)) {
                     Some(after) => Turn { attempts, not_before: now + after, waits_for: None, failures },
+                    None if failures >= STOPPED_FOR_GOOD_AT => {
+                        Turn { attempts, not_before: now, waits_for: WaitsFor::new(on, &format!("{reason} ({STOPPED_FOR_GOOD})")), failures }
+                    }
                     None => Turn { attempts, not_before: now, waits_for: WaitsFor::new(on, reason), failures },
                 }
             }
@@ -454,10 +480,19 @@ pub async fn remove_in(tx: &impl Client, head: &Head) -> anyhow::Result<()> {
 }
 
 /// A head that could not be handed over: it stays the head, tried again
-/// as `turn` says.
+/// as `turn` says. A head a failure stopped says when it stopped on the
+/// database's clock, whatever the caller's own says: that moment is read
+/// against a worker's `alive_since`, which is on the database's. It is the
+/// clock as this statement runs (`clock_timestamp()`), never the start of
+/// the transaction (`NOW()`): the hand-over that failed may have run inside
+/// this transaction and started a worker itself, and that worker came
+/// alive before the stop, so it is no reason to start the queue again.
 pub async fn restamp_in(tx: &impl Client, head: &Head, turn: &Turn) -> anyhow::Result<()> {
+    let stopped = turn.waits_for.as_ref().is_some_and(|waits| waits.on == UnclockedWait::Failure);
     tx.execute(
-        "UPDATE parked_fire SET attempts = $3, not_before = $4, waits_for = $5, failures = $6 WHERE token = $1 AND seq = $2",
+        "UPDATE parked_fire SET attempts = $3, waits_for = $5, failures = $6, \
+             not_before = CASE WHEN $7 THEN EXTRACT(EPOCH FROM clock_timestamp())::BIGINT ELSE $4::bigint END \
+         WHERE token = $1 AND seq = $2",
         &[
             &head.token,
             &head.seq,
@@ -465,6 +500,7 @@ pub async fn restamp_in(tx: &impl Client, head: &Head, turn: &Turn) -> anyhow::R
             &turn.not_before,
             &turn.waits_for.clone().map(String::from),
             &count(turn.failures),
+            &stopped,
         ],
     )
     .await?;
@@ -610,6 +646,16 @@ mod park_backoff_tests {
         assert_eq!((second.failures, second.not_before, second.waits_for), (2, now + 20, None));
         let third = Turn::next(0, second.failures, WaitsOn::Failure, "unreachable", now);
         assert_eq!(third.waits_for, Some(WaitsFor { on: UnclockedWait::Failure, reason: "unreachable".into() }));
+        // Each start through a worker coming back that fails counts on,
+        // and the one that uses the last of them says what is left to do.
+        let mut turn = third;
+        while turn.failures + 1 < STOPPED_FOR_GOOD_AT {
+            turn = Turn::next(0, turn.failures, WaitsOn::Failure, "unreachable", now);
+            assert_eq!(turn.waits_for.as_ref().map(|waits| waits.reason.as_str()), Some("unreachable"));
+        }
+        let last = Turn::next(0, turn.failures, WaitsOn::Failure, "unreachable", now);
+        assert_eq!(last.failures, STOPPED_FOR_GOOD_AT);
+        assert_eq!(last.waits_for.map(|waits| waits.reason), Some(format!("unreachable ({STOPPED_FOR_GOOD})")));
     }
 
     /// What an event waits on reads back as it was written, and nothing

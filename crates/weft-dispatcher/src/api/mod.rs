@@ -569,11 +569,9 @@ fn outside_caller_routes(state: DispatcherState) -> Router<DispatcherState> {
                 .layer(DefaultBodyLimit::max(PUBLIC_FIRE_BODY_LIMIT)),
         )
         // Catch-all PublicEntry route: external HTTP fires land
-        // here when no more-specific route matches. The handler
-        // looks up the signal row by `mount_path` (an open entry
-        // only; a connection-gated one is a live route served at
-        // `/connect/...`), then hands the event to `signal::take_event`.
-        // Public-entry signals fire via this route. Any other method is
+        // here when no more-specific route matches. Nothing is served
+        // here: a route's address called without `/connect` is told
+        // where the route is served, as a 404. Any other method is
         // answered 404, like a path nothing serves: this route matches
         // every path, so a 405 would tell a caller asking for an endpoint
         // the install does not have (a CLI asking an older weft) that it
@@ -692,26 +690,7 @@ pub(crate) fn request_base(headers: &axum::http::HeaderMap) -> Result<String, (a
     })
 }
 
-/// Whether `e` failed because the database did not take the call: too
-/// busy to give it a connection (`weft_task_store::db::busy`), or out of
-/// reach (`weft_task_store::db::database_unreachable`), anywhere in its
-/// chain. Nothing of the call itself is to blame, and the same call goes
-/// through once the database answers. A call that got no connection is
-/// said as what kept it (`weft_task_store::throttle::no_connection`: a
-/// busy database as capacity, an unreachable one as unreachable), so
-/// every wait on the database that goes through here is in the log, at
-/// most once a minute.
-/// The one place that decides it, for an answer and for a wait alike.
-// SYNC: database_did_not_take <-> crates/weft-core/src/install.rs (asks_again)
-pub(crate) fn database_did_not_take(e: &anyhow::Error) -> bool {
-    if !(weft_task_store::db::database_busy(e) || weft_task_store::db::database_unreachable(e)) {
-        return false;
-    }
-    if let Some(why) = weft_task_store::db::database_no_connection(e) {
-        weft_task_store::throttle::no_connection(why);
-    }
-    true
-}
+pub(crate) use weft_task_store::db::database_did_not_take;
 
 /// The answer to a call that failed doing `what`, before anything of the
 /// request it serves took effect: a `503` when the database did not take
