@@ -1,4 +1,4 @@
-# A minimal infra node: MiniService provisions a tiny HTTP sidecar on k8s. Once
+# A minimal infra node: MiniService provisions a tiny HTTP sidecar. Once
 # the infra is running, a run resolves the sidecar's endpoint, reads its
 # /outputs, and emits `status` to Debug.
 #

@@ -40,9 +40,25 @@ enum Command {
         /// On an older database only: wipe weft's schema (every project's
         /// run history, versions and stored connections) and build this
         /// weft's in its place, then exit. Any other database is refused
-        /// and left as it is.
+        /// and left as it is. Needs `--config`: what weft started for the
+        /// projects is listed from the install's platform first.
         #[arg(long)]
         wipe_older: bool,
+        /// The install config, for `--wipe-older`.
+        #[arg(long, env = "WEFT_CONFIG")]
+        config: Option<PathBuf>,
+        /// With `--wipe-older`: what to do with the workers and infra weft
+        /// started for the projects the wipe forgets. Left out, a person
+        /// at a terminal is asked; with no terminal, they are listed with
+        /// a code and nothing is wiped.
+        // SYNC: --leftovers, its values and --seen <-> crates/weft-runtime/src/reset.rs (Leftovers)
+        #[arg(long, value_enum, requires = "wipe_older")]
+        leftovers: Option<weft_runtime::reset::Leftovers>,
+        /// With `--leftovers`: the code of the list you read, which a
+        /// listing prints. The decision counts only while what is there
+        /// is still that list.
+        #[arg(long, requires = "leftovers")]
+        seen: Option<String>,
     },
     /// The agent beside an infra unit.
     UnitAgent {
@@ -127,18 +143,25 @@ async fn main() -> anyhow::Result<()> {
             let platform = config.platform.clone();
             weft_runtime::serve(config, role).await.map_err(|e| weft_runtime::schema::explain(e, &platform))
         }
-        Command::DatabaseHistory { wipe_older } => {
+        Command::DatabaseHistory { wipe_older, config, leftovers, seen } => {
             // The same variable the roles read their database from.
             // SYNC: WEFT_DATABASE_URL <-> crates/weft-platform-traits/src/config.rs (SECRET_ENV)
             let url = std::env::var("WEFT_DATABASE_URL")
                 .ok()
                 .filter(|url| !url.trim().is_empty())
                 .ok_or_else(|| anyhow::anyhow!("WEFT_DATABASE_URL is required: the address of the database the install's roles boot on"))?;
-            let found = weft_runtime::schema::database_history(&url, wipe_older).await?;
             if wipe_older {
+                let config = config.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--wipe-older needs the install config (--config, or WEFT_CONFIG): before it wipes, it lists what weft started for the projects on the install's platform"
+                    )
+                })?;
+                let config = weft_platform_traits::InstallConfig::load(&config)?;
+                let found = weft_runtime::schema::wipe_older(&url, &config, leftovers, seen.as_deref(), &weft_runtime::reset::Terminal).await?;
                 tracing::info!(target: "weft_runtime", "the database was {found}: wiped, and this weft's schema built in its place");
                 println!("wiped");
             } else {
+                let found = weft_runtime::schema::database_history(&url).await?;
                 tracing::info!(target: "weft_runtime", "the database is {found} against this weft's schema history");
                 println!("{found}");
             }

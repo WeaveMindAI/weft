@@ -58,7 +58,7 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use weft_platform_traits::identity::Principal;
 use weft_platform_traits::{
-    Clock, Patience, PortTaken, ProjectFolders, Runner, WorkerEndpoint, WorkerSettings, WorkerTarget, WorkerWontStart, WORKER_AUTH_HEADER,
+    Clock, HeldWorkers, Patience, PortTaken, ProjectFolders, Runner, WorkerEndpoint, WorkerSettings, WorkerTarget, WorkerWontStart, WORKER_AUTH_HEADER,
     WORKER_PORT_TAKEN_EXIT, WORKER_PORT_TAKEN_LINE,
 };
 
@@ -752,7 +752,7 @@ impl Runner for LocalRunner {
         Ok(())
     }
 
-    async fn kill_workers(&self, _tenant: &str, project: uuid::Uuid) -> anyhow::Result<()> {
+    async fn kill_workers(&self, project: uuid::Uuid) -> anyhow::Result<()> {
         let prefix = worker_name_prefix(project);
         // Every start of the project's workers under way is waited out, so
         // its worker is killed with the rest. The dispatcher asks for no
@@ -776,8 +776,13 @@ impl Runner for LocalRunner {
         killed
     }
 
+    /// Every worker process in the install's registry.
+    async fn held_workers(&self) -> anyhow::Result<Vec<HeldWorkers>> {
+        Ok(self.entries.lock().iter().map(|e| HeldWorkers { project: e.project, name: e.name.clone(), delete_by_hand: "weft daemon stop".to_string() }).collect())
+    }
+
     /// Nothing is kept here past the workers' processes.
-    async fn retire(&self, _tenant: &str, _project: uuid::Uuid) -> anyhow::Result<()> {
+    async fn retire(&self, _project: uuid::Uuid) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -1295,7 +1300,7 @@ mod tests {
         r.endpoint(&target(0), Patience::Brief).await.unwrap();
         let gate = r.starting.lock().await.get(&r.name_of(&target(0), None)).cloned().unwrap();
         let starting = gate.lock_owned().await;
-        let mut kill = Box::pin(r.kill_workers("local", target(0).project));
+        let mut kill = Box::pin(r.kill_workers(target(0).project));
         assert!(tokio::time::timeout(Duration::from_millis(100), &mut kill).await.is_err(), "it waits for the start");
         assert!(m.signalled(Signal::Kill).is_empty());
         drop(starting);
@@ -1333,7 +1338,7 @@ mod tests {
         let r = m.runner();
         r.endpoint(&target(0), Patience::Brief).await.unwrap();
         let mine = m.processes.pids()[0];
-        r.kill_workers("local", target(0).project).await.unwrap();
+        r.kill_workers(target(0).project).await.unwrap();
         let mut killed = m.signalled(Signal::Kill);
         killed.sort();
         assert_eq!(killed, vec![earlier.pid, mine]);

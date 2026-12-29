@@ -18,10 +18,9 @@ weft_install_label=weft-install
 . "$(dirname "${BASH_SOURCE[0]}")/data-dir.sh"
 
 # Repositories of the images weft builds or runs, matched with any
-# registry prefix stripped. The system images (weft-dispatcher and the
-# rest before weft-runtime) are an older weft's; nothing builds them now.
+# registry prefix stripped.
 # SYNC: weft-infra-<name> repo <-> crates/weft-compiler/src/image_set.rs (infra_image_repo)
-weft_system_repos_re='^(weft-runtime|weft-dispatcher|weft-listener|weft-broker|weft-infra-supervisor)$'
+weft_system_repos_re='^weft-runtime$'
 weft_built_repos_re='^(weft-worker|weft-builder-base|weft-node-tests)$|^weft-infra-'
 
 # IDs of host docker images whose repo, with any registry prefix
@@ -59,14 +58,14 @@ remove_docker_object() { # kind ref [note]
 }
 
 # Remove a set of image ids and say what happened.
-remove_docker_images_by_id() { # label ids [note] [warn_reason]
-  local label="$1" ids="$2" note="${3:-}" reason="${4:-still referenced by a container?}"
+remove_docker_images_by_id() { # label ids
+  local label="$1" ids="$2"
   if [[ -z "${ids}" ]]; then
     hint "no ${label} to remove"
   elif echo "${ids}" | xargs docker rmi -f >/dev/null 2>&1; then
-    ok "removed ${label}${note}"
+    ok "removed ${label}"
   else
-    warn "some ${label} could not be removed (${reason})"
+    warn "some ${label} could not be removed (still referenced by a container?)"
   fi
 }
 
@@ -234,14 +233,6 @@ weft_pid_is_runtime() { # pid dir
   [[ "${line}" == *" serve --config $2/config.json "* ]]
 }
 
-# Whether an older weft (the one that ran on a local Kubernetes cluster)
-# is still on this machine, found by the cluster's node container, so a
-# machine whose `kind` binary is gone is still caught.
-# SYNC: <-> crates/weft-cli/src/commands/daemon.rs (refuse_an_older_install)
-weft_old_install_present() {
-  [[ -n "$(docker ps -aq --filter name=^weft-local-control-plane$ 2>/dev/null)" ]]
-}
-
 # Whether the database in Postgres container `container` was built before
 # the current schema history (the rename of executions to runs): it holds
 # weft's tables, records neither the history's start nor one this checkout
@@ -347,38 +338,6 @@ weft_named_installs() {
   printf '%s' "${names[*]}" | sed 's/,/, /g'
 }
 
-# Delete the Kubernetes cluster an older weft ran, and the shared `kind`
-# docker network once no cluster is left (`kind delete` leaves it).
-weft_delete_old_cluster() {
-  if ! command -v kind >/dev/null 2>&1; then
-    # Without kind, the cluster is its one node container.
-    if [[ -n "$(docker ps -aq --filter name=^weft-local-control-plane$ 2>/dev/null)" ]]; then
-      if docker rm -f -v weft-local-control-plane >/dev/null 2>&1; then
-        ok "removed an older weft's Kubernetes node container 'weft-local-control-plane'"
-      else
-        warn "could not remove the container weft-local-control-plane; remove it by hand: docker rm -f -v weft-local-control-plane"
-      fi
-    fi
-    return 0
-  fi
-  if kind get clusters 2>/dev/null | grep -qx weft-local; then
-    if kind delete cluster --name weft-local >/dev/null 2>&1; then
-      ok "deleted an older weft's kind cluster 'weft-local'"
-    else
-      warn "could not delete the kind cluster; delete it by hand: kind delete cluster --name weft-local"
-    fi
-  else
-    hint "kind cluster 'weft-local': not present"
-  fi
-  if [[ -z "$(kind get clusters 2>/dev/null)" ]] && docker network inspect kind >/dev/null 2>&1; then
-    if docker network rm kind >/dev/null 2>&1; then
-      ok "removed the kind docker network"
-    else
-      warn "could not remove the kind docker network (another tool's container is still on it)"
-    fi
-  fi
-}
-
 # Every container and volume weft started, for every install: what
 # carries the install label (infra units, each install's Postgres, the
 # tunnel), and the fixed names an older weft used before it labelled
@@ -404,7 +363,7 @@ weft_remove_containers_and_volumes() {
       warn "some of weft's containers could not be removed; list them with: docker ps -a --filter label=${weft_install_label}"
     fi
   fi
-  for name in weft-postgres weft-tunnel weft-object-store weft-registry; do
+  for name in weft-postgres weft-tunnel weft-object-store; do
     docker container inspect "${name}" >/dev/null 2>&1 && remove_docker_object container "${name}"
   done
   ids="$(docker volume ls -q --filter "label=${weft_install_label}" 2>/dev/null)" || true
@@ -427,17 +386,9 @@ weft_remove_containers_and_volumes() {
 weft_remove_images() {
   local ids
   ids="$(weft_image_ids "${weft_system_repos_re}")" || return 1
-  remove_docker_images_by_id "weft-runtime images (and an older weft's system images)" "${ids}"
+  remove_docker_images_by_id "weft-runtime images" "${ids}"
   ids="$(weft_image_ids "${weft_built_repos_re}")" || return 1
   remove_docker_images_by_id "weft-worker / weft-builder-base / weft-node-tests / weft-infra-* images" "${ids}"
-}
-
-# The kind node image. Shared with any other kind user on the machine,
-# so only on request. Returns non-zero when docker cannot list it.
-weft_remove_kind_images() { # [note]
-  local ids
-  ids="$(docker images kindest/node -q 2>/dev/null | sort -u)" || return 1
-  remove_docker_images_by_id "kindest/node images" "${ids}" "${1:-}" "a kind cluster still running?"
 }
 
 # Remove the data directory, the database's files among them. Docker may

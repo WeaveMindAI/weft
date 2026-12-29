@@ -34,6 +34,16 @@ service account in it. In a project of its own, that reach stops at weft.
 The programs you deploy never get those rights; each one runs as an account
 of its own that can only reach what it needs.
 
+If you want a second weft install, give it a Google project of its own too.
+One install runs as many of your projects as you like, so two installs in
+one Google project buy you nothing, and they would break each other: every
+install puts the same labels on the machines and disks it starts for your
+infra nodes, and each install deletes the labelled ones its own database
+does not know. Each would delete the other's. The install workflow checks
+for this on a first install: if the Google project already holds a weft
+install, it stops before creating anything and names the account it found.
+Updating an install you already have is never stopped by it.
+
 The commands below turn on the services
 weft uses, make the bucket, and create a robot account (a service account)
 that your fork's workflows may act as. You store no key in GitHub:
@@ -288,15 +298,109 @@ older weft built cannot come across (it last happened when executions were
 renamed runs). Before it deploys anything, the workflow checks your install's
 database. If it is one of those, the workflow stops with an error that names
 the `reset_database` input, and your install stays as it was. If you want to
-go ahead, run the workflow again with `reset_database` ticked (from a terminal:
-`gh workflow run install-gcp.yml -f reset_database=true`). It wipes the
-database, builds the new weft's in its place, and deploys. That deletes every
-project's run history, versions and stored connections, and the maintenance
-with them, so there is nothing for `weft maintenance off` to bring back:
-deploy each project again with `weft activate --on prod`, and make its
-connections again with `weft connect --on prod`. Your project folders are
-untouched. If the database did not need it, the workflow stops without
-touching anything, and you run it again with the box unticked.
+go ahead, the reset takes two runs of the workflow: one that only looks, and
+one that does it.
+
+A reset wipes the database and builds the new weft's in its place. That
+deletes every project's run history, versions and stored connections, and the
+maintenance with them, so there is nothing for `weft maintenance off` to bring
+back: afterwards you deploy each project again with `weft activate --on prod`,
+and make its connections again with `weft connect --on prod`. Your project
+folders are untouched.
+
+The database is also the only place that knows what weft started in your
+Google Cloud project for each project of yours: the Cloud Run service its
+workers run in, and the machines, addresses and disks of its infra nodes.
+Wiped, nothing of weft knows them any more, and Google keeps billing them. So
+a reset first looks for them in Google Cloud itself, by the labels weft puts
+on what it starts, and you decide what happens to them.
+
+**The first run only looks.** Run the workflow with `reset_database` ticked
+and `reset_leftovers` left at `list` (from a terminal: `gh workflow run
+install-gcp.yml -f reset_database=true`). It wipes nothing and deletes
+nothing, whatever it finds. The workflow stops with an error that gives you a
+`gcloud logging read` command; run it, and you get what the reset found, one
+thing per line with its project's id, or one line saying it found nothing:
+
+```
+project 7c1f0a52-0d3e-4b61-9a57-2f7f6f0f3a10: workers wk-7c1f0a520d3e4b619a57
+project 7c1f0a52-0d3e-4b61-9a57-2f7f6f0f3a10: infra node 'db' (copy wn-7c1f0a52-db-5be0c41a9d): address wi-db-3f9a1c0b77e2-postgres
+project 7c1f0a52-0d3e-4b61-9a57-2f7f6f0f3a10: infra node 'db' (copy wn-7c1f0a52-db-5be0c41a9d): disk wi-db-3f9a1c0b77e2-d-data   HOLDS DATA
+project 7c1f0a52-0d3e-4b61-9a57-2f7f6f0f3a10: infra node 'db' (copy wn-7c1f0a52-db-5be0c41a9d): machine wi-db-3f9a1c0b77e2-postgres
+```
+
+The log ends with what to set on the second run, and a code of eight
+characters that stands for exactly that list:
+
+```
+... run the install workflow again with reset_database on, reset_leftovers set to remove and reset_code set to 3fa9c1d2.
+```
+
+**The second run does it.** Run the workflow again with `reset_database`
+ticked, `reset_code` set to that code, and `reset_leftovers` saying what
+happens to what was listed (from a terminal: `gh workflow run install-gcp.yml
+-f reset_database=true -f reset_leftovers=remove -f reset_code=3fa9c1d2`):
+
+- If you want them gone, choose `remove`. It deletes every one of them, the
+  disks marked `HOLDS DATA` and what is on them included, then wipes. If you
+  need what is on a disk, take a snapshot of it in the Google Cloud console
+  before this run.
+- If you want them left running, choose `keep`. Nothing is deleted. Before
+  the wipe, the reset puts the label `weft-kept` on every machine, address
+  and disk of the infra nodes on the list. weft normally deletes whatever it
+  finds of a project its database does not know, and that label is what
+  makes it leave these alone, for good. They are yours from then on: they
+  keep running and Google keeps billing them. The job's log ends with every
+  kept thing on a line of its own, with the `gcloud` command that deletes
+  it:
+
+  ```
+  project 7c1f0a52-...: workers wk-7c1f0a520d3e4b619a57   delete with: gcloud run services delete wk-7c1f0a520d3e4b619a57 --region us-west1 --project my-project
+  project 7c1f0a52-...: infra node 'db' (copy wn-7c1f0a52-db-5be0c41a9d): disk wi-db-3f9a1c0b77e2-d-data   HOLDS DATA   delete with: gcloud compute disks delete wi-db-3f9a1c0b77e2-d-data --zone us-west1-a --project my-project
+  ```
+
+  If you delete an infra node by hand, delete its machine first, then its
+  address and its disks. If you deploy the same project again instead
+  (`weft activate --on prod` from its folder), its infra node finds its
+  machines and disks by name and takes them back, and the label comes off
+  what it uses.
+- If an earlier reset kept something that is still there, the list shows it
+  too, marked `KEPT at an earlier reset` with its delete command. A reset
+  never touches those lines, whichever of the two you choose.
+- If the first run found nothing, set `remove`: there is nothing to delete,
+  and the code of the empty list is what lets the wipe go ahead.
+
+The code is there so that nothing you did not see gets deleted. If what
+Google Cloud holds is no longer the list your code stands for (a project made
+a disk in the meantime, say), the second run deletes nothing and wipes
+nothing: its log shows the list as it is now, with a new code, and you run it
+once more with that one. It also checks each infra node again at the moment it
+removes it, and leaves alone one that holds something the list did not name.
+When the reset goes through, the workflow prints the same `gcloud logging
+read` command, so you can read what was removed or kept. If you ever lose
+that log, `gcloud compute instances list --filter 'labels.weft-kept=reset'` (and
+the same for `disks` and `addresses`) finds what a reset kept.
+
+If the reset cannot read the list from Google Cloud, or cannot delete
+something you asked it to remove, it stops before the wipe and the log names
+what is left. It stops the same way if Google Cloud holds a machine, a disk or
+an address labelled as this install's that it cannot match to an infra node,
+and names it. If that is a disk whose data you may need, take a snapshot of it
+first; then delete it, or put back what names its infra node, and run the
+workflow again.
+
+Your install's roles are still running while the reset works, so a trigger can
+start a worker in the middle of it. Right before the wipe the reset reads the
+list once more, and if it is not what you decided on (nothing new after a
+`remove`, the same things after a `keep`), it stops with nothing wiped, and its
+log shows what is there now with the code to use on the next run.
+
+If the database did not need a reset, either run stops without touching
+anything, and you run the workflow again with the box unticked.
+
+The list holds workers and infra nodes only. A frontend you deployed for a
+project and the files your projects stored in the install's bucket are not on
+it, and the reset leaves them where they are.
 
 If something in a project does not come back with `weft maintenance off --on
 prod`, everything else is back anyway, and `off` says what went wrong. If the

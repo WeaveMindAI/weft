@@ -55,7 +55,8 @@ pub use frontends::{FrontendHosting, FrontendSite, HostedFrontend};
 pub use holder_pool::HolderPool;
 pub use holders::{AlarmLiveness, HeldCheck, HolderHeard, HolderLiveness, HolderNews, HolderNote, OneProcessHolds, HELD_CHECK_PATH};
 pub use images::{BuildHandle, BuildRequest, BuildStatus, ImageBuilder, ImageDeleted, Staging};
-pub use infra_host::{EndpointAt, InfraHost, RestartCause, UnitObservation, UnitRestart, UnitRunState};
+pub use infra_host::{EndpointAt, HeldCopies, Holding, InfraHost, RestartCause, UnitObservation, UnitRestart, UnitRunState, Unread};
+pub use infra_host::refuse_unlisted;
 pub use needs::MachineNeeds;
 pub use news::{Listening, MayMiss, News, NewsHeard, NewsKind, RunNews};
 pub use object_store::{
@@ -63,7 +64,7 @@ pub use object_store::{
     S3ObjectStore, SharedObjectStore, Unfollowed,
 };
 pub use roles::{CoreRole, Placement, RoleAddresses, RolePlacement, Vantage};
-pub use runner::{event_waits_on, taken, HandOverNotTaken, NotTaken, worker_auth_key, worker_auth_value, Patience, PortTaken, ProjectFolders, Runner, WorkerCall, WorkerEndpoint, WorkerStarting, WorkerTarget, WorkerWontStart, WORKER_ANSWER_HEADER, WORKER_AUTH_HEADER, WORKER_PORT_TAKEN_EXIT, WORKER_PORT_TAKEN_LINE};
+pub use runner::{event_waits_on, taken, HandOverNotTaken, NotTaken, worker_auth_key, worker_auth_value, HeldWorkers, Patience, PortTaken, ProjectFolders, Runner, WorkerCall, WorkerEndpoint, WorkerStarting, WorkerTarget, WorkerWontStart, WORKER_ANSWER_HEADER, WORKER_AUTH_HEADER, WORKER_PORT_TAKEN_EXIT, WORKER_PORT_TAKEN_LINE};
 // A worker target carries its levers, so they are this crate's words too.
 pub use weft_core::workers::{WorkerOverrides, WorkerSettings, WorkersResponse, MAX_QUEUE_WAIT_ENV, MAX_RUNS_AT_ONCE_ENV, SHARED_IDLE_ENV};
 

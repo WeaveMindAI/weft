@@ -1,9 +1,12 @@
 # Install (or upgrade) weft on your own GCP project. Run it by hand from
 # the Actions tab of your fork of weft. Upgrading weft is merging
-# upstream into the fork and running it again. Its one input,
-# reset_database, is for an install whose database an older weft built
-# from a schema history this one cannot carry forward (the step "the
-# database's history" says when).
+# upstream into the fork and running it again. Its input reset_database
+# is for an install whose database an older weft built from a schema
+# history this one cannot carry forward (the step "the database's history"
+# says when). Such a reset takes two runs: the first only lists what weft
+# started for the projects the reset forgets, and the second carries
+# reset_leftovers (what becomes of those) and reset_code (the code of the
+# list the first one printed).
 #
 # It needs, once, before the first run (the cloud chapter of the docs has
 # the commands):
@@ -48,9 +51,24 @@ on:
     inputs:
       # SYNC: reset_database <-> crates/weft-runtime/src/schema.rs (explain)
       reset_database:
-        description: "Wipe the install's database, ONLY if an older weft built it from a schema history this one cannot carry forward, and start it fresh. This deletes every project's run history, versions and stored connections."
+        description: "Reset the install's database, ONLY if an older weft built it from a schema history this one cannot carry forward. With reset_leftovers left at list, this wipes nothing and only lists; the reset itself deletes every project's run history, versions and stored connections."
         type: boolean
         default: false
+      # SYNC: list / remove / keep and the code <-> scripts/database-history-job.sh, scripts/database-history-job.test.sh,
+      #       crates/weft-runtime/src/reset.rs (Leftovers, code_of, next), crates/weft-runtime/src/main.rs (--leftovers, --seen),
+      #       crates/weft-runtime/src/schema.rs (on_cloud), docs/src/running/cloud.md
+      reset_leftovers:
+        description: "With reset_database: what to do with what weft started for your projects (their workers, their infra nodes' machines and disks), which a reset would leave running, billed and unknown to weft. list: show them in the job's log with a code and stop; this never wipes anything. remove: delete them, the data on their disks included, then wipe. keep: leave them running, the infra nodes' machines and disks labelled weft-kept so weft never deletes them, then wipe; the log ends with the command that deletes each. remove and keep need reset_code."
+        type: choice
+        options:
+          - list
+          - remove
+          - keep
+        default: list
+      reset_code:
+        description: "With reset_leftovers set to remove or keep: the code a run with list printed at the end of its log. The reset goes ahead only while what is there is still the list that code stands for."
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -172,6 +190,10 @@ jobs:
           TF_VAR_database_url: unset
         run: |
           terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          # One Google project takes one weft install: a first install
+          # into one that holds another stops here, before anything is
+          # created. An install being updated is never stopped.
+          "$GITHUB_WORKSPACE/scripts/another-install.sh" "${{ vars.GCP_PROJECT_ID }}"
           targets=$("$GITHUB_WORKSPACE/scripts/terraform-moved-targets.sh" .)
           renamed=()
           [ -z "$targets" ] || mapfile -t renamed <<<"$targets"
@@ -368,15 +390,22 @@ jobs:
       # sending traffic to the old ones. The runtime image just pushed says
       # where the database the roles boot on stands, from a Cloud Run job in
       # the install's network (an install's own Cloud SQL has only a private
-      # address). Older, with reset_database on: the same job wipes it and
-      # builds this weft's schema in one go, so an old copy woken afterwards
-      # refuses the database instead of building its old tables in it again.
+      # address). Older, with reset_database on and a decision: the same job
+      # wipes it and builds this weft's schema in one go, so an old copy
+      # woken afterwards refuses the database instead of building its old
+      # tables in it again.
+      # A wipe forgets every project, so the job first lists what weft
+      # started for them that the platform still holds; reset_leftovers
+      # says what becomes of it, on the list reset_code stands for, and
+      # left at list nothing is wiped (scripts/database-history-job.sh).
       # Older with the input off: nothing is deployed. A first install has
       # no database of its own to check yet.
       - name: the database's history
         working-directory: deploy/terraform/gcp
         env:
           RESET_DATABASE: ${{ inputs.reset_database }}
+          RESET_LEFTOVERS: ${{ inputs.reset_leftovers }}
+          RESET_CODE: ${{ inputs.reset_code }}
           TF_VAR_database_url: ${{ secrets.WEFT_DATABASE_URL }}
           TF_VAR_database_listen_url: ${{ secrets.WEFT_DATABASE_LISTEN_URL }}
         run: |
@@ -395,39 +424,27 @@ jobs:
           targets=$("$GITHUB_WORKSPACE/scripts/terraform-moved-targets.sh" .)
           renamed=()
           [ -z "$targets" ] || mapfile -t renamed <<<"$targets"
+          # A reset also needs the install config this run writes, in a
+          # secret only the reset reads (the roles' own keeps what the weft
+          # running now reads until the cloud is created).
+          reset=()
+          if [ "$RESET_DATABASE" = true ]; then
+            reset=(-target=google_secret_manager_secret_version.reset_config
+              -target=google_secret_manager_secret_iam_member.core_reads_reset_config)
+          fi
           terraform apply -input=false -auto-approve \
             -target=google_service_account.core -target=google_compute_subnetwork.roles \
             -target=google_secret_manager_secret_version.database_check \
             -target=google_secret_manager_secret_iam_member.core_reads_database_check \
-            "${renamed[@]}"
+            "${reset[@]}" "${renamed[@]}"
+          # Each read on its own line, so one that fails stops the step.
           check=$(terraform output -json database_check)
-          project="${{ vars.GCP_PROJECT_ID }}"
-          region="${{ vars.GCP_REGION }}"
-          job=$(echo "$check" | jq -r .job)
-          # SYNC: the subcommand and its flag <-> crates/weft-runtime/src/main.rs (Command::DatabaseHistory)
-          args=database-history
-          [ "$RESET_DATABASE" = true ] && args=database-history,--wipe-older
-          gcloud run jobs deploy "$job" --project "$project" --region "$region" --quiet \
-            --image "$TF_VAR_runtime_image" \
-            --service-account "$(echo "$check" | jq -r .service_account)" \
-            --network "$(echo "$check" | jq -r .network)" --subnet "$(echo "$check" | jq -r .subnet)" \
-            --vpc-egress private-ranges-only \
-            --set-secrets "WEFT_DATABASE_URL=$(echo "$check" | jq -r .database_secret):latest" \
-            --args="$args" \
-            --max-retries 0 --task-timeout 3600s
-          checked=0
-          gcloud run jobs execute "$job" --project "$project" --region "$region" --wait || checked=$?
-          gcloud run jobs delete "$job" --project "$project" --region "$region" --quiet
-          logs="gcloud logging read 'resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$job\"' --project $project --freshness 1h"
-          if [ "$checked" -ne 0 ]; then
-            if [ "$RESET_DATABASE" = true ]; then
-              echo "::error::the database was not reset, and nothing was deployed. Either it is not from an older weft (then it needs no reset: run this again with reset_database off), or the reset failed; its log says which: $logs"
-            else
-              echo "::error::the install's database cannot be used by this weft, so nothing was deployed. If its log says an older weft built it, run this workflow again with reset_database on, which deletes every project's run history, versions and stored connections and starts the database fresh; otherwise it says what went wrong: $logs"
-            fi
-            exit 1
+          reset_at=
+          if [ "$RESET_DATABASE" = true ]; then
+            reset_at=$(terraform output -json database_reset)
           fi
-          echo "the install's database is ready for this weft's roles"
+          "$GITHUB_WORKSPACE/scripts/database-history-job.sh" "${{ vars.GCP_PROJECT_ID }}" "${{ vars.GCP_REGION }}" \
+            "$TF_VAR_runtime_image" "$check" "$RESET_DATABASE" "$RESET_LEFTOVERS" "$RESET_CODE" "$reset_at"
 
       - name: create the cloud
         working-directory: deploy/terraform/gcp

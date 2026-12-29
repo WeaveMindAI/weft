@@ -49,7 +49,7 @@ use weft_core::infra::wire::{LogLine, LogMark, LogStream, LogsFrom};
 use weft_core::infra::{EndpointTarget, Expose, NodeRef, Process, ProbeKind, ResolvedNode, ResolvedUnit};
 use weft_core::needs::System;
 use weft_platform_traits::unit_agent::{ProcessAgentState, ProcessSetup, PROCESS_AGENT_COMMAND};
-use weft_platform_traits::{Clock, EndpointAt, InfraHost, MachineNeeds, RestartCause, UnitObservation, UnitRestart, UnitRunState};
+use weft_platform_traits::{Clock, EndpointAt, HeldCopies, Holding, InfraHost, MachineNeeds, RestartCause, UnitObservation, UnitRestart, UnitRunState};
 
 use crate::kept_ports::{KeptPorts, UnitPort};
 use crate::processes::{Processes, Signal, Spawn};
@@ -850,7 +850,24 @@ impl InfraHost for ProcessUnits {
             .collect())
     }
 
-    async fn copies(&self) -> anyhow::Result<Vec<NodeRef>> {
+    /// Each process unit of the copy, by its folder under the install's
+    /// (`<copy>/<unit>`): its agent, its process, and what weft keeps of
+    /// them. None is data of the program's own.
+    async fn holdings(&self, node: &NodeRef) -> anyhow::Result<Vec<Holding>> {
+        let _changing = self.changing.lock().await;
+        Ok(load(&self.cfg.dir)?
+            .into_iter()
+            .filter(|h| h.node.copy_id == node.copy_id)
+            .map(|h| Holding {
+                kind: "process unit",
+                name: format!("{}/{}", h.node.copy_id, h.unit),
+                holds_data: false,
+                delete_by_hand: format!("weft infra terminate (in the project's folder, for node '{}')", h.node.node),
+            })
+            .collect())
+    }
+
+    async fn copies(&self) -> anyhow::Result<HeldCopies> {
         let _changing = self.changing.lock().await;
         let mut out: Vec<NodeRef> = Vec::new();
         for held in load(&self.cfg.dir)? {
@@ -858,7 +875,9 @@ impl InfraHost for ProcessUnits {
                 out.push(held.node);
             }
         }
-        Ok(out)
+        // A record that does not read fails `load`, so nothing is left
+        // unread.
+        Ok(HeldCopies { copies: out, kept: Vec::new(), unread: Vec::new() })
     }
 
     async fn endpoint(&self, node: &ResolvedNode, endpoint: &str) -> anyhow::Result<EndpointAt> {
@@ -1504,13 +1523,13 @@ pub(crate) mod tests {
         let host = rig.host();
         host.apply_unit(&node("serve()\n", "/health"), "server").await.unwrap();
         write_conversation(&rig);
-        assert_eq!(host.copies().await.unwrap(), [copy()]);
+        assert_eq!(host.copies().await.unwrap().copies, [copy()]);
         host.terminate(&copy(), &[]).await.unwrap();
         assert!(!rig.dir.path().join("infra-processes").join(copy().copy_id).exists(), "nothing of the copy is left");
         assert!(rig.dir.path().join("infra-processes/units.json").is_file(), "the registry of every other unit stays");
         assert!(!rig.processes.is_alive(rig.processes.pids()[0]));
         assert!(!rig.unit_dir().parent().unwrap().exists());
-        assert!(host.copies().await.unwrap().is_empty());
+        assert!(host.copies().await.unwrap().copies.is_empty());
         assert!(look(&host).await.is_empty());
         assert!(!host.holds(&copy(), "server").await.unwrap());
 

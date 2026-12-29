@@ -92,6 +92,20 @@ pub struct UnitRestart {
 }
 
 
+/// One thing a host holds for a copy, under the name its platform knows
+/// it by: what a person reads before deciding whether the copy goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holding {
+    /// What it is, in the platform's word (`machine`, `disk`, `container`).
+    pub kind: &'static str,
+    pub name: String,
+    /// Whether it keeps data nothing else has (a disk): removing it loses
+    /// that data.
+    pub holds_data: bool,
+    /// The command a person deletes it with by hand, on this platform.
+    pub delete_by_hand: String,
+}
+
 #[cfg(test)]
 mod wire_tests {
     use super::*;
@@ -158,13 +172,41 @@ pub trait InfraHost: Send + Sync {
     /// nothing. Idempotent.
     async fn terminate(&self, node: &NodeRef, keep_disks: &[String]) -> anyhow::Result<()>;
 
+    /// [`InfraHost::terminate`] keeping no disk, for a caller that showed
+    /// a person `listed` (what [`InfraHost::holdings`] answered then) and
+    /// got their yes for exactly that: when the copy now holds anything
+    /// that is not in `listed`, nothing is removed and the error names
+    /// it. A host that can decide and remove from one listing overrides
+    /// this, which reads the listing a second time.
+    async fn terminate_listed(&self, node: &NodeRef, listed: &[Holding]) -> anyhow::Result<()> {
+        refuse_unlisted(node, &self.holdings(node).await?, listed)?;
+        self.terminate(node, &[]).await
+    }
+
+    /// Mark everything this host holds for the copy `node` as kept by a
+    /// person through a database reset: [`InfraHost::copies`] hands the
+    /// copy back as kept from then on, so nothing sweeps it, until an
+    /// apply of the copy takes it back. The mark is on the things
+    /// themselves, since the database that knew them is wiped.
+    /// Idempotent. A host that has no such mark refuses.
+    async fn keep(&self, node: &NodeRef) -> anyhow::Result<()> {
+        anyhow::bail!("this platform cannot mark the copy {} of infra node '{}' as kept through a database reset", node.copy_id, node.node)
+    }
+
     /// Every unit this host runs for `project`, whatever its state.
     async fn observe(&self, tenant: &str, project: uuid::Uuid) -> anyhow::Result<Vec<UnitObservation>>;
 
     /// Every copy this host holds anything for, whatever its project's
     /// fate, a copy that holds only the disks a terminate kept included:
-    /// what the supervisor sweeps for copies that are gone for good.
-    async fn copies(&self) -> anyhow::Result<Vec<NodeRef>>;
+    /// what the supervisor sweeps for copies that are gone for good. What
+    /// carries this install's mark but cannot be read as part of a copy
+    /// comes back beside them ([`HeldCopies::unread`]): the caller
+    /// decides what a thing nobody can place means for it.
+    async fn copies(&self) -> anyhow::Result<HeldCopies>;
+
+    /// Everything this host holds for the copy `node`, by name: exactly
+    /// what [`InfraHost::terminate`] removes when it keeps no disk.
+    async fn holdings(&self, node: &NodeRef) -> anyhow::Result<Vec<Holding>>;
 
     /// Where `endpoint` of `node` answers for the project's workers and
     /// weft's own roles (a URL, or `tcp://host:port`), and for a
@@ -178,6 +220,46 @@ pub trait InfraHost: Send + Sync {
     /// Each stream carries the mark a follower resumes from, made here
     /// because only the host reads the clock that stamps the lines.
     async fn logs(&self, node: &NodeRef, unit: &str, from: &LogsFrom) -> anyhow::Result<Vec<LogStream>>;
+}
+
+/// Fail, naming them, when `now` (what the copy `node` holds) has
+/// anything `listed` lacks: [`InfraHost::terminate_listed`]'s rule.
+pub fn refuse_unlisted(node: &NodeRef, now: &[Holding], listed: &[Holding]) -> anyhow::Result<()> {
+    let unlisted: Vec<String> = now
+        .iter()
+        .filter(|h| !listed.contains(h))
+        .map(|h| format!("{} {}{}", h.kind, h.name, if h.holds_data { " (HOLDS DATA)" } else { "" }))
+        .collect();
+    anyhow::ensure!(
+        unlisted.is_empty(),
+        "the copy {} of infra node '{}' now holds what was not on the list it was shown with, so nothing of it was removed: {}",
+        node.copy_id,
+        node.node,
+        unlisted.join(", ")
+    );
+    Ok(())
+}
+
+/// What a host holds: [`InfraHost::copies`]'s answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldCopies {
+    pub copies: Vec<NodeRef>,
+    /// The copies a person kept through a database reset
+    /// ([`InfraHost::keep`]): theirs to delete, never weft's.
+    pub kept: Vec<NodeRef>,
+    /// What is this install's and names no copy that can be read.
+    pub unread: Vec<Unread>,
+}
+
+/// One thing a host holds for this install that it cannot read as part of
+/// a copy, so nothing can be decided about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// What it is, in the platform's word (`machine`, `disk`...).
+    pub kind: &'static str,
+    /// The platform's name for it.
+    pub name: String,
+    pub why: String,
 }
 
 /// Where one endpoint answers.
@@ -201,6 +283,7 @@ pub mod fake {
         Stop { copy_id: String, unit: String },
         Remove { copy_id: String, unit: String },
         Terminate { copy_id: String, keep: Vec<String> },
+        Keep { copy_id: String },
     }
 
     /// Records every call and keeps a plain map of what "runs". An apply
@@ -221,6 +304,17 @@ pub mod fake {
         notes: Mutex<Vec<String>>,
         /// Copies whose terminate fails (recorded, nothing removed).
         fail_terminate: Mutex<std::collections::BTreeSet<String>>,
+        /// Why `copies` fails, when set.
+        fail_copies: Mutex<Option<String>>,
+        /// What `copies` says it cannot read.
+        unread: Mutex<Vec<Unread>>,
+        /// The copies marked as kept through a reset.
+        marked_kept: Mutex<std::collections::BTreeSet<String>>,
+        fail_keep: Mutex<std::collections::BTreeSet<String>>,
+        /// Disks a copy gains later: each is held once `holdings` was
+        /// asked of its copy that many times.
+        growing: Mutex<Vec<(u32, String, String)>>,
+        asked_holdings: Mutex<BTreeMap<String, u32>>,
     }
 
     impl FakeInfraHost {
@@ -255,9 +349,33 @@ pub mod fake {
         pub fn fail_applies_with(&self, why: Option<&str>) {
             *self.fail_apply.lock() = why.map(str::to_string);
         }
+        /// Make the copy `node` hold `disks` and nothing running, as one a
+        /// terminate left its disks.
+        pub fn hold_disks(&self, node: &NodeRef, disks: &[&str]) {
+            self.copies.lock().insert(node.copy_id.clone(), node.clone());
+            self.kept.lock().insert(node.copy_id.clone(), disks.iter().map(|d| d.to_string()).collect());
+        }
+        /// Make every `copies` fail with `why`.
+        pub fn fail_copies_with(&self, why: &str) {
+            *self.fail_copies.lock() = Some(why.to_string());
+        }
+        /// Make the copy `node` hold one more disk, `disk`, once
+        /// `holdings` was asked of it `listings` times: a disk something
+        /// else makes meanwhile.
+        pub fn hold_disk_after(&self, listings: u32, node: &NodeRef, disk: &str) {
+            self.growing.lock().push((listings, node.copy_id.clone(), disk.to_string()));
+        }
+        /// Make `copies` say it holds a `kind` named `name` that it cannot
+        /// read as part of a copy.
+        pub fn hold_unread(&self, kind: &'static str, name: &str, why: &str) {
+            self.unread.lock().push(Unread { kind, name: name.to_string(), why: why.to_string() });
+        }
         /// Make every terminate of the copy `copy_id` fail.
         pub fn fail_terminates_of(&self, copy_id: &str) {
             self.fail_terminate.lock().insert(copy_id.to_string());
+        }
+        pub fn fail_keeps_of(&self, copy_id: &str) {
+            self.fail_keep.lock().insert(copy_id.to_string());
         }
         /// Make `notes` say `notes` of every node, as a host running
         /// nodes differently from what they ask.
@@ -284,6 +402,8 @@ pub mod fake {
                 anyhow::bail!(why);
             }
             self.copies.lock().insert(node.node.copy_id.clone(), node.node.clone());
+            // An apply takes a kept copy back.
+            self.marked_kept.lock().remove(&node.node.copy_id);
             self.units.lock().insert(
                 (node.node.project, node.node.copy_id.clone(), unit.to_string()),
                 UnitObservation { copy_id:node.node.copy_id.clone(), unit: unit.into(), hash, state: UnitRunState::Ready, restart: None },
@@ -314,6 +434,7 @@ pub mod fake {
             if keep_disks.is_empty() || !held {
                 self.copies.lock().remove(&node.copy_id);
                 self.kept.lock().remove(&node.copy_id);
+                self.marked_kept.lock().remove(&node.copy_id);
             } else {
                 self.kept.lock().insert(node.copy_id.clone(), keep_disks.to_vec());
             }
@@ -322,8 +443,50 @@ pub mod fake {
         async fn observe(&self, _tenant: &str, project: uuid::Uuid) -> anyhow::Result<Vec<UnitObservation>> {
             Ok(self.units.lock().iter().filter(|((p, _, _), _)| *p == project).map(|(_, o)| o.clone()).collect())
         }
-        async fn copies(&self) -> anyhow::Result<Vec<NodeRef>> {
-            Ok(self.copies.lock().values().cloned().collect())
+        async fn copies(&self) -> anyhow::Result<HeldCopies> {
+            if let Some(why) = self.fail_copies.lock().clone() {
+                anyhow::bail!(why);
+            }
+            let marked = self.marked_kept.lock();
+            let (kept, copies) = self.copies.lock().values().cloned().partition(|c: &NodeRef| marked.contains(&c.copy_id));
+            Ok(HeldCopies { copies, kept, unread: self.unread.lock().clone() })
+        }
+        async fn keep(&self, node: &NodeRef) -> anyhow::Result<()> {
+            self.calls.lock().push(HostCall::Keep { copy_id: node.copy_id.clone() });
+            if self.fail_keep.lock().contains(&node.copy_id) {
+                anyhow::bail!("marking {} as kept failed", node.copy_id);
+            }
+            self.marked_kept.lock().insert(node.copy_id.clone());
+            Ok(())
+        }
+        async fn holdings(&self, node: &NodeRef) -> anyhow::Result<Vec<Holding>> {
+            let asked = {
+                let mut all = self.asked_holdings.lock();
+                let asked = all.entry(node.copy_id.clone()).or_insert(0);
+                *asked += 1;
+                *asked - 1
+            };
+            {
+                let mut growing = self.growing.lock();
+                let mut kept = self.kept.lock();
+                for (_, copy, disk) in growing.iter().filter(|(after, copy, _)| *after <= asked && *copy == node.copy_id) {
+                    kept.entry(copy.clone()).or_default().push(disk.clone());
+                }
+                growing.retain(|(after, copy, _)| !(*after <= asked && *copy == node.copy_id));
+            }
+            let units = self.units.lock();
+            let machines = units
+                .keys()
+                .filter(|(p, c, _)| *p == node.project && *c == node.copy_id)
+                .map(|(_, c, u)| Holding { kind: "machine", name: format!("{c}-{u}"), holds_data: false, delete_by_hand: format!("delete-machine {c}-{u}") });
+            let kept = self.kept.lock();
+            let disks = kept.get(&node.copy_id).into_iter().flatten().map(|d| Holding {
+                kind: "disk",
+                name: format!("{}-d-{d}", node.copy_id),
+                holds_data: true,
+                delete_by_hand: format!("delete-disk {}-d-{d}", node.copy_id),
+            });
+            Ok(machines.chain(disks).collect())
         }
         async fn endpoint(&self, node: &ResolvedNode, endpoint: &str) -> anyhow::Result<EndpointAt> {
             Ok(EndpointAt {
