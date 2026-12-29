@@ -503,7 +503,7 @@ pub(crate) async fn remove(state: &DispatcherState, actor: &Actor, id: uuid::Uui
     // project: a run still waking up could start a fresh worker after the
     // kill. `--force` does not get past this one: what is still running is
     // named, with how to stop it by hand.
-    state.runner.kill_workers(tenant.as_str(), id).await.map_err(|e| StatusError::Other(
+    state.runner.kill_workers(id).await.map_err(|e| StatusError::Other(
         StatusCode::BAD_GATEWAY,
         format!("the project's workers could not be stopped, so none of its data was erased: {e:#}; once they are stopped, run `weft rm` again"),
     ))?;
@@ -517,7 +517,7 @@ pub(crate) async fn remove(state: &DispatcherState, actor: &Actor, id: uuid::Uui
     // (on a cloud, the account they ran as), the same way: what cannot be
     // removed stops the removal, unless `--force`, whose answer names
     // what stays.
-    match state.runner.retire(tenant.as_str(), id).await {
+    match state.runner.retire(id).await {
         Ok(()) => {}
         Err(e) if force => left.push(format!("what the platform keeps for the project's workers: {e:#}")),
         Err(e) => {

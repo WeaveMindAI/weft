@@ -18,12 +18,15 @@
 //! - `role_waker`: waking the roles that scale to zero when work is
 //!   written for them.
 //! - `schema`: every table group the install's database holds.
+//! - `reset`: what a database reset does about what weft started for the
+//!   projects it forgets.
 //! - `log_file`: a local install's bounded log file.
 //! - `unit_agent`: the agent beside every infra unit.
 
 pub mod guard;
 pub mod log_file;
 pub mod platform;
+pub mod reset;
 pub mod role_waker;
 pub mod schema;
 pub mod server;

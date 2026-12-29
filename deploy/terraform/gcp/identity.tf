@@ -3,7 +3,9 @@
 # an account per project (created by the core when a project first runs),
 # and GitHub Actions authenticate through Workload Identity Federation.
 
-# weft's own account: every role and the holders.
+# weft's own account: every role and the holders. Its display name is how
+# a first install finds a weft install already in the Google project.
+# SYNC: the display name <-> scripts/another-install.sh
 resource "google_service_account" "core" {
   account_id   = "${var.name}-core"
   display_name = "weft runtime"

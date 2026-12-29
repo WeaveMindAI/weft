@@ -463,8 +463,8 @@ pub struct BuiltBeforeTheHistory;
 
 impl BuiltBeforeTheHistory {
     /// What is wrong, without the way out.
-    pub const WHAT: &'static str = "this database was built by an older weft (from before runs were renamed, \
-         or before it moved off Kubernetes), and its tables cannot be carried forward.";
+    pub const WHAT: &'static str =
+        "this database was built by an older weft (from before runs were renamed), and its tables cannot be carried forward.";
 }
 
 impl std::fmt::Display for BuiltBeforeTheHistory {
@@ -553,8 +553,10 @@ async fn wipe_and_expand_under_lock(pool: &Pool, groups: &[&SchemaGroup], migrat
 }
 
 /// Why [`rebuild_from_before_the_history`] wipes nothing on a database at
-/// `found`: every epoch but [`Epoch::Older`].
-fn nothing_to_wipe(found: &Epoch) -> Option<String> {
+/// `found`: every epoch but [`Epoch::Older`]. A caller that has work to do
+/// before the wipe asks first, so it does none of it for a database that
+/// will not be wiped.
+pub fn nothing_to_wipe(found: &Epoch) -> Option<String> {
     let what = match found {
         Epoch::Older => return None,
         Epoch::Empty => "it holds nothing of weft's yet, and the boot builds it as it is".to_string(),

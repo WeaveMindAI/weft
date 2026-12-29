@@ -21,10 +21,6 @@
 //! runs `weft daemon prepare` first (hidden), which brings the containers
 //! back to what that start made, so a start the service manager makes on
 //! its own (a reboot) finds them right too.
-//!
-//! A machine that still holds the Kubernetes install an older weft ran is
-//! refused: its database cannot be carried forward, and
-//! `scripts/scrub-old-install.sh` wipes it (`refuse_an_older_install`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -62,9 +58,6 @@ const OBJECT_STORE_IMAGE: &str = "chrislusf/seaweedfs:4.59";
 
 /// The tunnel that brings the open internet to the outside doors.
 const TUNNEL_IMAGE: &str = "cloudflare/cloudflared:2026.12.2";
-
-/// The Kubernetes cluster an older weft ran on this machine.
-const OLD_KIND_CLUSTER: &str = "weft-local";
 
 pub enum DaemonAction {
     /// One verb for boot AND refresh (`restart` is a CLI alias): the
@@ -1546,8 +1539,7 @@ async fn announce_tunnel(install: &Install, Tunnel { url, named, .. }: &Tunnel, 
                 "{url} does not reach weft ({seen}).{} The tunnel's log: docker logs {container}",
                 if named {
                     format!(
-                        " In the Cloudflare dashboard, the tunnel's public hostname must send its traffic to {} \
-                         (a tunnel set up for an older weft sends it to a Kubernetes service that no longer exists).",
+                        " In the Cloudflare dashboard, the tunnel's public hostname must send its traffic to {}.",
                         tunnel_origin(ports).1
                     )
                 } else {
@@ -1920,43 +1912,11 @@ async fn wait_for_runtime(install: &Install, public: u16) -> Result<()> {
     .await
 }
 
-// ----- an older weft on this machine ------------------------------------
-
-/// Refuse to start beside the Kubernetes install an older weft ran here:
-/// its database cannot be carried forward, and its cluster would keep
-/// running for nothing. Nothing to do on a machine that never had one.
-/// Only the default install asks: that cluster held the default install's
-/// projects, and a named install shares neither its data nor its ports.
-/// The cluster is looked for by its node container, so a machine whose
-/// `kind` binary is gone is still caught.
-// SYNC: <-> scripts/lib/weft-cleanup.sh (weft_old_install_present)
-async fn refuse_an_older_install(install: &Install) -> Result<()> {
-    if install.id.name().is_some() {
-        return Ok(());
-    }
-    let node = format!("{OLD_KIND_CLUSTER}-control-plane");
-    let out = Command::new("docker")
-        .args(["ps", "-aq", "--filter", &format!("name=^{node}$")])
-        .output()
-        .await
-        .context("ask docker for an older weft's Kubernetes node")?;
-    anyhow::ensure!(out.status.success(), "docker ps failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-    anyhow::ensure!(
-        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
-        "an older weft's Kubernetes cluster '{OLD_KIND_CLUSTER}' is still on this machine, and its \
-         database cannot be carried forward. Run ./setup.sh, which offers to wipe it (this \
-         deletes its projects' run history and stored connections; your project folders are \
-         untouched), or wipe it yourself with scripts/scrub-old-install.sh."
-    );
-    Ok(())
-}
-
 // ----- the verbs ---------------------------------------------------------
 
 async fn start(install: &Install, rebuild: bool) -> Result<()> {
     let repo_root = weft_compiler::build::resolve_weft_root().map_err(|e| anyhow::anyhow!("resolve weft repo root: {e}"))?;
     std::fs::create_dir_all(&install.dir)?;
-    refuse_an_older_install(install).await?;
     // The levers the last start left, read once: a network address that is
     // no good (set now or kept) is refused before anything starts.
     let previous = match install.config_path().exists() {

@@ -18,7 +18,7 @@ variable "zone" {
 }
 
 variable "name" {
-  description = "Prefix of every resource this creates, so two installs can share a project."
+  description = "Prefix of every resource this creates. One Google project takes one weft install, whatever its name: every install labels what it starts for projects the same way, so two would delete each other's machines and disks."
   type        = string
   default     = "weft"
 }

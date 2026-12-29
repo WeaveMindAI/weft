@@ -7,7 +7,7 @@
 //! today's shape by the same boot.
 
 use anyhow::Context as _;
-use weft_platform_traits::config::PlatformConfig;
+use weft_platform_traits::config::{InstallConfig, PlatformConfig};
 use weft_task_store::documents::Encoding;
 use weft_task_store::schema_guard::{self, BuiltBeforeTheHistory, Epoch};
 use weft_task_store::{Document, SchemaGroup};
@@ -160,7 +160,7 @@ pub async fn apply(pool: &weft_task_store::db::Pool) -> anyhow::Result<()> {
 /// history ([`BuiltBeforeTheHistory`]) worded for where the install runs.
 /// The guard's own text names the local way out; a cloud install has no
 /// `./setup.sh` to run, and its way out is the install workflow, which
-/// runs [`database_history`] with `--wipe-older` before it deploys
+/// runs [`wipe_older`] (`database-history --wipe-older`) before it deploys
 /// anything. Any other error is returned as it is.
 pub fn explain(e: anyhow::Error, platform: &PlatformConfig) -> anyhow::Error {
     match platform {
@@ -174,41 +174,72 @@ fn on_cloud(e: anyhow::Error) -> anyhow::Error {
     if !e.chain().any(|cause| cause.is::<BuiltBeforeTheHistory>()) {
         return e;
     }
-    // SYNC: reset_database <-> .github/workflows/install-gcp.yml (on.workflow_dispatch.inputs)
+    // SYNC: reset_database, reset_leftovers, reset_code <-> .github/workflows/install-gcp.yml (on.workflow_dispatch.inputs),
+    //       crates/weft-runtime/src/reset.rs (next)
     anyhow::anyhow!(
-        "{} Run the install workflow again with its reset_database input on: before it deploys \
-         anything, it wipes this database and builds this weft's in its place. That deletes every \
-         project's run history, versions and stored connections; your project folders are untouched.",
+        "{} The way out is a reset, which wipes this database and builds this weft's in its place: it deletes \
+         every project's run history, versions and stored connections; your project folders are untouched. Run \
+         the install workflow again with its reset_database input on. That run wipes nothing: it lists what weft \
+         started for your projects (their workers and infra), and its log ends with what to set (reset_leftovers \
+         and reset_code) on the run that does the reset.",
         BuiltBeforeTheHistory::WHAT
     )
 }
 
-/// How many connections [`database_history`] opens: one for the work,
-/// one spare for the documents' pass.
+/// How many connections [`database_history`] and [`wipe_older`] open: one
+/// for the work, one spare for the documents' pass of a wipe's rebuild.
 const HISTORY_POOL: u32 = 2;
 /// How long it waits for one of them.
 const HISTORY_POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// `weft-runtime database-history`: where the database at `url` (the one
-/// the roles boot on) stands against this weft's history, and with
-/// `wipe_older` the way out of an older one.
-///
-/// Without `wipe_older` it says the [`Epoch`] and fails on the two a boot
-/// refuses, so a caller (the install workflow) learns from the exit
-/// status alone whether the roles can boot. With it, it wipes an older
-/// database and builds this weft's schema in its place
-/// (`weft_task_store::schema_guard::rebuild_from_before_the_history`, the
-/// boot's own schema work), and refuses any other: a current database is
-/// never wiped.
-pub async fn database_history(url: &str, wipe_older: bool) -> anyhow::Result<Epoch> {
+/// The database at `url`, and where it stands against this weft's history.
+async fn history_of(url: &str) -> anyhow::Result<(weft_task_store::db::Pool, Epoch)> {
     let pool = weft_task_store::db::connect(url, HISTORY_POOL, HISTORY_POOL_WAIT, weft_task_store::db::Waits::Expected)
         .await
         .context("connect to the database")?;
     let found = schema_guard::epoch(&pool).await.context("read the database's history")?;
-    if wipe_older {
-        schema_guard::rebuild_from_before_the_history(&pool, &groups(), &documents()).await?;
-        return Ok(found);
+    Ok((pool, found))
+}
+
+/// `weft-runtime database-history --wipe-older`: the way out of a database
+/// built before this weft's history. It wipes the database at `url` and
+/// builds this weft's schema in its place
+/// (`weft_task_store::schema_guard::rebuild_from_before_the_history`, the
+/// boot's own schema work), and refuses any other: a current database is
+/// never wiped.
+///
+/// The wipe forgets every project, so before it, what weft started for
+/// them on `config`'s platform is listed and settled as `leftovers` says
+/// (with `seen`, the code of the list that decision was taken on), or as
+/// the person at `console` answers ([`crate::reset`]). Nothing of
+/// that is looked at for a database that is not wiped.
+pub async fn wipe_older(
+    url: &str,
+    config: &InstallConfig,
+    leftovers: Option<crate::reset::Leftovers>,
+    seen: Option<&str>,
+    console: &dyn crate::reset::Console,
+) -> anyhow::Result<Epoch> {
+    // Refuses a local install before the database is opened.
+    let (runner, host) = crate::platform::for_reset(config)?;
+    let (pool, found) = history_of(url).await?;
+    if let Some(why) = schema_guard::nothing_to_wipe(&found) {
+        anyhow::bail!(why);
     }
+    crate::reset::reset(runner.as_ref(), host.as_ref(), leftovers, seen, console, || async {
+        schema_guard::rebuild_from_before_the_history(&pool, &groups(), &documents()).await
+    })
+    .await?;
+    Ok(found)
+}
+
+/// `weft-runtime database-history`: where the database at `url` (the one
+/// the roles boot on) stands against this weft's history. It says the
+/// [`Epoch`] and fails on the two a boot refuses, so a caller (the install
+/// workflow) learns from the exit status alone whether the roles can
+/// boot. The way out of an older one is [`wipe_older`].
+pub async fn database_history(url: &str) -> anyhow::Result<Epoch> {
+    let (_pool, found) = history_of(url).await?;
     anyhow::ensure!(
         found != Epoch::Older,
         "{} Run this again with --wipe-older to wipe it and build this weft's schema in its place, \

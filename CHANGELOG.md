@@ -4,6 +4,41 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What breaks after this update:**
+
+**Resetting a cloud install's database now takes two runs of the install
+workflow.** A run with `reset_database` on used to wipe at once, and
+everything weft had started for your projects (their workers, their infra
+nodes' machines and disks) kept running and being billed with nothing left
+that knew them. Now the first run only lists them from Google Cloud, by
+project, with the disks that hold data marked, and prints a code. The second
+run, with `reset_code` set to that code and `reset_leftovers` set to `remove`
+or `keep`, does it. `remove` deletes what was listed, then wipes. `keep`
+leaves it all running: the infra nodes' machines, addresses and disks get the
+label `weft-kept`, weft never deletes them afterwards, and the log ends with
+the `gcloud` command that deletes each one. A later reset lists what an
+earlier one kept and leaves it alone. For the whole walk, go and read the
+reset part of [Running weft in the cloud](docs/src/running/cloud.md).
+
+**`weft-runtime database-history --wipe-older` needs the install config**
+(`--config`, or `WEFT_CONFIG`), and takes the decision as `--leftovers
+remove|keep` with `--seen <code>`. With no terminal and no decision it lists
+and wipes nothing. On a local install it sends you to `./setup.sh`, which
+already does this.
+
+**One Google project takes one weft install.** Two in one Google project
+delete each other's machines and disks, because both label them the same
+way. On a first install, the workflow now stops before creating anything if
+the Google project already holds a weft install, and names the account it
+found. An install you update is never stopped.
+
+**`./setup.sh` and `weft daemon start` no longer look for the Kubernetes
+cluster an older weft ran,** and `./setup.sh --uninstall --purge` no longer
+takes `--kind`. If a machine still has that cluster, remove its container
+yourself with `docker rm -f -v weft-local-control-plane`.
+
 ## 2026-12-28 (0.2.294)
 
 **What gets better:**

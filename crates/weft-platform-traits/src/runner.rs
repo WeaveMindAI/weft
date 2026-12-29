@@ -278,6 +278,16 @@ impl std::fmt::Debug for WorkerEndpoint {
     }
 }
 
+/// What a platform holds that runs one project's workers, under the name
+/// the platform knows it by (a service, a process).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldWorkers {
+    /// The command a person deletes it with by hand, on this platform.
+    pub delete_by_hand: String,
+    pub project: uuid::Uuid,
+    pub name: String,
+}
+
 #[async_trait]
 pub trait Runner: Send + Sync {
     /// Make the project's workers run `target` (its image and settings).
@@ -347,11 +357,20 @@ pub trait Runner: Send + Sync {
     /// a worker left alive would keep serving from what it remembers of a
     /// project that is gone. An error names what still runs and how to
     /// stop it by hand. Idempotent.
-    async fn kill_workers(&self, tenant: &str, project: uuid::Uuid) -> anyhow::Result<()>;
+    async fn kill_workers(&self, project: uuid::Uuid) -> anyhow::Result<()>;
 
-    /// Remove what the platform keeps for the project once its workers
-    /// are gone (on a cloud, the account its workers ran as). Idempotent.
-    async fn retire(&self, tenant: &str, project: uuid::Uuid) -> anyhow::Result<()>;
+    /// Everything this install holds that runs a project's workers,
+    /// whatever became of the project, found from what the platform
+    /// itself says is this install's (its label, its registry): what
+    /// [`Runner::kill_workers`] removes, project by project.
+    async fn held_workers(&self) -> anyhow::Result<Vec<HeldWorkers>>;
+
+    /// Remove what the platform keeps for the project beside what runs
+    /// (on a cloud, the account its workers and infra ran as).
+    /// Idempotent. A project's removal calls it once its workers are
+    /// gone; a database reset calls it first, since nothing lists what it
+    /// removes: a project whose retire failed still shows by what runs.
+    async fn retire(&self, project: uuid::Uuid) -> anyhow::Result<()>;
 
     /// Remove what the platform keeps running from `image` (a process,
     /// a service revision), for an image about to be deleted because
@@ -404,11 +423,61 @@ pub mod fake {
     pub struct FakeRunner {
         pub base_url: String,
         calls: Mutex<Vec<RunnerCall>>,
+        /// What `held_workers` answers; a kill takes its project's out.
+        held: Mutex<Vec<HeldWorkers>>,
+        /// Why `held_workers` fails, when set.
+        fail_held: Mutex<Option<String>>,
+        /// Projects whose `kill_workers` fails (recorded, nothing removed).
+        fail_kill: Mutex<Vec<uuid::Uuid>>,
+        /// Projects whose `retire` fails, each from its how-manieth call
+        /// on (0: every one).
+        fail_retire: Mutex<Vec<(uuid::Uuid, usize)>>,
+        /// Workers that start later: each is held once `held_workers` was
+        /// asked that many times.
+        starting: Mutex<Vec<(u32, HeldWorkers)>>,
+        listings: Mutex<u32>,
     }
 
     impl FakeRunner {
         pub fn new(base_url: impl Into<String>) -> Self {
-            Self { base_url: base_url.into(), calls: Mutex::new(Vec::new()) }
+            Self {
+                base_url: base_url.into(),
+                calls: Mutex::new(Vec::new()),
+                held: Mutex::new(Vec::new()),
+                fail_held: Mutex::new(None),
+                fail_kill: Mutex::new(Vec::new()),
+                fail_retire: Mutex::new(Vec::new()),
+                starting: Mutex::new(Vec::new()),
+                listings: Mutex::new(0),
+            }
+        }
+
+        /// Make the platform hold `name`, running `project`'s workers.
+        pub fn hold(&self, project: uuid::Uuid, name: &str) {
+            self.held.lock().push(HeldWorkers { project, name: name.to_string(), delete_by_hand: format!("delete-service {name}") });
+        }
+
+        /// Make every `held_workers` fail with `why`.
+        pub fn fail_held_workers_with(&self, why: &str) {
+            *self.fail_held.lock() = Some(why.to_string());
+        }
+
+        /// Make the platform hold `name`, running `project`'s workers,
+        /// once `held_workers` was asked `listings` times: a worker
+        /// something else starts meanwhile.
+        pub fn hold_after(&self, listings: u32, project: uuid::Uuid, name: &str) {
+            self.starting.lock().push((listings, HeldWorkers { project, name: name.to_string(), delete_by_hand: format!("delete-service {name}") }));
+        }
+
+        /// Make every `retire` of `project` fail once `after` of them
+        /// went through (0: every one).
+        pub fn fail_retires_of(&self, project: uuid::Uuid, after: usize) {
+            self.fail_retire.lock().push((project, after));
+        }
+
+        /// Make every `kill_workers` of `project` fail.
+        pub fn fail_kills_of(&self, project: uuid::Uuid) {
+            self.fail_kill.lock().push(project);
         }
 
         pub fn calls(&self) -> Vec<RunnerCall> {
@@ -438,12 +507,40 @@ pub mod fake {
             self.calls.lock().push(RunnerCall::LetFrontGo { project });
             Ok(())
         }
-        async fn kill_workers(&self, _tenant: &str, project: uuid::Uuid) -> anyhow::Result<()> {
+        async fn kill_workers(&self, project: uuid::Uuid) -> anyhow::Result<()> {
             self.calls.lock().push(RunnerCall::KillWorkers { project });
+            if self.fail_kill.lock().contains(&project) {
+                anyhow::bail!("killing the workers of {project} failed");
+            }
+            self.held.lock().retain(|h| h.project != project);
             Ok(())
         }
-        async fn retire(&self, _tenant: &str, project: uuid::Uuid) -> anyhow::Result<()> {
-            self.calls.lock().push(RunnerCall::Retire { project });
+        async fn held_workers(&self) -> anyhow::Result<Vec<HeldWorkers>> {
+            if let Some(why) = self.fail_held.lock().clone() {
+                anyhow::bail!(why);
+            }
+            let asked = {
+                let mut listings = self.listings.lock();
+                let asked = *listings;
+                *listings += 1;
+                asked
+            };
+            let mut starting = self.starting.lock();
+            let mut held = self.held.lock();
+            held.extend(starting.iter().filter(|(after, _)| *after <= asked).map(|(_, h)| h.clone()));
+            starting.retain(|(after, _)| *after > asked);
+            Ok(held.clone())
+        }
+        async fn retire(&self, project: uuid::Uuid) -> anyhow::Result<()> {
+            let before = {
+                let mut calls = self.calls.lock();
+                let before = calls.iter().filter(|c| **c == RunnerCall::Retire { project }).count();
+                calls.push(RunnerCall::Retire { project });
+                before
+            };
+            if self.fail_retire.lock().iter().any(|(p, after)| *p == project && before >= *after) {
+                anyhow::bail!("retiring {project} failed");
+            }
             Ok(())
         }
         async fn forget_image(&self, image: &str) -> anyhow::Result<()> {

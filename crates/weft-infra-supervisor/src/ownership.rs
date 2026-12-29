@@ -158,7 +158,7 @@ pub(crate) async fn claim(state: &SupervisorState, ownership: &mut Ownership) ->
     // A failed listing skips this tick's sweep but never the renewal:
     // losing every lease over a host hiccup would hand the projects over,
     // so the sync carries the latest listing that went through.
-    let held = state.host.copies().await;
+    let held = readable_copies(state).await;
     if let Ok(copies) = &held {
         let mut held_projects: Vec<Uuid> = copies.iter().map(|c| c.project).collect();
         held_projects.sort_unstable();
@@ -167,6 +167,23 @@ pub(crate) async fn claim(state: &SupervisorState, ownership: &mut Ownership) ->
     }
     let change = renew(state, ownership, Syncing::Claim).await?;
     Ok((change, held))
+}
+
+/// The copies the host holds. What it holds and cannot read as part of a
+/// copy cannot be judged, so it is left alone and logged as an error
+/// naming it, so a person can look.
+pub(crate) async fn readable_copies(state: &SupervisorState) -> Result<Vec<NodeRef>> {
+    let held = state.host.copies().await?;
+    for unread in &held.unread {
+        tracing::error!(
+            target: "weft_infra_supervisor::ownership",
+            kind = unread.kind,
+            name = %unread.name,
+            why = %unread.why,
+            "the host holds something it cannot read as part of a copy; leaving it alone"
+        );
+    }
+    Ok(held.copies)
 }
 
 /// Renew + claim (the host's latest listing included), update
