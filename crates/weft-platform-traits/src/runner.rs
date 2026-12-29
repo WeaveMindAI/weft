@@ -126,6 +126,100 @@ impl WorkerCall {
     }
 }
 
+/// What an answer to a hand-over that is not a success says about the
+/// work handed over. The one reading of it, for a queued run
+/// (`weft_dispatcher::delivery`) and for a trigger's event
+/// ([`event_waits_on`]) alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotTaken {
+    /// The worker's own busy `503` (`weft_engine::busy`, a worker stopping).
+    WorkerBusy,
+    /// The worker answered any other error: a no from it.
+    WorkerRefused,
+    /// The platform answered a client error in the worker's place (its
+    /// `403`: weft's account may not invoke it): a no from it.
+    PlatformRefused,
+    /// The platform answered in the worker's place that it could not
+    /// serve the call now (`429` with no copy free, `502`/`503`/`504`
+    /// while scaling, `404` for a service gone, `408`): no answer from
+    /// the workers.
+    NoAnswer,
+}
+
+impl NotTaken {
+    pub fn of(call: WorkerCall) -> Self {
+        match call {
+            WorkerCall::Answered { status: 503, from_worker: true } => NotTaken::WorkerBusy,
+            WorkerCall::Answered { from_worker: true, .. } => NotTaken::WorkerRefused,
+            WorkerCall::Answered { status, from_worker: false } if (400..500).contains(&status) && !matches!(status, 404 | 408 | 429) => {
+                NotTaken::PlatformRefused
+            }
+            WorkerCall::Answered { .. } | WorkerCall::NoAnswer { .. } => NotTaken::NoAnswer,
+        }
+    }
+}
+
+/// A hand-over the worker at an address answered with something other
+/// than a success: what the answer says ([`NotTaken`]), and the words for
+/// it. [`HandOverNotTaken::of`] finds it in an error.
+#[derive(Debug)]
+pub struct HandOverNotTaken {
+    pub said: NotTaken,
+    pub why: String,
+}
+
+impl std::fmt::Display for HandOverNotTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for HandOverNotTaken {}
+
+impl HandOverNotTaken {
+    /// What the worker's answer said, when `e` is (or wraps) one.
+    pub fn of(e: &anyhow::Error) -> Option<NotTaken> {
+        e.downcast_ref::<HandOverNotTaken>().map(|not_taken| not_taken.said)
+    }
+}
+
+/// The answer of the worker at `at` to a hand-over, when it took it; its
+/// [`HandOverNotTaken`] otherwise, read off the status and who gave it
+/// ([`NotTaken::of`]). Every hand-over reads its answer through here.
+pub async fn taken(answer: reqwest::Response, at: &str) -> anyhow::Result<reqwest::Response> {
+    let status = answer.status();
+    if status.is_success() {
+        return Ok(answer);
+    }
+    let call = WorkerCall::answered(status, answer.headers());
+    let body = answer.text().await.unwrap_or_else(|e| format!("(its body could not be read: {e})"));
+    let said = NotTaken::of(call);
+    let why = match said {
+        NotTaken::WorkerBusy => format!("the worker at {at} is busy ({status}): {body}"),
+        NotTaken::WorkerRefused => format!("the worker answered {status}: {body}"),
+        NotTaken::PlatformRefused if call.platform_refused() => {
+            format!("the platform refused weft's call to the worker at {at} ({status}): weft's account may not invoke it")
+        }
+        NotTaken::PlatformRefused => format!("the platform refused weft's call to the worker at {at} ({status}): {body}"),
+        NotTaken::NoAnswer => format!("the platform could not serve weft's call to the worker at {at} now ({status}): {body}"),
+    };
+    Err(HandOverNotTaken { said, why }.into())
+}
+
+/// What a trigger's event waits on in its queue after a hand-over to its
+/// worker failed with `e`. A worker that is up and busy, or stopping
+/// ([`NotTaken::WorkerBusy`]), and one still starting ([`WorkerStarting`])
+/// did not fail: the event waits for room, tried again after a growing
+/// pause, and no failure is counted. Anything else (a no, no answer at
+/// all) is a failed hand-over, and a few of those in a row stop the queue.
+pub fn event_waits_on(e: &anyhow::Error) -> weft_core::door_fire::WaitsOn {
+    use weft_core::door_fire::WaitsOn;
+    if WorkerStarting::is(e) || HandOverNotTaken::of(e) == Some(NotTaken::WorkerBusy) {
+        return WaitsOn::Room;
+    }
+    WaitsOn::Failure
+}
+
 /// How long a caller of [`Runner::endpoint`] will wait on a bring-up of the project's workers. The caller says it,
 /// so no caller loops on [`WorkerStarting`] to wait longer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +550,29 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker with no room for an event (full, stopping, or still
+    /// starting) costs the trigger's queue no failure; a no from the
+    /// worker or the platform, and no answer at all, each cost one.
+    #[test]
+    fn only_a_worker_with_no_room_keeps_an_event_from_counting_a_failure() {
+        use weft_core::door_fire::WaitsOn;
+        let not_taken = |call: WorkerCall| {
+            anyhow::Error::new(HandOverNotTaken { said: NotTaken::of(call), why: "the worker said so".into() })
+        };
+        let busy = not_taken(WorkerCall::Answered { status: 503, from_worker: true });
+        assert_eq!(event_waits_on(&busy), WaitsOn::Room);
+        assert_eq!(event_waits_on(&busy.context("handing the event over")), WaitsOn::Room, "read through added context");
+        for failed in [
+            WorkerCall::Answered { status: 500, from_worker: true },
+            WorkerCall::Answered { status: 403, from_worker: false },
+            WorkerCall::Answered { status: 503, from_worker: false },
+            WorkerCall::NoAnswer { connect: true },
+        ] {
+            assert_eq!(event_waits_on(&not_taken(failed)), WaitsOn::Failure, "{failed:?}");
+        }
+        assert_eq!(event_waits_on(&anyhow::anyhow!("the connection dropped")), WaitsOn::Failure);
+    }
 
     #[test]
     fn only_evidence_the_address_is_gone_forgets_it() {

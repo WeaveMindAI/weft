@@ -99,6 +99,12 @@ let subscribed = false;
 // dispatches each host message to every `onMessage` listener. Named (not an
 // inline closure) so `setHostTransport` can rebind it to a new transport.
 function fanOut(msg: HostMessage): void {
+  // Several messages sent as one: each is delivered as if it came alone,
+  // all within this task, so what they change together is drawn once.
+  if (msg.kind === 'batch') {
+    for (const one of msg.messages) fanOut(one);
+    return;
+  }
   for (const l of listeners) l(msg);
 }
 

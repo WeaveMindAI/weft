@@ -36,6 +36,86 @@ Everything downstream works on the **names**. Subscriptions filter on them and
 triggers fan them out, so neither a filter nor a trigger node ever writes a
 provider's path.
 
+## Holding a socket
+
+Each message the service sends down the socket is a frame. A `socket` topic
+declares how weft gets the socket and how it reads the frames:
+
+| Key | What it is |
+|---|---|
+| `connect` | The authenticated call that returns the socket's address. weft makes this call again on every reconnect, because each address works only once |
+| `urlFrom` | Which of the call's `captures` (the values it keeps from the call's answer) carries the address. Leave it out when the capture is named `url` |
+| `replies` | The acknowledgements the service asks for. Each one has a `whenField` and a `frame`: when an incoming frame has a value at `whenField`, weft sends the `frame` template back, with `{value}` replaced by that value |
+| `eventPath` | Where the event sits inside a frame. Leave it out when the frame is the event |
+| `frames` | Which frames belong to this topic, as conditions on the frame (their shape is below). All of them must hold |
+| `multiAccount` | Set it when one socket carries the events of every workspace or account that installed your app. A subscription for one account then hears only the frames that name its account |
+
+**One credential gets one socket.** If two topics of a service open their
+socket with the same `connect` call, weft opens that socket once, in the
+process that keeps your triggers' connections open, and both topics read from
+it. Two connections that use the same credential share the socket too, like
+two workspaces that installed one Slack app.
+
+That holds inside one holder, and an install on your machine has one. On a
+cloud install with several holders, two triggers on the same Slack app can be
+held by different holders, and each holder opens its own socket. Slack sends
+each event to only one of those sockets, so a trigger held by the other holder
+does not get that event.
+
+This is because of Slack: when an app has several sockets open, Slack sends
+each event to any one of them, so with a socket per topic a button click could
+land on the socket that reads messages.
+
+If the worker of one trigger on a shared socket is slow to take its events,
+the other triggers on that socket still get theirs. Each trigger gets its
+events one at a time, in the order they came. weft keeps up to 8 of a slow
+trigger's events in memory, and any more go to that trigger's queue in the
+database, where they wait until a worker has room. An event that went through
+that queue can start its run after one that arrived later.
+
+Those few events in memory are put in the trigger's queue too when weft stops
+or hands the socket to another holder, so a restart or an update loses none of
+them. They are lost only if the process dies suddenly (it is killed, or the
+machine goes down): the provider was already told they arrived, so it does not
+send them again.
+
+If your topics share a socket, give each one `frames`, so weft can tell which
+topic a frame is for. Slack's topics tell their frames apart by `type`:
+
+```json
+"frames": [{ "field": "type", "op": "eq", "value": "events_api" }]
+```
+
+A condition is a `field` (a dotted path into the frame), an `op` (`eq`, `neq`,
+`contains`, `regex`, `exists` or `not_exists`) and a `value` for the ops that
+compare. A frame that matches the `frames` of several topics goes to the
+subscriptions of all of them. A topic alone on its socket can leave `frames`
+out, and it gets every frame that carries something at `eventPath`.
+
+If topics share a socket and one of them leaves `frames` out, the node is
+refused when its metadata loads:
+
+```text
+service 'slack' topics 'files' and 'interactions' open their socket with the
+same connect call, so they share one socket, and 'files' does not say which of
+its frames are its own; declare `socket.frames` on each (conditions on a frame,
+such as its type)
+```
+
+If a frame arrives that no subscribed topic matches, it starts nothing. If
+weft already acknowledged that frame through `replies`, the service will not
+send it again, so the listener logs a warning. The warning lists the topics on
+the socket and the frame's values at the fields your `frames` conditions check:
+
+```text
+a frame the socket acknowledged belongs to no topic a trigger here subscribes
+to; it starts nothing
+```
+
+You will see this warning when your app is subscribed, at the service, to
+events none of your triggers listens for. Either turn those events off in the
+app's settings at the service, or add a trigger that listens for them.
+
 ## Receiving a push
 
 A `webhook` topic declares how the provider's pushes are handled:
@@ -103,7 +183,7 @@ subscription lapses on its own expiry.
 
 ## An application-wide subscription
 
-Some apps want every install's events rather than one account's. That only
+Some apps want the events of every account that installed them rather than one account's. That only
 works over dial out, because a push receiver routes each event to one account's
 connections and could never deliver "every install of your app".
 

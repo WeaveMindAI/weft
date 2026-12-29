@@ -335,6 +335,13 @@ impl BuildFailed {
     pub fn of(status: StatusCode, message: String) -> Self {
         Self { status, message, busy: false }
     }
+
+    /// This failure, for a build part of which had already taken effect
+    /// before it (`crate::api::after_writes`).
+    pub fn after_writes(self) -> Self {
+        let (status, message) = crate::api::after_writes((self.status, self.message));
+        Self { status, message, busy: self.busy }
+    }
 }
 
 impl axum::response::IntoResponse for BuildFailed {

@@ -162,6 +162,39 @@ pub async fn require_signal_owned_by(
     Ok(owner.tenant)
 }
 
+/// Enforce ownership of task `task_id`, read from its row: a worker may
+/// ask only about a task of its own project. The task's project is the
+/// one it names, else its run's (a worker's signal tasks name only the
+/// run), read in the one statement. Never cached: a task is asked about
+/// once or twice, by the caller that enqueued it.
+pub async fn require_task_owned_by(pool: &Pool, caller: &CallerIdentity, task_id: uuid::Uuid) -> Result<(), (StatusCode, String)> {
+    let row: Option<(String, Option<uuid::Uuid>)> = pool
+        .opt(
+            "SELECT t.tenant_id, COALESCE(t.project_id, r.project_id) \
+             FROM task t LEFT JOIN run r ON r.run_id = t.run_id WHERE t.id = $1",
+            &[&task_id],
+        )
+        .await
+        .map_err(|e| crate::handlers::unavailable_or_internal(anyhow::Error::from(e).context("task owner lookup")))?;
+    let (tenant, project) = row.ok_or((StatusCode::NOT_FOUND, format!("unknown task {task_id}")))?;
+    enforce_task_scope(caller, task_id, tenant, project)
+}
+
+/// A task of a project is held to the project wall like every other
+/// resource ([`enforce_scope`]). One with no project and no run of one
+/// (none comes from a worker) has only a tenant to be held to.
+fn enforce_task_scope(
+    caller: &CallerIdentity,
+    task_id: uuid::Uuid,
+    tenant: String,
+    project: Option<uuid::Uuid>,
+) -> Result<(), (StatusCode, String)> {
+    match project {
+        Some(project) => enforce_scope(caller, "task", &task_id.to_string(), &ProjectScope { tenant, project }),
+        None => require_tenant_in_scope(caller, &tenant),
+    }
+}
+
 /// Enforce a caller's scope against a tenant named directly in a
 /// request body (not derived from a resource lookup). A tenant-scoped
 /// caller must name its own tenant; a control-plane caller (trusted)
@@ -346,6 +379,33 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
         assert!(err.1.contains("different project"), "{}", err.1);
+    }
+
+    /// A worker asking about a task is held to its project the way it is
+    /// for every other resource: another project's task is refused with
+    /// the same answer, a sibling project of its own tenant included.
+    #[test]
+    fn a_worker_is_refused_another_projects_task() {
+        let caller = tenant_caller("acme");
+        let task = uuid::Uuid::from_u128(7);
+        assert!(enforce_task_scope(&caller, task, "acme".into(), Some(project("acme-project"))).is_ok());
+
+        let sibling = enforce_task_scope(&caller, task, "acme".into(), Some(project("another-project"))).unwrap_err();
+        let other_resource = enforce_scope(&caller, "task", &task.to_string(), &owned_by("acme", "another-project")).unwrap_err();
+        assert_eq!(sibling, other_resource);
+        assert_eq!(sibling.0, StatusCode::FORBIDDEN);
+        assert!(sibling.1.contains("different project"), "{}", sibling.1);
+
+        let foreign = enforce_task_scope(&caller, task, "globex".into(), Some(project("globex-project"))).unwrap_err();
+        assert_eq!(foreign.0, StatusCode::FORBIDDEN);
+
+        // A task of no project has only its tenant to be held to.
+        assert!(enforce_task_scope(&caller, task, "acme".into(), None).is_ok());
+        assert_eq!(enforce_task_scope(&caller, task, "globex".into(), None).unwrap_err().0, StatusCode::FORBIDDEN);
+
+        // The trusted pooled processes act for any project.
+        let pooled = control_plane_caller(Role::Listener);
+        assert!(enforce_task_scope(&pooled, task, "globex".into(), Some(project("globex-project"))).is_ok());
     }
 
     #[test]

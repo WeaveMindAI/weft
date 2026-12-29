@@ -20,6 +20,7 @@ use weft_task_store::executor::TaskExecutor;
 use weft_task_store::tasks::Task;
 use weft_task_store::FireSignalPayload;
 
+use crate::api::signal::NotDone;
 use crate::state::DispatcherState;
 
 pub struct FireSignalExecutor;
@@ -37,11 +38,11 @@ impl TaskExecutor<DispatcherState> for FireSignalExecutor {
             Ok(routing) => routing,
             // Its row went after the listener heard it (a wipe, which told
             // the listener as it removed it): nothing is left to fire.
-            Err((StatusCode::NOT_FOUND, _)) => {
+            Err(NotDone::Refused(StatusCode::NOT_FOUND, _)) => {
                 tracing::info!(target: "weft_dispatcher::fire_signal", token = %payload.token, "fire dropped: its signal is gone");
                 return Ok(serde_json::json!({ "status": StatusCode::GONE.as_u16() }));
             }
-            Err((code, msg)) => anyhow::bail!("signal {} {code}: {msg}", payload.token),
+            Err(e) => return Err(failed(e, "signal", &payload.token)),
         };
         // A trigger that takes no work should not have a listener holding
         // its signal: its worker drops the fire, and the listener lets go
@@ -59,7 +60,7 @@ impl TaskExecutor<DispatcherState> for FireSignalExecutor {
             // trigger takes no work for (its door refuses, or its window ended), one
             // its full parked queue cannot hold, or an answer a run already
             // has is dropped, and says why.
-            Err((code @ (StatusCode::GONE | StatusCode::TOO_MANY_REQUESTS | StatusCode::CONFLICT), msg)) => {
+            Err(NotDone::Refused(code @ (StatusCode::GONE | StatusCode::TOO_MANY_REQUESTS | StatusCode::CONFLICT), msg)) => {
                 tracing::info!(
                     target: "weft_dispatcher::fire_signal",
                     token = %payload.token, project_id = %routing.project_id,
@@ -74,9 +75,19 @@ impl TaskExecutor<DispatcherState> for FireSignalExecutor {
                 }
                 code
             }
-            Err((code, msg)) => anyhow::bail!("fire of {} {code}: {msg}", payload.token),
+            Err(e) => return Err(failed(e, "fire of", &payload.token)),
         };
         Ok(serde_json::json!({ "status": status.as_u16() }))
+    }
+}
+
+/// The task's error for an answer that did not go through. A failed call
+/// keeps its cause, so the executor can tell a database that did not take
+/// it (the task goes back, `weft_task_store::executor`) from a failure.
+fn failed(not_done: NotDone, what: &str, token: &str) -> anyhow::Error {
+    match not_done {
+        NotDone::Refused(code, msg) => anyhow::anyhow!("{what} {token} {code}: {msg}"),
+        NotDone::Failed(e) => e.context(format!("{what} {token}")),
     }
 }
 
@@ -103,3 +114,21 @@ async fn let_go_of_it(state: &DispatcherState, token: &str) -> Result<()> {
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use weft_task_store::db;
+
+    /// An answer the database did not take reaches the executor with its
+    /// cause, so the task is given back; the install's own refusal does not
+    /// read as one.
+    #[test]
+    fn an_answer_the_database_did_not_take_keeps_its_cause() {
+        let busy = anyhow::Error::new(db::Error::NoConnection { why: db::NoConnection::Busy, refused: None }).context("answer");
+        assert!(db::database_did_not_take(&failed(NotDone::Failed(busy), "fire of", "tok")));
+        let refused = failed(NotDone::Refused(StatusCode::INTERNAL_SERVER_ERROR, "park: refused".into()), "fire of", "tok");
+        assert!(!db::database_did_not_take(&refused));
+    }
+}

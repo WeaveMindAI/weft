@@ -135,11 +135,26 @@ impl FireContext {
     /// poll that carries only some fields): the filter reads `judged`,
     /// the whole observation, and `payload` is what goes out.
     pub async fn fire_judged(&self, judged: &Value, payload: Value, target: &str) -> FireOutcome {
-        self.fire_filtered(Some(judged), payload, target, crate::fire_sink::FireIdentity::Payload).await
+        self.fire_filtered(Some(judged), payload, target, crate::fire_sink::FireIdentity::Payload, crate::fire_sink::HandTo::Worker).await
+    }
+
+    /// Whether the signal's filter lets `payload` through: what
+    /// [`Self::fire`] asks first, for a caller that keeps events before
+    /// firing them and should keep only the ones that will fire.
+    pub fn takes(&self, payload: &Value) -> bool {
+        matches(&self.predicates, payload)
+    }
+
+    /// [`Self::fire`] for an event its firer cannot wait on a worker for:
+    /// it goes straight into its trigger's queue, saying `why`, and the
+    /// install hands it over when a worker has room
+    /// (`crate::fire_sink::HandTo::Queue`).
+    pub async fn queue(&self, payload: Value, target: &str, why: &str) -> FireOutcome {
+        self.fire_filtered(None, payload, target, crate::fire_sink::FireIdentity::Payload, crate::fire_sink::HandTo::Queue { why }).await
     }
 
     async fn fire_keyed(&self, payload: Value, target: &str, identity: crate::fire_sink::FireIdentity<'_>) -> FireOutcome {
-        self.fire_filtered(None, payload, target, identity).await
+        self.fire_filtered(None, payload, target, identity, crate::fire_sink::HandTo::Worker).await
     }
 
     async fn fire_filtered(
@@ -148,6 +163,7 @@ impl FireContext {
         payload: Value,
         target: &str,
         identity: crate::fire_sink::FireIdentity<'_>,
+        to: crate::fire_sink::HandTo<'_>,
     ) -> FireOutcome {
         if !matches(&self.predicates, judged.unwrap_or(&payload)) {
             debug!(
@@ -165,7 +181,7 @@ impl FireContext {
             );
             FireOutcome::NotHeld
         };
-        match self.sink.fire(&self.token, &self.tenant_id, self.held_by.as_deref(), payload, identity).await {
+        match self.sink.fire(&self.token, &self.tenant_id, self.held_by.as_deref(), payload, identity, to).await {
             Ok(crate::fire_sink::Delivered::Taken) => FireOutcome::Fired,
             Ok(crate::fire_sink::Delivered::NotHeld) => not_held(),
             Err(e) if e

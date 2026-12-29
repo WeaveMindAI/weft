@@ -22,7 +22,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use weft_broker_client::BrokerSignalClient;
-use weft_core::door_fire::{DoorFire, Fired};
+use weft_core::door_fire::{DoorFire, Fired, WaitsOn};
 use weft_core::signal::listener_protocol::ProcessTarget;
 use weft_task_store::tasks::NewTask;
 use weft_task_store::{TaskKind, TaskStoreClient};
@@ -54,13 +54,14 @@ impl WorkerDoors for HttpWorkerDoors {
     async fn fire(&self, project: uuid::Uuid, address: &str, fire: &DoorFire) -> Result<Fired> {
         let key = weft_core::caller_token::worker_door_key(&self.secret, project);
         let send = async {
-            Ok(self
+            let answer = self
                 .http
                 .post(format!("{}/_weft/fire", address.trim_end_matches('/')))
                 .header(weft_platform_traits::WORKER_AUTH_HEADER, weft_platform_traits::worker_auth_value(&key))
                 .json(fire)
                 .send()
-                .await?)
+                .await?;
+            weft_platform_traits::taken(answer, address).await
         };
         weft_core::door_fire::hand_over(send, &fire.token, ()).await
     }
@@ -74,6 +75,18 @@ pub enum Delivered {
     Taken,
     /// This copy no longer holds the signal: another holder took it.
     NotHeld,
+}
+
+/// Where an entry's event is handed.
+#[derive(Debug, Clone, Copy)]
+pub enum HandTo<'a> {
+    /// Its project's worker, and its trigger's queue when the worker does
+    /// not take it.
+    Worker,
+    /// Straight into its trigger's queue, for the reason given: whoever
+    /// fires it cannot wait for the worker, and the queue is where it is
+    /// kept until a worker has room.
+    Queue { why: &'a str },
 }
 
 /// What makes two fires of one signal the same event.
@@ -124,7 +137,8 @@ impl FireSignalSink {
     /// under; the event is not taken once the row is not held under it.
     ///
     /// `identity` makes two fires the same event: a retry of the same
-    /// event is born once, and two distinct events are two runs.
+    /// event is born once, and two distinct events are two runs. `to` says
+    /// where an entry's event is handed ([`HandTo`]).
     pub async fn fire(
         &self,
         token: &str,
@@ -132,6 +146,7 @@ impl FireSignalSink {
         held_by: Option<&str>,
         payload: Value,
         identity: FireIdentity<'_>,
+        to: HandTo<'_>,
     ) -> Result<Delivered> {
         let fire_id = fire_id(token, identity);
         let Some(target) = self.signals.fire_target(token).await? else {
@@ -155,32 +170,35 @@ impl FireSignalSink {
             ProcessTarget::Entry => processed.value,
         };
         let fire = DoorFire { token: token.to_string(), fire_id, payload, caller: None, held_by: held_by.map(str::to_string), attempts: 0, released: false };
-        let unreached = match target.address.as_deref() {
-            None => "its project serves no address now".to_string(),
-            Some(address) => match self.doors.fire(target.project_id, address, &fire).await {
+        let (unreached, on) = match (to, target.address.as_deref()) {
+            (HandTo::Queue { why }, _) => (why.to_string(), WaitsOn::Room),
+            (HandTo::Worker, None) => ("its project serves no address now".to_string(), WaitsOn::Failure),
+            (HandTo::Worker, Some(address)) => match self.doors.fire(target.project_id, address, &fire).await {
                 Ok(Fired::NotHeld) => return Ok(Delivered::NotHeld),
                 Ok(_) => return Ok(Delivered::Taken),
-                Err(e) => format!("{e:#}"),
+                Err(e) => (format!("{e:#}"), weft_platform_traits::event_waits_on(&e)),
             },
         };
-        self.park(fire, &unreached).await
+        self.park(fire, &unreached, on).await
     }
 
     /// Put an entry's event whose worker could not be reached in its
     /// trigger's queue, already processed, so the install hands it to the
     /// worker once it is back (`weft_task_store::parked_fires`). Its id is
     /// the fire's: if the worker did take it before the call failed, handing
-    /// it over again finds the run already born. A worker out of reach is
-    /// a failed hand-over: tried again shortly a few times, then it stops
+    /// it over again finds the run already born. What it waits `on` is the
+    /// worker's answer read (`weft_platform_traits::event_waits_on`): a
+    /// busy worker is waited on for room; one out of reach is a failed
+    /// hand-over, tried again shortly a few times, then it stops
     /// (`weft_task_store::parked_fires::Turn::next`).
-    async fn park(&self, fire: DoorFire, unreached: &str) -> Result<Delivered> {
+    async fn park(&self, fire: DoorFire, unreached: &str, on: WaitsOn) -> Result<Delivered> {
         let held_by = fire.held_by.clone();
         let parked = weft_task_store::parked_fires::waiting(
             fire.fire_id,
             fire.payload,
             None,
             0,
-            weft_task_store::parked_fires::WaitsOn::Failure,
+            on,
             unreached,
         );
         let token = fire.token;
@@ -189,10 +207,10 @@ impl FireSignalSink {
             // Another holder took the signal: it serves its own events.
             DoorParked::NotHeld => return Ok(Delivered::NotHeld),
             DoorParked::Parked => {
-                tracing::info!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event's worker could not be reached; it waits in its trigger's queue");
+                tracing::info!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event was not handed to its worker; it waits in its trigger's queue");
             }
             DoorParked::QueueFull => {
-                tracing::warn!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event's worker could not be reached and its trigger's queue is full; the event is dropped");
+                tracing::warn!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event was not handed to its worker and its trigger's queue is full; the event is dropped");
             }
             DoorParked::Gone | DoorParked::TakesNoWork => {
                 tracing::info!(target: "weft_listener::fire_sink", %token, "an event's trigger takes no work any more; the event is dropped");

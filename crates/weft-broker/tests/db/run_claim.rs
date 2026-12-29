@@ -8,11 +8,11 @@ use weft_dispatcher::store::RunStore;
 use weft_journal::RunEvent;
 use weft_task_store::unanswered::{failed, Callee};
 
-const PROJECT: uuid::Uuid = uuid::Uuid::from_u128(1);
-const TENANT: &str = "t1";
+pub(crate) const PROJECT: uuid::Uuid = uuid::Uuid::from_u128(1);
+pub(crate) const TENANT: &str = "t1";
 
 /// The schema, the project, and one run of it queued.
-async fn queued(pool: &Pool) -> weft_core::RunId {
+pub(crate) async fn queued(pool: &Pool) -> weft_core::RunId {
     queued_running(pool, Some("def-1"), Some("bin-1")).await
 }
 

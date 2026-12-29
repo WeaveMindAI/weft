@@ -4,6 +4,110 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## 2026-12-29 (0.2.295)
+
+**What breaks after this update:**
+
+**AirtableSearchRecords and NotionQueryDatabase read one page at a time.**
+They lose `maxRecords` and `limit`. They, and SlackGetThread, take `pageSize`
+and `pageToken` and give `nextPageToken` and `hasMore`, so a long result is
+no longer cut short without a word. A program that wires the old ports fails
+to build until you change it.
+
+**A distro key that is too fine is refused.** Keys in a node's `deps.toml`
+are spelled one way now: `rocky_9`, `alpine_3_20`. One like `rocky_9_4` used
+to match no system and fall to `default` in silence; it now fails naming the
+key to write.
+
+**A loop that reads its own result is refused at build.** Such a loop waited on
+itself for ever. The message names the loop.
+
+**NotionAppendBlocks refuses both `content` and `blocks`.** It used to write
+`blocks` and drop your text. Put the text in `blocks` too.
+
+**What gets better:**
+
+**A conversation goes on when a photo in it is gone.** A photo someone sends is
+deleted with the run it arrived in, and the next message of a conversation
+that held it used to fail. The model now reads a short note in its place. To
+keep the photo as long as the conversation, wire it through `KeepFile` first.
+
+**An answer sent while the database is busy is no longer lost.** A form
+answer, a resume or a program call the database did not take is tried again
+a few seconds later.
+
+**A busy worker no longer stops a trigger.** A worker that is full, still
+starting or stopping counts as no room: the event waits up to 15 seconds,
+then goes in its trigger's queue. Only a refusal, or no answer at all,
+counts as a failure.
+
+**Stopped queues and stopped runs start again when the project's worker
+comes back, three times in a row at most.** A trigger's queue that failures
+stopped, and a queued run whose workers could not be reached, each get one
+more try every time a worker of the project comes up. If three of those in a
+row fail, a worker coming back no longer tries them, so a program that cannot
+serve is not started over and over on an install nobody uses. `weft status`
+shows it and says what to do: `weft activate` or a new build for a queue, a
+new build or `weft workers set` for a run.
+
+**Events are kept across a stop.** Events weft read from a provider's socket
+and had not yet handed to a worker are put in their trigger's queue when you
+run `weft daemon stop`, update, or when a holder hands the socket over. They
+are lost only if the process is killed. The services `weft daemon start`
+makes now give the runtime 45 seconds to stop.
+
+**Triggers on one Slack app share one socket**, and a trigger whose worker is
+slow no longer holds up the others on it. Slack sends each event to only one
+of an app's sockets, so with a socket per trigger some events reached the
+wrong one.
+
+**A server-sent-event trigger reads characters split across two chunks**, and
+stops with a clear error on a stream that never ends an event.
+
+**Cancelling a sign-in at the provider ends the wait at once**, with the
+reason, instead of waiting until the sign-in times out.
+
+**`DELETE /signal-token/signals` tries everything and says what stayed.** It
+no longer stops at the first project that refuses. It answers
+`{ runIdsCancelled, entrySignalsDropped, failures }`, under 409 or 500 when
+something stayed, with a `{ project, error }` for each project whose triggers
+are still up and a `{ run, error }` for each run it could not cancel. The
+browser extension shows both. A trigger dropped this way goes down through
+its activation, and keeps the events it held.
+
+**A route called without `/connect` is told where it is served**, with a 404
+that gives the address to call.
+
+**A program stored before an update keeps its identity.** It no longer fails
+with `program identity does not match its graph` after an update that changed
+how programs are written down.
+
+**A symlink in a project is refused with the way out.** A version holds the
+files themselves, so a link is refused; when it is the standard library's
+folder, the message names `weft catalog update`, which replaces the link
+with the files.
+
+**A worker can ask only about its own project's tasks.**
+
+**`[build.worker] distro`** in `weft.toml` says which release a worker's base
+image is when its tag does not (`debian:latest`, an image pinned by digest),
+so a node whose packages differ per release gets the right ones.
+
+**WebSearch and KeenableSearch say when a result was cut**, on a new
+`truncated` port.
+
+**A live node test is never run twice.** One that an update interrupted says
+to run the test again.
+
+**A full file store says so.** The CLI names the full disk instead of
+printing a bare HTTP 500.
+
+**A clean or a build that fails after part of it went through answers 500**,
+no longer the 503 that means nothing ran.
+
+**Removing an install takes its runtime off the service manager**, so nothing
+restarts it afterwards.
+
 ## 2026-12-28 (0.2.294)
 
 **What gets better:**

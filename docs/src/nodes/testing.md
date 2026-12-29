@@ -88,7 +88,7 @@ attaches, a signal nobody answers.
 | A live caller | `rig.attach_caller(conn)` |
 | A bus going in | `rig.seed_bus(opts)`, giving you a writer and a marker |
 | A bus it emitted | `rig.bus(&outcome.outputs["channel"])?`, then read it from its oldest entry with `.cursor_from_start()?` and `cursor.next(&mut HarnessRead)` (`weft::context::HarnessRead`, for test code only: a node body handing it to a read fails) |
-| A stored file | `rig.store_file(filename, mime, bytes)` going in; `rig.stored_bytes(key)`, `rig.stored_meta(key)` and `rig.stored_files(scope)` for what the node stored; `rig.file_edits()` for every in-place change, with the file, the versions and the diff |
+| A stored file | `rig.store_file(filename, mime, bytes)` going in; `rig.delete_file(&value)` for one deleted since; `rig.stored_bytes(key)`, `rig.stored_meta(key)` and `rig.stored_files(scope)` for what the node stored; `rig.file_edits()` for every in-place change, with the file, the versions and the diff |
 | An infra endpoint | `rig.declare_endpoint(name, url)`, `rig.answer_endpoint(...)`, `rig.refuse_endpoint(...)` |
 | What it asked for | `rig.registered_signals()`, `rig.awaited_signals()`, `rig.logs()`, `rig.run_tags()`, `rig.stops()` |
 | A port's type, for a node that takes added ports | `rig.output_type(port, ty)`, `rig.input_type(port, ty)` |
@@ -187,6 +187,7 @@ Setting the run up:
 | `answer_program_call(&self, name: &str, value: Value)` | What the next program call of that name answers (`weft.infra.status`, ...), in order |
 | `store_file(&self, filename: &str, mime_type: &str, bytes: impl Into<Vec<u8>>) -> Value` | Stores a file in this run's scope and gives its value, for a file input |
 | `store_file_in(&self, scope: &StorageScope, filename: &str, mime_type: &str, bytes: impl Into<Vec<u8>>) -> Value` | The same in another scope |
+| `delete_file(&self, file: &Value)` | Deletes that stored file, as its run or project being deleted would: a node that asks for it then gets `WeftError::FileGone` |
 
 Running it:
 

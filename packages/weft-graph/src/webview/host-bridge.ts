@@ -398,7 +398,5 @@ export function translateProject(
     layoutCode,
     nodes: structuralNodes,
     edges,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
   };
 }

@@ -295,7 +295,8 @@ impl Failed {
                  project comes up or a build of it registers; one they keep answering busy (memory full, or unable to read its program \
                  and files from the store or to claim it from the broker; it spends no try) is tried again after a pause that grows to \
                  a minute, for as long as they do; `weft workers set` (more memory, for a worker that stays busy) tries every queued run \
-                 of the project again at once, whichever of these it waits on"
+                 of the project again at once, whichever of these it waits on; a worker coming up tries a run it could not reach once \
+                 each time, three times in a row at most, and past those only a build or `weft workers set` tries it"
             }
             Failed::Loop { .. } => {
                 "weft tries it again a few times by itself, then stops; after that, the next change that concerns it tries it again, \
@@ -684,6 +685,17 @@ pub async fn failing_for(pool: &Pool, project: uuid::Uuid) -> Result<Vec<Failing
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `weft status` says of workers that cannot be reached names how
+    /// often a worker coming up tries a stopped run, and what a person
+    /// does past that. The number in the words is the rule's.
+    #[test]
+    fn the_words_for_unreachable_workers_say_the_bound_and_what_to_do() {
+        let then = Failed::Workers.then();
+        assert_eq!(crate::parked_fires::WORKER_BACK_RESTARTS, 3, "the words say three");
+        assert!(then.contains("a worker coming up tries a run it could not reach once each time, three times in a row at most"), "{then}");
+        assert!(then.contains("past those only a build or `weft workers set` tries it"), "{then}");
+    }
 
     #[test]
     fn every_key_reads_back_as_what_it_was_written_for() {

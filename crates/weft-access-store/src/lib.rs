@@ -34,7 +34,7 @@ pub use flows::{
     delete_published_grants, finish_picker, forget_instance_grants, forget_project_access, list_grants, load_picker,
     instance_connection_counts, instance_value_counts, instance_values, own_sign_in_services, publish_grant, published_connection,
     ConnectionValue, InstanceValueWrite,
-    take_connect_result, BeginPicker, GrantOwnerScope, OAuthComplete, PickerSession,
+    take_connect_result, BeginPicker, GrantOwnerScope, OAuthComplete, PickerSession, ProviderSaid,
     PublishAccess, write_pushed_values,
 };
 pub use picks::{change_install_picks, forget_if_unused, install_picks, move_stored, picked_grants, stored_fields, PickWrite};

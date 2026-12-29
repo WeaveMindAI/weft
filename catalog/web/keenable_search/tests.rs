@@ -17,6 +17,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("without_an_account_it_searches_the_public_route", keyless_search),
         NodeTest::fake("with_an_account_it_searches_the_keyed_route", keyed_search),
         NodeTest::fake("texts_heavier_than_their_characters_are_cut_to_fit", heavy_texts),
+        NodeTest::fake("a_text_cut_at_the_cap_says_truncated", capped_text),
         NodeTest::fake("a_refusal_fails_with_keenables_words", refusal),
         NodeTest::live("one_real_keyless_search", "keenable", live_keyless_search),
         NodeTest::live("one_real_keyed_search", "keenable", live_keyed_search),
@@ -30,7 +31,9 @@ fn text_from_snippet() -> WeftResult<()> {
         { "title": null, "url": "https://ex.com/long", "description": "", "snippet": "x".repeat(50) },
         { "title": "No text", "url": "https://ex.com/none" },
     ]});
-    let results = results_from(&answer, 10);
+    let (results, cut) = results_from(&answer, 10);
+    assert!(cut, "two snippets were longer than the cap");
+    assert!(!results_from(&answer, 50).1, "a snippet exactly as long as the cap is whole");
     assert_eq!(
         results[0],
         json!({ "title": "Weft", "url": "https://weft.dev", "text": "a workflow" }),
@@ -68,6 +71,7 @@ async fn keyless_search(rig: FakeRig) -> WeftResult<()> {
         .await
         .ok()?;
     assert_eq!(outcome.outputs["count"], json!(1.0));
+    assert_eq!(outcome.outputs["truncated"], json!(false), "the whole snippet came through");
     assert_eq!(
         outcome.outputs["results"][0],
         json!({ "title": "Weft", "url": "https://weft.dev", "text": "a workflow language" }),
@@ -112,10 +116,25 @@ async fn heavy_texts(rig: FakeRig) -> WeftResult<()> {
     let results = outcome.output("results")?;
     assert!(wire_weight(results) <= MAX_WIRE_VALUE_BYTES, "the results fit a wire");
     assert_eq!(outcome.outputs["count"], json!(10.0), "every result is kept");
+    assert_eq!(outcome.outputs["truncated"], json!(true), "no text passed the cap, and the fit still cut them");
     for r in results.as_array().expect("a list") {
         let chars = r["text"].as_str().expect("text").chars().count();
         assert!(chars > 3000 && chars < 4000, "each text is shortened evenly, not dropped: {chars}");
     }
+    Ok(())
+}
+
+/// A snippet longer than `maxTextChars` is cut there, and the node says
+/// so instead of handing out a start that reads like the whole page.
+async fn capped_text(rig: FakeRig) -> WeftResult<()> {
+    rig.respond(
+        "POST",
+        "/v1/search/public",
+        json!({ "results": [{ "title": "Long", "url": "https://ex.com/long", "snippet": "x".repeat(50) }] }),
+    );
+    let outcome = rig.run(&KeenableSearchNode, json!({ "query": "q", "maxTextChars": 10 })).await.ok()?;
+    assert_eq!(outcome.outputs["results"][0]["text"], json!("x".repeat(10)));
+    assert_eq!(outcome.outputs["truncated"], json!(true));
     Ok(())
 }
 

@@ -890,6 +890,102 @@ const OBJECT_STORE_CONFIG_VOLUME: &str = "weft-object-store-config";
 const OBJECT_STORE_CONFIG_DIR: &str = "/etc/weft";
 const OBJECT_STORE_CONFIG_FILE: &str = "s3.config.json";
 
+/// How big the object store lets one of its volumes grow (a volume is one
+/// of the files it packs stored files into; each bucket has its own). It
+/// is also how much free disk the store wants for every volume it has:
+/// see [`StoreRoom`].
+const OBJECT_STORE_VOLUME_MB: u64 = 1024;
+
+/// How many volumes the store opens at once for a bucket that has none
+/// to write to (SeaweedFS's growth for one copy; it opens fewer when
+/// fewer fit).
+const NEW_BUCKET_VOLUMES: u64 = 7;
+
+/// How much room the machine's object store has left, as the store
+/// itself counts it.
+///
+/// The store's image starts it with `-volume.max=0`, so it works out how
+/// many volumes it may hold from the disk: the ones it has, plus one for
+/// every [`OBJECT_STORE_VOLUME_MB`] of free disk left after it has set
+/// aside, for each volume it has, the space that volume may still grow
+/// into (and 1% of the disk it never uses). A hundred nearly empty
+/// volumes so hold back about a hundred GB. With no volume left to open,
+/// a write to a bucket whose volumes are full, or that has none yet, is
+/// answered with a bare HTTP 500.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct StoreRoom {
+    /// The volumes it has.
+    volumes: u64,
+    /// How many more it can open.
+    can_open: u64,
+    /// Free space on the disk its files are on, in KB.
+    disk_free_kb: u64,
+}
+
+impl StoreRoom {
+    /// Read from the store's own status (`/dir/status` on its master) and
+    /// `df -k` of its data folder. `None` while no volume server has
+    /// reported in yet (a store just started), when nothing is known.
+    fn read(dir_status: &str, df_line: &str) -> Result<Option<Self>> {
+        let status: serde_json::Value = serde_json::from_str(dir_status).context("the object store's status is not JSON")?;
+        let topology = &status["Topology"];
+        let nodes: Vec<&serde_json::Value> = topology["DataCenters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|center| center["Racks"].as_array().into_iter().flatten())
+            .flat_map(|rack| rack["DataNodes"].as_array().into_iter().flatten())
+            .collect();
+        if nodes.is_empty() {
+            return Ok(None);
+        }
+        let volumes = nodes.iter().map(|node| node["Volumes"].as_u64().unwrap_or_default()).sum();
+        let can_open = topology["Free"].as_u64().context("the object store's status names no free volume count")?;
+        // `Filesystem 1K-blocks Used Available Use% Mounted on`
+        let disk_free_kb = df_line
+            .split_whitespace()
+            .nth(3)
+            .and_then(|available| available.parse().ok())
+            .with_context(|| format!("`df -k` of the object store's data did not read: {df_line:?}"))?;
+        Ok(Some(Self { volumes, can_open, disk_free_kb }))
+    }
+
+    /// What to tell a person when the store can open no more volumes;
+    /// `None` while it can.
+    pub(crate) fn full(&self) -> Option<String> {
+        (self.can_open == 0).then(|| {
+            format!(
+                "the disk weft's file store keeps its files on is too full for it to open more room. The disk has \
+                 {:.1} GB free, and the store holds back up to {OBJECT_STORE_VOLUME_MB} MB of free disk for each of \
+                 its {} volumes, so nothing is left for a new one (a bucket's first file asks for up to \
+                 {NEW_BUCKET_VOLUMES}, and each install has its own bucket). Free some disk space, then try again: \
+                 `weft clean --images --all` drops the build caches no install uses, and \
+                 `WEFT_INSTALL=<name> weft daemon remove` removes an install you no longer use, with its bucket and \
+                 that bucket's volumes",
+                self.disk_free_kb as f64 / (1024.0 * 1024.0),
+                self.volumes,
+            )
+        })
+    }
+}
+
+/// Ask the machine's object store how much room it has ([`StoreRoom`]):
+/// one `docker exec`, of the store's own status and its disk.
+pub(crate) async fn object_store_room() -> Result<Option<StoreRoom>> {
+    let out = images::docker()
+        .args(["exec", OBJECT_STORE_CONTAINER, "sh", "-c", "wget -qO- http://127.0.0.1:9333/dir/status && echo && df -k /data | tail -n 1"])
+        .output()
+        .await
+        .context("run docker to ask the object store how much room it has")?;
+    anyhow::ensure!(out.status.success(), "asking the object store how much room it has failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let answer = String::from_utf8_lossy(&out.stdout);
+    let mut lines = answer.lines().filter(|line| !line.trim().is_empty());
+    let (Some(status), Some(df)) = (lines.next(), lines.next_back()) else {
+        anyhow::bail!("the object store answered neither its status nor its disk: {answer:?}");
+    };
+    StoreRoom::read(status, df)
+}
+
 /// The `docker run` arguments of the object store. Its master, volume and
 /// filer servers answer without any key (the filer serves and takes every
 /// file in the bucket, and its user service makes new S3 identities), so
@@ -910,7 +1006,7 @@ fn object_store_run_args(port: u16, config_label: &str) -> Vec<String> {
         OBJECT_STORE_IMAGE,
         "server", "-dir=/data", "-ip=127.0.0.1",
         "-s3", "-s3.ip.bind=0.0.0.0", "-s3.port=8333", &format!("-s3.config={OBJECT_STORE_CONFIG_DIR}/{OBJECT_STORE_CONFIG_FILE}"),
-        "-master.volumeSizeLimitMB=1024",
+        &format!("-master.volumeSizeLimitMB={OBJECT_STORE_VOLUME_MB}"),
         // No usage reports leave the machine, and the Iceberg and Lance
         // servers 4.x starts beside S3 stay off: weft speaks only S3.
         "-master.telemetry=false", "-s3.port.iceberg=0", "-s3.port.lance=0",
@@ -1621,9 +1717,62 @@ fn runtime_binary() -> Result<PathBuf> {
     Ok(bin)
 }
 
+// SYNC: the unit and its link <-> scripts/lib/weft-cleanup.sh (weft_stop_runtimes)
 fn systemd_unit_path(install: &Install) -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     home.join(".config/systemd/user").join(format!("{}.service", install.service_name()))
+}
+
+/// The target the runtime's unit is `WantedBy`, which starts it when the
+/// person's session does.
+const SYSTEMD_WANTED_BY: &str = "default.target";
+
+/// The link `systemctl --user enable` makes for the unit at `unit`, in
+/// the `.wants` folder of the target it is wanted by, beside it.
+fn systemd_wants_link(unit: &Path) -> PathBuf {
+    let name = unit.file_name().expect("a unit path names a file");
+    unit.with_file_name(format!("{SYSTEMD_WANTED_BY}.wants")).join(name)
+}
+
+/// Every file a service manager holds for `install`, whichever manager
+/// made it: the systemd unit, the link that enabling it made, and the
+/// launchd plist. What taking the install off the machine removes
+/// ([`take_off_service_manager`]).
+fn service_files(install: &Install) -> [PathBuf; 3] {
+    let unit = systemd_unit_path(install);
+    [systemd_wants_link(&unit), unit, launchd_plist_path(install)]
+}
+
+/// Remove each of `files` that is there, a dangling link included.
+fn remove_files(files: &[PathBuf]) -> Result<()> {
+    for file in files {
+        match std::fs::remove_file(file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", file.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Take `install`'s runtime off the service manager, the mirror of what
+/// [`start_runtime`] put there: the unit is disabled while its file is
+/// still there for systemd to read, every file goes ([`service_files`]),
+/// and systemd reads its units again so it forgets this one. The runtime
+/// is stopped already ([`stop_runtime`]).
+async fn take_off_service_manager(install: &Install) -> Result<()> {
+    let systemd = manager().await? == Manager::Systemd;
+    if systemd && systemd_unit_path(install).exists() {
+        let name = format!("{}.service", install.service_name());
+        run_checked(Command::new("systemctl").args(["--user", "disable", &name]), "systemctl --user disable").await?;
+    }
+    // Also what a disable cannot take: the link of a unit whose file an
+    // earlier, interrupted removal already deleted.
+    remove_files(&service_files(install))?;
+    if systemd {
+        run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]), "systemctl --user daemon-reload").await?;
+    }
+    Ok(())
 }
 
 fn launchd_label(install: &Install) -> String {
@@ -1638,9 +1787,12 @@ fn launchd_plist_path(install: &Install) -> PathBuf {
 /// The launchd job that runs `line` under `label`. What the shell prints
 /// before the runtime's own redirect takes over (a secrets file it cannot
 /// read, a binary gone) goes to `log` through `StandardErrorPath`.
+/// `ExitTimeOut` is how long a stop leaves the runtime before launchd
+/// kills it.
 fn launchd_plist(label: &str, line: &str, log: &str) -> String {
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{line}</string></array>\n<key>StandardErrorPath</key><string>{log}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{line}</string></array>\n<key>StandardErrorPath</key><string>{log}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ExitTimeOut</key><integer>{stops_within}</integer>\n</dict></plist>\n",
+        stops_within = weft_core::install::RUNTIME_STOPS_WITHIN.as_secs(),
         label = xml_text(label),
         line = xml_text(line),
         log = xml_text(log),
@@ -1736,12 +1888,15 @@ async fn start_runtime(install: &Install) -> Result<()> {
             // once, every time) after ten tries in five minutes instead of
             // retrying forever; its log says why, and the next `weft
             // daemon start` clears the limit (`reset-failed` below).
+            // `TimeoutStopSec`: how long a stop leaves the runtime, which
+            // it needs to hand on what it holds and wind down.
             std::fs::write(
                 &unit,
                 format!(
-                    "[Unit]\nDescription=weft runtime ({})\nAfter=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=10\n\n[Service]\nExecStart=/bin/sh -c \"{}\"\nRestart=always\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=default.target\n",
+                    "[Unit]\nDescription=weft runtime ({})\nAfter=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=10\n\n[Service]\nExecStart=/bin/sh -c \"{}\"\nRestart=always\nRestartSec=2\nKillMode=process\nTimeoutStopSec={}\n\n[Install]\nWantedBy={SYSTEMD_WANTED_BY}\n",
                     install.id.label_value(),
-                    systemd_quoted(&line)
+                    systemd_quoted(&line),
+                    weft_core::install::RUNTIME_STOPS_WITHIN.as_secs()
                 ),
             )?;
             run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]), "systemctl --user daemon-reload").await?;
@@ -1787,6 +1942,9 @@ async fn current_uid() -> Result<String> {
 /// Bounded: a runtime still there after a minute is stuck, and saying so
 /// beats waiting forever.
 const STOP_WITHIN: Duration = Duration::from_secs(60);
+// Longer than the service manager leaves the runtime before killing it, so
+// this never gives up on a runtime that is still stopping as it should.
+const _: () = assert!(STOP_WITHIN.as_secs() > weft_core::install::RUNTIME_STOPS_WITHIN.as_secs());
 const STOP_EVERY: Duration = Duration::from_millis(200);
 
 /// Ask `done` every `every` until it says yes; once `within` has passed and
@@ -2031,6 +2189,18 @@ async fn start(install: &Install, rebuild: bool) -> Result<()> {
     if let Some(url) = local_of(&config).network_url.as_deref() {
         println!("network address: {url} (the doors outside callers use, for devices on this machine's network; a start with {NETWORK_ADDRESS_ENV}=off closes it)");
     }
+    // Said at every start, with the numbers, before some later upload is
+    // answered a bare HTTP 500. A warning, not a refusal: a bucket whose
+    // volumes still have room keeps taking files. Asked last, once the
+    // runtime has used the store, so the store is up to answer.
+    match object_store_room().await {
+        Ok(room) => {
+            if let Some(full) = room.and_then(|room| room.full()) {
+                eprintln!("warning: {full}");
+            }
+        }
+        Err(e) => eprintln!("warning: weft could not ask its file store how much room it has left: {e:#}"),
+    }
     println!("weft is running at http://127.0.0.1:{} (install '{}')", ports.public, install.id.label_value());
     Ok(())
 }
@@ -2239,9 +2409,7 @@ async fn remove(install: &Install) -> Result<()> {
     // Its process units, which no container listing finds, and which
     // nothing would stop once the folder that names them is gone.
     weft_platform_local::process_units::kill_all(&weft_platform_local::MachineProcesses, &weft_platform_local::InstallLayout::new(&install.dir).process_units()).await?;
-    for path in [systemd_unit_path(install), launchd_plist_path(install)] {
-        let _ = std::fs::remove_file(path);
-    }
+    take_off_service_manager(install).await?;
     // Everything it runs: workers, infra units, its database, its tunnel
     // (which restarts by itself, and would keep serving its address).
     for (name, _) in install_containers(install).await? {
@@ -2395,6 +2563,76 @@ fn which(ctx: &Ctx, wanted: &Wanted) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Removing an install takes everything a start put with the service
+    /// manager: the unit, the link enabling it made under the target that
+    /// wants it, and the plist. A link left dangling (its unit already
+    /// gone) goes too, and a file that was never there is no error.
+    #[cfg(unix)]
+    #[test]
+    fn removal_takes_the_enabled_link_with_the_unit() {
+        let unit = Path::new("/home/u/.config/systemd/user/weft-fix-runtime.service");
+        assert_eq!(systemd_wants_link(unit), Path::new("/home/u/.config/systemd/user/default.target.wants/weft-fix-runtime.service"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("systemd/user/weft-fix-runtime.service");
+        let link = systemd_wants_link(&unit);
+        let plist = dir.path().join("LaunchAgents/never-made.plist");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::write(&unit, "[Unit]\n").unwrap();
+        std::os::unix::fs::symlink(&unit, &link).unwrap();
+        let other = link.with_file_name("weft-other-runtime.service");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &other).unwrap();
+
+        remove_files(&[link.clone(), unit.clone(), plist.clone()]).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err() && !unit.exists(), "the unit and its link are gone");
+        assert!(std::fs::symlink_metadata(&other).is_ok(), "another install's link is not this removal's");
+
+        // The unit went first, in a removal that was cut short: its link dangles.
+        std::os::unix::fs::symlink(&unit, &link).unwrap();
+        remove_files(&[link.clone(), unit, plist]).unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err(), "a dangling link is gone too");
+
+        // What a removal lists for an install is its own unit, that unit's link, and its plist.
+        let files = service_files(&install(Some("cell3")));
+        let named: Vec<String> = files.iter().map(|file| file.strip_prefix(std::env::var_os("HOME").unwrap_or_default()).unwrap().display().to_string()).collect();
+        assert_eq!(
+            named,
+            [
+                ".config/systemd/user/default.target.wants/weft-cell3-runtime.service",
+                ".config/systemd/user/weft-cell3-runtime.service",
+                "Library/LaunchAgents/ai.weavemind.weft-cell3-runtime.plist",
+            ]
+        );
+    }
+
+    /// The store's own count of the volumes it can still open is what
+    /// decides, read from its status as SeaweedFS 4.59 answers it. With
+    /// none left, the message names the disk, with the numbers and what
+    /// to do; with room, or before any volume server reported in, there
+    /// is nothing to say.
+    #[test]
+    fn a_store_that_can_open_no_volume_says_the_disk_is_too_full() {
+        let status = |free: u64| {
+            format!(
+                r#"{{"StartedAt":1798487964,"Topology":{{"Max":52,"Free":{free},"DataCenters":[{{"Id":"DefaultDataCenter","Racks":[{{"Id":"DefaultRack","DataNodes":[{{"Url":"127.0.0.1:8080","PublicUrl":"127.0.0.1:8080","Volumes":46,"EcShards":0,"Max":52,"VolumeIds":" 1-7 36-42"}}]}}]}}],"Layouts":[]}},"Version":"30GB 4.59"}}"#
+            )
+        };
+        let df = "/dev/sdd            948475328 882380604  46769360  95% /data";
+        let room = StoreRoom::read(&status(6), df).unwrap().expect("a volume server reported in");
+        assert_eq!(room, StoreRoom { volumes: 46, can_open: 6, disk_free_kb: 46769360 });
+        assert_eq!(room.full(), None);
+
+        let full = StoreRoom::read(&status(0), df).unwrap().unwrap().full().expect("no volume left to open");
+        for said in ["44.6 GB free", "1024 MB", "its 46 volumes", "weft clean --images --all", "weft daemon remove"] {
+            assert!(full.contains(said), "{said}: {full}");
+        }
+
+        let just_started = r#"{"Topology":{"Max":0,"Free":0,"DataCenters":[],"Layouts":[]}}"#;
+        assert_eq!(StoreRoom::read(just_started, df).unwrap(), None);
+        assert!(StoreRoom::read("not json", df).is_err());
+        assert!(StoreRoom::read(&status(0), "").is_err());
+    }
 
     /// Asks `wait_until` with a probe that says done on its `gone_on`th
     /// answer (never when `None`), and returns what it gave and how many

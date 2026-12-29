@@ -79,17 +79,21 @@ pub const HDR_RUN_ID: &str = "x-weft-run-id";
 
 /// A refusal: a status and a message, plus the "still completing" marker
 /// ([`weft_core::storage::COMPLETING_HEADER`]) when the refusal is that
-/// one, so every verb that can meet a claimed upload answers it the same way.
+/// one, so every verb that can meet a claimed upload answers it the same
+/// way, or the "no file at this key" marker
+/// ([`weft_core::storage::FILE_GONE_HEADER`]) when it is that one, so a
+/// worker tells a file that is gone from every other 404.
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
     completing: bool,
+    gone: bool,
 }
 
 impl From<(StatusCode, String)> for ApiError {
     fn from((status, message): (StatusCode, String)) -> Self {
-        Self { status, message, completing: false }
+        Self { status, message, completing: false, gone: false }
     }
 }
 
@@ -97,6 +101,8 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if self.completing {
             (self.status, [(weft_core::storage::COMPLETING_HEADER, "retry")], self.message).into_response()
+        } else if self.gone {
+            (self.status, [(weft_core::storage::FILE_GONE_HEADER, "1")], self.message).into_response()
         } else {
             (self.status, self.message).into_response()
         }
@@ -173,8 +179,11 @@ const INTERNAL_STORAGE_ERROR_BODY: &str = "internal storage error (the broker's 
 
 fn map_err(e: RuntimeStoreError) -> ApiError {
     let completing = matches!(e, RuntimeStoreError::Completing(_));
+    // Every `NotFound` carries the key of the file it looked for (an
+    // upload no longer in flight is `NoUpload`).
+    let gone = matches!(e, RuntimeStoreError::NotFound(_));
     let (status, message) = match e {
-        RuntimeStoreError::NotFound(key) => (StatusCode::NOT_FOUND, unavailable_file_message(&key)),
+        RuntimeStoreError::NotFound(key) => (StatusCode::NOT_FOUND, weft_core::storage::gone_message(&key)),
         RuntimeStoreError::Denied(m) => (StatusCode::FORBIDDEN, m),
         RuntimeStoreError::Invalid(m) => (StatusCode::BAD_REQUEST, m),
         RuntimeStoreError::QuotaExceeded(m) => (StatusCode::PAYLOAD_TOO_LARGE, m),
@@ -202,7 +211,7 @@ fn map_err(e: RuntimeStoreError) -> ApiError {
             opaque(crate::handlers::unavailable_after_writes_or_internal(e.context("runtime-store op failed")))
         }
     };
-    ApiError { status, message, completing }
+    ApiError { status, message, completing, gone }
 }
 
 /// A failed database call's answer, with a 500's body replaced by
@@ -211,45 +220,6 @@ fn opaque(answer: (StatusCode, String)) -> (StatusCode, String) {
     match answer {
         (StatusCode::INTERNAL_SERVER_ERROR, _) => (StatusCode::INTERNAL_SERVER_ERROR, INTERNAL_STORAGE_ERROR_BODY.to_string()),
         answer => answer,
-    }
-}
-
-fn unavailable_file_message(key: &str) -> String {
-    let scope = key::parse_key(key).map(|p| p.scope);
-    // The row is gone with the file, so what removed it is not on record:
-    // say what can remove a file of this scope, and how to make one last.
-    // An asset is uploaded by the build from the project's own source, so
-    // rebuilding puts it back and clears its countdown; KeepFile is for a
-    // file a NODE made, and the store refuses it on an asset.
-    let days = crate::runtime_store::DEFAULT_KEEP_TTL_SECS / 86400;
-    match scope {
-        Ok(key::KeyScope::Asset) => format!(
-            "File '{key}' is no longer available: it may have expired or been deleted. \
-             A file the project uploads expires after {days} days once nothing in the \
-             workflow references it any more, even if an older run is still waiting. \
-             Build and deploy the project again to upload it back, then start a new run."
-        ),
-        Ok(key::KeyScope::Run { .. }) => format!(
-            "File '{key}' is no longer available: it was deleted with its run (a run's files go \
-             when its record does: its keep time ran out, `weft clean`, `weft rm`), at its \
-             deadline, or by hand. To make a file last, keep it in the project (a Keep File node \
-             with `scope: project`, or a storage node with `scope: project`), or keep its runs \
-             longer (`keepRunsFor`, `weft run --keep-for`)."
-        ),
-        Ok(key::KeyScope::Project { .. } | key::KeyScope::Instance { .. }) => format!(
-            "File '{key}' is no longer available: it was deleted with its project (`weft rm`), \
-             at its deadline, or by hand. A file with no deadline lives as long as its project \
-             (a Keep File node with `ttlDays: 0` takes its deadline away)."
-        ),
-        Ok(key::KeyScope::Shared { .. }) => format!(
-            "File '{key}' is no longer available: it was deleted by hand or at its deadline. \
-             A file with no deadline lives until somebody deletes it (a Keep File node with \
-             `ttlDays: 0` takes its deadline away)."
-        ),
-        // Every `NotFound` carries the key of the file it looked for
-        // (an upload no longer in flight is `NoUpload`), so a key that does
-        // not read is a store bug: said plainly, with no made-up cause.
-        Err(_) => format!("File '{key}' is no longer available."),
     }
 }
 
@@ -1407,6 +1377,7 @@ async fn admin_delete_run_files(
 #[cfg(test)]
 mod link_route_tests {
     use super::{map_err, route_link, LinkReach, PresignAudience, RuntimeStoreError, StatusCode};
+    use axum::response::IntoResponse;
     use weft_platform_traits::object_store::{fake::FakeObjectStore, GetLink, ObjectStore};
     use weft_task_store::db;
 
@@ -1456,6 +1427,20 @@ mod link_route_tests {
         assert!(shared.contains("by hand or at its deadline") && !shared.contains("with its"), "{shared}");
     }
 
+    /// Only "no file at this key" carries the gone marker: a worker reads
+    /// the marker, so a 404 that means anything else must not have it.
+    #[test]
+    fn only_a_missing_file_is_marked_gone() {
+        let gone = map_err(RuntimeStoreError::NotFound(format!("t/run/{}/f", uuid::Uuid::nil()))).into_response();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        assert!(gone.headers().contains_key(weft_core::storage::FILE_GONE_HEADER));
+        let no_upload = map_err(RuntimeStoreError::NoUpload("nothing was uploaded".into())).into_response();
+        assert_eq!(no_upload.status(), StatusCode::NOT_FOUND);
+        assert!(!no_upload.headers().contains_key(weft_core::storage::FILE_GONE_HEADER));
+        let lost = map_err(RuntimeStoreError::Lost("its bytes are lost".into())).into_response();
+        assert!(!lost.headers().contains_key(weft_core::storage::FILE_GONE_HEADER));
+    }
+
     /// Every verb that meets a claimed upload (parts, part-done, resume,
     /// complete, delete) answers the same marked 409.
     #[test]
@@ -1472,7 +1457,7 @@ mod link_route_tests {
     /// why, never the generic internal body.
     #[test]
     fn an_incomplete_removal_says_what_it_left() {
-        let super::ApiError { status, message, completing } =
+        let super::ApiError { status, message, completing, .. } =
             map_err(RuntimeStoreError::RemovalIncomplete("left 1 the storage bucket refused to remove".into()));
         assert_eq!((status, completing), (StatusCode::CONFLICT, false));
         assert!(message.contains("refused to remove"), "{message}");

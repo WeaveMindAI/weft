@@ -793,6 +793,16 @@ impl FsCatalog {
                 path: deps_path,
             });
         }
+        // A key spelled another way than a system's own would match none,
+        // and the need would install its `default` without a word.
+        for need in &parsed.needs {
+            for key in need.install.values().flat_map(|table| table.keys()).filter(|key| *key != weft_core::needs::DEFAULT_DISTRO) {
+                weft_core::needs::check_distro_key(key).map_err(|error| CatalogError::Parse {
+                    error: format!("need '{}' names its packages under {error}", need.name),
+                    path: deps_path.clone(),
+                })?;
+            }
+        }
         Ok(Some(parsed))
     }
 }
@@ -3417,6 +3427,16 @@ mod tree_tests {
         .expect("write");
         let err = catalog.deps("Run").expect_err("a node's need weft would install").to_string();
         assert!(err.contains("need 'tool' has a `recipe`, which only an infra process's need may have"), "{err}");
+
+        // A key that names a release more finely than a system's own key
+        // would match none, and install `default` without a word.
+        fs::write(
+            node.join("deps.toml"),
+            "[[needs]]\nname = \"vips\"\ncheck = [\"vips\"]\n[needs.install.dnf]\ndefault = [\"vips\"]\nrocky_9_4 = [\"vips-tools\"]\n",
+        )
+        .expect("write");
+        let err = catalog.deps("Run").expect_err("a key no system has").to_string();
+        assert!(err.contains("need 'vips' names its packages under \"rocky_9_4\"") && err.contains("write \"rocky_9\""), "{err}");
 
         fs::write(node.join("deps.toml"), "[system.runtime.apt]\ndefault = [\"python3\"]\n").expect("write");
         let err = catalog.deps("Run").expect_err("an unknown key").to_string();

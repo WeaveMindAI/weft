@@ -1,7 +1,7 @@
 {
   "type": "WebSearch",
   "label": "Web Search",
-  "description": "Search the web (semantic or keyword, picked per query) and get results with their page text, ready for an LLM node. Uses Exa. Each text is cut at `maxTextChars`, and the longest ones shorter still when the results would weigh more than the 100 KB a wire carries.",
+  "description": "Search the web (semantic or keyword, picked per query) and get results with their page text, ready for an LLM node. Uses Exa. Each text is cut at `maxTextChars`, and the longest ones shorter still when the results would weigh more than the 100 KB a wire carries; `truncated` says when a text was cut.",
   "tags": [
     "web",
     "search"
@@ -67,6 +67,11 @@
     {
       "name": "count",
       "type": "Number"
+    },
+    {
+      "name": "truncated",
+      "type": "Boolean",
+      "description": "True when at least one result's `text` holds only the start of its page: it is `maxTextChars` long, where Exa cuts, or it was shortened so the results fit a wire."
     }
   ]
 }

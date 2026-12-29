@@ -1,11 +1,15 @@
 //! NotionQueryDatabase: read rows out of a database's data source,
-//! with Notion's own filter/sort JSON, paging until `limit`.
+//! with Notion's own filter/sort JSON. A database can hold far more
+//! than the 100 KB a wire carries, so one call reads one Notion page
+//! of at most `pageSize` rows and hands out Notion's own cursor for
+//! the next, the way the Google list nodes page.
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use weft::access::client::{cursor_paged, url, CursorPaging};
+use weft::access::client::{post_json, url};
 use weft::node::NodeOutput;
+use weft::storage::over_wire;
 use weft::{Access, RunContext, Node, NodeManifest, WeftResult};
 
 use super::notion::{data_source_id, API};
@@ -29,49 +33,42 @@ impl Node for NotionQueryDatabaseNode {
         let source: Option<String> = ctx.inputs.opt("source")?;
         let filter = ctx.inputs.raw("filter").cloned();
         let sorts = ctx.inputs.raw("sorts").cloned();
-        let limit: usize = ctx.inputs.get("limit")?;
+        let page_size: u64 = ctx.inputs.get("pageSize")?;
+        let page_token: Option<String> = ctx.inputs.opt("pageToken")?;
 
         let http = ctx.client(&account).await?;
         let source = data_source_id(&http, &database, source.as_deref()).await?;
         let query = url(API, &["data_sources", &source, "query"])?;
 
-        let mut body = json!({ "page_size": limit.min(100) });
+        // Notion takes the cursor in the body.
+        let mut body = json!({ "page_size": page_size });
         if let Some(f) = filter {
             body["filter"] = f;
         }
         if let Some(s) = sorts {
             body["sorts"] = s;
         }
-        let mut items: Vec<Value> = Vec::new();
-        // Notion takes the cursor in the body, so each page's request
-        // puts it there itself.
-        cursor_paged(
-            CursorPaging {
-                items: "/results",
-                next: "/next_cursor",
-                param: None,
-                items_may_be_absent: false,
-                past_cap_hint: "lower `limit`",
-            },
-            "notion: query the database",
-            |cursor| {
-                let mut page = body.clone();
-                if let Some(c) = cursor {
-                    page["start_cursor"] = json!(c);
-                }
-                http.post(query.as_str()).json(&page)
-            },
-            Ok,
-            |page| {
-                items.extend(page.iter().cloned());
-                Ok((items.len() >= limit).then_some(()))
-            },
-        )
-        .await?;
-        items.truncate(limit);
-
+        if let Some(cursor) = page_token {
+            body["start_cursor"] = json!(cursor);
+        }
+        let what = "notion: query the database";
+        let mut answer = post_json(&http, query.as_str(), &body, what).await?;
+        let Some(Value::Array(items)) = answer.get_mut("results").map(Value::take) else {
+            weft::node_bail!("{what}: the answer carries no results array");
+        };
+        if let Some(weight) = over_wire(&items) {
+            weft::node_bail!("{what}: this page weighs {weight}; lower `pageSize` so a page holds fewer");
+        }
+        // `next_cursor` is null after the last page.
+        let next = answer["next_cursor"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
         let count = items.len() as f64;
-        ctx.pulse_downstream(NodeOutput::new().set("items", json!(items)).set("count", count))
-            .await
+        ctx.pulse_downstream(
+            NodeOutput::new()
+                .set("items", Value::Array(items))
+                .set("count", count)
+                .set("hasMore", next.is_some())
+                .set("nextPageToken", next.unwrap_or_default()),
+        )
+        .await
     }
 }

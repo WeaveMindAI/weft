@@ -46,6 +46,11 @@ impl weft_task_store::TaskStoreClient for FakeTasks {
 struct FakeGateway {
     /// Frames the LISTENER sent up the socket (acks).
     received: Arc<Mutex<Vec<String>>>,
+    /// How many sockets were opened to it. Every one of them drains the
+    /// one downlink, so a frame goes to ONE open socket, whichever takes
+    /// it first: what a provider does with several sockets of one
+    /// credential.
+    opened: Arc<std::sync::atomic::AtomicUsize>,
     url: String,
     /// Send test frames down the held socket.
     downlink: tokio::sync::mpsc::Sender<String>,
@@ -58,11 +63,14 @@ async fn spawn_gateway() -> FakeGateway {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let received_srv = received.clone();
+    let opened: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let opened_srv = opened.clone();
     tokio::spawn(async move {
         // Serve every connection cycle (the engine reconnects), each
         // draining the shared downlink.
         while let Ok((stream, _)) = listener.accept().await {
             let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            opened_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let (mut write, mut read) = ws.split();
             let rx = rx.clone();
             let received = received_srv.clone();
@@ -96,7 +104,7 @@ async fn spawn_gateway() -> FakeGateway {
             });
         }
     });
-    FakeGateway { received, url: format!("ws://{addr}"), downlink: tx }
+    FakeGateway { received, opened, url: format!("ws://{addr}"), downlink: tx }
 }
 
 /// The fake broker + provider in one server: the listener-resolve
@@ -108,6 +116,15 @@ async fn spawn_gateway() -> FakeGateway {
 struct FakeBroker {
     mint_auth_seen: Arc<Mutex<Vec<String>>>,
     mint_open: tokio::sync::watch::Sender<bool>,
+    /// The events put in their trigger's queue (`/v1/door/park_fire`).
+    parked: Arc<Mutex<Vec<Value>>>,
+    /// While set, the trigger's queue takes nothing: the call fails.
+    park_down: Arc<std::sync::atomic::AtomicBool>,
+    /// How many times an event was offered to the trigger's queue.
+    park_asked: Arc<std::sync::atomic::AtomicUsize>,
+    /// The signal rows the broker answers with (`/v1/signal/get_held`):
+    /// what a signal no longer running here is read from.
+    rows: Arc<Mutex<std::collections::HashMap<String, Value>>>,
 }
 
 async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool) -> (String, FakeBroker) {
@@ -121,6 +138,13 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
         mint_auth_seen: Arc<Mutex<Vec<String>>>,
         mint_open: tokio::sync::watch::Receiver<bool>,
     }
+    let parked: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let parked_srv = parked.clone();
+    let park_down: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let park_asked: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+    let (park_down_srv, park_asked_srv) = (park_down.clone(), park_asked.clone());
+    let rows: Arc<Mutex<std::collections::HashMap<String, Value>>> = Arc::default();
+    let rows_srv = rows.clone();
     let state = S { gateway_url, mint_auth_seen: mint_auth_seen.clone(), mint_open: open_rx };
     // The mint URL must be known before the recipe is written, and
     // the recipe is answered by this same server: bind first, then
@@ -137,9 +161,42 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
             post(|| async { axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": false, "address": "http://worker.test" })) }),
         )
         .route(
+            "/v1/signal/get_held",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let rows = rows_srv.clone();
+                async move { axum::Json(json!({ "row": rows.lock().unwrap().get(req["token"].as_str().unwrap()).cloned() })) }
+            }),
+        )
+        .route(
+            "/v1/door/park_fire",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                use axum::response::IntoResponse;
+                use std::sync::atomic::Ordering::SeqCst;
+                let parked = parked_srv.clone();
+                park_asked_srv.fetch_add(1, SeqCst);
+                let down = park_down_srv.load(SeqCst);
+                async move {
+                    if down {
+                        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "the queue's database is out of reach").into_response();
+                    }
+                    parked.lock().unwrap().push(req);
+                    axum::Json(json!("parked")).into_response()
+                }
+            }),
+        )
+        .route(
             "/v1/access/listener-resolve",
             post(move |State(_s): State<S>, axum::Json(req): axum::Json<Value>| async move {
                 assert_eq!(req["service"], "fakechat");
+                let connect = json!({
+                    "url": mint_url,
+                    "method": "POST",
+                    "auth": [{ "kind": "header", "name": "Authorization",
+                               "value": "Bearer {appToken}" }],
+                    "captures": [{ "name": "url", "path": "url" }]
+                });
+                let replies = json!([{ "whenField": "envelope_id",
+                                       "frame": "{\"envelope_id\":\"{value}\"}" }]);
                 axum::Json(json!({
                     "values": { "token": "tok-api" },
                     "auth": [{ "kind": "header", "name": "Authorization",
@@ -149,22 +206,30 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
                     // account-scoped subscriber is matched against on
                     // a multi-account socket.
                     "provider_account": "T1",
+                    // Two topics minting their socket with the same
+                    // call, so they ride one socket, each saying which
+                    // frames are its own.
                     "events": {
                         "messages": {
                             "fields": { "type": "type", "text": "text",
                                         "channel": "channel" },
                             "account": { "value": "team", "path": "team_id" },
                             "socket": {
-                                "connect": {
-                                    "url": mint_url,
-                                    "method": "POST",
-                                    "auth": [{ "kind": "header", "name": "Authorization",
-                                               "value": "Bearer {appToken}" }],
-                                    "captures": [{ "name": "url", "path": "url" }]
-                                },
-                                "replies": [{ "whenField": "envelope_id",
-                                              "frame": "{\"envelope_id\":\"{value}\"}" }],
+                                "connect": connect,
+                                "replies": replies,
                                 "eventPath": "payload.event",
+                                "frames": [{ "field": "payload.event", "op": "exists" }],
+                                "multiAccount": multi_account
+                            }
+                        },
+                        "clicks": {
+                            "fields": { "action": "action" },
+                            "account": { "value": "team", "path": "team_id" },
+                            "socket": {
+                                "connect": connect,
+                                "replies": replies,
+                                "eventPath": "payload",
+                                "frames": [{ "field": "kind", "op": "eq", "value": "click" }],
                                 "multiAccount": multi_account
                             }
                         }
@@ -188,7 +253,7 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
         )
         .with_state(state);
     tokio::spawn(async move { axum::serve(listener, weft_broker_client::line::server::with_line(app)).await.unwrap() });
-    (base, FakeBroker { mint_auth_seen, mint_open: open_tx })
+    (base, FakeBroker { mint_auth_seen, mint_open: open_tx, parked, park_down, park_asked, rows })
 }
 
 async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
@@ -263,15 +328,19 @@ async fn register_subscription(
     spec: weft_core::primitive::SignalSpec,
 ) {
     // Brought up from its row, the way a restarted listener does.
-    let row = json!({
-        "token": token, "tenant_id": "tenant-a", "for_instance": null, "node_id": "node-1",
-        "spec_json": serde_json::to_string(&spec).unwrap(), "is_resume": false, "run_id": null,
-        "surface_kind": "internal", "mount_path": null, "mount_methods": [], "auth_kind": "none",
-        "auth_config": null, "kind_state": {}, "kind_state_seq": 1, "holds": true, "serving": null
-    });
-    bring_up(&rig.state, serde_json::from_value(row).unwrap(), weft_core::signal::listener_protocol::StartMode::Restore)
+    bring_up(&rig.state, serde_json::from_value(subscription_row(token, &spec)).unwrap(), weft_core::signal::listener_protocol::StartMode::Restore)
         .await
         .expect("registration succeeds");
+}
+
+/// The row a subscription's signal has in the database.
+fn subscription_row(token: &str, spec: &weft_core::primitive::SignalSpec) -> Value {
+    json!({
+        "token": token, "tenant_id": "tenant-a", "for_instance": null, "node_id": "node-1",
+        "spec_json": serde_json::to_string(spec).unwrap(), "is_resume": false, "run_id": null,
+        "surface_kind": "internal", "mount_path": null, "mount_methods": [], "auth_kind": "none",
+        "auth_config": null, "kind_state": {}, "kind_state_seq": 1, "holds": true, "serving": null
+    })
 }
 
 async fn run_scenario() {
@@ -478,12 +547,290 @@ async fn run_multi_account_scenario() {
     assert_eq!(fires.len(), 4, "nothing else fired");
 }
 
+// One credential, one socket. Two topics of one connection and a second
+// connection holding the same app credential all ride ONE socket: the
+// gateway hands each frame to one open socket, so a second socket would
+// take frames from the first. Each frame reaches the subscriptions of
+// the topic that declares it, on every connection, and is acknowledged
+// once; a frame no topic takes starts nothing.
+weft_core::stress_test!(
+    name: topics_and_connections_on_one_credential_share_one_socket,
+    runs: 4,
+    worker_threads: 4,
+    async fn body() {
+        run_shared_credential_scenario().await;
+    }
+);
+
+async fn run_shared_credential_scenario() {
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let messages_token = format!("sig-messages-{run_id}");
+    let clicks_token = format!("sig-clicks-{run_id}");
+    let other_token = format!("sig-other-{run_id}");
+    let gateway = spawn_gateway().await;
+    let (broker_base, broker) = spawn_broker(gateway.url.clone(), false, false).await;
+    let rig = rig(&run_id, broker_base);
+
+    // The fake broker answers the same app credential for every
+    // connection: two connections of one app.
+    let access = Access::new(uuid::Uuid::new_v4().to_string(), "fakechat", None);
+    let other_access = Access::new(uuid::Uuid::new_v4().to_string(), "fakechat", None);
+    for (token, access, topic) in
+        [(&messages_token, &access, "messages"), (&clicks_token, &access, "clicks"), (&other_token, &other_access, "messages")]
+    {
+        register_subscription(&rig, token, to_spec(ProviderEvents::new(access, topic, Vec::new()))).await;
+    }
+    // The socket opens once all three have joined, as in the
+    // multi-account scenario.
+    let joined = |token: &str| rig.state.registry.get(token).is_some_and(|sig| sig.serving.lock().transport.is_some());
+    wait_until(|| [&messages_token, &clicks_token, &other_token].into_iter().all(|t| joined(t)), "all three joining the socket").await;
+    broker.mint_open.send(true).unwrap();
+
+    let message = |envelope: &str, text: &str| {
+        json!({ "envelope_id": envelope, "payload": { "event": { "type": "message", "channel": "C1", "text": text } } }).to_string()
+    };
+    gateway.downlink.send(message("env-1", "first")).await.unwrap();
+    gateway.downlink.send(json!({ "kind": "click", "envelope_id": "env-2", "payload": { "action": "approve" } }).to_string()).await.unwrap();
+    // No topic takes this one: acknowledged, and nothing fires.
+    gateway.downlink.send(json!({ "kind": "typing", "envelope_id": "env-3" }).to_string()).await.unwrap();
+    gateway.downlink.send(message("env-4", "last")).await.unwrap();
+
+    wait_until(|| rig.doors.fired.lock().unwrap().len() >= 5, "the five expected fires").await;
+    wait_until(|| gateway.received.lock().unwrap().len() >= 4, "the four acks").await;
+    {
+        let fires = rig.doors.fired.lock().unwrap();
+        let of = |token: &str| -> Vec<Value> {
+            fires.iter().filter(|f| f.token == Value::String(token.to_string())).map(|f| f.payload.clone()).collect()
+        };
+        let both_messages =
+            vec![json!({ "type": "message", "channel": "C1", "text": "first" }), json!({ "type": "message", "channel": "C1", "text": "last" })];
+        assert_eq!(of(&messages_token), both_messages, "every message frame reaches the messages subscription");
+        assert_eq!(of(&other_token), both_messages, "and the one of the other connection on the same credential");
+        assert_eq!(of(&clicks_token), vec![json!({ "action": "approve" })], "the click reaches the clicks subscription alone");
+        assert_eq!(fires.len(), 5, "nothing else fired");
+    }
+    assert_eq!(gateway.opened.load(std::sync::atomic::Ordering::SeqCst), 1, "one socket for the one credential");
+    assert_eq!(broker.mint_auth_seen.lock().unwrap().len(), 1, "minted once");
+    let mut acks = gateway.received.lock().unwrap().clone();
+    acks.sort();
+    let expected: Vec<String> = (1..=4).map(|n| format!(r#"{{"envelope_id":"env-{n}"}}"#)).collect();
+    assert_eq!(acks, expected, "each frame acknowledged once");
+}
+
+// One subscription whose worker does not answer holds up its own events
+// and nothing else on the socket it shares: the frames behind its event
+// are read, acknowledged and handed to the other subscription meanwhile.
+// Its own events wait in order, a few of them here; one more than that
+// goes to its trigger's queue in the database, so none is dropped.
+weft_core::stress_test!(
+    name: a_slow_subscription_holds_up_no_other_on_its_socket,
+    runs: 3,
+    worker_threads: 4,
+    async fn body() {
+        run_slow_subscription_scenario().await;
+    }
+);
+
+async fn run_slow_subscription_scenario() {
+    use weft_listener::event_queue::QUEUED_AT_MOST;
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let messages_token = format!("sig-messages-{run_id}");
+    let clicks_token = format!("sig-clicks-{run_id}");
+    let gateway = spawn_gateway().await;
+    let (broker_base, broker) = spawn_broker(gateway.url.clone(), false, false).await;
+    let rig = rig(&run_id, broker_base);
+    let access = Access::new(uuid::Uuid::new_v4().to_string(), "fakechat", None);
+    for (token, topic) in [(&messages_token, "messages"), (&clicks_token, "clicks")] {
+        register_subscription(&rig, token, to_spec(ProviderEvents::new(&access, topic, Vec::new()))).await;
+    }
+    let joined = |token: &str| rig.state.registry.get(token).is_some_and(|sig| sig.serving.lock().transport.is_some());
+    wait_until(|| joined(&messages_token) && joined(&clicks_token), "both joining the socket").await;
+    // The clicks' worker takes no event until let through.
+    *rig.doors.held_back.lock().unwrap() = Some(clicks_token.clone());
+    broker.mint_open.send(true).unwrap();
+
+    let click = |n: usize| json!({ "kind": "click", "envelope_id": format!("click-{n}"), "payload": { "action": format!("a{n}") } }).to_string();
+    let fired_for = |token: &str| -> Vec<Value> {
+        rig.doors.fired.lock().unwrap().iter().filter(|f| f.token == *token).map(|f| f.payload.clone()).collect()
+    };
+    gateway.downlink.send(click(0)).await.unwrap();
+    gateway
+        .downlink
+        .send(json!({ "envelope_id": "message-1", "payload": { "event": { "type": "message", "channel": "C1", "text": "behind the click" } } }).to_string())
+        .await
+        .unwrap();
+    wait_until(|| fired_for(&messages_token).len() == 1, "the message behind a click nobody takes").await;
+    wait_until(|| gateway.received.lock().unwrap().iter().any(|ack| ack.contains("message-1")), "its acknowledgement").await;
+    wait_until(|| rig.doors.asked.load(std::sync::atomic::Ordering::SeqCst) == 2, "the click reaching its worker").await;
+    assert!(fired_for(&clicks_token).is_empty(), "the click is still on its way to its worker");
+
+    // One click is being handed over; the queue here keeps the next
+    // QUEUED_AT_MOST, and the two after those go to the trigger's queue.
+    let more = QUEUED_AT_MOST + 2;
+    for n in 1..=more {
+        gateway.downlink.send(click(n)).await.unwrap();
+    }
+    wait_until(|| broker.parked.lock().unwrap().len() == 2, "the two clicks past the queue, in their trigger's queue").await;
+    {
+        let parked = broker.parked.lock().unwrap();
+        let actions: Vec<&Value> = parked.iter().map(|p| &p["fire"]["payload"]["action"]).collect();
+        assert_eq!(actions, [&json!(format!("a{}", more - 1)), &json!(format!("a{more}"))]);
+        assert!(parked.iter().all(|p| p["token"] == clicks_token.as_str()), "{parked:?}");
+    }
+    wait_until(|| gateway.received.lock().unwrap().len() == more + 2, "every frame acknowledged").await;
+
+    *rig.doors.held_back.lock().unwrap() = None;
+    wait_until(|| fired_for(&clicks_token).len() == QUEUED_AT_MOST + 1, "the clicks kept here, handed over").await;
+    let in_order: Vec<Value> = (0..=QUEUED_AT_MOST).map(|n| json!({ "action": format!("a{n}") })).collect();
+    assert_eq!(fired_for(&clicks_token), in_order, "in the order the socket read them");
+    assert_eq!(gateway.opened.load(std::sync::atomic::Ordering::SeqCst), 1, "on the one socket all along");
+}
+
+/// One subscription to the fake provider's clicks, joined to its socket:
+/// the pieces the queue scenarios below start from.
+struct Clicks {
+    token: String,
+    gateway: FakeGateway,
+    broker: FakeBroker,
+    rig: Rig,
+}
+
+impl Clicks {
+    async fn joined() -> Self {
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
+        let token = format!("sig-clicks-{run_id}");
+        let gateway = spawn_gateway().await;
+        let (broker_base, broker) = spawn_broker(gateway.url.clone(), false, true).await;
+        let rig = rig(&run_id, broker_base);
+        let access = Access::new(uuid::Uuid::new_v4().to_string(), "fakechat", None);
+        let spec = to_spec(ProviderEvents::new(&access, "clicks", Vec::new()));
+        broker.rows.lock().unwrap().insert(token.clone(), subscription_row(&token, &spec));
+        register_subscription(&rig, &token, spec).await;
+        wait_until(|| rig.state.registry.get(&token).is_some_and(|sig| sig.serving.lock().transport.is_some()), "joining the socket").await;
+        Self { token, gateway, broker, rig }
+    }
+
+    async fn click(&self, n: usize) {
+        let frame = json!({ "kind": "click", "envelope_id": format!("click-{n}"), "payload": { "action": format!("a{n}") } });
+        self.gateway.downlink.send(frame.to_string()).await.unwrap();
+    }
+
+    /// The clicks in the trigger's queue, by their action, in the order
+    /// they were put there.
+    fn parked(&self) -> Vec<Value> {
+        self.broker.parked.lock().unwrap().iter().map(|p| p["fire"]["payload"]["action"].clone()).collect()
+    }
+}
+
+// A holder that lets a signal go (it hands it over, or it stops) first has
+// the events it read and still holds put in the trigger's queue, while it
+// still claims the signal: the one being handed to a worker that does not
+// answer, and the ones waiting behind it. They are there, in order, by the
+// time the claim may be let go.
+weft_core::stress_test!(
+    name: a_holder_letting_a_signal_go_hands_on_what_it_read_first,
+    runs: 3,
+    worker_threads: 4,
+    async fn body() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let clicks = Clicks::joined().await;
+        // The worker takes no click, so the first stays on its way to it
+        // and the next three wait in the queue here.
+        *clicks.rig.doors.held_back.lock().unwrap() = Some(clicks.token.clone());
+        for n in 0..4 {
+            clicks.click(n).await;
+        }
+        // Frames are read one after another, so the acknowledgement of one
+        // more (which nobody takes) says the four clicks are all in.
+        let after = json!({ "envelope_id": "message-1", "payload": { "event": { "type": "message", "channel": "C1", "text": "after the clicks" } } });
+        clicks.gateway.downlink.send(after.to_string()).await.unwrap();
+        wait_until(|| clicks.gateway.received.lock().unwrap().iter().any(|ack| ack.contains("message-1")), "the frame after the clicks acknowledged").await;
+        wait_until(|| clicks.rig.doors.asked.load(SeqCst) == 1, "the first click reaching its worker").await;
+        assert!(clicks.parked().is_empty(), "nothing is in the trigger's queue yet");
+
+        weft_listener::hold::stop_and_hand_on(&clicks.rig.state, std::slice::from_ref(&clicks.token)).await;
+        assert_eq!(clicks.parked(), [json!("a0"), json!("a1"), json!("a2"), json!("a3")], "all four, in order, before the claim goes");
+        assert!(clicks.rig.doors.fired.lock().unwrap().is_empty(), "none was taken by the worker");
+        assert!(clicks.rig.state.registry.get(&clicks.token).is_none(), "and the signal runs here no more");
+    }
+);
+
+// A process that holds every connection itself (a local install's) lets
+// its holder go BEFORE its own stop begins: by the time `stopping` has
+// begun, and its broker with it starts winding down, the events it read
+// and still held are all in their trigger's queue.
+weft_core::stress_test!(
+    name: a_process_that_holds_everything_hands_on_before_its_stop_begins,
+    runs: 3,
+    worker_threads: 4,
+    async fn body() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let clicks = Clicks::joined().await;
+        let holder = weft_listener::hold::StopsLast::new();
+        tokio::spawn(holder.hold(clicks.rig.state.clone()));
+        *clicks.rig.doors.held_back.lock().unwrap() = Some(clicks.token.clone());
+        for n in 0..4 {
+            clicks.click(n).await;
+        }
+        let after = json!({ "envelope_id": "message-1", "payload": { "event": { "type": "message", "channel": "C1", "text": "after the clicks" } } });
+        clicks.gateway.downlink.send(after.to_string()).await.unwrap();
+        wait_until(|| clicks.gateway.received.lock().unwrap().iter().any(|ack| ack.contains("message-1")), "the frame after the clicks acknowledged").await;
+        wait_until(|| clicks.rig.doors.asked.load(SeqCst) == 1, "the first click reaching its worker").await;
+
+        // The process's stop, as the runtime builds it: told, then the
+        // holder lets go, and only then does the stop begin.
+        let stopping = weft_task_store::stopping::Stopping::new();
+        let told = Arc::new(tokio::sync::Notify::new());
+        tokio::spawn({
+            let (told, holder, stopping) = (told.clone(), holder.clone(), stopping.clone());
+            async move {
+                told.notified().await;
+                holder.let_go(std::future::pending()).await;
+                stopping.begin();
+            }
+        });
+        assert!(!stopping.has_begun());
+        told.notify_one();
+        stopping.begun().await;
+        assert_eq!(clicks.parked(), [json!("a0"), json!("a1"), json!("a2"), json!("a3")], "all four, in order, before the stop begins");
+        assert!(clicks.rig.state.registry.get(&clicks.token).is_none(), "and the signal runs here no more");
+    }
+);
+
+// An event that can be neither handed to its worker nor put in its
+// trigger's queue is tried again, the same one, until one of the two
+// takes it: the one behind it waits, and neither is dropped.
+weft_core::stress_test!(
+    name: an_event_nothing_takes_is_tried_again_until_it_is_taken,
+    runs: 2,
+    worker_threads: 4,
+    async fn body() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let clicks = Clicks::joined().await;
+        clicks.rig.doors.failing.store(true, SeqCst);
+        clicks.broker.park_down.store(true, SeqCst);
+        clicks.click(0).await;
+        clicks.click(1).await;
+        wait_until(|| clicks.gateway.received.lock().unwrap().len() == 2, "both clicks acknowledged").await;
+        wait_until(|| clicks.broker.park_asked.load(SeqCst) >= 1, "the first click refused by its trigger's queue").await;
+        assert!(clicks.parked().is_empty());
+
+        clicks.broker.park_down.store(false, SeqCst);
+        wait_until(|| clicks.parked().len() == 2, "both clicks in their trigger's queue").await;
+        assert_eq!(clicks.parked(), [json!("a0"), json!("a1")], "the first one first");
+    }
+);
+
 /// The project's worker, as the listener hands it events: records each
-/// one, and, while `failing`, cannot be reached.
+/// one, and, while `failing`, cannot be reached. It takes no event of
+/// the signal `held_back` names until that is cleared.
 #[derive(Default)]
 struct FakeDoors {
     fired: Mutex<Vec<weft_core::door_fire::DoorFire>>,
     failing: std::sync::atomic::AtomicBool,
+    held_back: Mutex<Option<String>>,
+    /// How many events it was handed, taken or not.
+    asked: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -491,6 +838,10 @@ impl weft_listener::fire_sink::WorkerDoors for FakeDoors {
     async fn fire(&self, _: uuid::Uuid, address: &str, fire: &weft_core::door_fire::DoorFire) -> anyhow::Result<weft_core::door_fire::Fired> {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("no worker answers at {address}");
+        }
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        while self.held_back.lock().unwrap().as_deref() == Some(fire.token.as_str()) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         self.fired.lock().unwrap().push(fire.clone());
         Ok(weft_core::door_fire::Fired::Started { run_id: weft_core::door_fire::run_of_fire(fire.fire_id) })

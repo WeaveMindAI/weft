@@ -984,7 +984,8 @@ fn check_generator_wiring(project: &ProjectDefinition, d: &mut Vec<Diagnostic>) 
 fn check_graph_shape(project: &ProjectDefinition, d: &mut Vec<Diagnostic>) {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
     use weft_core::frames::Located;
-    use weft_core::project::places;
+    use weft_core::project::graph::GraphView;
+    use weft_core::project::{places, GroupBoundaryRole};
 
     // The graph as it RUNS, over places: a body is one place per call of
     // it, so two sites including the same file are two copies and never
@@ -1006,6 +1007,21 @@ fn check_graph_shape(project: &ProjectDefinition, d: &mut Vec<Diagnostic>) {
     }
     for scope in &scopes {
         outgoing.entry(scope.clone()).or_default().extend(places::members_in(&graph, &scope.id, &scope.path));
+    }
+    // A loop launches once every input is there, and all it hands out comes
+    // from what it launched: its start leads to its end whether or not the
+    // body wires the two, so a loop reading back its own result waits on
+    // itself.
+    for start in &every {
+        let Some(boundary) = graph.node(&start.id).and_then(|node| node.group_boundary.as_ref()) else { continue };
+        if boundary.role != GroupBoundaryRole::In || !graph.is_loop(&boundary.group_id) {
+            continue;
+        }
+        let end = project.nodes.iter().find(|node| node.group_boundary.as_ref()
+            .is_some_and(|b| b.role == GroupBoundaryRole::Out && b.group_id == boundary.group_id));
+        if let Some(end) = end {
+            outgoing.entry(start.clone()).or_default().push(Located::new(end.id.clone(), start.path.clone()));
+        }
     }
     let spell = |place: &Located| weft_core::project::group_address(project, &place.id, &place.path);
     let anchor = |place: &Located| -> (Option<&str>, Span) {

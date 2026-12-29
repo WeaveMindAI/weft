@@ -60,6 +60,13 @@ pub trait UploadPlane: Send + Sync {
     /// Whether `error` is a request cut off on the way (a dropped
     /// connection, a timeout) rather than an answer.
     fn interrupted(&self, error: &anyhow::Error) -> bool;
+    /// Why the bucket answered a part's PUT with the HTTP `status`, in
+    /// words a person can act on, when this caller can find out (a
+    /// bucket's own answer to a failed write is often only the status):
+    /// `None` when it can tell no more. Asked only once a PUT was refused.
+    async fn why_part_refused(&self, _status: u16) -> Option<String> {
+        None
+    }
 }
 
 /// What an upload is begun as: an asset, found by its content, or a file
@@ -161,7 +168,11 @@ impl<P: UploadPlane> ContentStore<P> {
     async fn put_part(&self, key: &str, part: &PresignedPart, body: &[u8]) -> Result<()> {
         let resp = self.http.put(&part.url).body(body.to_vec()).send().await.context("PUT asset part to bucket")?;
         if !resp.status().is_success() {
-            bail!("asset part PUT failed: HTTP {}", resp.status());
+            let status = resp.status();
+            match self.plane.why_part_refused(status.as_u16()).await {
+                Some(why) => bail!("the file store refused part of an upload (HTTP {status}): {why}"),
+                None => bail!("asset part PUT failed: HTTP {status}"),
+            }
         }
         let etag = resp
             .headers()
@@ -567,6 +578,8 @@ mod tests {
         /// The looks at the file that find nothing before it is there;
         /// `None`, it never is.
         stored_after: Option<u32>,
+        /// What it says of a part the bucket refused.
+        why_refused: Option<&'static str>,
         looks: Mutex<u32>,
         calls: Mutex<Vec<String>>,
     }
@@ -580,6 +593,7 @@ mod tests {
                 refuse: None,
                 completing: false,
                 stored_after: None,
+                why_refused: None,
                 looks: Mutex::new(0),
                 calls: Mutex::new(Vec::new()),
             }
@@ -659,6 +673,9 @@ mod tests {
         fn interrupted(&self, _error: &anyhow::Error) -> bool {
             false
         }
+        async fn why_part_refused(&self, status: u16) -> Option<String> {
+            self.why_refused.map(|why| format!("{why} ({status})"))
+        }
     }
 
     fn sha(bytes: &[u8]) -> String {
@@ -679,6 +696,23 @@ mod tests {
     fn the_completing_wait_doubles_caps_and_ends() {
         let waits: Vec<u64> = (0..).map_while(completing_wait).map(|d| d.as_secs()).collect();
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30, 30]);
+    }
+
+    /// A part the bucket refuses fails the upload with what the caller
+    /// could find out about why, and with the bare status when it could
+    /// find out nothing.
+    #[tokio::test]
+    async fn a_refused_part_says_why_when_the_caller_can_tell() {
+        let bucket = Arc::new(Bucket::default());
+        bucket.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (base, server) = serve(bucket.clone()).await;
+        let told = ContentStore::new(FakePlane { why_refused: Some("its disk is full"), ..FakePlane::new(&base, fresh(4)) });
+        let err = format!("{:#}", upload(&told, &sha(b"abcd"), b"abcd").await.unwrap_err());
+        assert!(err.contains("the file store refused part of an upload (HTTP 409 Conflict): its disk is full (409)"), "{err}");
+        let untold = ContentStore::new(FakePlane::new(&base, fresh(4)));
+        let err = format!("{:#}", upload(&untold, &sha(b"abcd"), b"abcd").await.unwrap_err());
+        server.abort();
+        assert!(err.contains("asset part PUT failed: HTTP 409 Conflict"), "{err}");
     }
 
     /// A new content goes up part by part, straight from the stream, and

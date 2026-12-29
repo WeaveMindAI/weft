@@ -201,6 +201,27 @@ pub fn database_unreachable(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether `e` failed because the database did not take the call: too
+/// busy to give it a connection ([`busy`]), or out of reach
+/// ([`database_unreachable`]), anywhere in its chain. Nothing of the call
+/// itself is to blame, and the same call goes through once the database
+/// answers. A call that got no connection is said as what kept it
+/// (`crate::throttle::no_connection`: a busy database as capacity, an
+/// unreachable one as unreachable), so every wait on the database that
+/// goes through here is in the log, at most once a minute.
+/// The one place that decides it: for an answer, for a wait, and for a
+/// task given back instead of failed (`crate::executor`).
+// SYNC: database_did_not_take <-> crates/weft-core/src/install.rs (asks_again)
+pub fn database_did_not_take(e: &anyhow::Error) -> bool {
+    if !(database_busy(e) || database_unreachable(e)) {
+        return false;
+    }
+    if let Some(why) = database_no_connection(e) {
+        crate::throttle::no_connection(why);
+    }
+    true
+}
+
 /// Why the database refused to open a connection, when waiting may help:
 /// it was full (53300), starting, stopping, or out of reach. `None` for a
 /// refusal that comes back the same every time (a wrong password, a

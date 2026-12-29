@@ -72,6 +72,26 @@ upload: its length is signed into its link, so the pass-through reads it
 whole and sends it with that exact length. A redirect goes back to the
 browser as it is.
 
+Anybody who can reach your site can send a part, because the install only
+checks a part's link once the part gets there. So the pass-through counts
+the bytes of every part it is holding and stops at 525 MiB, the largest part
+weft signs. A part is in memory once, from its first byte until the install
+took it. A part that would take the count past the limit answers 503, and
+the page sends it again. If your server has less memory to spare, set
+`uploadMemoryBytes`:
+
+```ts
+const pass = weftPassThrough({
+	dispatcher: () => env.WEFT_DISPATCHER_URL,
+	uploadMemoryBytes: 64 * 1024 * 1024,
+});
+```
+
+A page sends four parts at once and a part is 8 MiB, so 64 MiB is two
+visitors uploading at full speed. A part only gets larger than 8 MiB for a
+file past 78 GiB, and one that is larger than what you set answers 413
+naming the setting.
+
 If your project's visitor address is your site (`https://shop.example/weft`),
 the links to its files point at your site too, and come back through this
 route. The signature in a link is what lets it in, so it needs no token.
@@ -119,8 +139,12 @@ happens at least once an hour. It keeps a session id and sends it as the
 conversation back from its own storage; each connection is a run of its own.
 It stops when the page calls `close()`, when the program closes the socket
 with code `4000` (a run that simply ends closes with `1000`, which only ends
-that connection), or when the route refuses the `headers` it was given with
-a 4xx. Give it `headers` (an instance token) on a route that checks callers:
+that connection), when the route refuses the `headers` it was given with
+a 4xx, or when the address cannot work from the page at all (an `http`
+address on an `https` page is the usual one; an `http` address on this
+machine, like `http://localhost:14111`, is fine). `onEnd` gets the reason
+each time. A connection that closes without ever opening is tried
+again, and `onDrop` gets the address that was tried. Give it `headers` (an instance token) on a route that checks callers:
 a browser cannot put them on a socket's opening request, so it asks for the
 socket's address with a plain `GET` carrying them first. A socket goes to
 the install's public address (`WEFT_PUBLIC_URL`), not through the

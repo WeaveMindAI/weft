@@ -29,6 +29,8 @@
 //       separate pnpm workspace with no dependency between the two, so
 //       the TS shape is restated rather than imported)
 
+import { readClearAllAnswer, type ClearAllAnswer } from './clearAll';
+
 export interface FormFieldRender {
   component: string;
   source?: 'static' | 'input';
@@ -497,27 +499,27 @@ export async function cancelRun(task: PendingTask): Promise<void> {
 /// Clear all visible tasks for one api_token. Cancels every
 /// distinct run this token sees (one cancel per run, not
 /// per task). Same scope rule as cancelRun: token must be
-/// ≥ project-scoped.
-export async function clearAll(token: ApiToken): Promise<{
-  runsCancelled: number;
-  entrySignalsDropped: number;
-}> {
+/// ≥ project-scoped. The install tries every project: when some could
+/// not be cleared it answers 409 or 500 with the same body, the counts
+/// of what did go and each project that stayed, which is an answer
+/// here and never a throw.
+export async function clearAll(token: ApiToken): Promise<ClearAllAnswer> {
   const url = `${token.dispatcherUrl}/signal-token/signals`;
   const resp = await fetch(url, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${token.token}` },
   });
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(`HTTP ${resp.status}: ${text}`);
+  const text = await resp.text();
+  if (resp.ok || resp.status === 409 || resp.status === 500) {
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = undefined;
+    }
+    const answer = readClearAllAnswer(body);
+    if (answer) return answer;
   }
-  const body = (await resp.json()) as {
-    runIdsCancelled?: number;
-    entrySignalsDropped?: number;
-  };
-  return {
-    runsCancelled: body.runIdsCancelled ?? 0,
-    entrySignalsDropped: body.entrySignalsDropped ?? 0,
-  };
+  throw new Error(`HTTP ${resp.status}: ${text}`);
 }
 

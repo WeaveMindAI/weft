@@ -162,18 +162,66 @@ pub enum PackageManager {
     Brew,
 }
 
-/// One manager's packages, by distro: `default`, or a `<distro>_<major>`
-/// key (`debian_12`, `ubuntu_24_04`) for a distro whose package names
-/// differ.
+/// One manager's packages, by distro: `default`, or the key of one
+/// release ([`distro_key`]: `debian_12`, `ubuntu_24_04`) for a distro
+/// whose package names differ.
 pub type DistroPackages = BTreeMap<String, Vec<String>>;
 
 /// The distro key every manager may fill when the package names do not
 /// change between distros.
 pub const DEFAULT_DISTRO: &str = "default";
 
+/// How a distro key is written, for every message that asks for one.
+pub const DISTRO_KEY_SHAPE: &str = "the system's ID from its /etc/os-release, an underscore, and the release its VERSION_ID \
+     names: the first number, or the first two for ubuntu and alpine, joined by an underscore (debian_13, rocky_9, \
+     ubuntu_24_04, alpine_3_20)";
+
+/// How many numbers of a system's `VERSION_ID` name a release whose
+/// packages can differ: Ubuntu's and Alpine's releases are a major and a
+/// minor (`24.04`, `3.20`), every other system's the major alone (Rocky
+/// `9.4` is release 9).
+fn release_numbers(id: &str) -> usize {
+    match id {
+        "ubuntu" | "alpine" => 2,
+        _ => 1,
+    }
+}
+
+/// The key of the release `version` of the system `id`
+/// (`/etc/os-release`'s `ID` and `VERSION_ID`, or what an image's tag
+/// says of them): `rocky`, `9.4` gives `rocky_9`; `alpine`, `3.20.1`
+/// gives `alpine_3_20`. `None` when `version` does not say the whole
+/// release (`alpine`, `3`). The one spelling: a machine's own
+/// ([`System::from_os_release`]), an image's read off its tag, and the
+/// keys a node and a project write ([`check_distro_key`]) all go through
+/// here, so they agree.
+pub fn distro_key(id: &str, version: &str) -> Option<String> {
+    let numbers: Vec<&str> = version.split(['.', '_']).take(release_numbers(id)).collect();
+    let whole = numbers.len() == release_numbers(id) && numbers.iter().all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    (whole && !id.is_empty()).then(|| format!("{id}_{}", numbers.join("_")))
+}
+
+/// Whether `key` names one release of a system under a manager, spelled
+/// as [`distro_key`] spells it. `Err` says the shape, and the right
+/// spelling when `key` names a release more finely than that
+/// (`rocky_9_4` for `rocky_9`): such a key would match no system.
+pub fn check_distro_key(key: &str) -> Result<(), String> {
+    let allowed = key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    let leads = key.starts_with(|c: char| c.is_ascii_lowercase());
+    // The version starts at the first `_` a digit follows.
+    let version_at = key.as_bytes().windows(2).position(|pair| pair[0] == b'_' && pair[1].is_ascii_digit());
+    let not_a_key = || format!("{key:?} is not a distro key: write {DISTRO_KEY_SHAPE}");
+    let Some(at) = version_at.filter(|_| allowed && leads && key != DEFAULT_DISTRO) else { return Err(not_a_key()) };
+    match distro_key(&key[..at], &key[at + 1..]) {
+        Some(spelled) if spelled == key => Ok(()),
+        Some(spelled) => Err(format!("{key:?} names a release more finely than weft tells them apart, so it would match no system: write {spelled:?}")),
+        None => Err(not_a_key()),
+    }
+}
+
 impl Need {
-    /// The packages that meet this need on `manager` for `distro` (its
-    /// `<distro>_<major>` key, when known): that distro's entry, else the
+    /// The packages that meet this need on `manager` for `distro` (its key
+    /// as [`distro_key`] spells it, when known): that distro's entry, else the
     /// manager's `default`, else none.
     pub fn packages_for(&self, manager: PackageManager, distro: Option<&str>) -> Option<&[String]> {
         let table = self.install.get(&manager)?;
@@ -256,8 +304,8 @@ impl System {
     }
 
     /// The system an `/etc/os-release` describes: its `ID`, else the first
-    /// of its `ID_LIKE` that a manager serves, with `<ID>_<VERSION_ID>` (dots
-    /// made underscores) as the distro key.
+    /// of its `ID_LIKE` that a manager serves, with the key of its `ID`
+    /// and `VERSION_ID` ([`distro_key`]) as the distro key.
     pub fn from_os_release(release: &str) -> Result<Self, String> {
         let field = |name: &str| {
             release.lines().find_map(|line| line.strip_prefix(&format!("{name}="))).map(|v| v.trim().trim_matches('"').to_string())
@@ -273,7 +321,7 @@ impl System {
         let manager = std::iter::once(id.as_str()).chain(like.split_whitespace()).find_map(manager_of).ok_or_else(|| {
             format!("this system ({}) has no package manager weft installs with (apt, dnf, apk, brew)", if id.is_empty() { "unknown" } else { &id })
         })?;
-        let distro = field("VERSION_ID").filter(|_| !id.is_empty()).map(|version| format!("{id}_{}", version.replace('.', "_")));
+        let distro = field("VERSION_ID").and_then(|version| distro_key(&id, &version));
         Ok(Self { manager, distro })
     }
 
@@ -511,6 +559,33 @@ mod tests {
         assert!(!need(&["false"]).is_met());
         assert!(!need(&["weft-no-such-program-anywhere"]).is_met());
         assert!(!need(&[]).is_met());
+    }
+
+    /// A release has one key, whoever spells it: a machine's own
+    /// `/etc/os-release` gives the key a node writes for it, and a key
+    /// that names a release more finely is refused with the right one,
+    /// since it would match no system.
+    #[test]
+    fn a_release_has_one_key_whoever_spells_it() {
+        let key = |id: &str, version: &str| System::from_os_release(&format!("ID={id}\nVERSION_ID=\"{version}\"\n")).unwrap().distro;
+        for (id, version, spelled) in [
+            ("rocky", "9.4", "rocky_9"),
+            ("alpine", "3.20.1", "alpine_3_20"),
+            ("ubuntu", "24.04", "ubuntu_24_04"),
+            ("debian", "13", "debian_13"),
+            ("fedora", "41", "fedora_41"),
+        ] {
+            assert_eq!(key(id, version).as_deref(), Some(spelled));
+            assert_eq!(distro_key(id, version).as_deref(), Some(spelled));
+            assert_eq!(check_distro_key(spelled), Ok(()), "{spelled}");
+        }
+        let finer = check_distro_key("rocky_9_4").unwrap_err();
+        assert!(finer.contains("write \"rocky_9\""), "{finer}");
+        assert!(check_distro_key("alpine_3_20_1").unwrap_err().contains("write \"alpine_3_20\""));
+        for half in ["alpine_3", "ubuntu_24", "debian", "default", "Debian_13"] {
+            assert!(check_distro_key(half).unwrap_err().contains("is not a distro key"), "{half}");
+        }
+        assert_eq!(distro_key("alpine", "3"), None, "an Alpine release is a major and a minor");
     }
 
     #[test]

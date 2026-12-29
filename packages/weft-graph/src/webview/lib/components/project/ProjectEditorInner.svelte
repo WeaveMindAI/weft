@@ -2023,7 +2023,6 @@
 								id: `${loopId}-synth-${inFiring.framesKey}`,
 								nodeId: loopId,
 								status,
-								pulseId: inFiring.pulseId,
 								error: outFiring?.error ?? inFiring.error,
 								startedAt: inFiring.startedAt,
 								completedAt: outFiring?.completedAt ?? inFiring.completedAt,
@@ -2049,8 +2048,6 @@
 								// summed figure alone would read as the full price.
 								costUnknown: allRelated.some((e) => e.costUnknown),
 								credentialOwner: credentialOwner(allRelated),
-								logs: [],
-								runId: inFiring.runId,
 								frames: inFiring.frames,
 								framesKey: inFiring.framesKey,
 							};

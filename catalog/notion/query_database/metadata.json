@@ -1,7 +1,7 @@
 {
   "type": "NotionQueryDatabase",
   "label": "Notion: Query Database",
-  "description": "Read rows out of a Notion database, with Notion's own filter and sort JSON. Emits the raw page objects.",
+  "description": "Read rows out of a Notion database, with Notion's own filter and sort JSON. Emits the raw page objects. One call reads one page of at most `pageSize` rows; to read the next, wire `nextPageToken` into the next call's `pageToken` while `hasMore` is true. A page over the 100 KB a wire carries fails the node, catchable by `_error`: lower `pageSize`.",
   "tags": [
     "notion",
     "database",
@@ -67,16 +67,23 @@
       "description": "Notion sorts JSON."
     },
     {
-      "name": "limit",
+      "name": "pageSize",
       "type": "Number",
       "default": 100,
       "widget": {
         "kind": "number",
         "min": 1,
-        "max": 1000,
+        "max": 100,
         "step": 1
       },
-      "label": "Max rows"
+      "label": "Page size",
+      "description": "The most rows one page holds (Notion sends at most 100 at once). A page that weighs more than the 100 KB a wire carries fails the node: lower this."
+    },
+    {
+      "name": "pageToken",
+      "type": "String",
+      "label": "Page token",
+      "description": "Where this page starts: empty for the first page, else the `nextPageToken` the previous call handed out (Notion's own cursor). Keep the filter and the sorts the same from one page to the next."
     }
   ],
   "outputs": [
@@ -84,11 +91,22 @@
       "name": "items",
       "type": "List[JsonDict]",
       "narrowable": true,
-      "description": "The matching pages, raw Notion page objects."
+      "description": "This page's matching rows, raw Notion page objects."
     },
     {
       "name": "count",
-      "type": "Number"
+      "type": "Number",
+      "description": "How many rows this page holds."
+    },
+    {
+      "name": "nextPageToken",
+      "type": "String",
+      "description": "Notion's cursor for the next page, to wire into the next call's `pageToken`; empty after the last page."
+    },
+    {
+      "name": "hasMore",
+      "type": "Boolean",
+      "description": "True when Notion has a page after this one."
     }
   ]
 }

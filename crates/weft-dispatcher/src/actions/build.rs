@@ -44,6 +44,10 @@ pub async fn build(state: &DispatcherState, actor: &Actor, project: uuid::Uuid, 
         .ok_or_else(|| BuildFailed::of(StatusCode::NOT_FOUND, crate::authenticator::NO_SUCH_PROJECT.to_string()))?;
     summary.unless_removing().map_err(refused)?;
     let copy = super::versions::copy_of(state, project, request.working_copy).await.map_err(refused)?;
+    // Whether this ask stamped a version: every failure after that is one
+    // of a build that already wrote something.
+    let stamps = request.version.is_none();
+    let after = |e: BuildFailed| if stamps { e.after_writes() } else { e };
     let manifest = match &request.version {
         Some(version) => {
             if request.root {
@@ -63,9 +67,9 @@ pub async fn build(state: &DispatcherState, actor: &Actor, project: uuid::Uuid, 
         }
     };
     let source = VersionSource { manifest, inputs: weft_core::builds::BuildInputs { node_set: request.node_set, assets: Default::default() } };
-    let reach = crate::build::assets::Reach::of(state, project, &source.manifest, Some(&copy)).await.map_err(refused)?;
+    let reach = crate::build::assets::Reach::of(state, project, &source.manifest, Some(&copy)).await.map_err(refused).map_err(after)?;
     let prepare = crate::build::assets::Resolving { reach, run: request.run.clone() };
-    build_and_register(state, project, actor.tenant(), &source, &prepare).await
+    build_and_register(state, project, actor.tenant(), &source, &prepare).await.map_err(after)
 }
 
 /// Build `source` for project `id` of `tenant` and, when every image is
@@ -92,7 +96,11 @@ pub(crate) async fn build_and_register(
     // this build found or built before anything references it
     // (`crate::build::prune::ImageHold`).
     let hold = crate::build::prune::ImageHold::new(&state.pg_pool, id);
-    let (version, hold) = match crate::transition::build_version_gated(state, id, tenant, source, prepare, ask, hold).await? {
+    // From here the ask is taken, which already keeps an older build of
+    // this project from registering: a failure is no longer one of an ask
+    // nothing of which ran.
+    let gated = crate::transition::build_version_gated(state, id, tenant, source, prepare, ask, hold).await.map_err(BuildFailed::after_writes)?;
+    let (version, hold) = match gated {
         crate::build::VersionBuild::Waiting(underway) => return Ok(Built::Underway(underway)),
         crate::build::VersionBuild::Ready { version, hold } => (version, hold),
     };

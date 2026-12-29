@@ -115,6 +115,48 @@ fn find_block_boundary(buf: &[u8]) -> Option<(usize, usize)> {
     [crlf2, lf2, cr2].into_iter().flatten().min_by_key(|(pos, _)| *pos)
 }
 
+/// The most bytes one event may take before its blank line, the cap a
+/// framed stream's unit has: a stream that sends more without ending an
+/// event is not one this trigger can read, and keeping it would grow
+/// without bound.
+const MAX_EVENT_BYTES: usize = weft_core::signal::stream_listen::MAX_UNIT_BYTES;
+
+/// The bytes received and not yet cut into events. Bytes, so a
+/// multi-byte UTF-8 sequence split across two chunks is whole again
+/// before it is decoded.
+#[derive(Default)]
+struct Received(Vec<u8>);
+
+impl Received {
+    fn push(&mut self, chunk: &[u8]) {
+        self.0.extend_from_slice(chunk);
+    }
+
+    /// The next whole block, without its blank line: `Ok(None)` while it
+    /// is still arriving, `Err` with why once more than
+    /// [`MAX_EVENT_BYTES`] came with no blank line to end it.
+    fn next_block(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match find_block_boundary(&self.0) {
+            Some((at, _)) if at > MAX_EVENT_BYTES => Err(oversized(at)),
+            Some((at, delim_len)) => {
+                let mut block: Vec<u8> = self.0.drain(..at + delim_len).collect();
+                block.truncate(at);
+                Ok(Some(block))
+            }
+            None if self.0.len() > MAX_EVENT_BYTES => Err(oversized(self.0.len())),
+            None => Ok(None),
+        }
+    }
+}
+
+fn oversized(n: usize) -> String {
+    format!(
+        "the stream sent {n} bytes without the blank line that ends an event, over the \
+         {MAX_EVENT_BYTES}-byte cap for one event; either this address does not answer a \
+         server-sent-event stream, or one of its events is too large for this trigger"
+    )
+}
+
 /// Parse one SSE message block (the text between two block
 /// boundaries) into a typed message. Returns None if the block
 /// carried no `data:` line (per spec, those blocks are dispatched
@@ -227,12 +269,7 @@ fn spawn_loop(
 
             let connected_at = std::time::Instant::now();
             let mut stream = resp.bytes_stream();
-            // Byte-level buffer so a multi-byte UTF-8 sequence
-            // straddling a chunk boundary is reassembled before
-            // decode. A per-chunk `from_utf8_lossy` would replace
-            // the trailing partial sequence with U+FFFD even though
-            // the next chunk completes it.
-            let mut buffer: Vec<u8> = Vec::new();
+            let mut received = Received::default();
             loop {
                 let chunk = match stream.next().await {
                     Some(Ok(bytes)) => bytes,
@@ -245,12 +282,21 @@ fn spawn_loop(
                         break;
                     }
                 };
-                buffer.extend_from_slice(&chunk);
-                while let Some((pos, delim_len)) = find_block_boundary(&buffer) {
-                    let block_bytes: Vec<u8> = buffer.drain(..pos + delim_len).collect();
-                    // `block_bytes` ends with the delimiter; strip it
-                    // (`pos` bytes precede it) before decode.
-                    let block = match std::str::from_utf8(&block_bytes[..pos]) {
+                received.push(&chunk);
+                loop {
+                    let block_bytes = match received.next_block() {
+                        Ok(Some(block)) => block,
+                        Ok(None) => break,
+                        // Connecting again would read the same stream
+                        // the same way, so the trigger stops with why.
+                        Err(why) => {
+                            warn!(target: "weft_listener::sse_subscribe", %url, token = %ctx.fire.token(), %why, "giving up on this stream");
+                            said.stopped(&why);
+                            ctx.fire.give_up(&why).await;
+                            return;
+                        }
+                    };
+                    let block = match std::str::from_utf8(&block_bytes) {
                         Ok(s) => s,
                         Err(e) => {
                             warn!(
@@ -340,6 +386,47 @@ mod tests {
         // No complete boundary yet: keep buffering.
         assert_eq!(find_block_boundary(b"data: a\n"), None);
         assert_eq!(find_block_boundary(b"data: a\r\n"), None);
+    }
+
+    /// Events come out whole, one per blank line, however the chunks
+    /// were cut, and what is left waits for its own blank line.
+    #[test]
+    fn received_bytes_are_cut_into_events_at_each_blank_line() {
+        let mut received = Received::default();
+        received.push(b"data: a\n\ndata: b\r\n\r\ndata: par");
+        assert_eq!(received.next_block().unwrap().as_deref(), Some(&b"data: a"[..]));
+        assert_eq!(received.next_block().unwrap().as_deref(), Some(&b"data: b"[..]));
+        assert_eq!(received.next_block().unwrap(), None, "the third is still arriving");
+        received.push(b"tial\n\n");
+        assert_eq!(received.next_block().unwrap().as_deref(), Some(&b"data: partial"[..]));
+        assert_eq!(received.next_block().unwrap(), None);
+    }
+
+    /// A stream that never ends an event is refused once it is past the
+    /// cap, saying so, and an event of exactly the cap still passes.
+    #[test]
+    fn a_stream_past_the_cap_with_no_blank_line_is_refused() {
+        let mut received = Received::default();
+        received.push(&vec![b'a'; MAX_EVENT_BYTES]);
+        assert_eq!(received.next_block().unwrap(), None, "at the cap it is still arriving");
+        received.push(b"a");
+        let why = received.next_block().unwrap_err();
+        assert!(why.contains("without the blank line that ends an event"), "{why}");
+        assert!(why.contains(&(MAX_EVENT_BYTES + 1).to_string()), "{why}");
+
+        // The blank line arriving in the same chunk as the excess does
+        // not let the oversized event through.
+        let mut late = Received::default();
+        let mut bytes = vec![b'a'; MAX_EVENT_BYTES + 1];
+        bytes.extend_from_slice(b"\n\n");
+        late.push(&bytes);
+        assert!(late.next_block().is_err());
+
+        let mut whole = Received::default();
+        let mut bytes = vec![b'a'; MAX_EVENT_BYTES];
+        bytes.extend_from_slice(b"\n\n");
+        whole.push(&bytes);
+        assert_eq!(whole.next_block().unwrap().map(|b| b.len()), Some(MAX_EVENT_BYTES));
     }
 
     #[test]

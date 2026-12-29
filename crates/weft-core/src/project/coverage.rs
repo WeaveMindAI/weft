@@ -9,6 +9,20 @@
 //! back puts them where they were). The rule is pure, over a path; the
 //! walk that applies it to a folder is `weft_assets::tree`.
 
+/// The shared node tree: the standard library under `base_catalog/`
+/// and any node several parts of the program use.
+// SYNC: NODES_DIR <-> extension-vscode/src/includePath.ts NODES_DIR
+pub const NODES_DIR: &str = "nodes";
+/// The standard library's folder inside [`NODES_DIR`].
+pub const BASE_CATALOG_DIR: &str = "base_catalog";
+
+/// Whether a project-relative path (forward slashes) is the standard
+/// library's folder itself (`nodes/base_catalog`), the one folder
+/// `weft catalog update` writes from the installed weft.
+pub fn is_base_catalog(rel: &str) -> bool {
+    rel.strip_prefix(NODES_DIR).and_then(|rest| rest.strip_prefix('/')) == Some(BASE_CATALOG_DIR)
+}
+
 /// Whether a project-relative path (forward slashes) is part of a
 /// version. The one rule; every walk, every sync and every check reads it.
 pub fn covers(rel: &str) -> bool {
@@ -55,7 +69,7 @@ pub fn covers(rel: &str) -> bool {
     if rel.ends_with(".weft") || rel == "weft.toml" {
         return true;
     }
-    matches!(first, "src" | "nodes" | "prompts" | "scripts" | "sql" | "assets" | "examples" | "layouts")
+    matches!(first, "src" | NODES_DIR | "prompts" | "scripts" | "sql" | "assets" | "examples" | "layouts")
 }
 
 // SYNC: is_python_cache <-> .dockerignore (the `__pycache__` / `*.pyc` / `.pytest_cache` lines)

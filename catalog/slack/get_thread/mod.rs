@@ -1,12 +1,17 @@
-//! SlackGetThread: read a thread's replies. Pages through
-//! `conversations.replies` until the thread is exhausted and emits the
-//! whole conversation in order (parent first, as Slack returns it).
+//! SlackGetThread: read a thread's messages, in order (parent first,
+//! as Slack returns it). With neither `pageSize` nor `pageToken` set it
+//! reads the whole thread, and fails when that is more than the 100 KB
+//! a wire carries, saying how to page. With `pageSize` set, one call
+//! reads one `conversations.replies` page and hands out Slack's own
+//! cursor for the next, the way the Google list nodes page.
 
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use weft::node::NodeOutput;
-use weft::{Access, RunContext, Node, NodeManifest, WeftResult};
+use weft::reqwest_middleware::ClientWithMiddleware;
+use weft::storage::over_wire;
+use weft::{Access, RunContext, Node, NodeManifest, WeftError, WeftResult};
 
 use super::api;
 
@@ -27,31 +32,96 @@ impl Node for SlackGetThreadNode {
         let access: Access = ctx.inputs.get("account")?;
         let channel: String = ctx.inputs.get("channel")?;
         let ts: String = ctx.inputs.get("ts")?;
+        let page_size: Option<u64> = ctx.inputs.opt("pageSize")?;
+        let page_token = ctx.inputs.opt::<String>("pageToken")?.filter(|t| !t.is_empty());
         let client = ctx.client(&access).await?;
 
-        // Whole-thread accumulation, bounded by the shared paging cap:
-        // past it the node fails loudly instead of consuming the whole
-        // rate budget on a degenerate thread.
-        let mut messages: Vec<Value> = Vec::new();
-        api::paged::<()>(
-            &client,
-            "conversations.replies",
-            &[("channel", channel.clone()), ("ts", ts.clone())],
-            "/messages",
-            "this node reads a thread whole, and this one is too long for that",
-            |page| {
-                messages.extend(page.iter().cloned());
-                Ok(None)
-            },
-        )
-        .await?;
-
+        let (messages, next) = match (page_size, page_token) {
+            (None, None) => (whole_thread(&client, channel, ts).await.map_err(say_the_limit)?, None),
+            (None, Some(_)) => weft::node_bail!(
+                "`pageToken` reads the next page of a paged read: set `pageSize` to what its first page used"
+            ),
+            (Some(size), token) => one_page(&client, channel, ts, size, token).await.map_err(say_the_limit)?,
+        };
         let count = messages.len() as f64;
         ctx.pulse_downstream(
             NodeOutput::new()
-                .set("messages", json!(messages))
-                .set("count", count),
+                .set("messages", Value::Array(messages))
+                .set("count", count)
+                .set("hasMore", next.is_some())
+                .set("nextPageToken", next.unwrap_or_default()),
         )
         .await
     }
+}
+
+/// How to read a thread too long for one value.
+const PAGE_IT: &str = "set `pageSize` and read it a page at a time, wiring `nextPageToken` into the next call's `pageToken` while `hasMore` is true";
+
+/// What Slack's rate limit most often means for this read, and the way out.
+const HELD_APP: &str = "Slack says this app is asking too often. An app that is not in Slack's Marketplace, created or \
+    installed after May 29, 2025, is limited to 15 messages a page and one request a minute, so it cannot read a \
+    thread of more than 15 messages in one call. Set `pageSize` to 15 or less and read one page a minute, wiring \
+    `nextPageToken` into the next call's `pageToken`, or connect a Slack app that is not under that limit";
+
+/// A failure that is Slack's rate limit (a 429, or its `ratelimited`
+/// code), with what to do about it. The call is never sent again here:
+/// the wait Slack asks for is a minute a page.
+fn say_the_limit(err: WeftError) -> WeftError {
+    match err {
+        WeftError::NodeFailed(why) if why.contains("answered 429") || why.contains("ratelimited") => {
+            WeftError::NodeFailed(format!("{why}. {HELD_APP}"))
+        }
+        other => other,
+    }
+}
+
+/// Every message of the thread. Fails as soon as what it holds weighs
+/// more than a wire, or past the shared paging cap: never a part of the
+/// thread handed out as if it were the whole.
+async fn whole_thread(client: &ClientWithMiddleware, channel: String, ts: String) -> WeftResult<Vec<Value>> {
+    let mut messages: Vec<Value> = Vec::new();
+    api::paged::<()>(
+        client,
+        "conversations.replies",
+        &[("channel", channel), ("ts", ts)],
+        "/messages",
+        PAGE_IT,
+        |page| {
+            messages.extend(page.iter().cloned());
+            match over_wire(&messages) {
+                Some(weight) => Err(weft::node_error(format!(
+                    "call conversations.replies: the thread weighs more than {weight}; {PAGE_IT}"
+                ))),
+                None => Ok(None),
+            }
+        },
+    )
+    .await?;
+    Ok(messages)
+}
+
+/// One page of at most `size` messages, from `token` on (the start of
+/// the thread without one), and Slack's cursor for the next.
+async fn one_page(
+    client: &ClientWithMiddleware,
+    channel: String,
+    ts: String,
+    size: u64,
+    token: Option<String>,
+) -> WeftResult<(Vec<Value>, Option<String>)> {
+    let mut query = vec![("channel", channel), ("ts", ts), ("limit", size.to_string())];
+    if let Some(cursor) = token {
+        query.push(("cursor", cursor));
+    }
+    let mut answer = api::get(client, "conversations.replies", &query).await?;
+    let Some(Value::Array(messages)) = answer.get_mut("messages").map(Value::take) else {
+        weft::node_bail!("call conversations.replies: the answer carries no messages array");
+    };
+    if let Some(weight) = over_wire(&messages) {
+        weft::node_bail!("call conversations.replies: this page weighs {weight}; lower `pageSize` so a page holds fewer");
+    }
+    // Slack sends an empty cursor, or none, after the last page.
+    let next = answer["response_metadata"]["next_cursor"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
+    Ok((messages, next))
 }

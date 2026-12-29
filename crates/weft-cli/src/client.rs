@@ -152,7 +152,7 @@ impl InstallUnreachable {
 }
 
 /// Whether `url` names this machine (a loopback host).
-fn is_loopback_address(url: &str) -> bool {
+pub(crate) fn is_loopback_address(url: &str) -> bool {
     let host = reqwest::Url::parse(url).ok().and_then(|url| url.host().map(|host| host.to_owned()));
     match host {
         Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),

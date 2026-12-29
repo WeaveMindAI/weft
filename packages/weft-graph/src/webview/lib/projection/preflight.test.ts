@@ -31,7 +31,6 @@ function fixture(): ProjectDefinition {
     edges: [
       { id: 'e1', source: 'a', target: 'b', sourceHandle: 'value', targetHandle: 'data' },
     ],
-    createdAt: '', updatedAt: '',
   };
 }
 
@@ -105,6 +104,124 @@ describe('cycle rule', () => {
     const r = runPreflight([addEdge('a', 'b'), addEdge('b', 'a')], p, unlocked, catalog, NOW);
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.reason).toMatch(/cycle/);
+  });
+});
+
+// Each program below was checked against the compiler (`weft validate`):
+// it reports `graph-cycle` for exactly the ones refused here.
+describe('cycle rule through a group, a loop and an include', () => {
+  const wire = (source: string, sourcePort: string, target: string, targetPort: string, scopeGroup: string | null = null): EditOp =>
+    ({ op: 'add_edge', source, sourcePort, target, targetPort, scopeGroup });
+  const leg = (source: string, sourceHandle: string, target: string, targetHandle: string) =>
+    ({ id: `e-${source}-${sourceHandle}-${target}-${targetHandle}`, source, target, sourceHandle, targetHandle });
+
+  /** `a` beside a box `g` (a group unless told otherwise) holding `m` and `n`. */
+  function boxed(nodeType = 'Group', edges: ReturnType<typeof leg>[] = []): ProjectDefinition {
+    return {
+      id: 'p1',
+      nodes: [
+        node({ id: 'g', nodeType }),
+        node({ id: 'g.m', nodeType: 'Not', parentId: 'g' }),
+        node({ id: 'g.n', nodeType: 'Not', parentId: 'g' }),
+        node({ id: 'a', nodeType: 'Not' }),
+      ],
+      edges,
+    };
+  }
+  const check = (ops: EditOp[], p: ProjectDefinition) => runPreflight(ops, p, unlocked, catalog, NOW);
+
+  it('accepts a wire out of a group whose other chain the same node feeds', () => {
+    // a -> g.x -> m, and n -> g.y: reading g.y back into a runs n, a, m.
+    const p = boxed('Group', [
+      leg('a', 'value', 'g', 'x'),
+      leg('g', 'x__inner', 'g.m', 'value'),
+      leg('g.n', 'value', 'g', 'y__inner'),
+    ]);
+    expect(check([wire('g', 'y', 'a', 'value')], p)).toEqual({ ok: true });
+  });
+
+  it('refuses a wire that closes a cycle through a group', () => {
+    // a -> g.x -> m -> g.y -> a
+    const p = boxed('Group', [
+      leg('a', 'value', 'g', 'x'),
+      leg('g', 'x__inner', 'g.m', 'value'),
+      leg('g.m', 'value', 'g', 'y__inner'),
+    ]);
+    expect(check([wire('g', 'y', 'a', 'value')], p)).toEqual({ ok: false, reason: 'This connection would create a cycle' });
+  });
+
+  it('refuses the leg inside a group that closes a cycle around it', () => {
+    // a -> g.x, m -> g.y -> a: `m.value = self.x` is the missing leg.
+    const p = boxed('Group', [
+      leg('a', 'value', 'g', 'x'),
+      leg('g.m', 'value', 'g', 'y__inner'),
+      leg('g', 'y', 'a', 'value'),
+    ]);
+    expect(check([wire('self', 'x', 'm', 'value', 'g')], p).ok).toBe(false);
+    expect(check([wire('self', 'x', 'n', 'value', 'g')], p).ok).toBe(true);
+  });
+
+  it('refuses a cycle through a port a group only passes on', () => {
+    // self.y = self.x, a -> g.x, g.y -> a
+    const p = boxed('Group', [
+      leg('a', 'value', 'g', 'x'),
+      leg('g', 'x__inner', 'g', 'y__inner'),
+    ]);
+    expect(check([wire('g', 'y', 'a', 'value')], p).ok).toBe(false);
+  });
+
+  it('refuses a member feeding the gate of its own group, however deep it sits', () => {
+    // n -> g.y -> a -> g._should_flow: a closed gate skips n, which a waits for.
+    const p = boxed('Group', [
+      leg('g.n', 'value', 'g', 'y__inner'),
+      leg('g', 'y', 'a', 'value'),
+    ]);
+    expect(check([wire('a', 'value', 'g', '_should_flow')], p).ok).toBe(false);
+    // The same with n one group deeper.
+    const deep = boxed('Group', [
+      leg('g.h.n', 'value', 'g.h', 'w__inner'),
+      leg('g.h', 'w', 'g', 'y__inner'),
+      leg('g', 'y', 'a', 'value'),
+    ]);
+    deep.nodes.push(node({ id: 'g.h', nodeType: 'Group', parentId: 'g' }), node({ id: 'g.h.n', nodeType: 'Not', parentId: 'g.h' }));
+    expect(check([wire('a', 'value', 'g', '_should_flow')], deep).ok).toBe(false);
+  });
+
+  it('accepts a gate on a group none of whose members lead back to it', () => {
+    const p = boxed('Group', [leg('g.n', 'value', 'g', 'y__inner')]);
+    p.nodes.push(node({ id: 'z', nodeType: 'Not' }));
+    p.edges.push(leg('g', 'y', 'z', 'value'));
+    expect(check([wire('a', 'value', 'g', '_should_flow')], p)).toEqual({ ok: true });
+  });
+
+  it('ties a loop\'s way in to its way out, and not the other way round', () => {
+    // Every loop body reads self.x and writes self.y: that alone is no cycle.
+    const p = boxed('Loop', [
+      leg('a', 'value', 'g', 'x'),
+      leg('g', 'x__inner', 'g.m', 'value'),
+    ]);
+    expect(check([wire('m', 'value', 'self', 'y', 'g')], p)).toEqual({ ok: true });
+    // The iterations run between the two, so what the loop gives waits on what it takes.
+    p.edges.push(leg('g.n', 'value', 'g', 'y__inner'));
+    expect(check([wire('g', 'y', 'a', 'value')], p).ok).toBe(false);
+  });
+
+  it('leaves a cycle through an include to the compiler: its body is out of sight', () => {
+    const p = boxed('IncludedGroup', [leg('a', 'value', 'g', 'x')]);
+    expect(check([wire('g', 'y', 'a', 'value')], p)).toEqual({ ok: true });
+  });
+
+  it('accepts a wire onto the gate of an include from what one of its outputs feeds', () => {
+    // inc.y -> a -> inc._should_flow: legal when y only passes a value through,
+    // which the editor cannot see, so it does not refuse.
+    const p = boxed('IncludedGroup', [leg('g', 'y', 'a', 'value')]);
+    p.nodes[0] = { ...p.nodes[0], outputs: [{ name: 'y', portType: 'Boolean', required: false }] };
+    expect(check([wire('a', 'value', 'g', '_should_flow')], p)).toEqual({ ok: true });
+    // The same include inside a gated group: still nothing tied to its outputs.
+    p.nodes.push(node({ id: 'outer', nodeType: 'Group' }));
+    p.nodes[0] = { ...p.nodes[0], parentId: 'outer' };
+    p.edges = [leg('g', 'y', 'outer', 'out__inner'), leg('outer', 'out', 'a', 'value')];
+    expect(check([wire('a', 'value', 'outer', '_should_flow')], p)).toEqual({ ok: true });
   });
 });
 

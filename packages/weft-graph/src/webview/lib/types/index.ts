@@ -569,7 +569,6 @@ export interface NodeFiring {
 	id: string;
 	nodeId: string;
 	status: NodeFiringStatus;
-	pulseId: string;
 	error?: string;
 	callbackId?: string;
 	startedAt: number;
@@ -606,8 +605,6 @@ export interface NodeFiring {
 	/// The changes this firing made to stored files, in the order they
 	/// landed (deduped on key + produced version across replay and live).
 	fileEdits?: import('../../../protocol').FileEditWire[];
-	logs: unknown[];
-	runId: string;
 	frames: Frame[];
 	/// Frame stack serialized as JSON, used to correlate completion
 	/// events to the right running row when several firings run
@@ -885,8 +882,6 @@ export interface ProjectDefinition {
 	// Derived in-memory from weftCode (not stored)
 	nodes: NodeInstance[];
 	edges: Edge[];
-	createdAt: string;
-	updatedAt: string;
 }
 
 // =============================================================================

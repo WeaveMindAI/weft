@@ -109,12 +109,7 @@ fn walk(root: &Path, dir: &Path, out: &mut Walked) -> Result<()> {
             // which of the two questions applies.
             let refuse = if path.is_dir() { !prunes_whole_tree(&rel) } else { covers(&rel) };
             if refuse {
-                bail!(
-                    "'{rel}' is a symlink, and a version is the files themselves: a link can \
-                     point out of the project or back at a folder above it, and switching back \
-                     would write through it. Replace it with the file, or move it out of the \
-                     project"
-                );
+                bail!("{}", symlink_refusal(&rel));
             }
         } else if covers(&rel) {
             out.files.push(rel);
@@ -123,6 +118,25 @@ fn walk(root: &Path, dir: &Path, out: &mut Walked) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What a person reads when a version would have to take the link at
+/// `rel`. The standard library's folder has a command that makes it real
+/// files, so that one is named; any other link is the person's to replace.
+fn symlink_refusal(rel: &str) -> String {
+    let why = format!(
+        "'{rel}' is a symlink, and a version is the files themselves: a link can point out of \
+         the project or back at a folder above it, and switching back would write through it."
+    );
+    if weft_core::project::coverage::is_base_catalog(rel) {
+        format!(
+            "{why} Run `weft catalog update` in this project: it removes the link and copies \
+             the installed weft's standard library there as real files (what the link points \
+             at is left as it is, and is not what gets copied)"
+        )
+    } else {
+        format!("{why} Replace it with the file, or move it out of the project")
+    }
 }
 
 /// Whether the directory at `dir` is Cargo's build output: a `target/`
@@ -460,7 +474,26 @@ mod tests {
             let err = covered_paths(root).expect_err("a symlink is refused");
             assert!(err.to_string().contains("prompts/loop"), "{err}");
             assert!(err.to_string().contains("symlink"), "{err}");
+            assert!(!err.to_string().contains("weft catalog update"), "{err}");
         }
+    }
+
+    /// The standard library's folder as a link (how the shipped examples
+    /// hold it) is refused too, and the refusal names the command that
+    /// turns it into real files.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_base_catalog_is_refused_naming_the_command_that_copies_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let elsewhere = tempfile::tempdir().expect("tempdir");
+        write(elsewhere.path(), "logic/gate/metadata.json", "{}");
+        write(root, "weft.toml", "x");
+        std::fs::create_dir_all(root.join("nodes")).expect("mkdir");
+        std::os::unix::fs::symlink(elsewhere.path(), root.join("nodes/base_catalog")).expect("symlink");
+        let err = covered_paths(root).expect_err("a linked base catalog is refused").to_string();
+        assert!(err.contains("'nodes/base_catalog' is a symlink"), "{err}");
+        assert!(err.contains("`weft catalog update`"), "{err}");
     }
 
     /// A folder that went while a pass ran is not made again by the pass's

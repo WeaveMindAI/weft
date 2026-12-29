@@ -220,6 +220,18 @@ pub struct StoredSlot {
     pub value: Value,
 }
 
+/// A stored file a value names that the store no longer holds, as
+/// [`StorageHandle::externalize_existing`] hands it back.
+///
+/// [`StorageHandle::externalize_existing`]: crate::context::StorageHandle::externalize_existing
+#[derive(Debug)]
+pub struct GoneFile {
+    pub file: StoredSlot,
+    /// What asking for it failed with ([`crate::error::WeftError::FileGone`]):
+    /// what a caller that cannot go on without the file fails with.
+    pub failure: crate::error::WeftError,
+}
+
 /// `value` with every stored file its type `ty` places in it replaced by
 /// what `replace` makes of it: the ONE walk of a value's files on their
 /// way out of weft (a link for a caller, an inline `data:` URL for a

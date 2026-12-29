@@ -986,7 +986,10 @@ async fn clean_runs(
             }
             let project_id = clean_run(state, actor.tenant(), run.run_id)
                 .await
-                .map_err(|e| (e.status(), format!("delete run {}: {}", run.run_id, e.message())))?;
+                .map_err(|e| (e.status(), format!("delete run {}: {}", run.run_id, e.message())))
+                // A `503` says nothing ran, which stops being true with
+                // the first run this clean cancelled or deleted.
+                .map_err(|e| if outcome.cancelled + outcome.deleted > 0 { crate::api::after_writes(e) } else { e })?;
             swept_projects.insert(project_id);
             outcome.deleted += 1;
         }

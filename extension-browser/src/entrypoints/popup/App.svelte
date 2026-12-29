@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { fetchPendingTasks, skipTask, cancelRun, clearAll, getTokens, addToken, removeToken, hostPermissionPattern, isTrigger, releaseHostIfUnused, GRANT_DECLINED_MESSAGE, type PendingTask, type ApiToken } from '../../lib/api';
+  import { sayStayed, type ClearAllAnswer } from '../../lib/clearAll';
   import { getSettings, saveSettings } from '../../lib/settings';
 
   // Where the default install answers; a bare token goes there.
@@ -203,11 +204,13 @@
     const failed: string[] = [];
     let cancelled = 0;
     let triggersDropped = 0;
+    const stayed: ClearAllAnswer['stayed'] = [];
     for (const t of tokens) {
       try {
         const counts = await clearAll(t);
         cancelled += counts.runsCancelled;
         triggersDropped += counts.entrySignalsDropped;
+        stayed.push(...counts.stayed);
       } catch (e) {
         console.warn('[weft] clearAll failed for', t.name, e);
         failed.push(t.name);
@@ -219,11 +222,13 @@
     const refreshError = error;
     const summary =
       `Cancelled ${cancelled} run${cancelled === 1 ? '' : 's'}, deleted `
-      + `${triggersDropped} trigger${triggersDropped === 1 ? '' : 's'}.`;
+      + `${triggersDropped} trigger${triggersDropped === 1 ? '' : 's'}.${sayStayed(stayed)}`;
     if (failed.length > 0) {
       error =
         `${summary} Could not clear ${failed.join(', ')}: those runtimes did not `
         + 'answer, so their runs are still pending. Retry when they are reachable.';
+    } else if (stayed.length > 0) {
+      error = summary;
     } else if (refreshError) {
       error = `${summary} The refresh after it failed: ${refreshError}`;
     } else {

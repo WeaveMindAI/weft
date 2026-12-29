@@ -1,7 +1,7 @@
 {
   "type": "KeenableSearch",
   "label": "Keenable: Web Search",
-  "description": "Search the web through Keenable and get results with their page text, ready for an LLM node. Works without a key; wire a KeenableAccess node for higher rate limits. Each text is cut at `maxTextChars`, and the longest ones shorter still when the results would weigh more than the 100 KB a wire carries.",
+  "description": "Search the web through Keenable and get results with their page text, ready for an LLM node. Works without a key; wire a KeenableAccess node for higher rate limits. Each text is cut at `maxTextChars`, and the longest ones shorter still when the results would weigh more than the 100 KB a wire carries; `truncated` says when a text was cut.",
   "tags": [
     "web",
     "search"
@@ -62,6 +62,11 @@
     {
       "name": "count",
       "type": "Number"
+    },
+    {
+      "name": "truncated",
+      "type": "Boolean",
+      "description": "True when at least one result's `text` holds only the start of its page: it was longer than `maxTextChars`, or it was shortened so the results fit a wire."
     }
   ]
 }

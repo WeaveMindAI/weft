@@ -94,7 +94,18 @@ impl Node for PostgresWatchQueryNode {
         let mut last_rows: Option<Vec<Value>> = None;
         let mut last_row: Option<Value> = None;
         loop {
-            let rows = query_json(&mut client, &sql, &names, &values, WrittenBy::Author).await?;
+            let answered = query_json(&mut client, &sql, &names, &values, WrittenBy::Author).await?;
+            // Only the rows that fit a wire were kept, and a watch
+            // that sent some of a result would report changes that
+            // never happened.
+            if let Some(weight) = answered.over_wire() {
+                weft::node_bail!(
+                    "the watched query answered {} rows weighing {weight}. Add a `LIMIT`, or select \
+                     only the columns you need",
+                    answered.count
+                );
+            }
+            let rows = answered.rows;
             let row = first_row(&rows);
             if changed(last_rows.as_deref(), rows.as_slice()) {
                 if let Some(bus) = &mut rows_bus {
