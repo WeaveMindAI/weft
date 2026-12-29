@@ -420,6 +420,7 @@ For every scope, go and read [Storage](storage.md).
 | `upload_slot(max_bytes, accepts, minutes, keep)` | A `weft-upload:...` string a page's visitor uploads one file through, with `uploadFile` from `@weft/connect` |
 | `claim_upload(slot, &ty)`, `claim_uploads(&[(slot, &ty)])` | The file uploaded through each slot, received once into a place of type `ty`. Several slots are received together or not at all, which is what a Route does for the file fields of one call |
 | `externalize(&value, &ty, policy)` | Turns every file inside a typed value into a link or inline bytes, for handing out |
+| `externalize_existing(&value, &ty, policy)` | The same for a value stored long ago: a file the store no longer holds is left in its slot and handed back in a list, for you to replace or fail on |
 | `internalize(&value, &ty, keep)` | The reverse: pulls URLs and inline data into stored files |
 
 `keep` takes `KeepTtl::Default` (30 days, pushed back each time the file is

@@ -18,9 +18,17 @@
 
 use serde_json::{json, Value};
 
-use weft::storage::{FileHandle, StorageScope};
+use weft::storage::{FileHandle, StorageScope, StoredFile};
 use weft::weft_type::FileKind;
 use weft::{RunContext, WeftError, WeftResult};
+
+/// The content parts that carry a file: the kind, the part's `type`
+/// (also the key of its object), and the key of the file inside it.
+const MEDIA_PARTS: [(FileKind, &str, &str); 3] = [
+    (FileKind::Image, "image_url", "url"),
+    (FileKind::Audio, "input_audio", "data"),
+    (FileKind::Video, "video_url", "url"),
+];
 
 /// The content part wrapping one stored media value, keyed by the
 /// marker's own kind. The slot keeps the stored-file value verbatim
@@ -32,15 +40,61 @@ pub fn media_part(media: &Value) -> WeftResult<Value> {
         .ok_or_else(|| {
             WeftError::Input("a media attachment is not a stored file value".to_string())
         })?;
-    Ok(match kind {
-        FileKind::Image => json!({ "type": "image_url", "image_url": { "url": media } }),
-        FileKind::Audio => json!({ "type": "input_audio", "input_audio": { "data": media } }),
-        FileKind::Video => json!({ "type": "video_url", "video_url": { "url": media } }),
-        FileKind::Blob => weft::input_bail!(
+    let Some(&(_, part, slot)) = MEDIA_PARTS.iter().find(|(of, ..)| *of == kind) else {
+        weft::input_bail!(
             "a chat message carries images, audio, or video; a generic file does not \
              fit a provider's message parts"
-        ),
-    })
+        )
+    };
+    Ok(json!({ "type": part, (part): { (slot): media } }))
+}
+
+/// The file a content part carries and its kind; `None` for a text part.
+fn part_file(part: &Value) -> Option<(FileKind, &Value)> {
+    MEDIA_PARTS.iter().find_map(|&(kind, of, slot)| Some((kind, part.get(of)?.get(slot)?)))
+}
+
+/// A file as a sentence names it: its kind, and its name when its
+/// value carries one (`an image ("cat.png")`).
+fn described(kind: FileKind, file: &Value) -> String {
+    let what = match kind {
+        FileKind::Image => "an image",
+        FileKind::Audio => "an audio clip",
+        FileKind::Video => "a video",
+        FileKind::Blob => "a file",
+    };
+    match StoredFile::from_value(file).ok().map(|file| file.filename).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{what} (\"{name}\")"),
+        None => what.to_string(),
+    }
+}
+
+/// What the model reads where an attachment used to be.
+pub fn gone_note(attachment: &str) -> String {
+    format!("[{attachment} was attached here and is no longer stored]")
+}
+
+/// Replace every content part of `conversation` holding one of the
+/// `gone` files with a text part saying so ([`gone_note`]), so the model
+/// knows something was there and the message stays one a provider
+/// takes (a message made only of a picture becomes one text part).
+/// Returns each attachment replaced, as [`described`].
+pub fn note_gone_attachments(conversation: &mut [Value], gone: &[Value]) -> Vec<String> {
+    let mut replaced = Vec::new();
+    let parts = conversation
+        .iter_mut()
+        .filter_map(|message| message.get_mut("content").and_then(Value::as_array_mut))
+        .flatten();
+    for part in parts {
+        let Some(attachment) =
+            part_file(part).filter(|(_, file)| gone.contains(file)).map(|(kind, file)| described(kind, file))
+        else {
+            continue;
+        };
+        *part = json!({ "type": "text", "text": gone_note(&attachment) });
+        replaced.push(attachment);
+    }
+    replaced
 }
 
 /// The media a node was handed on `media`: one, or a list. A null in
@@ -204,6 +258,14 @@ pub async fn incoming_history(
     let Some(file) = ctx.inputs.opt::<FileHandle>("historyFile")? else {
         return Ok((Vec::new(), None));
     };
+    // Said here, before the call is paid for: the turn could not be
+    // added to it afterwards.
+    if matches!(file, FileHandle::Url { .. }) {
+        weft::input_bail!(
+            "the file on historyFile is a link, not a stored file: a conversation is added to in \
+             place, so store it first (a FetchToStorage node)"
+        );
+    }
     let (_, bytes) = ctx.storage(StorageScope::Project).get_bytes(&file).await?;
     Ok((parse_conversation(&bytes, history_ty)?, Some(file)))
 }

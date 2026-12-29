@@ -6,6 +6,7 @@
 
 use serde_json::{json, Value};
 
+use weft::context::LogLevel;
 use weft::storage::{StorageScope, StoredFile};
 use weft::{FakeRig, LiveRig, NodeTest, WeftResult};
 
@@ -36,6 +37,10 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("a_stream_without_finish_reason_is_truncated", truncated),
         NodeTest::fake("media_rides_the_user_message_as_image_parts", media_parts),
         NodeTest::fake("an_image_earlier_in_a_conversation_file_is_sent_again_and_kept_stored", earlier_media),
+        NodeTest::fake("a_deleted_attachment_of_an_earlier_turn_becomes_a_note", deleted_earlier_media),
+        NodeTest::fake("a_deleted_attachment_of_this_call_fails_before_the_call", deleted_media_of_this_call),
+        NodeTest::fake("a_deleted_picture_leaves_a_valid_message_on_the_anthropic_wire", deleted_media_anthropic),
+        NodeTest::fake("a_photo_kept_in_the_project_stays_in_the_conversation", project_media),
         NodeTest::fake("tools_and_tool_choice_ride_and_calls_surface", tool_round),
         NodeTest::fake("params_shape_the_request_and_seed_the_system_prompt", params_shape),
         NodeTest::fake("a_conversation_keeps_its_own_system_prompt", history_system_wins),
@@ -315,6 +320,12 @@ async fn history_file_refused(rig: FakeRig) -> WeftResult<()> {
         .await
         .failure()?;
     assert!(err.contains("the file on historyFile is not a conversation"), "{err}");
+    let link = json!({ "__weft_blob__": { "url": "https://example.com/chat.json", "mimeType": "application/json", "filename": "chat.json", "sizeBytes": 2 } });
+    let err = rig
+        .run(&LlmInferenceNode, json!({ "provider": provider(&rig), "prompt": "hi", "historyFile": link }))
+        .await
+        .failure()?;
+    assert!(err.contains("the file on historyFile is a link, not a stored file"), "{err}");
     assert!(rig.requests().is_empty(), "refused before the paid call");
     Ok(())
 }
@@ -477,6 +488,169 @@ async fn earlier_media(rig: FakeRig) -> WeftResult<()> {
     assert_eq!(kept[0]["content"][1]["image_url"]["url"], image, "the slot keeps the stored-file value");
     let text = serde_json::to_string(&kept).expect("json");
     assert!(!text.contains("data:image") && !text.contains("base64,"), "the file holds no bytes: {text}");
+    Ok(())
+}
+
+/// A conversation kept across runs whose earlier turns attached files
+/// that were deleted since (they belonged to the runs they arrived in):
+/// the next turn goes through. The model reads a note where each one
+/// was, a message made only of a picture stays a message, the files
+/// still stored are sent as before, the node logs what is missing, and
+/// the conversation file keeps its references untouched.
+async fn deleted_earlier_media(rig: FakeRig) -> WeftResult<()> {
+    rig.respond_raw("POST", "/api/v1/chat/completions", 200, "text/event-stream", sse(&["Sorry."], Some("stop")));
+    let photo = rig.store_file("square.png", "image/png", b"PNGDATA".to_vec());
+    let alone = rig.store_file("alone.png", "image/png", b"PNGDATA".to_vec());
+    let voice = rig.store_file("voice.mp3", "audio/mpeg", b"ID3".to_vec());
+    let clip = rig.store_file("clip.mp4", "video/mp4", b"\x00\x00\x00\x18ftypmp42".to_vec());
+    let still_there = rig.store_file("kept.png", "image/png", b"PNGDATA".to_vec());
+    for gone in [&photo, &alone, &voice, &clip] {
+        rig.delete_file(gone);
+    }
+    let history = json!([
+        { "role": "user", "content": [
+            { "type": "text", "text": "what colour is it?" },
+            { "type": "image_url", "image_url": { "url": photo.clone() } },
+        ] },
+        { "role": "assistant", "content": "Red." },
+        { "role": "user", "content": [{ "type": "image_url", "image_url": { "url": alone.clone() } }] },
+        { "role": "assistant", "content": "A circle." },
+        { "role": "user", "content": [
+            { "type": "input_audio", "input_audio": { "data": voice.clone() } },
+            { "type": "video_url", "video_url": { "url": clip.clone() } },
+            { "type": "image_url", "image_url": { "url": still_there.clone() } },
+            { "type": "image_url", "image_url": { "url": photo.clone() } },
+        ] },
+        { "role": "assistant", "content": "Noted." },
+    ]);
+    let file = conversation_file(&rig, history.clone());
+    let outcome = rig
+        .run(&LlmInferenceNode, json!({ "provider": provider(&rig), "prompt": "and the first one?", "historyFile": file }))
+        .await
+        .ok()?;
+    assert_eq!(outcome.outputs["response"], json!("Sorry."));
+
+    let note = |what: &str| json!({ "type": "text", "text": format!("[{what} was attached here and is no longer stored]") });
+    let sent = rig.requests()[0].body.clone().expect("call body");
+    let messages = sent["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 7, "every turn is still sent: {messages:?}");
+    assert_eq!(messages[0]["content"][0], json!({ "type": "text", "text": "what colour is it?" }));
+    assert_eq!(messages[0]["content"][1], note("an image (\"square.png\")"));
+    assert_eq!(messages[2]["content"], json!([note("an image (\"alone.png\")")]), "a picture alone becomes one text part");
+    let last = messages[4]["content"].as_array().expect("parts");
+    assert_eq!(last[0], note("an audio clip (\"voice.mp3\")"));
+    assert_eq!(last[1], note("a video (\"clip.mp4\")"));
+    let url = last[2]["image_url"]["url"].as_str().expect("the picture still stored is sent");
+    assert!(url.starts_with("data:image/png;base64,"), "not inlined: {url}");
+    assert_eq!(last[3], note("an image (\"square.png\")"), "named again where it is attached again");
+
+    let warnings: Vec<String> =
+        rig.logs().into_iter().filter(|(level, _)| *level == LogLevel::Warn).map(|(_, line)| line).collect();
+    assert_eq!(warnings.len(), 1, "one line for the call: {warnings:?}");
+    for said in ["square.png", "alone.png", "voice.mp3", "clip.mp4", "deleted with that run", "KeepFile"] {
+        assert!(warnings[0].contains(said), "the log names {said}: {}", warnings[0]);
+    }
+    assert!(!warnings[0].contains("kept.png"), "{}", warnings[0]);
+
+    let kept = conversation(&rig, outcome.output("historyFile")?)?;
+    assert_eq!(kept[..6], history.as_array().expect("a list")[..], "the file keeps its references, no note is written");
+    assert_eq!(kept.len(), 8, "plus this turn");
+    Ok(())
+}
+
+/// A file THIS call attaches that is gone is a mistake to say, not to
+/// note: the call fails before anything is sent, in storage's words,
+/// even when an earlier turn names the same file.
+async fn deleted_media_of_this_call(rig: FakeRig) -> WeftResult<()> {
+    let photo = rig.store_file("square.png", "image/png", b"PNGDATA".to_vec());
+    rig.delete_file(&photo);
+    let err = rig
+        .run(&LlmInferenceNode, json!({ "provider": provider(&rig), "prompt": "what is it?", "media": photo.clone() }))
+        .await
+        .failure()?;
+    assert!(err.contains("is no longer available"), "{err}");
+    let file = conversation_file(
+        &rig,
+        json!([{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": photo.clone() } }] }]),
+    );
+    let err = rig
+        .run(&LlmInferenceNode, json!({ "provider": provider(&rig), "prompt": "again", "media": photo, "historyFile": file }))
+        .await
+        .failure()?;
+    assert!(err.contains("is no longer available"), "{err}");
+    assert!(rig.requests().is_empty(), "nothing was sent");
+    assert!(rig.logs().iter().all(|(level, _)| *level != LogLevel::Warn), "nothing was noted");
+    Ok(())
+}
+
+/// The native Anthropic wire: a turn that was only a picture, now
+/// deleted, goes out as a user message holding the note as text.
+async fn deleted_media_anthropic(rig: FakeRig) -> WeftResult<()> {
+    let body = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+        json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": "Ok" } }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "end_turn" }, "usage": { "output_tokens": 1 } }),
+        json!({ "type": "message_stop" }),
+    );
+    rig.respond_raw("POST", "/v1/messages", 200, "text/event-stream", body.into_bytes());
+    let photo = rig.store_file("alone.png", "image/png", b"PNGDATA".to_vec());
+    rig.delete_file(&photo);
+    let file = conversation_file(
+        &rig,
+        json!([
+            { "role": "user", "content": [{ "type": "image_url", "image_url": { "url": photo } }] },
+            { "role": "assistant", "content": "A circle." },
+        ]),
+    );
+    rig.run(
+        &LlmInferenceNode,
+        json!({
+            "provider": { "kind": "anthropic", "model": "claude-x", "account": rig.access("anthropic") },
+            "prompt": "and now?",
+            "params": { "maxTokens": 32 },
+            "historyFile": file,
+        }),
+    )
+    .await
+    .ok()?;
+    let sent = rig.requests()[0].body.clone().expect("call body");
+    let first = &sent["messages"][0];
+    assert_eq!(first["role"], json!("user"));
+    // Text alone: the wire writes it as a plain string, or as one text
+    // block when the message carries a cache mark.
+    let text = match &first["content"] {
+        Value::Array(blocks) => {
+            assert_eq!((blocks.len(), &blocks[0]["type"]), (1, &json!("text")), "{first}");
+            blocks[0]["text"].clone()
+        }
+        text => text.clone(),
+    };
+    assert_eq!(text, json!("[an image (\"alone.png\") was attached here and is no longer stored]"));
+    Ok(())
+}
+
+/// What a KeepFile node (`scope: project`) hands on is a file of the
+/// project: attached, the conversation holds that reference, which no
+/// run's deletion touches, and later turns send the picture again.
+async fn project_media(rig: FakeRig) -> WeftResult<()> {
+    rig.respond_raw("POST", "/api/v1/chat/completions", 200, "text/event-stream", sse(&["A cat."], Some("stop")));
+    let photo = rig.store_file_in(&StorageScope::Project, "cat.png", "image/png", b"PNGDATA".to_vec());
+    let file = conversation_file(&rig, json!([]));
+    let first = rig
+        .run(&LlmInferenceNode, json!({ "provider": provider(&rig), "prompt": "what is it?", "media": photo.clone(), "historyFile": file }))
+        .await
+        .ok()?;
+    let kept = conversation(&rig, first.output("historyFile")?)?;
+    let slot = &kept[0]["content"][1]["image_url"]["url"];
+    assert_eq!(*slot, photo, "the conversation holds the project's file");
+    assert!(StoredFile::from_value(slot)?.key.contains("/project/"), "{slot}");
+
+    let next = first.output("historyFile")?.clone();
+    rig.run(&LlmInferenceNode, json!({ "provider": provider(&rig), "prompt": "is it asleep?", "historyFile": next })).await.ok()?;
+    let sent = rig.requests()[1].body.clone().expect("call body");
+    let url = sent["messages"][0]["content"][1]["image_url"]["url"].as_str().expect("the picture is sent again");
+    assert!(url.starts_with("data:image/png;base64,"), "{url}");
+    assert!(rig.logs().iter().all(|(level, _)| *level != LogLevel::Warn), "nothing is missing");
     Ok(())
 }
 

@@ -1,12 +1,13 @@
 //! PostgresUpdateRows self-tests: the built SQL (layer 1).
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use weft::storage::{wire_weight, MAX_WIRE_VALUE_BYTES};
 use weft::{NodeManifest, NodeTest, WeftResult};
 
 use super::super::postgres_execute_query::PostgresExecuteQueryNode;
-use super::{capped_rows, update_sql, PostgresUpdateRowsNode};
+use super::super::postgres::Answered;
+use super::{update_sql, PostgresUpdateRowsNode};
 
 pub fn tests() -> Vec<NodeTest> {
     vec![
@@ -92,19 +93,37 @@ fn only_real_placeholders() -> WeftResult<()> {
     Ok(())
 }
 
+/// What reading `rows` off the server one at a time leaves.
+fn answered(rows: Vec<Value>) -> Answered {
+    let mut answered = Answered::default();
+    rows.into_iter().for_each(|row| answered.take(row));
+    answered
+}
+
 /// The update has committed by the time rows come back, so a heavy
-/// result is cut, never refused.
+/// result is cut, never refused: every row is counted, and only the
+/// leading ones that fit a wire are ever kept.
 fn capped() -> WeftResult<()> {
     let light = vec![json!({ "id": 1 }), json!({ "id": 2 })];
-    assert_eq!(capped_rows(light.clone()), (light, false), "rows that fit come back whole");
+    let whole = answered(light.clone());
+    assert_eq!((whole.rows.clone(), whole.count, whole.over_wire()), (light, 2, None), "rows that fit come back whole");
 
     let heavy: Vec<_> = (0..3).map(|i| json!({ "id": i, "note": "x".repeat(40 * 1024) })).collect();
-    let (kept, truncated) = capped_rows(heavy);
-    assert_eq!(kept.len(), 2, "two 40 KB rows fill a wire");
-    assert!(truncated);
-    assert!(wire_weight(&kept) <= MAX_WIRE_VALUE_BYTES);
+    let said = weft::storage::over_wire(&heavy);
+    let cut = answered(heavy);
+    assert_eq!(cut.rows.len(), 2, "two 40 KB rows fill a wire");
+    assert_eq!(cut.count, 3, "the row left out is still counted");
+    assert!(said.is_some() && cut.over_wire() == said, "weighed as the whole list would be: {said:?}");
+    assert!(wire_weight(&cut.rows) <= MAX_WIRE_VALUE_BYTES);
 
-    let huge = vec![json!({ "note": "x".repeat(MAX_WIRE_VALUE_BYTES) })];
-    assert_eq!(capped_rows(huge), (Vec::new(), true), "a row no wire carries is left out, and said so");
+    // A light row after the one that did not fit is left out too: the
+    // kept rows are the leading ones, with no hole.
+    let mut holed = answered((0..3).map(|i| json!({ "id": i, "note": "x".repeat(40 * 1024) })).collect());
+    holed.take(json!({ "id": 3 }));
+    assert_eq!((holed.rows.len(), holed.count), (2, 4));
+
+    let huge = answered(vec![json!({ "note": "x".repeat(MAX_WIRE_VALUE_BYTES) })]);
+    assert_eq!((huge.rows.len(), huge.count), (0, 1), "a row no wire carries is left out");
+    assert!(huge.over_wire().is_some(), "and said so");
     Ok(())
 }

@@ -20,6 +20,7 @@
 //! a fixed-point decimal holds), refusing a value the column cannot
 //! hold rather than rounding it.
 
+use futures::TryStreamExt;
 use serde_json::{json, Map, Value};
 
 /// A refusal from the server, as the error it is. A statement the
@@ -45,6 +46,7 @@ use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
 use tokio_postgres::{Config, GenericClient, Row};
 
 use weft::access::OpenedConnection;
+use weft::storage::{wire_weight, wire_weight_said, MAX_WIRE_VALUE_BYTES};
 use weft::{RunContext, WeftError, WeftResult};
 
 /// Where and how to dial, read off the connection. Pure, so the
@@ -328,18 +330,18 @@ impl Session {
     /// [`query_json`] on this client. Only `sql` is noted: the
     /// transaction `query_json` opens around a node's own write ends on
     /// every path (committed, or rolled back by the driver when dropped).
-    pub async fn query_json(&mut self, sql: &str, names: &[String], params: &[Value], by: WrittenBy) -> WeftResult<Vec<Value>> {
+    pub async fn query_json(&mut self, sql: &str, names: &[String], params: &[Value], by: WrittenBy) -> WeftResult<Answered> {
         query_json(self.sending([sql]), sql, names, params, by).await
     }
 
     /// [`script_json`] on this client.
-    pub async fn script_json(&mut self, head: &[String], last: &str) -> WeftResult<Vec<Value>> {
+    pub async fn script_json(&mut self, head: &[String], last: &str) -> WeftResult<Answered> {
         let client = self.sending(head.iter().map(String::as_str).chain([last]));
         script_json(client, head, last).await
     }
 
     /// [`steps_json`] on this client.
-    pub async fn steps_json(&mut self, steps: &[(Statement, Vec<Value>)]) -> WeftResult<Vec<Value>> {
+    pub async fn steps_json(&mut self, steps: &[(Statement, Vec<Value>)]) -> WeftResult<Answered> {
         let client = self.sending(steps.iter().map(|(s, _)| s.sql.as_str()));
         steps_json(client, steps).await
     }
@@ -937,20 +939,37 @@ pub enum WrittenBy {
 #[derive(Debug)]
 pub struct Readable(Vec<Carry>);
 
-/// A column of a type no node reads, found when its statement was
-/// prepared, before it ran. Worded by whoever knows where the statement
-/// sits; every wording is an input error, since the fix is the program
-/// or the table, never something a run can route around.
+/// A column no row can carry, found when its statement was prepared,
+/// before it ran. Worded by whoever knows where the statement sits;
+/// every wording is an input error, since the fix is the program or
+/// the table, never something a run can route around.
 #[derive(Debug)]
 pub struct Unreadable {
     pub column: String,
-    pub ty: Type,
+    pub why: Why,
+}
+
+/// Why a column cannot be carried.
+#[derive(Debug)]
+pub enum Why {
+    /// Its type is one no node reads.
+    Type(Type),
+    /// An earlier column of the statement has the same name, and a row
+    /// is keyed by column name, so it holds one value per name
+    /// (`SELECT a.id, b.id`).
+    SameName,
 }
 
 impl Unreadable {
     /// What is wrong, for a statement the author wrote.
     fn what(&self) -> String {
-        format!("column '{}' has type {}, which this node does not carry", self.column, self.ty)
+        match &self.why {
+            Why::Type(ty) => format!("column '{}' has type {ty}, which this node does not carry", self.column),
+            Why::SameName => format!(
+                "result has two columns named '{}', and a row holds one value per name",
+                self.column
+            ),
+        }
     }
 
     /// The column as SQL names it, always quoted: a bare name may fold to
@@ -963,23 +982,27 @@ impl Unreadable {
 
     /// The fix, for a statement the author wrote.
     fn cast(&self) -> String {
-        format!("cast it in the query (e.g. {}::text)", self.spelled())
+        match &self.why {
+            Why::Type(_) => format!("cast it in the query (e.g. {}::text)", self.spelled()),
+            Why::SameName => "give one of them another name in the query (e.g. `b.id AS b_id`)".to_string(),
+        }
     }
 
     /// The refusal of a statement that runs on its own: nothing ran.
     pub fn refusal(&self, by: WrittenBy) -> WeftError {
-        WeftError::Input(match by {
-            WrittenBy::Author => {
-                format!("{}, so the statement was refused before it ran; {}", self.what(), self.cast())
-            }
-            WrittenBy::Node => format!(
+        WeftError::Input(match (by, &self.why) {
+            (WrittenBy::Node, Why::Type(ty)) => format!(
                 "the table's column '{name}' has type {ty}, which this node cannot read back, \
                  so nothing was written. Do the write with Postgres: Query instead, returning \
                  that column cast to a type it reads (`RETURNING {spelled}::text`)",
                 name = self.column,
                 spelled = self.spelled(),
-                ty = self.ty
             ),
+            // A table has one column per name, so a node's own
+            // `RETURNING *` never answers two of one name.
+            (WrittenBy::Author, _) | (WrittenBy::Node, Why::SameName) => {
+                format!("{}, so the statement was refused before it ran; {}", self.what(), self.cast())
+            }
         })
     }
 
@@ -1010,35 +1033,75 @@ impl Unreadable {
 /// How each column of a statement is read, refusing the statement when
 /// one of them cannot be. Postgres says what columns a statement answers
 /// when it is prepared, before it runs, so this is checked before anything
-/// is written. It checks TYPES; a value of a readable type that still
-/// cannot be read (a two-dimensional array) is caught while reading, and
-/// a node's own write rolls back then ([`query_json`]).
+/// is written. It checks TYPES and NAMES (a row is keyed by column name,
+/// so two columns of one name would leave one value); a value of a
+/// readable type that still cannot be read (a two-dimensional array) is
+/// caught while reading, and a node's own write rolls back then
+/// ([`query_json`]).
 pub fn readable<'a>(columns: impl IntoIterator<Item = (&'a str, &'a Type)>) -> Result<Readable, Unreadable> {
     let mut carried = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
     for (name, ty) in columns {
         let Some(how) = carry(ty) else {
-            return Err(Unreadable { column: name.to_string(), ty: ty.clone() });
+            return Err(Unreadable { column: name.to_string(), why: Why::Type(ty.clone()) });
         };
+        if names.contains(&name) {
+            return Err(Unreadable { column: name.to_string(), why: Why::SameName });
+        }
+        names.push(name);
         carried.push(how);
     }
     Ok(Readable(carried))
 }
 
 impl Readable {
-    /// Answered rows as JSON objects keyed by column name, or what could
-    /// not be read.
-    fn rows(&self, rows: &[Row]) -> Result<Vec<Value>, String> {
-        rows.iter()
-            .map(|row| {
-                let mut obj = Map::new();
-                for (i, how) in self.0.iter().enumerate() {
-                    let name = row.columns()[i].name();
-                    let cell = cell_of(row, i, *how).map_err(|e| format!("column '{name}': {}", pg_detail(&e)))?;
-                    obj.insert(name.to_string(), cell);
-                }
-                Ok(Value::Object(obj))
-            })
-            .collect()
+    /// One answered row as a JSON object keyed by column name, or what
+    /// could not be read.
+    fn row(&self, row: &Row) -> Result<Value, String> {
+        let mut obj = Map::new();
+        for (i, how) in self.0.iter().enumerate() {
+            let name = row.columns()[i].name();
+            let cell = cell_of(row, i, *how).map_err(|e| format!("column '{name}': {}", pg_detail(&e)))?;
+            obj.insert(name.to_string(), cell);
+        }
+        Ok(Value::Object(obj))
+    }
+}
+
+/// What a statement answered, held to what one wire carries: the rows
+/// are read off the server one at a time and only the leading ones that
+/// fit a wire together are kept, so a result of any size costs the
+/// worker at most one wire of memory. The rest are still counted and
+/// weighed, so whoever emits can say what was left out.
+#[derive(Debug, Default, PartialEq)]
+pub struct Answered {
+    /// The leading rows that fit one wire together. A first row heavier
+    /// than a wire on its own leaves none.
+    pub rows: Vec<Value>,
+    /// Every row the statement answered, kept or not.
+    pub count: usize,
+    /// What all of them weigh as one list on a wire, less its brackets.
+    weight: usize,
+}
+
+impl Answered {
+    /// Count one more answered row, keeping it when it and every row
+    /// before it fit a wire together.
+    pub fn take(&mut self, row: Value) {
+        // The row, and the comma before it.
+        self.weight += wire_weight(&row) + usize::from(self.count > 0);
+        let all_kept = self.rows.len() == self.count;
+        self.count += 1;
+        if all_kept && self.weight + 2 <= MAX_WIRE_VALUE_BYTES {
+            self.rows.push(row);
+        }
+    }
+
+    /// When rows were left out, what the whole result weighs, said the
+    /// way every refusal over the limit says it; `None` when `rows` is
+    /// everything.
+    pub fn over_wire(&self) -> Option<String> {
+        (self.rows.len() < self.count).then(|| wire_weight_said(self.weight + 2))
     }
 }
 
@@ -1375,7 +1438,7 @@ pub async fn query_json(
     names: &[String],
     params: &[Value],
     by: WrittenBy,
-) -> WeftResult<Vec<Value>> {
+) -> WeftResult<Answered> {
     let failed = |failed: Failed| match failed {
         Failed::Server(e) => refusal(
             format!("postgres: run the query: {}", spell_parameters(&pg_detail(&e), names)),
@@ -1421,15 +1484,24 @@ enum Failed {
 /// statement that writes never writes and then fails on the way out
 /// over a column's type. Preparing is a step running the SQL text takes
 /// anyway, so the check costs no extra round trip.
-async fn query_checked(client: &(impl GenericClient + Sync), sql: &str, params: &[Value]) -> Result<Vec<Value>, Failed> {
+///
+/// The rows are read as a stream and only what fits a wire is kept
+/// ([`Answered`]). The stream is read to its end even past that, so the
+/// statement always finishes on the server and what it wrote is the
+/// same whatever its answer weighs.
+async fn query_checked(client: &(impl GenericClient + Sync), sql: &str, params: &[Value]) -> Result<Answered, Failed> {
     let statement = client.prepare(sql).await.map_err(Failed::Server)?;
     let readable =
         readable(statement.columns().iter().map(|c| (c.name(), c.type_()))).map_err(Failed::Unreadable)?;
     let boxed = params_of(params);
-    let refs: Vec<&(dyn ToSql + Sync)> =
-        boxed.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
-    let rows = client.query(&statement, &refs).await.map_err(Failed::Server)?;
-    readable.rows(&rows).map_err(Failed::Cell)
+    let refs = boxed.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync));
+    let rows = client.query_raw(&statement, refs).await.map_err(Failed::Server)?;
+    let mut rows = std::pin::pin!(rows);
+    let mut answered = Answered::default();
+    while let Some(row) = rows.try_next().await.map_err(Failed::Server)? {
+        answered.take(readable.row(&row).map_err(Failed::Cell)?);
+    }
+    Ok(answered)
 }
 
 /// How one firing runs, decided from the query text alone, BEFORE
@@ -1779,12 +1851,12 @@ pub fn placeholders(sql: &str) -> WeftResult<PlaceholderSql> {
 async fn steps_json(
     client: &mut tokio_postgres::Client,
     steps: &[(Statement, Vec<Value>)],
-) -> WeftResult<Vec<Value>> {
+) -> WeftResult<Answered> {
     let tx = client
         .transaction()
         .await
         .map_err(|e| weft::error::node_error(format!("postgres: begin the transaction: {}", pg_detail(&e))))?;
-    let mut last: Vec<Value> = Vec::new();
+    let mut last = Answered::default();
     for (index, (statement, params)) in steps.iter().enumerate() {
         let failed = |e: tokio_postgres::Error| {
             refusal(
@@ -1836,7 +1908,7 @@ async fn script_json(
     client: &tokio_postgres::Client,
     head: &[String],
     last: &str,
-) -> WeftResult<Vec<Value>> {
+) -> WeftResult<Answered> {
     if !head.is_empty() {
         run_script_head(client, &head.join(";\n")).await?;
     }

@@ -5,7 +5,11 @@
 // A single dropped connection must never silence the editor for the
 // rest of the session: the dispatcher may not be up yet when the graph
 // opens (the first Run boots it), and it can restart under us, so the
-// stream retries with backoff forever until it is pointed elsewhere.
+// stream retries with backoff for as long as asking again can change the
+// answer. An answer that stays the same however often it is asked (the key
+// is refused, what the stream names is gone) stops it: refusal listeners
+// hear why, and it opens again when it is pointed somewhere, the install
+// changes, the person comes back, or `retryRefused` is called.
 //
 // Consumers register two kinds of listeners:
 //   - message listeners: every parsed message, live.
@@ -19,7 +23,7 @@
 // the stream is closed and does not retry; coming back connects it
 // again, and that connect resyncs like any other.
 
-import type { DispatcherClient, SseSubscription } from './dispatcher';
+import { SseRefused, worthTryingAgain, type DispatcherClient, type SseSubscription } from './dispatcher';
 import type { DispatcherEvent } from './runFollower';
 import type { LivePause } from './presence';
 
@@ -36,8 +40,13 @@ export class ReconnectingStream<T> {
   private retryTimer: NodeJS.Timeout | undefined;
   private backoffMs = INITIAL_BACKOFF_MS;
 
+  // The install refused the current path for good: nothing is open and
+  // nothing retries until something points the stream again.
+  private refused = false;
+
   private readonly messageListeners: Array<(msg: T) => void> = [];
   private readonly connectListeners: Array<() => void> = [];
+  private readonly refusalListeners: Array<(refusal: StreamRefusal) => void> = [];
 
   /** `name` labels this stream's log lines. */
   constructor(
@@ -67,6 +76,25 @@ export class ReconnectingStream<T> {
     this.connectListeners.push(listener);
   }
 
+  /** Hear each time the install refuses the stream for good: it stays
+   *  closed from then on (see the top of this file for what opens it). */
+  onRefused(listener: (refusal: StreamRefusal) => void): void {
+    this.refusalListeners.push(listener);
+  }
+
+  /** Ask again for a stream the install refused, when something may have
+   *  changed its answer (the person asked for a refresh). Does nothing to
+   *  a stream that is open or already retrying. */
+  retryRefused(): void {
+    if (this.refused) this.setPath(this.path);
+  }
+
+  /** Whether a refusal that `worthTryingAgain` calls final is one this
+   *  stream's path can get past without anything here changing. */
+  protected changesOnItsOwn(_err: unknown): boolean {
+    return false;
+  }
+
   /** Point the stream at a path (or nothing). Closes the previous
    *  connection and, for a path, starts the persistent connect loop
    *  immediately. */
@@ -84,6 +112,7 @@ export class ReconnectingStream<T> {
   }
 
   private stopCurrent(): void {
+    this.refused = false;
     this.subscription?.close();
     this.subscription = undefined;
     if (this.retryTimer) {
@@ -121,6 +150,14 @@ export class ReconnectingStream<T> {
           for (const listener of this.connectListeners) listener();
         },
         onError: (err) => {
+          if (generation !== this.generation) return;
+          if (err instanceof SseRefused && !worthTryingAgain(err) && !this.changesOnItsOwn(err)) {
+            this.subscription = undefined;
+            this.refused = true;
+            console.warn(`[weft/${this.name}] refused for good (gen ${generation}): ${err.message}`);
+            for (const listener of this.refusalListeners) listener({ status: err.status, said: err.said });
+            return;
+          }
           this.scheduleReconnect(generation, `stream failed: ${err}`);
         },
         onClosed: () => {
@@ -146,10 +183,26 @@ export class ReconnectingStream<T> {
   }
 }
 
+/** What an install said when it refused a stream for good. */
+export interface StreamRefusal {
+  status: number;
+  /** The answer's own words, `''` when it had none. */
+  said: string;
+}
+
 /** The ONE project-level stream every consumer listens on. */
 export class ProjectEventStream extends ReconnectingStream<DispatcherEvent> {
   constructor(client: DispatcherClient, pause: LivePause) {
     super(client, 'projectEvents', pause);
+  }
+
+  /** An install answers 404 for a project it has not built yet, and the
+   *  project's first build, from the editor or a terminal, is what changes
+   *  that: nothing here would hear of it, so this stream keeps being
+   *  asked, at the same pace as any retry. Its connecting is what every
+   *  other stream about the project waits on. */
+  protected override changesOnItsOwn(err: unknown): boolean {
+    return err instanceof SseRefused && err.status === 404;
   }
 
   /** Point the stream at a project (or nothing). */

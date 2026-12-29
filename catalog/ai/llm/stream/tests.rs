@@ -10,7 +10,7 @@ use weft::stream_journal::JournalPolicy;
 use weft::context::{HarnessRead, ERROR_PORT};
 use weft::{FakeRig, LiveRig, NodeTest, WeftResult};
 
-use super::super::testing::sse;
+use super::super::testing::{conversation_file, sse};
 use super::LlmStreamNode;
 
 pub fn tests() -> Vec<NodeTest> {
@@ -19,6 +19,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("the_journal_settings_reach_the_bus", journal_settings),
         NodeTest::fake("a_dropped_stream_fails_loud_after_partial_deltas", truncated),
         NodeTest::fake("a_call_refused_before_its_first_chunk_opens_no_bus", refused),
+        NodeTest::fake("a_deleted_attachment_of_an_earlier_turn_still_streams", deleted_earlier_media),
         NodeTest::live("one_real_streamed_completion", "openrouter", live_stream),
     ]
 }
@@ -133,6 +134,40 @@ async fn refused(rig: FakeRig) -> WeftResult<()> {
     assert!(outcome.outputs.get("stream").is_none(), "no bus opened: {:?}", outcome.outputs);
     let caught = outcome.outputs[ERROR_PORT].as_str().expect("the caught failure is text");
     assert!(caught.contains("401") || caught.contains("no such key"), "{caught}");
+    Ok(())
+}
+
+/// The streaming call prepares its conversation the same way: a file
+/// an earlier turn attached, deleted since, is a note the model reads,
+/// and the reply streams.
+async fn deleted_earlier_media(rig: FakeRig) -> WeftResult<()> {
+    rig.respond_raw("POST", "/api/v1/chat/completions", 200, "text/event-stream", sse(&["Ok"], Some("stop")));
+    let photo = rig.store_file("square.png", "image/png", b"PNGDATA".to_vec());
+    rig.delete_file(&photo);
+    let file = conversation_file(
+        &rig,
+        json!([
+            { "role": "user", "content": [{ "type": "image_url", "image_url": { "url": photo } }] },
+            { "role": "assistant", "content": "Red." },
+        ]),
+    );
+    let outcome = rig
+        .run(
+            &LlmStreamNode,
+            json!({
+                "provider": { "kind": "openrouter", "model": "test/model", "account": rig.access("openrouter") },
+                "prompt": "and again?",
+                "historyFile": file,
+            }),
+        )
+        .await
+        .ok()?;
+    assert_eq!(outcome.outputs["response"], json!("Ok"));
+    let sent = rig.requests()[0].body.clone().expect("call body");
+    assert_eq!(
+        sent["messages"][0]["content"],
+        json!([{ "type": "text", "text": "[an image (\"square.png\") was attached here and is no longer stored]" }])
+    );
     Ok(())
 }
 

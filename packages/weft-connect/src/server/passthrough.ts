@@ -63,7 +63,9 @@ const PASSED_REQUEST_HEADERS = [
  *  on, so a bigger one is refused before its bytes are read. Parts are
  *  8 MiB, growing in whole MiB for a file that would otherwise take more
  *  than 10,000 of them, up to this for the largest object a store keeps
- *  (5 TiB). */
+ *  (5 TiB). It is also how much a pass-through holds of every part in
+ *  flight together unless the site says otherwise
+ *  (`PassThroughOptions.uploadMemoryBytes`). */
 // SYNC: LARGEST_PART_BYTES <-> crates/weft-broker/src/runtime_store.rs part_size_for, MAX_PARTS
 export const LARGEST_PART_BYTES = 525 * 1024 * 1024;
 
@@ -128,6 +130,37 @@ export interface PassThroughOptions {
 	dispatcher: string | (() => string | undefined);
 	/** Defaults to the global `fetch`. */
 	fetcher?: typeof fetch;
+	/** The most bytes of upload parts this pass-through holds in memory at
+	 *  once, over every call in flight. Anybody who can reach the site can
+	 *  send a part (its link is checked by the install, after the part was
+	 *  held), so this is what a stranger can make the server hold. Each
+	 *  part is held once, counted chunk by chunk as it arrives; the one
+	 *  chunk a part is reading or sending comes on top. A part that would
+	 *  go past the limit answers 503 and the page sends it again; one that
+	 *  alone states more answers 413. Defaults to `LARGEST_PART_BYTES`
+	 *  (525 MiB), the one value under which no part weft signs is refused.
+	 *  A page sends four 8 MiB parts at once per upload, and a part is only
+	 *  larger for a file past 78 GiB, so a server short on memory can set
+	 *  far less. */
+	uploadMemoryBytes?: number;
+}
+
+/** The bytes of upload parts one pass-through holds right now, against the
+ *  most it may (`PassThroughOptions.uploadMemoryBytes`). */
+class PartsHeld {
+	private bytes = 0;
+	constructor(readonly most: number) {}
+
+	/** Count `bytes` more as held; `false`, counting nothing, when that goes past the most. */
+	take(bytes: number): boolean {
+		if (this.bytes + bytes > this.most) return false;
+		this.bytes += bytes;
+		return true;
+	}
+
+	give(bytes: number): void {
+		this.bytes -= bytes;
+	}
 }
 
 /** Pass one call on to the dispatcher. `path` is what follows the mount
@@ -137,17 +170,23 @@ export interface PassThroughOptions {
  *  502 naming the address tried. */
 export function weftPassThrough(options: PassThroughOptions): (request: Request, path: string) => Promise<Response> {
 	const fetcher = options.fetcher ?? ((...args) => fetch(...args));
+	const most = options.uploadMemoryBytes ?? LARGEST_PART_BYTES;
+	if (!Number.isSafeInteger(most) || most <= 0) {
+		throw new Error(`weft pass-through: uploadMemoryBytes is a whole number of bytes above zero, not ${most}`);
+	}
+	const parts = new PartsHeld(most);
 	return async (request, path) => {
 		const base = dispatcherOf(options);
 		if (base instanceof Response) return base;
 		const segments = path.split('/').filter((s) => s !== '');
 		const refused = refusal(segments, request.method);
 		if (refused) return new Response(`weft pass-through: ${refused}`, { status: 404 });
-		return passOn(fetcher, base, request, segments, request.headers.get('authorization'));
+		const authorization = request.headers.get('authorization');
+		return passOn(fetcher, base, request, segments, authorization, isFilePut(request.method, segments) ? parts : null);
 	};
 }
 
-export interface ProgramPassThroughOptions extends PassThroughOptions {
+export interface ProgramPassThroughOptions extends Omit<PassThroughOptions, 'uploadMemoryBytes'> {
 	/** The connections key (`weft token mint --connections`), read on every
 	 *  call like `dispatcher`. It lives in the server's environment only. */
 	connectionsKey: string | (() => string | undefined);
@@ -197,7 +236,7 @@ export function weftProgramPassThrough(
 				status: 404,
 			});
 		}
-		return passOn(fetcher, base, request, segments, `Bearer ${key}`);
+		return passOn(fetcher, base, request, segments, `Bearer ${key}`, null);
 	};
 }
 
@@ -212,13 +251,15 @@ function dispatcherOf(options: PassThroughOptions): string | Response {
 }
 
 /** Send `request` on to `segments` at the dispatcher `base`, presenting
- *  `authorization` (none when `null`), and hand its answer back. */
+ *  `authorization` (none when `null`), and hand its answer back. A part of
+ *  an upload comes with `parts`, the count it is held against. */
 async function passOn(
 	fetcher: typeof fetch,
 	base: string,
 	request: Request,
 	segments: string[],
 	authorization: string | null,
+	parts: PartsHeld | null,
 ): Promise<Response> {
 	const url = new URL(request.url);
 	const target = `${trimTrailingSlashes(base)}/${segments.map(encodeSegment).join('/')}${url.search}`;
@@ -239,12 +280,14 @@ async function passOn(
 	// A part of an upload goes with its exact length: the length is
 	// signed into its link, and a streamed body goes out chunked, with
 	// none, which the store refuses. Every other body streams.
-	let body: ArrayBuffer | ReadableStream<Uint8Array> | null | undefined;
+	let body: Blob | ReadableStream<Uint8Array> | null | undefined;
+	let held = 0;
 	if (!hasBody) body = undefined;
-	else if (isFilePut(request.method, segments)) {
-		const part = await partBody(request);
+	else if (parts) {
+		const part = await partBody(request, parts);
 		if (part instanceof Response) return part;
-		body = part;
+		body = part.body;
+		held = part.counted;
 	} else body = request.body;
 	let answer: Response;
 	try {
@@ -261,6 +304,9 @@ async function passOn(
 			`weft pass-through: the dispatcher at ${base} did not answer (${failureOf(e)})`,
 			{ status: 502 },
 		);
+	} finally {
+		// An answer means the part went out whole: it is held no longer.
+		parts?.give(held);
 	}
 	const out = new Headers();
 	for (const name of PASSED_RESPONSE_HEADERS) {
@@ -289,10 +335,18 @@ export function failureOf(e: unknown): string {
 	return parts.join(': ');
 }
 
-/** A part of an upload, held whole, or the refusal: a part states its
- *  length, at most `LARGEST_PART_BYTES`, and reading stops the moment the
- *  body runs past it. */
-async function partBody(request: Request): Promise<ArrayBuffer | Response> {
+/** A part of an upload, held whole, with the bytes it is counted for in
+ *  `parts` (the caller gives them back once the part went on), or the
+ *  refusal (nothing left counted). A part states its length, at most
+ *  `LARGEST_PART_BYTES`, but the header is only a promise: each chunk is
+ *  counted as it arrives, and reading stops the moment the body runs past
+ *  what it said or what may be held.
+ *
+ *  The part is kept as a `Blob`, a chunk at a time, so it is in memory
+ *  once: a buffer would be there twice while it grows, and `fetch` copies
+ *  a buffer it is handed before sending it. A `Blob` also carries its own
+ *  length, which is what makes `fetch` send `Content-Length`. */
+async function partBody(request: Request, parts: PartsHeld): Promise<{ body: Blob; counted: number } | Response> {
 	const stated = request.headers.get('content-length');
 	if (stated === null || !/^\d+$/.test(stated)) {
 		return new Response('weft pass-through: a part of an upload states its length (Content-Length)', { status: 411 });
@@ -304,20 +358,46 @@ async function partBody(request: Request): Promise<ArrayBuffer | Response> {
 			{ status: 413 },
 		);
 	}
-	const held = new Uint8Array(length);
-	let at = 0;
-	const reader = request.body?.getReader();
-	for (;;) {
-		const read = await reader?.read();
-		if (!read || read.done) break;
-		if (at + read.value.byteLength > length) {
-			await reader?.cancel();
-			return new Response(`weft pass-through: a part of an upload said ${length} bytes and carried more`, { status: 413 });
-		}
-		held.set(read.value, at);
-		at += read.value.byteLength;
+	if (length > parts.most) {
+		return new Response(
+			`weft pass-through: this site holds at most ${parts.most} bytes of upload parts at once, and this part says ${length}. ` +
+				"A file this large needs the site's weftPassThrough to allow more (uploadMemoryBytes)",
+			{ status: 413 },
+		);
 	}
-	return held.buffer.slice(0, at);
+	// Everything this part is counted for in `parts` right now.
+	let counted = 0;
+	let kept = false;
+	const reader = request.body?.getReader();
+	try {
+		const chunks: Blob[] = [];
+		for (;;) {
+			const read = await reader?.read();
+			if (!read || read.done) break;
+			const more = read.value.byteLength;
+			if (counted + more > length) {
+				await reader?.cancel();
+				return new Response(`weft pass-through: a part of an upload said ${length} bytes and carried more`, { status: 413 });
+			}
+			if (!parts.take(more)) {
+				await reader?.cancel();
+				return new Response(
+					`weft pass-through: this site is already holding the ${parts.most} bytes of upload parts it allows at once; send this part again in a moment`,
+					{ status: 503, headers: { 'retry-after': '1' } },
+				);
+			}
+			counted += more;
+			chunks.push(new Blob([read.value]));
+		}
+		// Made of the chunks' own bytes, with no copy.
+		const body = new Blob(chunks);
+		kept = true;
+		return { body, counted };
+	} finally {
+		// A refusal, a caller gone mid-part, memory that ran out: whatever
+		// was counted is held no longer.
+		if (!kept) parts.give(counted);
+	}
 }
 
 /** One path segment as a URL writes it (RFC 3986): every byte but

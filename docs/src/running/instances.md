@@ -222,8 +222,8 @@ If you call a route and want the run to be for an instance, call it at one of
 its route addresses: `/connect/local/<project id>/<path>` on the install, the project's own
 port on your machine, or an API domain (for where those come from, go and read
 [answering on a URL](../language/triggers-and-routes.md#answering-on-a-url)).
-A webhook also answers at a plain address without `/connect`, but a run started
-there is never for an instance, and weft refuses an instance header sent there.
+The same address without `/connect` starts nothing: weft answers it with a
+`404` that names the `/connect` address to call.
 
 ## What is checked before a run starts
 
@@ -600,7 +600,8 @@ weft cannot tell when an instance is no longer needed, so your backend says so.
 | `infra not running for: bridge (instance 'user-42')` | That instance's copy is down. The message names the command that starts it |
 | `these triggers' infra is not running: ...` | You activated an instance's trigger before its copy was up. Run the command it names, then activate again |
 | `the Weft-Instance header is honoured only on a route gated by a connection` | You sent the header to an open route. Gate the route, or use an instance token |
-| `a bare fire runs for no instance` | An instance header reached a webhook's plain address. Call the route at `/connect/...` |
+| `a bare fire runs for no instance` | An instance header reached a route's address without `/connect`, which starts no run. Call the route at `/connect/...` |
+| `this address is a route, and a route is served at /connect` | You called a route's address without `/connect`. Call the address the message names |
 | `this token has expired; ask for a new one` | The instance token's expiry has passed. Mint a new one |
 | `this door takes an instance token` | A token that is not an instance token (a plain api token, say) reached an instance's settings page. Mint one with `weft token mint --instance <id>` or `ctx.tokens().mint_for_instance` |
 | `an instance connects its own account; the shared key is the program author's` | Somebody tried to connect an instance with the shared key. Connect the instance's own account |

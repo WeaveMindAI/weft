@@ -166,7 +166,7 @@ node and the wrong value.
      trigger's queue`: handing the event to a worker failed (the worker could
      not be reached, the run could not be recorded), then again 5 seconds
      later, and again 20 seconds after that, so it stopped, and the events behind it wait in order.
-     `weft activate`, a new build or a change of the worker settings tries
+     `weft activate`, a new build, a change of the worker settings or the project's worker coming back tries
      again.
 
    A fire waiting for room (a limit reached, permits taken) or for its
@@ -245,7 +245,7 @@ node and the wrong value.
      they keep answering busy (which spends no try) is tried again after a
      pause that grows to a minute, for as long as they do; changing the
      project's worker settings (more memory, for a worker that stays busy)
-     tries every queued run afresh` (the run
+     tries every queued run afresh; a worker coming up tries a run it could not reach once each time, three times in a row at most` (the run
      that ends is cancelled, item 5). The line goes once none of the project's
      queued runs still waits on its workers (answered busy, refused, or not
      reached) and a run of the project has since left the queue: the last

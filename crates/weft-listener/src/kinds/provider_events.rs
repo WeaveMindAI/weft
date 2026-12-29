@@ -11,10 +11,14 @@
 //!     offers it for a subscription of one account.
 //!   - **dial-out**: the service declares a socket recipe and the
 //!     connection holds every value its mint call needs. A holder keeps
-//!     ONE shared socket per (connection, topic), fanning every inbound
-//!     event to all of that pair's subscriptions; the engine re-mints the
-//!     address on every reconnect, with the connection as the process
-//!     keeps it (`crate::reach`).
+//!     ONE socket per credential (what the mint call signs in with,
+//!     [`socket_identity`]), whatever topics and connections subscribe
+//!     through it: a provider hands each frame to one open socket of a
+//!     credential, so a second socket would take frames away from the
+//!     first. Each frame goes to the subscriptions of the topic that
+//!     declares it (`socket.frames`); the engine re-mints the address on
+//!     every reconnect, with a connection as the process keeps it
+//!     (`crate::reach`).
 //!
 //! The registration settles the transport ([`KindHandler::settle`]) and
 //! records it on the row, so activating a trigger that cannot be served
@@ -26,6 +30,7 @@
 //! resolution until it can.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Result;
@@ -33,19 +38,19 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use futures_util::FutureExt;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use weft_broker_client::protocol::{
     SubscriptionDropRequest, SubscriptionEnsureRequest, SubscriptionEnsureResponse,
 };
 use weft_core::access::events::EventsSpec;
-use weft_core::access::spec::lookup_path;
 use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::{EventScope, ProviderEvents, Signal};
 
 use crate::config::Holders;
-use crate::event_context::FireContext;
 use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget, PushEvent};
-use crate::registry::{RegisteredSignal, ServingState, TaskGuard, Transport};
+use crate::registry::{RegisteredSignal, Registrations, TaskGuard, Transport};
 use crate::socket_engine::{self, CyclePlan, PrepareError};
 
 use super::{BetweenFires, KindHandler, LiveCtx, SpawnCtx, WakeFrom, Woke, Woken};
@@ -75,7 +80,7 @@ impl KindHandler for ProviderEventsHandler {
             Transport::Socket => Settled { transport: Some(SettledTransport::Socket), ..Settled::default() },
             Transport::Webhook => Settled {
                 transport: Some(SettledTransport::Webhook),
-                renew_margin_secs: renew_margin_secs(&decided.topic),
+                renew_margin_secs: renew_margin_secs(&decided.resolved.topic),
                 ..Settled::default()
             },
             Transport::Unservable(reason) => {
@@ -301,8 +306,8 @@ fn set_status(ctx: &SpawnCtx, status: impl Into<String>) {
 /// takes a push over a held connection. Pure. Dial-in wins there when the
 /// service pushes this topic for one account: it keeps nothing up between
 /// events. Otherwise dial-out
-/// when the connection can run the mint call (it needs no public address
-/// and its socket is single-owner by construction); otherwise dial-in;
+/// when the connection can run the mint call (it needs no public
+/// address); otherwise dial-in;
 /// otherwise a reason naming exactly what is missing. An APP-wide
 /// subscription is socket-only: the push receiver routes each event to
 /// ONE account's connections, so it can never deliver "every install of
@@ -381,14 +386,11 @@ struct ResolvedTopic {
     topic: EventsSpec,
     values: BTreeMap<String, String>,
     provider_account: Option<String>,
-    /// Whether the credentials were fetched just now.
-    fresh: bool,
 }
 
 /// Resolve `access` through the broker and read its `topic`.
 async fn resolve_topic(access: &AccessRef, topic: &str, ctx: &SpawnCtx) -> Result<ResolvedTopic> {
-    let resolved = crate::listener_access::resolve(access, ctx).await?;
-    let (source, fresh) = (resolved.source, resolved.fresh);
+    let source = crate::listener_access::resolve(access, ctx).await?.source;
     let spec = source.events.get(topic).cloned().ok_or_else(|| {
         super::for_good(anyhow::anyhow!(
             "'{}' declares no event topic named '{topic}'; reconnect the account (an older connection may predate the topic)",
@@ -397,16 +399,14 @@ async fn resolve_topic(access: &AccessRef, topic: &str, ctx: &SpawnCtx) -> Resul
     })?;
     let mut values = source.values;
     values.extend(source.recipe_values);
-    Ok(ResolvedTopic { topic: spec, values, provider_account: source.provider_account, fresh })
+    Ok(ResolvedTopic { topic: spec, values, provider_account: source.provider_account })
 }
 
-/// The transport decision plus everything it was decided FROM that
-/// the serving task needs: the topic recipe and the connection's own
-/// provider account.
+/// The transport decision plus what it was decided FROM, which the
+/// serving task needs: the topic as the connection resolved it.
 struct DecidedServing {
     transport: Transport,
-    topic: EventsSpec,
-    provider_account: Option<String>,
+    resolved: ResolvedTopic,
 }
 
 /// Resolve the subscription's connection and the transport that serves
@@ -421,15 +421,37 @@ async fn resolve_and_decide(
     let resolved = resolve_topic(access, &cfg.topic, ctx).await?;
     let transport =
         settled.unwrap_or_else(|| decide_transport(&resolved.topic, cfg.scope, &resolved.values, ctx.config.holders));
-    Ok(DecidedServing { transport, topic: resolved.topic, provider_account: resolved.provider_account })
+    Ok(DecidedServing { transport, resolved })
+}
+
+/// [`resolve_and_decide`], tried again on the ladder until it answers
+/// (one unreachable broker must not keep a subscription down for good).
+/// `None` once the signal was given up: asking again repeats the failure
+/// ([`super::held_attempt_failed`]).
+async fn decide_on_ladder(
+    cfg: &ProviderEvents,
+    access: &AccessRef,
+    settled: Option<Transport>,
+    ctx: &SpawnCtx,
+) -> Option<DecidedServing> {
+    let mut backoff = crate::kinds::event_source::Backoff::new();
+    let mut said = crate::kinds::event_source::Said::new(super::serving_sink(ctx));
+    loop {
+        match resolve_and_decide(cfg, access, settled.clone(), ctx).await {
+            Ok(decided) => return Some(decided),
+            Err(e) => {
+                if super::held_attempt_failed("resolving the connection failed", e, &mut said, &mut backoff, &ctx.fire).await.is_break() {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 /// The long-running per-signal task: serve the transport until the
 /// signal stops (its abort drops the membership guard). It resolves the
-/// connection (the topic and its own provider account), retrying on the
-/// ladder until it can (one unreachable broker must not keep it down
-/// for good) unless asking again repeats the failure
-/// ([`super::held_attempt_failed`]), and serves the transport the
+/// connection (the topic and its own provider account) on the ladder
+/// ([`decide_on_ladder`]), and serves the transport the
 /// registration `settled`; a row registered before its transport was
 /// settled decides it here. An unservable decision is TERMINAL: retrying
 /// would re-derive the same facts. The signal is given up on, and comes
@@ -443,30 +465,14 @@ fn serve_subscription(
     ctx: SpawnCtx,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let decided = {
-            let mut backoff = crate::kinds::event_source::Backoff::new();
-            let mut said = crate::kinds::event_source::Said::new(super::serving_sink(&ctx));
-            loop {
-                match resolve_and_decide(&cfg, &access, settled.clone(), &ctx).await {
-                    Ok(decided) => break decided,
-                    Err(e) => {
-                        if super::held_attempt_failed("resolving the connection failed", e, &mut said, &mut backoff, &ctx.fire)
-                            .await
-                            .is_break()
-                        {
-                            return;
-                        }
-                    }
-                }
-            }
-        };
+        let Some(decided) = decide_on_ladder(&cfg, &access, settled, &ctx).await else { return };
         ctx.serving.lock().transport = Some(decided.transport.clone());
         ctx.said.notify_one();
         match decided.transport {
             // The tail of the task: joins the shared socket and parks
             // until aborted at unregister.
-            Transport::Socket => serve_socket(&cfg, &access, decided.provider_account, &ctx).await,
-            Transport::Webhook => serve_webhook(&cfg, &access, &decided.topic, &ctx).await,
+            Transport::Socket => serve_socket(&cfg, &access, decided.resolved, &ctx).await,
+            Transport::Webhook => serve_webhook(&cfg, &access, &decided.resolved.topic, &ctx).await,
             // Given up on; a reconnect of the account or the trigger set
             // up again brings it back, and the decision runs again.
             Transport::Unservable(reason) => ctx.fire.give_up(&format!("the subscription cannot be served: {reason}")).await,
@@ -474,266 +480,480 @@ fn serve_subscription(
     })
 }
 
-// ---------- Dial-out: the shared per-(connection, topic) socket ----------
+// ---------- Dial-out: one shared socket per credential ----------
 
-/// One socket per (connection, topic) in this process, fanning events
-/// to all of that pair's subscriptions. Keyed by the listener replica
-/// too, so several in-process listeners (tests) never cross wires.
+/// What tells one dial-out socket from another: how the topic's socket
+/// is minted (its connect call, the capture carrying the address, its
+/// replies) and the values that call signs in with. Topics and
+/// connections that answer the same share ONE socket, because the
+/// provider sees one client behind them and hands each frame to one
+/// open socket of it. A digest, so no credential sits in a map key.
+///
+/// A topic with no socket recipe fails for now (the recipe is read again
+/// on the ladder); a value the connect call names and the connection
+/// does not hold fails for good.
+fn socket_identity(topic: &EventsSpec, topic_name: &str, values: &BTreeMap<String, String>) -> Result<String> {
+    let socket = topic.socket.as_ref().ok_or_else(|| anyhow::anyhow!("the '{topic_name}' topic declares no socket recipe"))?;
+    let connect = socket
+        .minted
+        .connect
+        .as_ref()
+        .ok_or_else(|| super::for_good(anyhow::anyhow!("the '{topic_name}' topic's socket recipe declares no connect call")))?;
+    let mut names =
+        connect.value_names().map_err(|e| super::for_good(anyhow::anyhow!("the '{topic_name}' topic's socket recipe is invalid: {e}")))?;
+    names.sort();
+    let mut signs_in_with = Vec::with_capacity(names.len());
+    for name in &names {
+        let value = values.get(name).ok_or_else(|| {
+            super::for_good(anyhow::anyhow!(
+                "the '{topic_name}' topic's dial-out transport needs the stored value '{name}', which the \
+                 connection does not hold; reconnect the account and provide it"
+            ))
+        })?;
+        signs_in_with.push((name, value));
+    }
+    let described = serde_json::to_vec(&(&socket.minted, &signs_in_with)).expect("a socket recipe and its values always serialize");
+    Ok(Sha256::digest(described).iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// One socket per credential ([`socket_identity`]) in this process,
+/// handing each frame to the subscriptions of the topic it belongs to.
+/// Keyed by the listener replica too, so several in-process listeners
+/// (tests) never cross wires.
 static SOCKETS: LazyLock<DashMap<String, SocketShare>> = LazyLock::new(DashMap::new);
 
-/// One subscription on a shared socket: its fire plumbing plus what
-/// it may hear. On a multi-install socket (the recipe declares
-/// `multiAccount`) an account-scoped subscriber only hears frames
-/// proven to be its own account's; an app-wide one hears everything.
+/// Tells one share from the next under the same key.
+static SHARES_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// By signal token.
+type Subscribers = Arc<DashMap<String, Arc<Subscriber>>>;
+
+/// One subscription on a shared socket: its fire plumbing, the topic it
+/// subscribes to, and what it may hear. On a multi-install socket (the
+/// recipe declares `multiAccount`) an account-scoped subscriber only
+/// hears frames proven to be its own account's; an app-wide one hears
+/// everything.
 #[derive(Clone)]
 struct Subscriber {
-    fire: FireContext,
+    /// Its fires, and its own display slot: the shared engine's state is
+    /// fanned out to every subscriber's slot, so each panel says what
+    /// the socket they all ride on is doing.
+    ctx: SpawnCtx,
+    access: AccessRef,
+    topic_name: String,
     scope: EventScope,
+    /// Its topic and its connection's provider account, as its
+    /// connection last resolved them: at the join, then at every cycle
+    /// of the socket.
+    recipe: Arc<EventsSpec>,
     provider_account: Option<String>,
-    /// This subscription's own display slot. The shared engine's state
-    /// is fanned out to every subscriber's slot, so each panel says
-    /// what the socket they all ride on is doing.
-    serving: Arc<parking_lot::Mutex<ServingState>>,
+    /// Told when the engine found that it no longer belongs on this
+    /// socket (its connection signs in with something else now), after
+    /// taking it off: its task joins again from what the connection
+    /// reads now.
+    moved: Arc<Notify>,
+    /// Its events, in the order the socket read them, on their way to its
+    /// worker (`crate::event_queue`).
+    queue: crate::event_queue::EventQueue,
+}
+
+impl Subscriber {
+    fn token(&self) -> &str {
+        self.ctx.fire.token()
+    }
+
+    fn registration(&self) -> i64 {
+        self.ctx.fire.generation()
+    }
+
+    /// What one resolve answers for: subscribers that say the same read
+    /// the same connection the same way, so a cycle asks once for them.
+    fn resolves_as(&self) -> String {
+        let fire = &self.ctx.fire;
+        let instance = serde_json::to_string(&fire.for_instance()).expect("an instance scope always serializes");
+        format!("{}\n{instance}\n{}\n{}", fire.tenant_id(), self.access.id, self.access.required_values.join(","))
+    }
+
+    /// Whether this registration still sits in `subscribers`.
+    fn sits_in(&self, subscribers: &Subscribers) -> bool {
+        subscribers.get(self.token()).is_some_and(|seat| seat.registration() == self.registration())
+    }
+
+    /// Take this registration off `subscribers`; whether it was there.
+    fn leave(&self, subscribers: &Subscribers) -> bool {
+        subscribers.remove_if(self.token(), |_, seat| seat.registration() == self.registration()).is_some()
+    }
+
+    /// Whether a frame its topic took is one it may hear. On a
+    /// multi-install socket an account-scoped subscription fires ONLY on
+    /// a frame PROVEN to be its own account's. Another install's frame
+    /// is another party's (skipped quietly: normal routing); an unknown
+    /// on either side is a shape mismatch that must surface, never a
+    /// delivery.
+    fn may_hear(&self, frame: &Value) -> bool {
+        let multi_account = self.recipe.socket.as_ref().is_some_and(|s| s.multi_account);
+        if !multi_account || self.scope != EventScope::Account {
+            return true;
+        }
+        match (self.recipe.socket_frame_account(frame).as_deref(), self.provider_account.as_deref()) {
+            (Some(of_frame), Some(own)) => of_frame == own,
+            (of_frame, own) => {
+                tracing::warn!(
+                    target: "weft_listener::provider_events",
+                    token = %self.token(), topic = %self.topic_name,
+                    frame_account = of_frame.unwrap_or("<not in the frame>"),
+                    subscriber_account = own.unwrap_or("<not on the connection>"),
+                    "not delivering a shared-socket frame to an account-scoped \
+                     subscription: the account is unknown on one side"
+                );
+                false
+            }
+        }
+    }
 }
 
 struct SocketShare {
-    subscribers: Arc<DashMap<String, Subscriber>>,
+    id: u64,
+    subscribers: Subscribers,
     /// The engine's latest report, so a subscription that joins after
-    /// the socket settled (or failed for good) starts from the truth
-    /// rather than from "connecting".
+    /// the socket settled starts from the truth rather than from
+    /// "connecting".
     last: Arc<parking_lot::Mutex<String>>,
     /// Holds the shared engine alive: the [`TaskGuard`]'s drop aborts
     /// it when the share dies with its last subscriber. Load-bearing
     /// through its drop alone, which is why the lint sees no read.
     #[allow(dead_code)]
     engine: TaskGuard,
-    /// The engine resolves as the subscription that started it, so what
-    /// the process keeps of the connection is kept under that one's token
-    /// (`crate::reach`) for as long as the share lives, and dropped with it
-    /// (that registration's only: a newer one of the token keeps its own).
-    kept_under: String,
-    kept_for: i64,
-    reach: Arc<crate::reach::Reach>,
-}
-
-impl Drop for SocketShare {
-    fn drop(&mut self) {
-        self.reach.forget(&self.kept_under, crate::registry::Registrations::UpTo(self.kept_for));
-    }
 }
 
 /// Membership in a socket share; dropping it (the per-signal task
-/// being aborted at unregister) removes the subscription and tears
-/// the shared socket down when it was the last one.
+/// aborted at unregister, or joining again) removes the subscription
+/// and tears the shared socket down when it was the last one. The
+/// engine resolves as one of its subscribers, so what the process keeps
+/// of the connection under this one's token (`crate::reach`) is dropped
+/// with it (this registration's only: a newer one keeps its own).
 struct SubscriberGuard {
     key: String,
+    share: u64,
     token: String,
+    registration: i64,
+    reach: Arc<crate::reach::Reach>,
 }
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
-        if let Some(share) = SOCKETS.get(&self.key) {
-            share.subscribers.remove(&self.token);
+        // A share of another id under the key is a later socket: this
+        // membership was never in it.
+        if let Some(share) = SOCKETS.get(&self.key).filter(|share| share.id == self.share) {
+            share.subscribers.remove_if(&self.token, |_, seat| seat.registration() == self.registration);
             if share.subscribers.is_empty() {
                 drop(share);
                 // Remove-if-still-empty: a racing join re-creates the
                 // share; losing that race only costs one reconnect.
-                SOCKETS.remove_if(&self.key, |_, s| s.subscribers.is_empty());
+                SOCKETS.remove_if(&self.key, |_, s| s.id == self.share && s.subscribers.is_empty());
             }
         }
+        self.reach.forget(&self.token, Registrations::UpTo(self.registration));
     }
 }
 
-/// Join (creating if absent) the shared socket and park until
-/// unregistered.
-async fn serve_socket(
-    cfg: &ProviderEvents,
-    access: &AccessRef,
-    provider_account: Option<String>,
-    ctx: &SpawnCtx,
-) {
-    let key = format!("{}|{}|{}", ctx.config.replica, access.id, cfg.topic);
-    let _guard = SubscriberGuard { key: key.clone(), token: ctx.fire.token().to_string() };
-    {
-        let share = SOCKETS.entry(key.clone()).or_insert_with(|| {
-            let subscribers: Arc<DashMap<String, Subscriber>> = Arc::new(DashMap::new());
-            let last: Arc<parking_lot::Mutex<String>> = Arc::new(parking_lot::Mutex::new(String::new()));
-            // One socket serves every subscription of this topic, so
-            // what it is doing is every subscription's state: each
-            // report lands in every subscriber's slot, and is kept for
-            // whoever joins later.
-            let report: super::ServingReport = {
-                let subscribers = subscribers.clone();
-                let last = last.clone();
-                let said = ctx.said.clone();
-                Arc::new(move |status: String| {
-                    *last.lock() = status.clone();
-                    for subscriber in subscribers.iter() {
-                        subscriber.serving.lock().status = status.clone();
-                    }
-                    said.notify_one();
-                })
-            };
-            let engine = spawn_shared_engine(
-                access.clone(),
-                cfg.topic.clone(),
-                ctx.clone(),
-                subscribers.clone(),
-                report,
-            );
-            SocketShare {
-                subscribers,
-                last,
-                engine: TaskGuard::new(engine),
-                kept_under: ctx.fire.token().to_string(),
-                kept_for: ctx.fire.generation(),
-                reach: ctx.reach.clone(),
+/// Sit on the socket its credential shares, joining again whenever the
+/// engine finds the connection signs in with something else now, until
+/// the signal is unregistered (the task's abort) or given up.
+async fn serve_socket(cfg: &ProviderEvents, access: &AccessRef, first: ResolvedTopic, ctx: &SpawnCtx) {
+    let mut resolved = Some(first);
+    let mut backoff = crate::kinds::event_source::Backoff::new();
+    let mut said = None;
+    // One queue for as long as the signal is served, whichever socket it
+    // sits on, so its events stay in order through a join again.
+    let queue = ctx.queues.open(ctx.fire.clone(), "provider_events");
+    loop {
+        let seat = match resolved.take() {
+            Some(seat) => seat,
+            None => match decide_on_ladder(cfg, access, Some(Transport::Socket), ctx).await {
+                Some(decided) => decided.resolved,
+                None => return,
+            },
+        };
+        let identity = match socket_identity(&seat.topic, &cfg.topic, &seat.values) {
+            Ok(identity) => identity,
+            Err(e) => {
+                let said = said.get_or_insert_with(|| crate::kinds::event_source::Said::new(super::serving_sink(ctx)));
+                if super::held_attempt_failed("joining the event socket failed", e, said, &mut backoff, &ctx.fire).await.is_break() {
+                    return;
+                }
+                continue;
             }
-        });
-        share.subscribers.insert(
-            ctx.fire.token().to_string(),
+        };
+        let moved = Arc::new(Notify::new());
+        let _membership = join_socket(
+            &identity,
             Subscriber {
-                fire: ctx.fire.clone(),
+                ctx: ctx.clone(),
+                access: access.clone(),
+                topic_name: cfg.topic.clone(),
                 scope: cfg.scope,
-                provider_account,
-                serving: ctx.serving.clone(),
+                recipe: Arc::new(seat.topic),
+                provider_account: seat.provider_account,
+                moved: moved.clone(),
+                queue: queue.clone(),
             },
         );
-        // Start from what the socket is doing NOW: a share that already
-        // settled (or gave up for good) has said so, and a join must not
-        // paint "connecting" over it.
-        let seen = share.last.lock().clone();
-        set_status(ctx, if seen.is_empty() { "joining the shared event socket".to_string() } else { seen });
+        // Parked here until aborted (the guard's drop does the cleanup)
+        // or told to join again.
+        moved.notified().await;
     }
-    // Park until aborted; the guard's drop does the cleanup.
-    std::future::pending::<()>().await;
 }
 
-/// The shared engine: resolve + mint per cycle, unwrap the recipe's
-/// envelope, map the named fields, fan to every subscriber (each
-/// subscriber's own FireContext evaluates its own filter).
+/// Put `sub` on the socket of `identity`, opening it when it is the
+/// first there.
+fn join_socket(identity: &str, sub: Subscriber) -> SubscriberGuard {
+    let ctx = sub.ctx.clone();
+    let key = format!("{}|{identity}", ctx.config.replica);
+    let token = sub.token().to_string();
+    let sub = Arc::new(sub);
+    let share = SOCKETS.entry(key.clone()).or_insert_with(|| {
+        let subscribers: Subscribers = Arc::new(DashMap::new());
+        // Seated before the engine starts: its first cycle resolves as a
+        // subscriber, and ends the socket when it finds none.
+        subscribers.insert(token.clone(), sub.clone());
+        let last: Arc<parking_lot::Mutex<String>> = Arc::new(parking_lot::Mutex::new(String::new()));
+        // One socket serves every subscription on it, so what it is
+        // doing is every subscription's state: each report lands in
+        // every subscriber's slot, and is kept for whoever joins later.
+        let report: super::ServingReport = {
+            let subscribers = subscribers.clone();
+            let last = last.clone();
+            let said = ctx.said.clone();
+            Arc::new(move |status: String| {
+                *last.lock() = status.clone();
+                for subscriber in subscribers.iter() {
+                    subscriber.ctx.serving.lock().status = status.clone();
+                }
+                said.notify_one();
+            })
+        };
+        let id = SHARES_MADE.fetch_add(1, Ordering::Relaxed);
+        let engine = spawn_shared_engine(key.clone(), id, identity.to_string(), subscribers.clone(), report);
+        SocketShare { id, subscribers, last, engine: TaskGuard::new(engine) }
+    });
+    share.subscribers.insert(token.clone(), sub);
+    // Start from what the socket is doing NOW: a share that already
+    // settled has said so, and a join must not paint "connecting" over it.
+    let seen = share.last.lock().clone();
+    set_status(&ctx, if seen.is_empty() { "joining the shared event socket".to_string() } else { seen });
+    SubscriberGuard { key, share: share.id, token, registration: ctx.fire.generation(), reach: ctx.reach.clone() }
+}
+
+/// How one cycle of a shared socket failed to come up.
+enum CycleFailed {
+    /// May pass next time: waited out on the ladder.
+    ForNow(anyhow::Error),
+    /// The service refuses this credential's mint call the same every
+    /// time: every subscription on the socket is given up on.
+    Refused(anyhow::Error),
+    /// No subscription is left to sign in as: each was given up on (its
+    /// connection gone or refused) or sent to join again.
+    NobodyLeft,
+}
+
+/// The shared engine: mint per cycle as one of the socket's subscribers,
+/// then hand each frame to the subscriptions of the topic that takes it
+/// (each subscriber's own FireContext evaluates its own filter).
 fn spawn_shared_engine(
-    access: AccessRef,
-    topic_name: String,
-    ctx: SpawnCtx,
-    subscribers: Arc<DashMap<String, Subscriber>>,
+    key: String,
+    id: u64,
+    identity: String,
+    subscribers: Subscribers,
     report: super::ServingReport,
 ) -> JoinHandle<()> {
-    let prepare_ctx = ctx.clone();
-    let prepare_access = access.clone();
-    let prepare_topic = topic_name.clone();
-    // The recipe of the CURRENT cycle, shared with on_event (the
-    // engine calls prepare before any event of the cycle arrives).
-    let recipe: Arc<parking_lot::Mutex<Option<EventsSpec>>> =
-        Arc::new(parking_lot::Mutex::new(None));
-    let recipe_for_events = recipe.clone();
-    let prepare_subscribers = subscribers.clone();
-
-    let prepare = Box::new(move || {
-        let ctx = prepare_ctx.clone();
-        let access = prepare_access.clone();
-        let topic_name = prepare_topic.clone();
-        let recipe = recipe.clone();
-        let subscribers = prepare_subscribers.clone();
-        async move {
-            let plan = prepare_shared_cycle(&access, &topic_name, &ctx, &recipe).await;
-            // A cycle that can never serve: every subscription on it is
-            // given up on. A connection refused, gone or needing a
-            // reconnect comes back with a reconnect of the account; a
-            // recipe that cannot serve, once it is fixed, with the resync
-            // that moves the trigger onto the build with the fix
-            // (`weft resync`).
-            if let Err(PrepareError::Fatal(e)) = &plan {
-                let fires: Vec<FireContext> = subscribers.iter().map(|s| s.fire.clone()).collect();
-                for fire in fires {
-                    fire.give_up(&format!("{e:#}")).await;
+    let prepare = {
+        let subscribers = subscribers.clone();
+        Box::new(move || {
+            let (key, identity, subscribers) = (key.clone(), identity.clone(), subscribers.clone());
+            async move {
+                let ended = match prepare_shared_cycle(&identity, &subscribers).await {
+                    Ok(plan) => return Ok(plan),
+                    Err(CycleFailed::ForNow(e)) => return Err(PrepareError::Transient(e)),
+                    Err(ended) => ended,
+                };
+                // The socket is over: a subscription arriving from here
+                // on opens a new one. The share is held to the end of
+                // this block, because dropping it aborts this very task
+                // at its next wait.
+                let _share = SOCKETS.remove_if(&key, |_, share| share.id == id);
+                let seated: Vec<Arc<Subscriber>> = subscribers.iter().map(|seat| seat.value().clone()).collect();
+                match ended {
+                    // A credential refused or a recipe that cannot serve
+                    // comes back with a reconnect of the account, or
+                    // with the resync that moves the trigger onto the
+                    // build with the fix (`weft resync`).
+                    CycleFailed::Refused(e) => {
+                        for sub in seated {
+                            sub.ctx.fire.give_up(&format!("{e:#}")).await;
+                        }
+                        Err(PrepareError::Fatal(e))
+                    }
+                    // Whoever joined while the cycle found nobody joins
+                    // again, on a new socket.
+                    _ => {
+                        for sub in seated {
+                            sub.moved.notify_one();
+                        }
+                        // The engine's last report is for nobody: they
+                        // are on their way to another socket.
+                        subscribers.clear();
+                        Err(PrepareError::Fatal(anyhow::anyhow!("no subscription is left on this socket")))
+                    }
                 }
             }
-            plan
-        }
-        .boxed()
-    });
+            .boxed()
+        })
+    };
 
     let on_event = Box::new(move |frame: Value| {
         let subscribers = subscribers.clone();
-        let recipe = recipe_for_events.clone();
-        let topic_name = topic_name.clone();
-        async move {
-            let Some(topic) = recipe.lock().clone() else { return };
-            let socket = topic.socket.clone();
-            let event = match socket.as_ref().map(|s| s.event_path.as_str()) {
-                Some("") | None => Some(frame.clone()),
-                Some(path) => lookup_path(&frame, path).cloned(),
-            };
-            // A frame with nothing at the event path is protocol
-            // chatter (hello frames, acks), not an event.
-            let Some(event) = event else { return };
-            let multi_account = socket.as_ref().is_some_and(|s| s.multi_account);
-            // Whose account the FRAME concerns, on a socket that
-            // carries several installs' events (the app-scoped
-            // funnel), read through the topic's account concept.
-            let frame_account =
-                if multi_account { topic.socket_frame_account(&frame) } else { None };
-            let named = topic.named_event(&event, &[]).expect("a socket frame has no headers, so no field is read twice");
-            for entry in subscribers.iter() {
-                let sub = entry.value();
-                if multi_account && sub.scope == EventScope::Account {
-                    // An account-scoped subscription on a
-                    // multi-install socket fires ONLY on a frame
-                    // PROVEN to be its own account's. Another
-                    // install's frame is another party's (skipped
-                    // quietly: normal routing); an unknown on either
-                    // side is a shape mismatch that must surface,
-                    // never a delivery.
-                    match (frame_account.as_deref(), sub.provider_account.as_deref()) {
-                        (Some(of_frame), Some(own)) => {
-                            if of_frame != own {
-                                continue;
-                            }
-                        }
-                        (of_frame, own) => {
-                            tracing::warn!(
-                                target: "weft_listener::provider_events",
-                                token = %entry.key(), topic = %topic_name,
-                                frame_account = of_frame.unwrap_or("<not in the frame>"),
-                                subscriber_account = own.unwrap_or("<not on the connection>"),
-                                "not delivering a shared-socket frame to an account-scoped \
-                                 subscription: the account is unknown on one side"
-                            );
-                            continue;
-                        }
-                    }
-                }
-                // A pushed event has no replay cursor; the delivery
-                // outcome is already logged by the fire path.
-                let _ = sub.fire.fire(named.clone(), "provider_events").await;
-            }
-        }
-        .boxed()
+        async move { hand_out(&frame, &subscribers).await }.boxed()
     });
 
-    // The engine is shared by every subscription of this (connection,
-    // topic); `report` fans its state out to all of them (`serve_socket`).
+    // `report` fans the engine's state out to every subscription on the
+    // socket (`join_socket`).
     socket_engine::spawn(prepare, on_event, "provider_events", report)
 }
 
-/// One cycle of the shared socket: resolve, mint, and keep the recipe for
-/// the cycle's events.
-async fn prepare_shared_cycle(
-    access: &AccessRef,
-    topic_name: &str,
-    ctx: &SpawnCtx,
-    recipe: &parking_lot::Mutex<Option<EventsSpec>>,
-) -> Result<CyclePlan, PrepareError> {
-    let resolved = resolve_topic(access, topic_name, ctx).await.map_err(PrepareError::of_resolve)?;
-    let socket = resolved
-        .topic
-        .socket
-        .clone()
-        .ok_or_else(|| PrepareError::Transient(anyhow::anyhow!("the '{topic_name}' topic declares no socket recipe")))?;
-    let url = socket_engine::mint_signed_in(&socket.minted, &resolved.values, resolved.fresh, ctx).await?;
-    *recipe.lock() = Some(resolved.topic);
-    Ok(CyclePlan { url, handshake: None, heartbeat: None, heartbeat_secs: 30, replies: socket.minted.replies.clone() })
+/// One cycle of the shared socket. Every connection subscribed through
+/// it is resolved once, which refreshes its subscribers (their topic's
+/// recipe, their provider account) and finds the ones that no longer
+/// belong here: a connection gone or refused is given up on, alone; one
+/// that signs in with something else now is sent to join again. The
+/// address is then minted as the first subscriber still seated.
+async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Result<CyclePlan, CycleFailed> {
+    let mut connections: BTreeMap<String, Vec<Arc<Subscriber>>> = BTreeMap::new();
+    for seat in subscribers.iter() {
+        connections.entry(seat.resolves_as()).or_default().push(seat.value().clone());
+    }
+    let mut mint_as = None;
+    let mut for_now = None;
+    for mut seated in connections.into_values() {
+        // The same one asks each cycle, so a credential the service
+        // refused, dropped for it, is fetched again by the next.
+        seated.sort_by(|a, b| a.token().cmp(b.token()));
+        let asks = &seated[0];
+        let resolved = crate::listener_access::resolve(&asks.access, &asks.ctx).await;
+        if !asks.sits_in(subscribers) {
+            // It left while its connection was read: nothing is kept
+            // under a token no longer served here.
+            asks.ctx.reach.forget(asks.token(), Registrations::UpTo(asks.registration()));
+        }
+        let resolved = match resolved {
+            Ok(resolved) => resolved,
+            Err(e) if super::repeats(&e) => {
+                for sub in &seated {
+                    if sub.leave(subscribers) {
+                        sub.ctx.fire.give_up(&format!("{e:#}")).await;
+                    }
+                }
+                continue;
+            }
+            Err(e) => {
+                for_now.get_or_insert(e);
+                continue;
+            }
+        };
+        let mut values = resolved.source.values;
+        values.extend(resolved.source.recipe_values);
+        for sub in seated {
+            let topic = resolved.source.events.get(&sub.topic_name);
+            let Some(topic) = topic.filter(|t| socket_identity(t, &sub.topic_name, &values).is_ok_and(|now| now == identity)) else {
+                if sub.leave(subscribers) {
+                    sub.moved.notify_one();
+                }
+                continue;
+            };
+            let socket = topic.socket.as_ref().expect("a topic with a socket identity has a socket recipe");
+            mint_as.get_or_insert_with(|| (sub.clone(), socket.minted.clone(), values.clone(), resolved.fresh));
+            if let Some(mut seat) = subscribers.get_mut(sub.token()).filter(|seat| seat.registration() == sub.registration()) {
+                *seat = Arc::new(Subscriber {
+                    recipe: Arc::new(topic.clone()),
+                    provider_account: resolved.source.provider_account.clone(),
+                    ..(*sub).clone()
+                });
+            }
+        }
+    }
+    let Some((sub, minted, values, fresh)) = mint_as else {
+        return Err(for_now.map_or(CycleFailed::NobodyLeft, CycleFailed::ForNow));
+    };
+    let url = socket_engine::mint_signed_in(&minted, &values, fresh, &sub.ctx).await.map_err(|e| match e {
+        PrepareError::Transient(e) => CycleFailed::ForNow(e),
+        PrepareError::Fatal(e) => CycleFailed::Refused(e),
+    })?;
+    // The socket has one set of replies (its identity covers them), so a
+    // frame is acknowledged once, whatever topics ride on it.
+    Ok(CyclePlan { url, handshake: None, heartbeat: None, heartbeat_secs: 30, replies: minted.replies })
+}
+
+/// Hand one frame to every subscription whose topic takes it
+/// ([`EventsSpec::socket_frame_event`]: the topic's `frames`, then
+/// something at its `eventPath`) and that may hear it, as the topic's
+/// named fields. Each takes it into its own queue
+/// (`crate::event_queue::EventQueue::take`),
+/// so the socket goes on to its next frame without waiting on anybody's
+/// worker.
+async fn hand_out(frame: &Value, subscribers: &Subscribers) {
+    // Copied out: nothing of the map is held while an event is taken.
+    let seated: Vec<Arc<Subscriber>> = subscribers.iter().map(|seat| seat.value().clone()).collect();
+    let mut taken = false;
+    for sub in &seated {
+        let Some(event) = sub.recipe.socket_frame_event(frame) else { continue };
+        taken = true;
+        if !sub.may_hear(frame) {
+            continue;
+        }
+        let named = sub.recipe.named_event(event, &[]).expect("a socket frame has no headers, so no field is read twice");
+        sub.queue.take(named).await;
+    }
+    if !taken {
+        nobody_takes(frame, &seated);
+    }
+}
+
+/// A frame that no topic subscribed on its socket takes. It goes to
+/// nobody: there is no trigger it could start. When one of the socket's
+/// replies answered it, the service counts it delivered and will not
+/// send it again, so it is said loudly (the app is subscribed, at the
+/// service, to something no trigger here listens for); a frame nothing
+/// answered is the protocol's own talk (a hello, a notice).
+fn nobody_takes(frame: &Value, seated: &[Arc<Subscriber>]) {
+    let sockets = || seated.iter().filter_map(|sub| sub.recipe.socket.as_ref());
+    let mut topics: Vec<&str> = seated.iter().map(|sub| sub.topic_name.as_str()).collect();
+    topics.sort_unstable();
+    topics.dedup();
+    // What the topics tell frames apart by, as this frame carries it:
+    // names of kinds, never an event's content.
+    let mut reads: Vec<String> = sockets()
+        .flat_map(|socket| &socket.frames)
+        .map(|told_by| {
+            let found = weft_core::access::spec::lookup_path(frame, &told_by.field).map(weft_core::signal::predicate::display_of);
+            format!("{}={}", told_by.field, found.as_deref().unwrap_or("<absent>"))
+        })
+        .collect();
+    reads.sort_unstable();
+    reads.dedup();
+    let (topics, reads) = (topics.join(","), reads.join(" "));
+    if sockets().flat_map(|socket| &socket.minted.replies).any(|rule| rule.reply_to(frame).is_some()) {
+        tracing::warn!(
+            target: "weft_listener::provider_events",
+            %topics, frame = %reads,
+            "a frame the socket acknowledged belongs to no topic a trigger here subscribes to; it starts nothing"
+        );
+    } else {
+        tracing::debug!(
+            target: "weft_listener::provider_events",
+            %topics, frame = %reads,
+            "a frame no subscribed topic takes, and nothing acknowledged: the protocol's own"
+        );
+    }
 }
 
 // ---------- Dial-in: the provider subscription lifecycle ----------
@@ -995,6 +1215,43 @@ mod tests {
             }
             other => panic!("expected unservable, got {other:?}"),
         }
+    }
+
+    /// Topics that mint their socket the same way, with the same values,
+    /// answer one identity whatever else they declare (their event path,
+    /// their frames) and whatever else the connection holds; another
+    /// credential, or another connect call, is another socket.
+    #[test]
+    fn a_socket_is_told_apart_by_how_it_is_minted_and_what_it_signs_in_with() {
+        let held = |token: &str| BTreeMap::from([("appToken".to_string(), token.to_string()), ("token".to_string(), "xoxb".to_string())]);
+        let messages = slack_topic();
+        let mut clicks = slack_topic();
+        {
+            let socket = clicks.socket.as_mut().unwrap();
+            socket.event_path = "payload".into();
+            socket.frames = vec![weft_core::signal::Predicate::eq("type", "interactive")];
+        }
+        let one = socket_identity(&messages, "messages", &held("xapp-1")).unwrap();
+        assert_eq!(socket_identity(&clicks, "clicks", &held("xapp-1")).unwrap(), one, "two topics, one credential");
+        let mut other_workspace = held("xapp-1");
+        other_workspace.insert("token".into(), "xoxb-other".into());
+        assert_eq!(socket_identity(&messages, "messages", &other_workspace).unwrap(), one, "a value the mint does not name changes nothing");
+        assert_ne!(socket_identity(&messages, "messages", &held("xapp-2")).unwrap(), one, "another credential");
+        assert!(!one.contains("xapp-1"), "the credential is not in the key");
+
+        let mut elsewhere = slack_topic();
+        elsewhere.socket.as_mut().unwrap().minted.connect.as_mut().unwrap().url =
+            weft_core::access::spec::Template("https://slack.com/api/other.open".into());
+        assert_ne!(socket_identity(&elsewhere, "messages", &held("xapp-1")).unwrap(), one, "another connect call");
+
+        // A value the connect call names and the connection lacks fails
+        // for good, naming it; a topic with no socket recipe fails for now.
+        let e = socket_identity(&messages, "messages", &BTreeMap::new()).unwrap_err();
+        assert!(crate::kinds::repeats(&e) && format!("{e:#}").contains("'appToken'"), "{e:#}");
+        let mut pushed = slack_topic();
+        pushed.socket = None;
+        let e = socket_identity(&pushed, "messages", &held("xapp-1")).unwrap_err();
+        assert!(!crate::kinds::repeats(&e) && format!("{e:#}").contains("no socket recipe"), "{e:#}");
     }
 
     /// On an install whose holders are a pool, a subscription of one

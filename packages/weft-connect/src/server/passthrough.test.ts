@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LARGEST_PART_BYTES, RUN_ID_HEADER, weftPassThrough, weftProgramPassThrough, type PlainFailure } from './passthrough';
 
 /** A dispatcher that records what reached it and echoes the body back. */
@@ -208,9 +208,47 @@ describe('the pass-through', () => {
 		);
 		expect(res.headers.get('etag')).toBe('"part-1"');
 		// A whole body (not a stream), so fetch sends `Content-Length: 1234`.
-		expect(init?.body).toBeInstanceOf(ArrayBuffer);
-		expect((init?.body as ArrayBuffer).byteLength).toBe(1234);
+		expect(init?.body).toBeInstanceOf(Blob);
+		expect((init?.body as Blob).size).toBe(1234);
 		expect((init as { duplex?: string }).duplex).toBeUndefined();
+	});
+
+	it("a part leaves through the real fetch with its Content-Length, unchunked and whole", async () => {
+		const { createServer } = await import('node:http');
+		const got: { length?: string; chunked?: string; body: Buffer[] } = { body: [] };
+		const server = createServer((req, res) => {
+			got.length = req.headers['content-length'];
+			got.chunked = req.headers['transfer-encoding'];
+			req.on('data', (chunk: Buffer) => got.body.push(chunk));
+			req.on('end', () => res.writeHead(200, { etag: '"part-1"' }).end());
+		});
+		await new Promise<void>((up) => server.listen(0, '127.0.0.1', up));
+		try {
+			const { port } = server.address() as { port: number };
+			const pass = weftPassThrough({ dispatcher: `http://127.0.0.1:${port}` });
+			const part = new Uint8Array(200_000).map((_, i) => i % 251);
+			const res = await pass(
+				new Request(`${site}/files/runtime/t/upload?partNumber=1&sig=1`, {
+					method: 'PUT',
+					headers: { 'content-length': String(part.byteLength) },
+					body: new ReadableStream({
+						start(c) {
+							c.enqueue(part.subarray(0, 70_000));
+							c.enqueue(part.subarray(70_000));
+							c.close();
+						},
+					}),
+					duplex: 'half',
+				} as RequestInit),
+				'files/runtime/t/upload',
+			);
+			expect(res.status).toBe(200);
+			expect(got.length).toBe('200000');
+			expect(got.chunked).toBeUndefined();
+			expect(Buffer.concat(got.body).equals(Buffer.from(part))).toBe(true);
+		} finally {
+			await new Promise((down) => server.close(down));
+		}
 	});
 
 	it('refuses a part with no length, or a length past the largest part, before reading it', async () => {
@@ -262,6 +300,140 @@ describe('the pass-through', () => {
 		expect(res.status).toBe(413);
 		expect(sent).toBeLessThan(5);
 		expect(seen).toHaveLength(0);
+	});
+
+	describe('what it holds of upload parts', () => {
+		const partRequest = (stated: number, body: BodyInit) =>
+			new Request(`${site}/files/runtime/t/upload?partNumber=1`, {
+				method: 'PUT',
+				headers: { 'content-length': String(stated) },
+				body,
+				duplex: 'half',
+			} as RequestInit);
+		const bytes = (n: number) => new Uint8Array(n).fill(7);
+		/** A dispatcher that keeps every part it is sent until `release` is called. */
+		function slowDispatcher() {
+			const waiting: (() => void)[] = [];
+			const sizes: number[] = [];
+			const fetcher = (async (_url: string, init: RequestInit) => {
+				sizes.push((init.body as Blob).size);
+				await new Promise<void>((done) => waiting.push(done));
+				return new Response(null, { status: 200 });
+			}) as unknown as typeof fetch;
+			return { fetcher, sizes, release: () => waiting.splice(0).forEach((done) => done()) };
+		}
+		/** Let every part in flight reach the dispatcher or its refusal. */
+		const settle = () => new Promise((done) => setTimeout(done, 0));
+
+		it('counts the bytes that arrive, never the length a caller states', async () => {
+			const { fetcher, sizes, release } = slowDispatcher();
+			const pass = weftPassThrough({ dispatcher: 'http://d', fetcher, uploadMemoryBytes: 100 });
+			// Two parts each stating 80 of the 100 bytes allowed, each carrying 10:
+			// a stated length reserves nothing, so both are held together.
+			const both = [pass(partRequest(80, bytes(10)), 'files/runtime/t/upload'), pass(partRequest(80, bytes(10)), 'files/runtime/t/upload')];
+			await settle();
+			expect(sizes).toEqual([10, 10]);
+			release();
+			expect((await Promise.all(both)).map((r) => r.status)).toEqual([200, 200]);
+		});
+
+		it('holds a part once, so two parts that together make the limit are held together', async () => {
+			const { fetcher, sizes, release } = slowDispatcher();
+			const KIB = 1024;
+			const pass = weftPassThrough({ dispatcher: 'http://d', fetcher, uploadMemoryBytes: 400 * KIB });
+			const both = [1, 2].map(() => pass(partRequest(200 * KIB, bytes(200 * KIB)), 'files/runtime/t/upload'));
+			await settle();
+			expect(sizes).toEqual([200 * KIB, 200 * KIB]);
+			release();
+			expect((await Promise.all(both)).map((r) => r.status)).toEqual([200, 200]);
+		});
+
+		it('holds nothing of a part the server had no memory left to keep', async () => {
+			const { fetcher } = fakeDispatcher();
+			const pass = weftPassThrough({ dispatcher: 'http://d', fetcher, uploadMemoryBytes: 100 });
+			const Real = Blob;
+			let failing = true;
+			class Short extends Real {
+				constructor(...args: ConstructorParameters<typeof Blob>) {
+					if (failing) throw new RangeError('Array buffer allocation failed');
+					super(...args);
+				}
+			}
+			vi.stubGlobal('Blob', Short);
+			try {
+				for (let i = 0; i < 3; i++) {
+					await expect(pass(partRequest(60, bytes(60)), 'files/runtime/t/upload')).rejects.toThrow('allocation failed');
+				}
+				failing = false;
+				expect((await pass(partRequest(100, bytes(100)), 'files/runtime/t/upload')).status).toBe(200);
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		});
+
+		it('refuses a part past what it may hold over every call in flight, and takes it once there is room', async () => {
+			const { fetcher, sizes, release } = slowDispatcher();
+			const pass = weftPassThrough({ dispatcher: 'http://d', fetcher, uploadMemoryBytes: 100 });
+			const first = pass(partRequest(60, bytes(60)), 'files/runtime/t/upload');
+			await settle();
+			const second = await pass(partRequest(60, bytes(60)), 'files/runtime/t/upload');
+			expect(second.status).toBe(503);
+			expect(second.headers.get('retry-after')).toBe('1');
+			expect(await second.text()).toContain('already holding the 100 bytes of upload parts it allows at once');
+			expect(sizes).toEqual([60]);
+			release();
+			expect((await first).status).toBe(200);
+			// The first went out and the refused one gave back what it had counted.
+			const again = pass(partRequest(100, bytes(100)), 'files/runtime/t/upload');
+			await settle();
+			release();
+			expect((await again).status).toBe(200);
+			expect(sizes).toEqual([60, 100]);
+		});
+
+		it('refuses a part that alone states more than it may hold, before reading it, naming the setting', async () => {
+			const { fetcher, seen } = fakeDispatcher();
+			const pass = weftPassThrough({ dispatcher: 'http://d', fetcher, uploadMemoryBytes: 100 });
+			let pulled = false;
+			const untouched = new ReadableStream({ pull() { pulled = true; } }, { highWaterMark: 0 });
+			const res = await pass(partRequest(101, untouched), 'files/runtime/t/upload');
+			expect(res.status).toBe(413);
+			expect(await res.text()).toContain('at most 100 bytes of upload parts at once, and this part says 101');
+			expect(pulled).toBe(false);
+			expect(seen).toHaveLength(0);
+		});
+
+		it('holds a part no longer once its caller went away mid-part or the dispatcher did not answer', async () => {
+			let down = true;
+			const fetcher = (async () => {
+				if (down) throw new Error('connect ECONNREFUSED');
+				return new Response(null, { status: 200 });
+			}) as unknown as typeof fetch;
+			const pass = weftPassThrough({ dispatcher: 'http://d', fetcher, uploadMemoryBytes: 100 });
+			const gone = new ReadableStream<Uint8Array>({
+				start(c) {
+					c.enqueue(bytes(90));
+				},
+				pull(c) {
+					c.error(new Error('the caller hung up'));
+				},
+			});
+			await expect(pass(partRequest(100, gone), 'files/runtime/t/upload')).rejects.toThrow('the caller hung up');
+			expect((await pass(partRequest(100, bytes(100)), 'files/runtime/t/upload')).status).toBe(502);
+			down = false;
+			expect((await pass(partRequest(100, bytes(100)), 'files/runtime/t/upload')).status).toBe(200);
+		});
+
+		it('takes the largest part weft signs unless told to hold less', async () => {
+			const { fetcher } = fakeDispatcher();
+			// The stated length is the largest there is; what is held is the 3 bytes that came.
+			const pass = weftPassThrough({ dispatcher: 'http://d', fetcher });
+			expect((await pass(partRequest(LARGEST_PART_BYTES, bytes(3)), 'files/runtime/t/upload')).status).toBe(200);
+		});
+
+		it('refuses a setting that is no number of bytes', () => {
+			expect(() => weftPassThrough({ dispatcher: 'http://d', uploadMemoryBytes: 0 })).toThrow('uploadMemoryBytes');
+		});
 	});
 
 	it("passes a write's version check on to the store", async () => {

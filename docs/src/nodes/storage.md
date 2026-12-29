@@ -287,6 +287,16 @@ depth, and turns each into a link or inline bytes depending on what the
 consumer takes. A provider that accepts image URLs but only inline audio gets
 exactly that.
 
+If the value was stored long ago (a conversation kept across runs, whose
+attachments belonged to runs deleted since), `externalize` fails on the first
+file the store no longer holds. `externalize_existing(&value, &ty, policy)`
+goes on instead: it leaves each such slot as it is and hands you the list of
+them beside the value, each with the failure asking for it gave, so your node
+decides what stands in its place (an LLM call puts a note the model reads) or
+fails with that failure. Only a file the store says is gone is handed back
+this way, as `WeftError::FileGone`. Storage refusing or not answering still
+fails the call.
+
 `internalize(&value, &ty, keep)` is the reverse: it takes a value full of
 `data:` URLs and external links and stores them, giving you back something you
 can emit and that will still work tomorrow.

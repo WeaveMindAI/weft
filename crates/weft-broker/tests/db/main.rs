@@ -17,3 +17,4 @@ mod program_tokens;
 mod record_batch;
 mod run_claim;
 mod runtime_store;
+mod task_scope;

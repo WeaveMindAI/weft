@@ -788,7 +788,8 @@ pub(crate) async fn finish_sync(state: &DispatcherState, begun: BegunSync) -> Re
 /// Also woken when an activation ends or a held signal goes, so one
 /// refused because another claim held its trigger comes back once that
 /// claim ends. Then the queued events that waited on infra are handed over
-/// again. A stopped resync waiting on the same changes is taken up by a
+/// again, in the projects where a copy runs
+/// (`crate::parked_drain::drain_waiting_on_infra`). A stopped resync waiting on the same changes is taken up by a
 /// loop of its own on the same wakes (`crate::reaper::RESYNC_RETURNS`).
 /// One project's failure holds back no other's: every project is looked
 /// at, and the pass fails (to be tried again) naming each failure once all
@@ -808,9 +809,10 @@ pub(crate) async fn bring_back_triggers_whose_infra_returned(state: DispatcherSt
             failed.push(format!("bringing back project {id}'s triggers: {e:#}"));
         }
     }
-    // The events that waited on infra the run reads: each is held to the
-    // copies as they are now, and waits again if one is still down.
-    if let Err(e) = crate::parked_drain::drain_waiting_on(&state, weft_core::door_fire::UnclockedWait::Infra, None).await {
+    // The events that waited on infra the run reads, in the projects
+    // where a copy runs: each is held to the copies as they are now by
+    // its worker, and waits again if one it reads is still down.
+    if let Err(e) = crate::parked_drain::drain_waiting_on_infra(&state).await {
         failed.push(format!("handing over the events that waited on infra: {e:#}"));
     }
     anyhow::ensure!(failed.is_empty(), "{}", failed.join("; "));

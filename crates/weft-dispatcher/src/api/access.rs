@@ -31,6 +31,8 @@ use weft_core::access::wire::{
 use weft_core::migrate::{ExportConnections, ExportedConnections, ImportConnections, ImportedConnections, TransferKey};
 use weft_core::storage::Tenanted;
 
+use weft_access_store::ProviderSaid;
+
 use super::access_store_error;
 use crate::authenticator::CallerTenant;
 use crate::state::DispatcherState;
@@ -347,29 +349,26 @@ pub async fn oauth_callback(
     State(state): State<DispatcherState>,
     Query(q): Query<CallbackQuery>,
 ) -> Html<String> {
-    let outcome = match (&q.state, &q.code, &q.error) {
-        (_, _, Some(err)) => Err(format!(
-            "the provider refused the sign-in: {err}{}",
-            q.error_description.as_deref().map(|d| format!(" ({d})")).unwrap_or_default()
-        )),
-        (Some(st), Some(code), None) => {
-            // Forwarded to the broker, which makes the code-for-token
-            // exchange.
-            let fwd: Result<CompletedConnect, ApiError> =
-                crate::broker_admin::forward_json(
-                    &state,
-                    weft_broker_client::protocol::ADMIN_OAUTH_COMPLETE,
-                    &weft_access_store::OAuthComplete {
-                        state: st.clone(),
-                        code: code.clone(),
-                    },
-                )
-                .await;
+    let said = provider_said(&q);
+    let outcome = match (&q.state, said) {
+        // Forwarded to the broker, which makes the code-for-token
+        // exchange, or parks the refusal so the poll that waits on
+        // this sign-in ends now.
+        (Some(st), Some(said)) => {
+            let fwd: Result<CompletedConnect, ApiError> = crate::broker_admin::forward_json(
+                &state,
+                weft_broker_client::protocol::ADMIN_OAUTH_COMPLETE,
+                &weft_access_store::OAuthComplete { state: st.clone(), said },
+            )
+            .await;
             match fwd {
                 Ok(done) => Ok(done.grant),
                 Err((_, msg)) => Err(msg),
             }
         }
+        // A refusal with no state belongs to no sign-in we can name:
+        // the page still says why.
+        (None, Some(ProviderSaid::Refused(why))) => Err(why),
         _ => Err("the sign-in redirect is missing its code or state".into()),
     };
     let body = match outcome {
@@ -390,6 +389,19 @@ pub async fn oauth_callback(
         "<!doctype html><meta charset=\"utf-8\"><title>weft</title>\
          <body style=\"font-family: system-ui; margin: 4rem auto; max-width: 32rem\">{body}</body>"
     ))
+}
+
+/// What the redirect carries: a refusal wins over a code, and neither
+/// is `None`.
+fn provider_said(q: &CallbackQuery) -> Option<ProviderSaid> {
+    match (&q.error, &q.code) {
+        (Some(err), _) => Some(ProviderSaid::Refused(format!(
+            "the provider refused the sign-in: {err}{}",
+            q.error_description.as_deref().map(|d| format!(" ({d})")).unwrap_or_default()
+        ))),
+        (None, Some(code)) => Some(ProviderSaid::Code(code.clone())),
+        (None, None) => None,
+    }
 }
 
 fn html_escape(s: &str) -> String {
@@ -709,5 +721,32 @@ mod callback_base_tests {
         assert_eq!(callback_base("https://34.1.2.3", None, Domain), None);
         assert_eq!(callback_base("https://weft.example.com", None, Domain), Some("https://weft.example.com"));
         assert_eq!(callback_base("http://127.0.0.1:14112", Some("https://x.trycloudflare.com"), Domain), Some("https://x.trycloudflare.com"));
+    }
+}
+
+#[cfg(test)]
+mod provider_said_tests {
+    use super::{provider_said, CallbackQuery, ProviderSaid};
+
+    fn redirect(code: Option<&str>, error: Option<&str>, description: Option<&str>) -> CallbackQuery {
+        CallbackQuery {
+            state: Some("the-state".into()),
+            code: code.map(str::to_string),
+            error: error.map(str::to_string),
+            error_description: description.map(str::to_string),
+        }
+    }
+
+    /// A cancelled sign-in is something the provider said, so it travels
+    /// to the pending sign-in like a code does, and it wins over a code.
+    #[test]
+    fn a_refusal_is_carried_to_the_sign_in_it_answers() {
+        let said = provider_said(&redirect(Some("a-code"), Some("access_denied"), Some("the user said no")));
+        assert!(
+            matches!(&said, Some(ProviderSaid::Refused(why)) if why == "the provider refused the sign-in: access_denied (the user said no)"),
+            "{said:?}"
+        );
+        assert!(matches!(provider_said(&redirect(Some("a-code"), None, None)), Some(ProviderSaid::Code(c)) if c == "a-code"));
+        assert!(provider_said(&redirect(None, None, None)).is_none());
     }
 }

@@ -233,9 +233,10 @@ impl Door {
     }
 
     /// A run permit for an event, waiting for one while the worker takes
-    /// all it may (`permits`).
+    /// all it may, for less long than its firer waits for the answer
+    /// (`permits`).
     pub(crate) async fn take_permit(&self) -> Result<RunPermit, Busy> {
-        self.permits.take().await
+        self.permits.take_for_event().await
     }
 
     /// What the door asks the broker, which a run born here asks too.

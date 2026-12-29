@@ -212,6 +212,13 @@
             }
           ],
           "eventPath": "payload.event",
+          "frames": [
+            {
+              "field": "type",
+              "op": "eq",
+              "value": "events_api"
+            }
+          ],
           "multiAccount": true
         },
         "webhook": {
@@ -274,6 +281,13 @@
             }
           ],
           "eventPath": "payload.event",
+          "frames": [
+            {
+              "field": "type",
+              "op": "eq",
+              "value": "events_api"
+            }
+          ],
           "multiAccount": true
         },
         "webhook": {
@@ -338,7 +352,14 @@
               "frame": "{\"envelope_id\":\"{value}\"}"
             }
           ],
-          "eventPath": "payload"
+          "eventPath": "payload",
+          "frames": [
+            {
+              "field": "type",
+              "op": "eq",
+              "value": "interactive"
+            }
+          ]
         },
         "webhook": {
           "verify": {
@@ -398,6 +419,13 @@
             }
           ],
           "eventPath": "payload.event",
+          "frames": [
+            {
+              "field": "type",
+              "op": "eq",
+              "value": "events_api"
+            }
+          ],
           "multiAccount": true
         },
         "webhook": {

@@ -211,6 +211,16 @@ impl UploadPlane for DispatcherPlane<'_> {
     fn interrupted(&self, error: &anyhow::Error) -> bool {
         crate::client::connection_failed(error)
     }
+
+    /// Only this machine's own file store can be asked, and only a
+    /// failure of its own (a 5xx) is one its room explains. A store that
+    /// cannot be asked leaves the status to speak for itself.
+    async fn why_part_refused(&self, status: u16) -> Option<String> {
+        if status < 500 || !crate::client::is_loopback_address(self.0.base_url()) {
+            return None;
+        }
+        super::daemon::object_store_room().await.ok().flatten().and_then(|room| room.full())
+    }
 }
 
 /// The dispatcher-backed assets of the caller's tenant, with what a

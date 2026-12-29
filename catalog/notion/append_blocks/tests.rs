@@ -2,17 +2,39 @@
 
 use serde_json::json;
 
-use weft::{fixture_spec, FakeRig, LiveRig, NodeTest, WeftResult};
+use weft::{fixture_spec, FakeRig, LiveRig, NodeManifest, NodeTest, WeftResult};
 
 use crate::testing::{
-    archive_page, unique_title, PARENT_PAGE_FIXTURE, PARENT_PAGE_LABEL,
+    archive_page, rule_refusal, unique_title, PARENT_PAGE_FIXTURE, PARENT_PAGE_LABEL,
 };
 
 use super::NotionAppendBlocksNode;
 
+/// `blocks` used to win silently over `content`, so the text was never
+/// appended. The node's rule refuses the two together, and still
+/// refuses an empty `blocks` with no `content` to write instead.
+fn content_with_blocks() -> WeftResult<()> {
+    let meta = NotionAppendBlocksNode.manifest();
+    let block = json!({ "object": "block", "type": "divider", "divider": {} });
+    let said = rule_refusal(&meta, json!({ "page": "p", "content": "a line", "blocks": [block] }))
+        .expect("both together are refused");
+    assert!(said.contains("both `content` and `blocks`") && said.contains("remove one"), "{said}");
+    let said = rule_refusal(&meta, json!({ "page": "p", "blocks": [] })).expect("nothing to append is refused");
+    assert!(said.contains("empty `blocks` list"), "{said}");
+    for fine in [
+        json!({ "page": "p", "content": "a line" }),
+        json!({ "page": "p", "blocks": [block] }),
+        json!({ "page": "p", "content": "a line", "blocks": [] }),
+    ] {
+        assert_eq!(rule_refusal(&meta, fine.clone()), None, "{fine}");
+    }
+    Ok(())
+}
+
 pub fn tests() -> Vec<NodeTest> {
     vec![
         NodeTest::fake("appends_paragraphs", appends),
+        NodeTest::basic("content_and_blocks_together_are_refused", content_with_blocks),
         NodeTest::live("one_real_append_on_a_minted_page", "notion", live_append).with_fixture(
             fixture_spec(PARENT_PAGE_FIXTURE, PARENT_PAGE_LABEL.0, PARENT_PAGE_LABEL.1),
         ),

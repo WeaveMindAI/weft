@@ -140,7 +140,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   const follower = new RunFollower(
     dispatcher,
-    (msg) => graphView.post(msg),
+    (msg) => graphView.postRunEvent(msg),
     presence,
   );
   // While the followed run has not ended, the graph shows what each of
@@ -187,10 +187,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
 
   // The ONE persistent project SSE stream. It reconnects with backoff
-  // forever (the dispatcher may not be up yet when the graph opens:
-  // the first Run boots it; and it can restart mid-session), so a
-  // failed first connection never permanently silences auto-follow,
-  // the runs tree, or the action bar. Events missed while the
+  // for as long as asking again can change the answer (the dispatcher
+  // may not be up yet when the graph opens: the first Run boots it; and
+  // it can restart mid-session), so a failed first connection never
+  // permanently silences auto-follow, the runs tree, or the action bar.
+  // A refusal that stays (a refused key) stops it and is shown. Events missed while the
   // stream was down are unrecoverable, so every (re)connect resyncs
   // from authoritative state: refetch status, refetch the runs
   // list, and hand auto-follow the newest still-running run.
@@ -204,7 +205,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       void refreshDiskVersion(pinnedProject);
     }
   });
+  projectStream.onRefused(({ status, said }) => {
+    if (!pinnedProject) return;
+    const name = installOf(pinnedProject.id);
+    void vscode.window.showWarningMessage(
+      `Weft: live updates stopped. The ${name} install refused this project's events (${status}${said ? `: ${said}` : ''}), ` +
+        'so the graph, the runs list and the action bar no longer follow what happens there. ' +
+        'They start again when you refresh the runs list, or switch install or project.',
+    );
+  });
   projectStream.onConnect(() => {
+    // The install answers for this project now: its displays may too.
+    graphView.retryDisplays();
     void (async () => {
       // Neither call rejects: the status fetch degrades to an empty
       // snapshot and refresh() surfaces failures as a tree row while
@@ -1536,7 +1548,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     { dispose: () => projectStream.dispose() },
 
     vscode.commands.registerCommand('weft.refreshProjects', () => projectsProvider.refresh()),
-    vscode.commands.registerCommand('weft.refreshRuns', () => runsProvider.refresh()),
+    vscode.commands.registerCommand('weft.refreshRuns', () => {
+      // A person asking to see what is there is the moment to ask a
+      // refused stream again.
+      projectStream.retryRefused();
+      graphView.retryDisplays();
+      return runsProvider.refresh();
+    }),
     vscode.commands.registerCommand('weft.openInEditor', (p: ProjectNode | WeftProject) => {
       const project = 'project' in p ? p.project : p;
       return showProject(project);

@@ -465,7 +465,7 @@ pub async fn task_wait_terminal(
     AuthedCaller(caller): AuthedCaller,
     Json(req): Json<TaskWaitTerminalRequest>,
 ) -> Resp<TaskWaitTerminalResponse> {
-    require_task_owned_by(&state, &caller, req.task_id).await?;
+    scope::require_task_owned_by(&state.pool, &caller, req.task_id).await?;
     let outcome =
         weft_task_store::terminal::wait_for_terminal_before(&state.pool, &state.signals, req.task_id, held_until(&state, req.wait_ms))
             .await
@@ -2371,23 +2371,6 @@ fn require_replica_matches(
         ));
     }
     Ok(())
-}
-
-async fn require_task_owned_by(
-    state: &Arc<BrokerState>,
-    caller: &CallerIdentity,
-    task_id: uuid::Uuid,
-) -> Result<(), (StatusCode, String)> {
-    let row: Option<Option<String>> = state
-        .pool
-        .scalar_opt("SELECT tenant_id FROM task WHERE id = $1", &[&task_id])
-        .await
-        .map_err(|e| unavailable_or_internal(anyhow::Error::from(e).context("task owner lookup")))?;
-    let owner = row.flatten().ok_or((
-        StatusCode::NOT_FOUND,
-        format!("unknown task {task_id}"),
-    ))?;
-    scope::require_tenant_in_scope(caller, &owner)
 }
 
 /// An access store error as this surface answers it: a database that

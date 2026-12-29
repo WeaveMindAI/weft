@@ -26,6 +26,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::basic("a_json_list_binds_as_jsonb_or_as_its_text_by_the_placeholder", json_params),
         NodeTest::basic("only_the_columns_a_node_reads_are_carried", carried_types),
         NodeTest::basic("a_column_it_cannot_read_refuses_with_a_cast_hint", unreadable_column),
+        NodeTest::basic("two_columns_of_one_name_refuse_naming_them", same_named_columns),
         NodeTest::basic("a_script_refusal_says_what_already_ran", script_refusals),
         NodeTest::basic("numeric_reads_every_legal_value", numeric_values),
         NodeTest::basic("infinite_dates_and_timestamps_read_as_postgres_spells_them", infinite_moments),
@@ -368,6 +369,22 @@ fn unreadable_column() -> WeftResult<()> {
     let err = err.to_string();
     assert!(err.contains("'weights'") && err.contains("sparsevec"), "{err}");
     assert!(err.contains("before it ran") && err.contains("\"weights\"::text"), "{err}");
+    Ok(())
+}
+
+/// `SELECT a.id, b.id` answers two columns named `id`, and a row keyed
+/// by column name would keep only the second: refused before it runs,
+/// naming the column and the fix, wherever the statement sits.
+fn same_named_columns() -> WeftResult<()> {
+    let columns = || readable([("id", &Type::INT4), ("name", &Type::TEXT), ("id", &Type::INT4)]);
+    let twice = columns().expect_err("two columns named id refuse");
+    for err in [twice.refusal(WrittenBy::Author), twice.in_script(), twice.in_step(2)] {
+        assert!(matches!(err, WeftError::Input(_)), "the program's mistake: {err:?}");
+        let err = err.to_string();
+        assert!(err.contains("two columns named 'id'") && err.contains("before it ran"), "{err}");
+        assert!(err.contains("AS b_id") && !err.contains("::text"), "the fix is a name, not a cast: {err}");
+    }
+    assert!(readable([("id", &Type::INT4), ("ID", &Type::INT4)]).is_ok(), "names differ by case, as Postgres keeps them");
     Ok(())
 }
 

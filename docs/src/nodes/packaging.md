@@ -164,7 +164,7 @@ SOME_PATH = "{{catalog_path}}/vendor"
 | `[dependencies]` | Cargo crates this node needs |
 | `[build-dependencies]` | Cargo crates for the package's `build.rs` (see [a build script](#a-build-script)) |
 | `[[needs]]` | Something the machine has to have: a program the node starts, or a library its package needs to compile (see [what a node needs from the machine](#what-a-node-needs-from-the-machine)) |
-| `[build.env]` | Environment during `cargo build`. `{{catalog_path}}` expands to the path of your node's folder inside the build |
+| `[build.env]` | Environment during `cargo build`. `{{catalog_path}}` expands to the path of your node's folder inside the build. A value reaches cargo exactly as you wrote it, spaces, quotes, `$` and backslashes included, on a local install and in a cloud image alike. It has to stay on one line, and a name has to be letters, digits and underscores |
 
 Any other section fails the build, with an error naming the node type and the
 key.
@@ -199,10 +199,13 @@ on a local install is your own computer. Declare each one with a
 | `how` | How a person gets it when no package manager has it, such as a vendor's own installer (`curl -fsSL https://example.com/install.sh \| bash`). Wherever the need is reported missing, this is said in place of "install it by hand" |
 
 Under each manager, `default` names the packages for every system that
-manager serves. A key made of the `ID` and `VERSION_ID` from
-`/etc/os-release`, dots turned to underscores (`debian_12`,
-`ubuntu_24_04`, `fedora_40`), names them for one system whose package names
-differ. weft looks for that exact key first and falls back to `default`.
+manager serves. If one release's package names differ, give that release its
+own key: the `ID` from its `/etc/os-release`, an underscore, and the release
+its `VERSION_ID` names. That is the first number (`debian_12`, `fedora_40`,
+and `rocky_9` for Rocky 9.4), or the first two for Ubuntu and Alpine
+(`ubuntu_24_04`, `alpine_3_20`). weft looks for that exact key first and falls
+back to `default`. A key written more finely (`rocky_9_4`) would match no
+system, so the catalog refuses the node and says which key to write.
 
 A need here cannot have a `recipe` (weft installing the program itself): the
 catalog refuses the node, because a node runs in a worker, which never gets the
@@ -226,7 +229,11 @@ The image starts from `debian:trixie-slim` unless the project's
 `weft.toml` names another in `[build.worker] base_image` (for that setting,
 go and read [the worker](../running/architecture.md#the-worker)), so the
 entry is usually `apt`. If your `apt` entry has keys but neither
-`debian_13` nor `default`, the cloud build fails naming the node. If a need
+`debian_13` nor `default`, the cloud build fails naming the node. If the
+project's base image does not say which release it is (`debian:latest`, an
+image pinned by digest) and your entry has a key for one release, the build
+is refused until the project's `weft.toml` says the release in
+`[build.worker] distro`. If a need
 has no entry for the image's package manager at all, nothing on a cloud
 install can provide it, so a cloud install refuses any program that uses
 that node. The same goes for every `run` need when

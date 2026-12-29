@@ -253,8 +253,21 @@ section of `weft.toml` says how that image is built:
   name does not say Debian, Ubuntu, Alpine, a Red Hat family distro, Python
   or Homebrew, set it, or the build is refused. When you set it, it wins
   over the guess.
+- `distro`: which release the image is, written as the key a node's
+  `deps.toml` names its packages under (`debian_13`, `ubuntu_24_04`,
+  `rocky_9`; for how a key is spelled, go and read
+  [what a node needs from the machine](../nodes/packaging.md#what-a-node-needs-from-the-machine)). weft reads the release from the image's
+  tag when the tag names one (`debian:bookworm-slim`, `ubuntu:24.04`). If
+  the tag names none (`debian:latest`, no tag, an image pinned by digest
+  alone), weft does not guess. Nodes whose packages are the same on every
+  release still install. If one of your nodes names different packages for
+  different releases, the build is refused and tells you to set `distro`.
+  When you set it, it wins over the tag. The fast build that starts from
+  weft's prebuilt builder image is only used when the release is known to
+  be `debian_13`, so if you pin `debian:trixie-slim` by digest alone, set
+  `distro = "debian_13"` to keep it.
 
-If a project sets any of the three, the cloud builds an image just for it,
+If a project sets any of these, the cloud builds an image just for it,
 even when all its nodes come from weft's standard library. On your machine the section does
 nothing, because the worker runs with whatever the machine has. If your
 machine is missing something your nodes need, `weft deps-install` installs
@@ -364,9 +377,20 @@ If a call arrives while the worker is full, it waits up to 30 seconds
 (`--max-queue-wait-seconds`) for a run to end, before any of its body is read.
 At most as many calls can wait as the worker takes at once. A call that waited the whole time, or found no room to wait,
 gets a `503` saying `This worker is busy right now; try again in a moment.`,
-with a `Retry-After`. An event waits the same way, and one that waited too
-long goes in its trigger's queue, where it waits until a worker has room for
-it.
+with a `Retry-After`. An event waits the same way, but for 15 seconds at most
+however high you set the wait, because whoever hands it over stops waiting for
+the worker's answer after 30. One that waited too long goes in its trigger's
+queue, where it waits until a worker has room for it.
+
+A full worker, one still starting and one stopping all count as no room, never
+as a failure. Only an event the worker refused, or one no worker answered at
+all, counts as one, and a few of those in a row stop the trigger's queue. A
+stopped queue starts again when the project's worker comes back, as well as on
+`weft activate`, a new build or a change of the worker settings. If the event
+fails again each time, the worker coming back starts the queue three times at
+most: after that only those do, so a program that cannot serve
+is not started over and over on an install nobody uses. `weft status` shows the
+failure and says so.
 
 If the database falls behind, runs take longer to end (for why, go and read
 [when a run waits for its writes](the-journal.md#when-a-run-waits-for-its-writes)),

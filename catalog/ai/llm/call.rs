@@ -23,8 +23,9 @@ use minillmlib::{
 };
 use serde_json::Value;
 
+use weft::context::LogLevel;
 use weft::node::NodeOutput;
-use weft::storage::media::{ExternalizePolicy, MediaForm};
+use weft::storage::media::{media_slots, ExternalizePolicy, MediaForm};
 use weft::storage::{FileHandle, StorageScope};
 use weft::{RunContext, NodeErrExt, WeftError, WeftResult};
 
@@ -277,9 +278,49 @@ fn prepare_conversation(conversation: &mut Vec<Value>, system_prompt: &str) -> W
     Ok(())
 }
 
-/// The WIRE form of the stored conversation: media slots become
-/// material the provider consumes (images/video as fresh presigned
-/// URLs, audio inline: the audio wire takes no URLs), and the result
+/// `request` (a stored conversation) with every stored file as material
+/// the provider consumes: images and video as links where the open
+/// internet can fetch them (the provider reads the bytes itself, nothing
+/// is downloaded here) and inline bytes otherwise, audio inline always
+/// (the chat API only takes base64).
+///
+/// A file an EARLIER turn attached that the store no longer holds (a
+/// photo deleted with the run it arrived in) is replaced, in what is
+/// sent only, by a note the model reads, the node logs which, and the
+/// call goes on: the conversation file keeps its reference. A file THIS
+/// call attaches that is gone fails the call, and so does any other
+/// storage failure.
+async fn externalized(ctx: &RunContext, llm: &LlmCall, request: Vec<Value>) -> WeftResult<Value> {
+    let policy = ExternalizePolicy { audio: MediaForm::Inline, ..ExternalizePolicy::urls() };
+    let (mut wire, mut gone) = ctx
+        .storage(StorageScope::Project)
+        .externalize_existing(&Value::Array(request), &llm.history_ty, policy)
+        .await?;
+    if gone.is_empty() {
+        return Ok(wire);
+    }
+    let this_call =
+        media_slots(&Value::Array(llm.stored[llm.stored.len() - llm.new_turn..].to_vec()), &llm.history_ty);
+    if let Some(attached_now) = gone.iter().position(|gone| this_call.contains(&gone.file.value)) {
+        return Err(gone.swap_remove(attached_now).failure);
+    }
+    let gone: Vec<Value> = gone.into_iter().map(|gone| gone.file.value).collect();
+    let messages = wire.as_array_mut().node_err("the conversation is not a list of messages")?;
+    let replaced = chat::note_gone_attachments(messages, &gone);
+    ctx.log(
+        LogLevel::Warn,
+        format!(
+            "No longer stored, so the model read a note in its place: {}. A file a run receives is \
+             deleted with that run; to keep one as long as the project, pass it through a KeepFile \
+             node before `media`.",
+            replaced.join(", ")
+        ),
+    )
+    .await?;
+    Ok(wire)
+}
+
+/// The WIRE form of the stored conversation ([`externalized`]), which
 /// deserializes straight into minillmlib messages because the shapes
 /// are identical apart from the media slots. Returns the conversation
 /// leaf the completion runs on.
@@ -294,20 +335,7 @@ pub async fn to_wire(ctx: &RunContext, llm: &LlmCall) -> WeftResult<ChatNode> {
     if llm.auto_cache {
         chat::auto_cache_marks(&mut request, llm.new_turn);
     }
-    let wire = ctx
-        .storage(StorageScope::Project)
-        .externalize(
-            &Value::Array(request),
-            &llm.history_ty,
-            // Links preferred where the provider takes them (image /
-            // video: the provider fetches the bytes itself, nothing
-            // is downloaded or inflated here); the runtime hands out
-            // a link only when it can serve one the open internet can
-            // fetch, and inlines the bytes otherwise. Audio is inline
-            // always: the chat API only takes base64.
-            ExternalizePolicy { audio: MediaForm::Inline, ..ExternalizePolicy::urls() },
-        )
-        .await?;
+    let wire = externalized(ctx, llm, request).await?;
     let messages: Vec<Message> =
         serde_json::from_value(wire).node_err("chat history does not fit minillmlib messages")?;
     let (_root, leaf) =

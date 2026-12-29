@@ -6,6 +6,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// How long a local install's runtime gets to stop once its service manager
+/// tells it to, before it is killed: what `weft daemon start` writes into
+/// the service it makes (systemd's `TimeoutStopSec`, launchd's
+/// `ExitTimeOut`). The runtime holds what it does while stopping to less
+/// (`weft_runtime`): its holder hands on the events it read, then its work
+/// in flight ends or is given back.
+pub const RUNTIME_STOPS_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// The request header carrying the commit the calling weft CLI was built
 /// from, sent on every call when the build knew it.
 pub const CLI_COMMIT_HEADER: &str = "x-weft-cli-commit";
@@ -47,7 +55,7 @@ pub const INSTALL_ANSWER_HEADER: &str = "x-weft-install";
 /// passed on as it came, and a call to a trigger that is not on
 /// (`crate::arrival::NOT_NOW_FOR_CALLER`, a `503` with a `Retry-After`:
 /// nothing ran, and it goes through once the trigger is on).
-// SYNC: asks_again <-> crates/weft-dispatcher/src/api/mod.rs (database_did_not_take, unavailable_or_internal, access_store_error), crates/weft-dispatcher/src/api/storage.rs (storage_err), crates/weft-cli/src/client.rs (busy_answer), extension-vscode/src/dispatcher.ts (worthTryingAgain)
+// SYNC: asks_again <-> crates/weft-task-store/src/db/mod.rs (database_did_not_take), crates/weft-dispatcher/src/api/mod.rs (unavailable_or_internal, access_store_error), crates/weft-dispatcher/src/api/storage.rs (storage_err), crates/weft-cli/src/client.rs (busy_answer), extension-vscode/src/dispatcher.ts (worthTryingAgain)
 pub fn asks_again(status: u16, from_install: bool) -> bool {
     status == 503 && from_install
 }

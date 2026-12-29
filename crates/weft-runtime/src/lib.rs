@@ -81,6 +81,23 @@ const _: () = assert!(
     weft_task_store::stopping::GRACE.as_secs() + weft_task_store::stopping::GIVING_BACK.as_secs() < weft_platform_gcp::STOP_GRACE.as_secs()
 );
 
+// A holder in a pool told to stop hands on the events it read and still
+// holds, then lets its claims go (`weft_listener::hold`), inside the same
+// time.
+const _: () = assert!(weft_listener::hold::LET_GO_WITHIN.as_secs() < weft_platform_gcp::STOP_GRACE.as_secs());
+
+// A local install's process lets its holder go first, and only then winds
+// down: both fit, with room, in what its service manager leaves it
+// (`weft_core::install::RUNTIME_STOPS_WITHIN`, which `weft daemon start`
+// writes into the service it makes).
+const _: () = assert!(
+    weft_listener::hold::LET_GO_WITHIN.as_secs()
+        + weft_task_store::stopping::GRACE.as_secs()
+        + weft_task_store::stopping::GIVING_BACK.as_secs()
+        + 10
+        < weft_core::install::RUNTIME_STOPS_WITHIN.as_secs()
+);
+
 /// A required secret from the environment (`SECRET_ENV`).
 fn secret(name: &str) -> anyhow::Result<String> {
     optional_secret(name).ok_or_else(|| anyhow::anyhow!("{name} is required; the install puts it in this process's environment"))
@@ -144,7 +161,22 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
     // stop (SIGTERM, Ctrl+C), whatever it is doing then, and every role it
     // hosts winds down from it (`weft_task_store::stopping`).
     let stopping = weft_task_store::stopping::Stopping::new();
-    tokio::spawn(server::stop_on(server::shutdown(), stopping.clone()));
+    // A local install's process holds every held connection itself, and
+    // parks events through its own broker: told to stop, its holder lets
+    // go first (the events it read and still holds are handed on), while
+    // everything here is still up, and only then does the stop begin
+    // (`weft_listener::hold::StopsLast`). A second signal skips the wait.
+    // Every other process has no holder of this kind, and stops at once.
+    let holder_stop = weft_listener::hold::StopsLast::new();
+    let told = {
+        let holder_stop = holder_stop.clone();
+        let first = server::shutdown();
+        async move {
+            first.await;
+            holder_stop.let_go(server::shutdown()).await;
+        }
+    };
+    tokio::spawn(server::stop_on(told, stopping.clone()));
     let addresses = config.role_addresses(here);
     // The processes that write: every write is the dispatcher's or the
     // broker's (every other role writes through the broker).
@@ -669,7 +701,7 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
                 // under a name every local process of the install shares:
                 // only once its ports are bound, which no second one of
                 // them can be, does it take the claims.
-                weft_dispatcher::app::spawn_supervised("hold", weft_listener::hold::run(state, weft_listener::hold::Share::Every, std::future::pending()));
+                weft_dispatcher::app::spawn_supervised("hold", holder_stop.hold(state));
             }
             tracing::info!(target: "weft_runtime", roles = ?hosted, public = %local.listen.public, internal = %local.listen.internal, containers = ?containers, "serving");
             // The internal routes are reached on the public port too, for

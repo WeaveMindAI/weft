@@ -255,6 +255,26 @@ describe('the graph-logic lock', () => {
 	});
 });
 
+describe("another install's program (a read-only copy)", () => {
+	it('keeps a moved box in the view and saves no layout, by hand or on its own', async () => {
+		engine.setInstallReadOnly('prod');
+		// A drag (an undo entry) and an automatic re-flow (none).
+		engine.recordEdit([], () => 'a @layout 5 5');
+		engine.persistLayoutEdit((l) => l + '\nb @layout 6 6');
+		await engine.settled();
+		expect(engine.layoutCode.trim()).toBe('a @layout 5 5\nb @layout 6 6');
+		expect(host.layoutSaves).toEqual([]);
+		// The next parse brings the layout the host holds, without those moves.
+		engine.applyExternalSource(baseProject(), 'v0', '');
+		expect(engine.layoutCode.trim()).toBe('a @layout 5 5\nb @layout 6 6');
+		// Back on the local folder, the next change is saved again.
+		engine.setInstallReadOnly(undefined);
+		engine.recordEdit([], (l) => l.replace('a @layout 5 5', 'a @layout 7 7'));
+		await engine.settled();
+		expect(host.layoutSaves.map((l) => l.trim())).toEqual(['a @layout 7 7\nb @layout 6 6']);
+	});
+});
+
 describe('undo / redo', () => {
 	it('undo of a confirmed op replays the inverse; redo mirrors', async () => {
 		const after = project([...baseProject().nodes, node({ id: 'text_2', nodeType: 'Text' })]);

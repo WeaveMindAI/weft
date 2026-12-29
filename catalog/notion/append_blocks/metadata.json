@@ -1,7 +1,7 @@
 {
   "type": "NotionAppendBlocks",
   "label": "Notion: Append to Page",
-  "description": "Append plain text (one paragraph per line) or raw Notion blocks to the end of a page. With neither given, the node is skipped.",
+  "description": "Append plain text (one paragraph per line) or raw Notion blocks (one of the two, never both) to the end of a page. With neither given, the node is skipped.",
   "tags": [
     "notion",
     "page",
@@ -43,7 +43,7 @@
     {
       "name": "blocks",
       "type": "List[JsonDict]",
-      "description": "Raw Notion block objects; overrides content when set."
+      "description": "Raw Notion block objects, in place of `content`: giving both is refused."
     }
   ],
   "outputs": [
@@ -68,6 +68,15 @@
         "message": "NotionAppendBlocks '{id}' has an empty `blocks` list: give it at least one block, or leave it unset and write `content`.",
         "level": "structural",
         "field": "blocks"
+      }
+    },
+    {
+      "when": { "kind": "all", "of": [{ "kind": "value", "field": "blocks", "count": { "min": 1 } }, { "kind": "value", "field": "content", "nonempty": true }] },
+      "then": {
+        "message": "NotionAppendBlocks '{id}' is given both `content` and `blocks`, and it writes one or the other, never both: remove one. To write text and blocks together, put the text in `blocks` too, as paragraph blocks.",
+        "level": "structural",
+        "severity": "error",
+        "field": "content"
       }
     }
   ]

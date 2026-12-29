@@ -1892,6 +1892,17 @@ impl FakeRig {
         self.state.insert_file(scope, filename, mime_type, bytes::Bytes::from(bytes.into())).to_value()
     }
 
+    /// Delete the stored file `file` names (a stored-file value), as its
+    /// run or its project being deleted, its deadline or a person would:
+    /// every value naming it then names a file that is gone, which
+    /// storage answers with [`WeftError::FileGone`]. Panics when the
+    /// store holds no such file.
+    pub fn delete_file(&self, file: &Value) {
+        let key = crate::storage::StoredFile::from_value(file).expect("delete_file: not a stored-file value").key;
+        self.state.storage.lock().unwrap().remove(&key).unwrap_or_else(|| panic!("delete_file: no stored file under key {key}"));
+        self.state.identities.lock().unwrap().retain(|(_, minted)| *minted != key);
+    }
+
     /// The metadata the run stored under `key` (from an emitted
     /// stored-file value's `key` field), for asserting storage-side
     /// facts the wire value does not carry (the lifetime in
@@ -3280,7 +3291,7 @@ impl ContextHandle for TestHandle {
         }
         let store = self.state.storage.lock().unwrap();
         let entry = store.get(key).ok_or_else(|| {
-            WeftError::NodeFailed(format!("fake storage holds no file at key '{key}'"))
+            crate::storage::file_gone(&crate::storage::gone_message(key))
         })?;
         Ok((entry.meta.clone(), crate::storage::bytes_stream(entry.bytes.clone())))
     }
@@ -3302,9 +3313,7 @@ impl ContextHandle for TestHandle {
                 self.state.identities.lock().unwrap().retain(|(_, minted)| minted != key);
                 Ok(())
             }
-            None => Err(WeftError::NodeFailed(format!(
-                "fake storage holds no file at key '{key}'"
-            ))),
+            None => Err(crate::storage::file_gone(&crate::storage::gone_message(key))),
         }
     }
 
@@ -3327,7 +3336,7 @@ impl ContextHandle for TestHandle {
             .map_err(|e| WeftError::NodeFailed(format!("fake storage replace: {e}")))?;
         let mut store = self.state.storage.lock().unwrap();
         let entry = store.get_mut(key).ok_or_else(|| {
-            WeftError::NodeFailed(format!("fake storage holds no file at key '{key}'"))
+            crate::storage::file_gone(&crate::storage::gone_message(key))
         })?;
         if entry.scope == crate::storage::StorageScope::Asset {
             return Err(WeftError::NodeFailed(
@@ -3363,9 +3372,7 @@ impl ContextHandle for TestHandle {
                 entry.meta.keep_ttl_secs = ttl.secs();
                 Ok(())
             }
-            None => Err(WeftError::NodeFailed(format!(
-                "fake storage holds no file at key '{key}'"
-            ))),
+            None => Err(crate::storage::file_gone(&crate::storage::gone_message(key))),
         }
     }
 
@@ -3387,7 +3394,7 @@ impl ContextHandle for TestHandle {
             .unwrap()
             .get(key)
             .map(|entry| entry.meta.clone())
-            .ok_or_else(|| WeftError::NodeFailed(format!("fake storage holds no file at key '{key}'")))?;
+            .ok_or_else(|| crate::storage::file_gone(&crate::storage::gone_message(key)))?;
         let ttl = crate::storage::checked_link_secs(ttl_secs.unwrap_or(crate::storage::DEFAULT_LINK_SECS))
             .map_err(WeftError::NodeFailed)?;
         let link = match reach {
@@ -3412,7 +3419,7 @@ impl ContextHandle for TestHandle {
     ) -> WeftResult<Value> {
         let (meta, bytes) = {
             let store = self.state.storage.lock().unwrap();
-            let entry = store.get(key).ok_or_else(|| WeftError::NodeFailed(format!("fake storage holds no file at key '{key}'")))?;
+            let entry = store.get(key).ok_or_else(|| crate::storage::file_gone(&crate::storage::gone_message(key)))?;
             (entry.meta.clone(), entry.bytes.clone())
         };
         self.storage_put(scope, identity, crate::storage::bytes_stream(bytes), &meta.mime_type, &meta.filename, keep, None)
@@ -3457,7 +3464,7 @@ impl ContextHandle for TestHandle {
                     return Err(WeftError::Input(format!("the file uploaded through '{slot}' was received by another run")));
                 }
                 let store = self.state.storage.lock().unwrap();
-                let entry = store.get(key).ok_or_else(|| WeftError::NodeFailed(format!("fake storage holds no file at key '{key}'")))?;
+                let entry = store.get(key).ok_or_else(|| crate::storage::file_gone(&crate::storage::gone_message(key)))?;
                 crate::storage::fits_as_handed_over(&entry.meta.mime_type, fits).map_err(|why| does_not_fit(slot, why))?;
                 planned.push(Planned::Again(crate::storage::StoredFile::from(&entry.meta).to_value()));
             } else if let Some(mime) = received_now.get(*slot) {

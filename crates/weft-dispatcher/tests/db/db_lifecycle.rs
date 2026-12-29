@@ -2207,11 +2207,13 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     let now = weft_dispatcher::lease::now_unix();
     assert!(due_tokens(&pool, now).await.unwrap().is_empty(), "the first failure waits a few seconds; infra waits on no clock");
     assert_eq!(next_due(&pool).await.unwrap(), Some(failed.not_before));
+    // The dispatcher's own clock runs two hours behind the database's here.
+    let behind = now - 7200;
     for tried in 2..=3 {
         let mut conn = pool.get().await.unwrap();
         let tx = conn.transaction().await.unwrap();
         let head = take_head(&tx, "tok-fail", failed.not_before + 3600).await.unwrap().expect("due again");
-        let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", now);
+        let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
         assert_eq!(turn.failures, tried);
         restamp_in(&tx, &head, &turn).await.unwrap();
         tx.commit().await.unwrap();
@@ -2227,10 +2229,82 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     assert!(tokens_waiting_on(&pool, UnclockedWait::Failure, Some(Uuid::new_v4())).await.unwrap().is_empty());
     assert_eq!(tokens_waiting_on(&pool, UnclockedWait::Infra, None).await.unwrap(), ["tok-infra"]);
 
+    // A worker of the project that came alive after the stop takes the
+    // stopped queue again; one alive since before it does not, and neither
+    // takes the queue waiting on infra.
+    use weft_dispatcher::parked_drain::worker_back_tokens;
+    let stopped_at: i64 =
+        pool.scalar("SELECT not_before FROM parked_fire WHERE token = 'tok-fail' ORDER BY seq LIMIT 1", &[]).await.unwrap();
+    assert!(stopped_at >= now - 5, "the stop is stamped on the database's clock, the one a worker's alive_since is on: {stopped_at} vs {now}");
+    assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "no worker of the project is alive");
+    pool.execute(
+        "INSERT INTO worker_lease (replica, project_id, tenant_id, binary_hash, leased_until_unix, alive_since) VALUES ('w-back', $1, $2, 'bin-A', $3, $4)",
+        &[&project, &TENANT, &(now + 15), &(stopped_at - 1)],
+    )
+    .await
+    .unwrap();
+    assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "alive since before the queue stopped: it is what failed");
+    pool.execute("UPDATE worker_lease SET alive_since = $1 WHERE replica = 'w-back'", &[&(stopped_at + 1)]).await.unwrap();
+    assert_eq!(worker_back_tokens(&pool).await.unwrap(), ["tok-fail"], "a worker back since the stop takes it again");
+
     let mut conn = pool.get().await.unwrap();
     let tx = conn.transaction().await.unwrap();
     let head = take_head_now(&tx, "tok-fail").await.unwrap().expect("what may have fixed it takes it");
     assert_eq!(head.waiting.fire_id, failed.fire_id);
+
+    // The hand-over runs inside the transaction that then stamps the head,
+    // and can start a worker itself. One that came alive between the two
+    // is the one that failed, so it does not start the queue again: the
+    // stop is stamped when it is written, not when its transaction began.
+    // (The second waited here is what tells those two moments apart.)
+    pool.execute("DELETE FROM worker_lease WHERE replica = 'w-back'", &[]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    pool.execute(
+        "INSERT INTO worker_lease (replica, project_id, tenant_id, binary_hash, leased_until_unix, alive_since) \
+         VALUES ('w-started', $1, $2, 'bin-A', $3, EXTRACT(EPOCH FROM clock_timestamp())::BIGINT)",
+        &[&project, &TENANT, &(now + 60)],
+    )
+    .await
+    .unwrap();
+    let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
+    restamp_in(&tx, &head, &turn).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(tokens_waiting_on(&pool, UnclockedWait::Failure, Some(project)).await.unwrap(), ["tok-fail"], "stopped again");
+    assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "the worker the failing hand-over started is not one that came back since");
+
+    // A worker that does come alive after the stop starts the queue again,
+    // a few times in a row: once that many starts each failed, a worker
+    // coming back starts it no more (a program that cannot serve would be
+    // started for ever), the reason says what to do, and what a person
+    // does still takes it.
+    use weft_task_store::parked_fires::{STOPPED_FOR_GOOD, STOPPED_FOR_GOOD_AT};
+    let back_after_the_stop = || async {
+        pool.execute(
+            "UPDATE worker_lease SET alive_since = (SELECT not_before + 1 FROM parked_fire WHERE token = 'tok-fail' ORDER BY seq LIMIT 1) \
+             WHERE replica = 'w-started'",
+            &[],
+        )
+        .await
+        .unwrap();
+    };
+    let mut failures = turn.failures;
+    while failures < STOPPED_FOR_GOOD_AT {
+        back_after_the_stop().await;
+        assert_eq!(worker_back_tokens(&pool).await.unwrap(), ["tok-fail"], "after {failures} failures a worker back takes it again");
+        let mut conn = pool.get().await.unwrap();
+        let tx = conn.transaction().await.unwrap();
+        let head = take_head_now(&tx, "tok-fail").await.unwrap().expect("taken again");
+        let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
+        restamp_in(&tx, &head, &turn).await.unwrap();
+        tx.commit().await.unwrap();
+        failures = turn.failures;
+    }
+    back_after_the_stop().await;
+    assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "after {failures} failures in a row a worker coming back starts it no more");
+    assert_eq!(tokens_waiting_on(&pool, UnclockedWait::Failure, Some(project)).await.unwrap(), ["tok-fail"], "an activation or a new build still does");
+    let waits = waiting_fires(&pool, project).await.unwrap();
+    let stopped = waits.get(&ActivationKey::new("trigger-tok-fail", Owner::Shared)).expect("shown");
+    assert_eq!(stopped.reason, format!("the worker could not be reached ({STOPPED_FOR_GOOD})"));
 }
 
 /// Every status reader goes through `infra_node::observe`, which reads
@@ -3839,11 +3913,14 @@ async fn new_worker_levers_hand_the_refused_runs_out_again(pool: Pool) {
 /// and the third such hand-off stops its tries without ending it: nothing
 /// books it, until a worker of its project comes alive after that (which
 /// wakes the delivery, as no other project's worker does), or a build of
-/// the project registers, either of which starts its tries again. A run
-/// its worker claimed before the call broke counts nothing.
+/// the project registers. A worker coming alive gives it one try, counted
+/// on when it reaches nobody, and the third such return is the last; a
+/// delivery whose process died is taken again all the same; a worker that
+/// answers it starts its count again; a build starts its tries again from
+/// none. A run its worker claimed before the call broke counts nothing.
 #[weft_db_macros::test]
 async fn a_run_whose_workers_cannot_be_reached_waits_for_what_can_fix_it(pool: Pool) {
-    use weft_dispatcher::delivery::{next_hand_out, take, unreached, RETRY_WAITS, UNREACHED_TO_STOP};
+    use weft_dispatcher::delivery::{busy, next_hand_out, take, unreached, wait_for_worker, RETRY_WAITS, UNREACHED_TO_END_RETURNS, UNREACHED_TO_STOP};
     let (store, projects) = setup(&pool).await;
     let id = Uuid::new_v4();
     seed_project(&projects, id, "bin-A").await;
@@ -3894,16 +3971,53 @@ async fn a_run_whose_workers_cannot_be_reached_waits_for_what_can_fix_it(pool: P
     pool.execute("UPDATE worker_lease SET alive_since = $1", &[&stopped_at]).await.unwrap();
     let taken: Vec<_> = take(&pool, now, 32).await.unwrap().into_iter().map(|d| d.run_id).collect();
     assert_eq!(taken, [run], "a worker alive since the second they stopped");
-    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(0), "its tries start again");
+    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(UNREACHED_TO_STOP), "one try, its count kept");
 
-    // Its tries stopped again, a build of the project registering starts
-    // them again.
-    for _ in 0..UNREACHED_TO_STOP {
-        unreached(&pool, run).await.unwrap();
-    }
+    // Out for that try, it is a delivery like any other: booked until its
+    // lease runs out, not taken twice, and taken again once the lease ran
+    // out with no word (the process delivering it died).
+    let lease: i64 = run_column(&pool, "delivered_until", run).await.unwrap();
+    assert_eq!(next_hand_out(&pool).await.unwrap(), Some(lease), "its delivery's lease is booked");
+    assert!(take(&pool, now, 32).await.unwrap().is_empty(), "out with its delivery");
+    let taken: Vec<_> = take(&pool, lease + 1, 32).await.unwrap().into_iter().map(|d| d.run_id).collect();
+    assert_eq!(taken, [run], "a delivery that never came back is made again");
+    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(UNREACHED_TO_STOP), "which counts nothing");
+
+    // The try reaches nobody: counted on, and stopped again at once. Each
+    // return of a worker gives one more, and the third is the last.
+    let back_since_the_stop = || async {
+        let stopped_at: i64 = run_column(&pool, "delivered_until", run).await.unwrap();
+        pool.execute("UPDATE worker_lease SET alive_since = $1", &[&stopped_at]).await.unwrap();
+        take(&pool, weft_dispatcher::lease::now_unix(), 32).await.unwrap().into_iter().map(|d| d.run_id).collect::<Vec<_>>()
+    };
+    assert_eq!(unreached(&pool, run).await.unwrap(), Some(UNREACHED_TO_STOP + 1));
+    assert_eq!(next_hand_out(&pool).await.unwrap(), None, "stopped again at once: nothing books it");
+    assert_eq!(back_since_the_stop().await, [run], "the second return");
+    // A worker still starting spends the try the same way: the run stops
+    // as of now, for that worker to take once it is alive.
+    wait_for_worker(&pool, run).await.unwrap();
+    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(UNREACHED_TO_STOP + 2));
+    assert_eq!(next_hand_out(&pool).await.unwrap(), None, "waiting on that worker, on no clock");
+    assert_eq!(back_since_the_stop().await, [run], "the third return");
+    assert_eq!(unreached(&pool, run).await.unwrap(), Some(UNREACHED_TO_END_RETURNS));
+    assert!(back_since_the_stop().await.is_empty(), "a worker coming alive takes it no more");
+    assert_eq!(run_column::<String>(&pool, "state", run).await.as_deref(), Some("queued"), "the run still waits");
+
+    // What a person does still takes it: a build of the project
+    // registering starts its tries again from none.
     seed_project(&projects, id, "bin-B").await;
     assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(0));
     assert_eq!(run_column::<Option<i64>>(&pool, "delivered_until", run).await, Some(None), "takeable at once");
+
+    // A stopped run a worker answers (busy here) was reached: its count
+    // starts again and it is tried on its clock, like any other.
+    for _ in 0..UNREACHED_TO_STOP {
+        unreached(&pool, run).await.unwrap();
+    }
+    assert_eq!(back_since_the_stop().await, [run]);
+    busy(&pool, run).await.unwrap().expect("queued");
+    assert_eq!(run_column::<i16>(&pool, "unreached", run).await, Some(0), "reached again");
+    assert!(next_hand_out(&pool).await.unwrap().is_some(), "its next try is booked");
 
     // Claimed by its worker before the call broke: nothing is counted.
     assert!(weft_journal::record::claim(&pool.get().await.unwrap(), run, id, "w-1").await.unwrap().is_some());
@@ -4028,9 +4142,9 @@ async fn a_run_its_workers_keep_answering_busy_is_tried_again_with_a_growing_pau
     claim(&pool, refused_run, id, "worker-a").await;
     assert_eq!(written().await, 0, "the last run they failed reaching a worker clears it");
 
-    // A run whose tries stopped and started again (a worker of the
-    // project came alive) no longer counts its failures, yet it reaching a
-    // worker still clears what was written of them.
+    // A run whose tries stopped and that a worker of the project coming
+    // alive gave one more try: reaching a worker clears what was written
+    // of its failures, and its count with them.
     use weft_dispatcher::delivery::{take, UNREACHED_TO_STOP};
     let back = queued_run(&store, id).await;
     for _ in 0..UNREACHED_TO_STOP {
@@ -4046,13 +4160,14 @@ async fn a_run_its_workers_keep_answering_busy_is_tried_again_with_a_growing_pau
     .await
     .unwrap();
     let taken: Vec<_> = take(&pool, stopped_at, 32).await.unwrap().into_iter().map(|d| d.run_id).collect();
-    assert!(taken.contains(&back), "its worker coming alive starts its tries again: {taken:?}");
-    assert_eq!(run_column::<i16>(&pool, "unreached", back).await, Some(0), "its tries start again");
+    assert!(taken.contains(&back), "its worker coming alive gives it a try: {taken:?}");
+    assert_eq!(run_column::<i16>(&pool, "unreached", back).await, Some(UNREACHED_TO_STOP), "with its count kept");
     assert_eq!(run_column::<bool>(&pool, "waited_on_workers", back).await, Some(true), "the failure it carried is kept");
     assert_eq!(written().await, 1, "nothing reached a worker yet");
     claim(&pool, back, id, "worker-a").await;
     assert_eq!(written().await, 0, "a run they failed reaching a worker clears it, its tries started again or not");
     assert_eq!(run_column::<bool>(&pool, "waited_on_workers", back).await, Some(false), "a claim clears the mark");
+    assert_eq!(run_column::<i16>(&pool, "unreached", back).await, Some(0), "and its count");
 
     // A run its worker keeps answering busy (a worker that could not read
     // it from the store answers the same way) never stops being tried,

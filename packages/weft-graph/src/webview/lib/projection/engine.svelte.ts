@@ -79,7 +79,7 @@ const COMMITTED = '__committed__';
 
 export class ProjectionEngine {
 	// ── Reactive state ───────────────────────────────────────────────────
-	truth = $state.raw<Truth>({ project: { id: '', nodes: [], edges: [], createdAt: '', updatedAt: '' }, weftCode: '' });
+	truth = $state.raw<Truth>({ project: { id: '', nodes: [], edges: [] }, weftCode: '' });
 	pendingOps = $state.raw<PendingOp[]>([]);
 	// Layout as a base + an ordered LOG of layers, mirroring how the project is
 	// truth + a queue of ops. `layoutBase` is the rebased durable layout; the
@@ -132,8 +132,11 @@ export class ProjectionEngine {
 
 	/** Write the durable base to the host, tracking the ack. The count (not
 	 *  a boolean) survives overlapping persists; a rejection (the request
-	 *  swept on view teardown) still settles the counter. */
+	 *  swept on view teardown) still settles the counter. Another install's
+	 *  program is a read-only copy: a box moved there stays moved in this
+	 *  view and nothing is written. */
 	private persistBase(): void {
+		if (this.installReadOnly !== undefined) return;
 		this.outstandingPersists++;
 		void this.host.persistLayout(this.layoutBase).finally(() => {
 			this.outstandingPersists--;
@@ -603,13 +606,15 @@ export class ProjectionEngine {
 			if (this.layoutLog.length > 0) {
 				this.host.notify('Layout engine warning', 'recovered a stray layout layer (please report)');
 				this.maybeRebaseLayout();
-			} else if (this.outstandingPersists === 0 && newLayoutCode !== this.layoutBase) {
+			} else if (this.installReadOnly === undefined && this.outstandingPersists === 0 && newLayoutCode !== this.layoutBase) {
 				// Adopt the host's layout only when nothing we wrote is still
 				// in transit: an echo read from disk BEFORE our un-acked save
 				// landed predates our base, and adopting it would erase the
 				// just-saved positions (a freshly created node then falls back
 				// to the x=0 stack placement, which the anchor pass would
-				// persist as if deliberate).
+				// persist as if deliberate). On another install's program
+				// nothing is saved, so the host's layout never holds the boxes
+				// moved here: this view's own layout stays.
 				this.layoutBase = newLayoutCode;
 			}
 		}

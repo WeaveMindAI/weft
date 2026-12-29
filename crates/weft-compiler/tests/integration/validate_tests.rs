@@ -1113,6 +1113,35 @@ out.data = b.value
     assert!(codes(&d).contains(&"graph-cycle"), "{d:?}");
 }
 
+/// A loop starts once all its inputs are there, so one that needs its own
+/// result to start never starts, whether or not its body wires the two.
+#[test]
+fn a_loop_waiting_on_its_own_result_is_a_cycle() {
+    let looped = |first: &str| {
+        format!(
+            r#"
+list = Text {{ value: "x" }}
+a = Text
+l = Loop(x: String) -> (seed: String) {{
+    parallel: false
+    maxIters: 2
+    carry: ["seed"]
+    inner = Debug
+    inner.data = self.x
+    other = Text {{ value: "s" }}
+    self.seed = other.value
+}}
+l.x = {first}
+a.value = l.seed
+"#
+        )
+    };
+    let waits = validate(&parse_enrich(&looped("a.value")), &catalog());
+    assert!(codes(&waits).contains(&"graph-cycle"), "{waits:?}");
+    let chain = validate(&parse_enrich(&looped("list.value")), &catalog());
+    assert!(!codes(&chain).contains(&"graph-cycle"), "{chain:?}");
+}
+
 #[test]
 fn trigger_wiring_rules_are_compile_errors() {
     // trigger-into-trigger, via a plain node in between (transitive).

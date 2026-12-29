@@ -1,5 +1,5 @@
-//! NotionQueryDatabase self-tests: the source resolution + the paged
-//! query against canned answers.
+//! NotionQueryDatabase self-tests: the source resolution, and one page
+//! a call with Notion's cursor for the next, against canned answers.
 
 use serde_json::json;
 
@@ -11,7 +11,9 @@ use super::NotionQueryDatabaseNode;
 
 pub fn tests() -> Vec<NodeTest> {
     vec![
-        NodeTest::fake("resolves_the_source_and_pages_the_query", queries),
+        NodeTest::fake("resolves_the_source_and_reads_one_page", queries),
+        NodeTest::fake("the_next_page_is_read_with_notions_cursor", next_page),
+        NodeTest::fake("a_page_heavier_than_a_wire_names_page_size", heavy_page),
         NodeTest::fake("several_sources_without_a_pick_refuses", ambiguous),
         NodeTest::live("one_real_filtered_query", "notion", live_query).with_fixture(
             fixture_spec(DATABASE_FIXTURE, DATABASE_LABEL.0, DATABASE_LABEL.1),
@@ -44,7 +46,7 @@ async fn live_query(rig: LiveRig) -> WeftResult<()> {
                 "account": rig.access("notion"),
                 "database": database,
                 "filter": { "property": "Name", "title": { "equals": title } },
-                "limit": 10,
+                "pageSize": 10,
             }),
         )
         .await
@@ -78,16 +80,72 @@ async fn queries(rig: FakeRig) -> WeftResult<()> {
                 "account": rig.access("notion"),
                 "database": db,
                 "filter": { "property": "Done", "checkbox": { "equals": false } },
-                "limit": 50,
+                "pageSize": 50,
             }),
         )
         .await
         .ok()?;
     assert_eq!(outcome.outputs["count"], json!(2.0));
+    assert_eq!(outcome.outputs["hasMore"], json!(false));
+    assert_eq!(outcome.outputs["nextPageToken"], json!(""));
 
     let query = rig.requests()[1].body.clone().expect("query body");
     assert_eq!(query["page_size"], json!(50));
     assert_eq!(query["filter"]["property"], json!("Done"));
+    assert!(query.get("start_cursor").is_none(), "the first page sends no cursor: {query}");
+    Ok(())
+}
+
+/// One source, so the node resolves it by itself.
+fn one_source(rig: &FakeRig, db: &str) {
+    rig.respond(
+        "GET",
+        &format!("/v1/databases/{db}"),
+        json!({ "data_sources": [{ "id": "src-1", "name": "Rows" }] }),
+    );
+}
+
+/// A call reads one page and hands out Notion's cursor; the call given
+/// that cursor sends it as `start_cursor`. A database of any size is
+/// reachable, a page at a time.
+async fn next_page(rig: FakeRig) -> WeftResult<()> {
+    let db = "e".repeat(32);
+    one_source(&rig, &db);
+    rig.respond(
+        "POST",
+        "/v1/data_sources/src-1/query",
+        json!({ "results": [{ "id": "p1" }], "has_more": true, "next_cursor": "cur-2" }),
+    );
+    let page = |token: &str| {
+        rig.run(
+            &NotionQueryDatabaseNode,
+            json!({ "account": rig.access("notion"), "database": db, "pageSize": 1, "pageToken": token }),
+        )
+    };
+    let first = page("").await.ok()?;
+    assert_eq!(first.outputs["items"], json!([{ "id": "p1" }]));
+    assert_eq!(first.outputs["nextPageToken"], json!("cur-2"));
+    assert_eq!(first.outputs["hasMore"], json!(true), "Notion said there is more");
+    assert_eq!(rig.requests().len(), 2, "the source lookup and one page, never the next page too");
+
+    page("cur-2").await.ok()?;
+    let sent = rig.requests().last().and_then(|r| r.body.clone()).expect("query body");
+    assert_eq!(sent, json!({ "page_size": 1, "start_cursor": "cur-2" }));
+    Ok(())
+}
+
+/// Three rows of 40 KB weigh more than a wire: the page fails, naming
+/// the setting that makes pages lighter.
+async fn heavy_page(rig: FakeRig) -> WeftResult<()> {
+    let db = "f".repeat(32);
+    one_source(&rig, &db);
+    let rows: Vec<_> = (0..3).map(|i| json!({ "id": format!("p{i}"), "note": "n".repeat(40 * 1024) })).collect();
+    rig.respond("POST", "/v1/data_sources/src-1/query", json!({ "results": rows, "next_cursor": "cur-2" }));
+    let err = rig
+        .run(&NotionQueryDatabaseNode, json!({ "account": rig.access("notion"), "database": db, "pageSize": 3 }))
+        .await
+        .failure()?;
+    assert!(err.contains("at most 100 KB") && err.contains("lower `pageSize`"), "{err}");
     Ok(())
 }
 
@@ -104,7 +162,7 @@ async fn ambiguous(rig: FakeRig) -> WeftResult<()> {
     let outcome = rig
         .run(
             &NotionQueryDatabaseNode,
-            json!({ "account": rig.access("notion"), "database": db, "limit": 10 }),
+            json!({ "account": rig.access("notion"), "database": db, "pageSize": 10 }),
         )
         .await;
     let err = outcome.result.expect_err("several sources must refuse").to_string();

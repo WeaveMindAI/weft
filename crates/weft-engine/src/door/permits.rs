@@ -12,7 +12,10 @@
 //! as fast as its records are taken, with no error and no growth.
 //!
 //! An event waits the same way, and one that waited too long goes in its
-//! trigger's queue rather than being refused (`crate::worker`).
+//! trigger's queue rather than being refused (`crate::worker`). Its wait
+//! is also held under what its firer waits for the answer
+//! (`weft_core::door_fire::EVENT_PERMIT_WAIT_MOST`), so the worker always
+//! says what became of it before the firer gives up on the call.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -81,9 +84,20 @@ impl RunPermits {
         Ok(Self::new(most, Duration::from_secs(wait)))
     }
 
-    /// A permit, at once when one is free; else after waiting for one (see
-    /// the module doc).
+    /// A permit for a call, at once when one is free; else after waiting
+    /// for one (see the module doc).
     pub async fn take(&self) -> Result<RunPermit, Busy> {
+        self.take_within(self.wait).await
+    }
+
+    /// A permit for an event: as [`Self::take`], waiting no longer than
+    /// the firer of an event waits for the worker's answer.
+    pub async fn take_for_event(&self) -> Result<RunPermit, Busy> {
+        let most = weft_core::time_scale::scaled(weft_core::door_fire::EVENT_PERMIT_WAIT_MOST);
+        self.take_within(self.wait.min(most)).await
+    }
+
+    async fn take_within(&self, wait: Duration) -> Result<RunPermit, Busy> {
         if let Ok(permit) = self.permits.clone().try_acquire_owned() {
             return Ok(RunPermit { _permit: permit });
         }
@@ -91,7 +105,7 @@ impl RunPermits {
             self.waiting.fetch_sub(1, Ordering::AcqRel);
             return Err(Busy);
         }
-        let waited = tokio::time::timeout(self.wait, self.permits.clone().acquire_owned()).await;
+        let waited = tokio::time::timeout(wait, self.permits.clone().acquire_owned()).await;
         self.waiting.fetch_sub(1, Ordering::AcqRel);
         match waited {
             Ok(Ok(permit)) => Ok(RunPermit { _permit: permit }),
@@ -182,5 +196,32 @@ mod tests {
         assert_eq!(late.await.unwrap().unwrap_err(), Busy);
         drop(second);
         assert!(permits.take().await.is_ok());
+    }
+
+    /// An event gives up on a permit before its firer gives up on the
+    /// worker's answer, however long the project lets a call wait; a
+    /// shorter wait of the project's still holds.
+    #[tokio::test(start_paused = true)]
+    async fn an_event_waits_for_a_permit_less_long_than_its_firer_waits_for_the_answer() {
+        use weft_core::door_fire::{EVENT_PERMIT_WAIT_MOST, FIRST_LINE_WITHIN};
+        assert!(EVENT_PERMIT_WAIT_MOST < FIRST_LINE_WITHIN);
+        let permits = RunPermits::new(1, Duration::from_secs(120));
+        let _held = permits.take().await.expect("a free permit");
+        let event = {
+            let permits = permits.clone();
+            tokio::spawn(async move { permits.take_for_event().await })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::advance(EVENT_PERMIT_WAIT_MOST + Duration::from_secs(1)).await;
+        assert_eq!(event.await.unwrap().unwrap_err(), Busy, "given up well inside the firer's {FIRST_LINE_WITHIN:?}");
+        let short = RunPermits::new(1, Duration::from_secs(2));
+        let _held = short.take().await.expect("a free permit");
+        let event = {
+            let short = short.clone();
+            tokio::spawn(async move { short.take_for_event().await })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(event.await.unwrap().unwrap_err(), Busy);
     }
 }

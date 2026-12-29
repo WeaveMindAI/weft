@@ -100,6 +100,138 @@ describe('openLiveSocket', () => {
 		expect(() => live.send('late')).toThrow();
 	});
 
+	it('ends, saying why, when the browser refuses to open a socket at the address', async () => {
+		// A browser's constructor throws for an address it will not open at all.
+		class Forbidden {
+			static OPEN = 1;
+			constructor() {
+				throw new Error('The URL is blocked by this page.');
+			}
+		}
+		const ends: { reason: string }[] = [];
+		const drops: unknown[] = [];
+		const live = openLiveSocket({
+			url: 'https://w.example/connect/local/2c65676f-ac18-496c-8e61-2d4a170d2f00/chat',
+			session: 's1',
+			onMessage: () => {},
+			onDrop: (d) => drops.push(d),
+			onEnd: (e) => ends.push(e),
+			WebSocketImpl: Forbidden as unknown as typeof WebSocket,
+		});
+		await vi.waitFor(() => expect(ends).toHaveLength(1));
+		expect(ends[0].reason).toBe(
+			'the browser refused to open a socket at wss://w.example/connect/local/2c65676f-ac18-496c-8e61-2d4a170d2f00/chat?session=s1: The URL is blocked by this page.',
+		);
+		// No later try changes it, so none is made, and nothing queues for one.
+		expect(drops).toEqual([]);
+		expect(() => live.send('late')).toThrow();
+	});
+
+	describe('on a page served over https', () => {
+		const route = 'w.example/connect/local/2c65676f-ac18-496c-8e61-2d4a170d2f00/chat';
+		/** Open at `url` with `headers`, and say how it ended and what was asked. */
+		async function opened(url: string, headers: Record<string, string> | undefined) {
+			FakeSocket.made = [];
+			const ends: { reason: string }[] = [];
+			const drops: unknown[] = [];
+			const asked: string[] = [];
+			const fetcher = (async (at: string) => {
+				asked.push(at);
+				return new Response(JSON.stringify({ url: 'wss://w.example/ticket' }));
+			}) as unknown as typeof fetch;
+			vi.stubGlobal('location', { protocol: 'https:' });
+			try {
+				const live = openLiveSocket({
+					url,
+					session: 's1',
+					headers,
+					onMessage: () => {},
+					onDrop: (d) => drops.push(d),
+					onEnd: (e) => ends.push(e),
+					fetcher,
+					WebSocketImpl: FakeSocket as unknown as typeof WebSocket,
+				});
+				await flush();
+				await flush();
+				const sockets = FakeSocket.made.map((made) => made.url);
+				live.close();
+				return { ends, drops, asked, sockets };
+			} finally {
+				vi.unstubAllGlobals();
+			}
+		}
+
+		it('ends with the hint before asking anything, when given headers and an http address', async () => {
+			const { ends, drops, asked, sockets } = await opened(`http://${route}`, { 'Weft-Instance-Token': 't' });
+			expect(ends[0].reason).toContain(`http://${route} cannot be reached from this page`);
+			expect(ends[0].reason).toContain('give the route an https address');
+			expect(asked).toEqual([]);
+			expect(sockets).toEqual([]);
+			expect(drops).toEqual([]);
+		});
+
+		it('ends the same way without headers, before the browser is asked for a socket', async () => {
+			const { ends, sockets } = await opened(`ws://${route}`, undefined);
+			expect(ends[0].reason).toContain('give the route an https address');
+			expect(sockets).toEqual([]);
+		});
+
+		it('ends when given headers and a socket address, which a GET cannot take', async () => {
+			const { ends, drops, asked } = await opened(`wss://${route}`, { 'Weft-Instance-Token': 't' });
+			expect(ends[0].reason).toContain("give the route's http(s) address");
+			expect(asked).toEqual([]);
+			expect(drops).toEqual([]);
+		});
+
+		it('still reaches this machine over http, which a browser allows', async () => {
+			const local = 'http://localhost:14111/connect/local/2c65676f-ac18-496c-8e61-2d4a170d2f00/chat';
+			const withHeaders = await opened(local, { 'Weft-Instance-Token': 't' });
+			expect(withHeaders.asked).toEqual([`${local}?session=s1`]);
+			expect(withHeaders.sockets).toEqual(['wss://w.example/ticket']);
+			const bare = await opened(local.replace('localhost', '127.0.0.1'), undefined);
+			expect(bare.sockets).toEqual([`${local.replace('localhost', '127.0.0.1').replace('http', 'ws')}?session=s1`]);
+		});
+	});
+
+	it('ends, saying why, when the address is none', async () => {
+		FakeSocket.made = [];
+		const ends: { reason: string }[] = [];
+		openLiveSocket({
+			url: '/connect/local/chat',
+			onMessage: () => {},
+			onEnd: (e) => ends.push(e),
+			WebSocketImpl: FakeSocket as unknown as typeof WebSocket,
+		});
+		await vi.waitFor(() => expect(ends).toHaveLength(1));
+		expect(ends[0].reason).toContain("'/connect/local/chat' is not an address a socket can open at");
+		expect(FakeSocket.made).toHaveLength(0);
+	});
+
+	it('names the address when a connection closes without ever opening', async () => {
+		FakeSocket.made = [];
+		const drops: { code: number; reason: string }[] = [];
+		const live = openLiveSocket({
+			url: 'https://w.example/connect/local/2c65676f-ac18-496c-8e61-2d4a170d2f00/chat',
+			session: 's1',
+			onMessage: () => {},
+			onDrop: (d) => drops.push(d),
+			retry: { firstMs: 1, longestMs: 1 },
+			WebSocketImpl: FakeSocket as unknown as typeof WebSocket,
+		});
+		await flush();
+		// A browser closes a socket that never opened with 1006 and no reason.
+		FakeSocket.made[0].drop(1006);
+		expect(drops[0].reason).toBe(
+			'the socket at wss://w.example/connect/local/2c65676f-ac18-496c-8e61-2d4a170d2f00/chat?session=s1 could not be opened',
+		);
+		// One that opened and then dropped keeps the reason it was given, even none.
+		await vi.waitFor(() => expect(FakeSocket.made).toHaveLength(2));
+		FakeSocket.made[1].open();
+		FakeSocket.made[1].drop(1006);
+		expect(drops[1].reason).toBe('');
+		live.close();
+	});
+
 	it('keeps backing off while each connection drops at once, and starts over after one that lasted', async () => {
 		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
 		try {
