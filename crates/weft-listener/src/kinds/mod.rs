@@ -1227,9 +1227,8 @@ pub(crate) fn carried_or_fresh(kind: &str, read: Result<Value>, fresh: Value) ->
 /// ([`crate::event_context::FireContext::may_have_missed`]) when the place
 /// it kept (in `source`: its stream, its feed, its folder) cannot be read.
 /// The rule for every kind that keeps a place: a place that means nothing
-/// any more never stops the trigger. It recovers the place when its source
-/// lets it, and otherwise goes on from what the source holds now, handing
-/// on nothing older, and says so.
+/// any more never stops the trigger. It goes on from what the source holds
+/// now, hands on nothing older, and says so.
 pub(crate) fn lost_place(source: &str, e: &anyhow::Error) -> String {
     format!(
         "the place this trigger kept in {source} cannot be read ({e:#}), so what arrived since cannot be told from what \

@@ -211,11 +211,12 @@ after activation only records what is there and fires nothing, so activation
 means "from now on". Each run gets the item on `ctx.wake` as `item`.
 
 If your items have an id of their own, use `DeltaMode::Set` on that id.
-`DeltaMode::Max` has no id to know an item by, so when it offers an item
-again (the trigger's queue was full, and the cursor stayed before it) it
-knows the item by its cursor value and everything it says. If the feed
-changes anything in that item between two polls (a view count, an edited
-field), weft takes it for a new item and it runs a second time.
+`DeltaMode::Max` has no id to know an item by: it knows one by its cursor
+value and everything it says. That matters when weft offers an item that
+already started a run a second time, which happens if the listener died before
+it wrote the cursor down, or if another item with the same cursor value found
+the trigger's queue full. If the feed changed anything in the item since (a
+view count, an edited field), it counts as a new item and runs again.
 
 If the list comes in pages, newest first, say how to ask for the next one in
 `paging`, so a burst bigger than one page is not cut to its newest page:
@@ -279,22 +280,29 @@ room, then connects again and asks for it with `Last-Event-ID`. (If your
 source sends a new event before that, weft connects again then.) That works
 only if your source does point 3. If
 the new connection brings a newer event instead of the one asked for, weft
-takes it that the source keeps no events. It says in the listener's log that
-the event is lost, and for the rest of that stream it stays connected and
-logs each event that finds no room as lost, the way it does for a stream
-with no ids. It asks a source this way once: a source that does not keep its
+takes it that the source keeps no events. It says so in the listener's log
+(`weft daemon logs` on your machine; on a cloud install, [the holders'
+logs](../running/cloud.md#when-something-goes-wrong)) and on the trigger's line
+in `weft status`. From then on it stays connected and logs each event that
+finds no room as lost, the way it does for a stream with no ids. It asks a source this way once: a source that does not keep its
 events is not dialed again for every event while a queue is full.
 
-weft keeps that last id in memory and writes nothing per event. If weft itself
-restarts, it connects with no `Last-Event-ID`, and what the source sent in
-between is missed. Say so in your node's description if that matters to the
+weft keeps that last id in memory and writes nothing per event. If weft
+restarts, if the trigger is registered again, or if a cloud install moves the
+connection to another process, weft connects with no `Last-Event-ID`, and what
+the source sent in between is missed. Say so in your node's description if that matters to the
 people using it.
 
 ### A stream that numbers its items
 
 A raw TCP or TLS stream has no such header. But if the service numbers its
 items in the order they come and lets you ask for the ones after a number (a
-mailbox's UIDs over IMAP, a log's offsets), give the `StreamListen` a `place`:
+mailbox's UIDs over IMAP, a log's offsets), give the `StreamListen` a `place`.
+
+The example is a mailbox. `watch` is a `StreamListen` whose connect dialogue
+signed in (`a1`), opened the inbox (`a2`) and went idle (`a3`), so the `ask`
+below first leaves idle (`DONE`) and ends by going back to it. For the whole
+trigger, go and read `catalog/email/receive_email/mod.rs`.
 
 ```rust
 use weft::signal::{ScriptStep, SocketFrame, StreamPlace};
@@ -342,11 +350,12 @@ service that refuses the sign-in and hangs up shows only "pipe closed". The
 node says "connected" once the whole dialogue completed, never before.
 
 The second (`credential_refused`) is the service refusing the user or the
-password. weft does not send refused credentials twice: it fetches the
-connection's credentials again and tries those once, and if the service
-refuses them too, the trigger stops with the service's words as the reason.
-Fix the connection, then activate the trigger again. A trigger with no
-connection stops at the first such refusal.
+password. If weft had kept those credentials from an earlier connect, it
+fetches the connection's again and tries once more, in case they changed. If
+the service refuses those too, or if the first ones had just been fetched, the
+trigger stops with the service's words as the reason. Reconnecting the
+connection brings it back. A trigger with no connection stops at the first
+such refusal; after fixing it, run `weft deactivate` and then `weft activate`.
 
 With a place, the trigger works differently from a plain stream:
 
@@ -374,13 +383,14 @@ get it for free:
 
 - It never turns itself off for that. A trigger that stopped would miss
   everything until somebody noticed.
-- If the source has a way to find the place again, it uses it. Otherwise it
-  goes on from now and never hands on old items again, since a run for a mail
-  from last year is worse than a missed one.
+- It goes on from now and never hands on old items again, since a run for a
+  mail from last year is worse than a missed one.
 - It says so, in the log and on the trigger's line in `weft status`, with the
   moment it happened: `may have missed events since 2026-12-29 14:05 UTC, and
   went on from there: ...`. The line stays until the trigger is registered
-  again (`weft activate`, `weft resync`).
+  again. If you have read it and want it gone, run `weft deactivate` and then
+  `weft activate`. (`weft activate` alone leaves a trigger that is on as it
+  is.) A `weft resync` clears it too if the trigger is behind the build.
 
 What is left for you is the `run` body and the description. If a run is handed
 an item under a numbering that is gone, fail that run and say why, and never

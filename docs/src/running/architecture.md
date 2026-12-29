@@ -168,24 +168,25 @@ once it can run. Otherwise the
 worker starts the run as a fast or durable run, whichever its trigger asks
 for, and writes what happens into [the journal](the-journal.md) as it goes.
 
-A webhook or a provider's push arrives at the install's own address. The
+A submitted form or a provider's push arrives at the install's own address. The
 dispatcher reads the signal's row, which says whether the event starts a run
 or answers one that waits, and asks the listener nothing. If it starts a run,
 the dispatcher hands it to the worker the same way. If it answers a run that
 waits (a form, a person's reply), the dispatcher resumes that run. If you
 send an event to the address of a route or a socket without `/connect` in
-front, it is refused with a message naming the address to call, because a
-route answers its caller live and nothing starts a run of it from an event. When the listener cannot reach the
-worker (the project has no address now, the call fails or goes unanswered),
-the event waits in the trigger's queue the same way.
+front, it is refused with a message naming the address to call: a route
+answers its caller live, so it only runs when it is called there. When the
+listener cannot reach the worker (the project has no address now, the call
+fails or goes unanswered), the event waits in the trigger's queue the same way.
 
 A trigger's queue holds up to 1000 events. If an event has to wait and the
 queue is full, nobody takes it, and whoever handed it over is told so. What
 happens to it then depends on where it came from:
 
-- If it is a webhook's call, the sender gets a `503` whose body says the
-  event was not taken because the trigger's queue of waiting events is full,
-  and to send it again later. A sender that retries brings it back.
+- If it is a form somebody submitted, the sender gets a `503` whose body says
+  the event was not taken because the trigger's queue of waiting events is
+  full, and to send it again later. A call to a route never waits in this
+  queue: its caller is answered live.
 - If it is a provider's push, every trigger the push feeds is offered it
   before the provider is answered. If any of them did not take it, the
   provider gets a `503` whose body says how many did not and why, so it sends
@@ -207,11 +208,12 @@ happens to it then depends on where it came from:
   offered the next time the trigger looks anyway: at its next poll, at the
   next change in the folder, at its next connection. Nothing here runs on a
   timer, so a full queue never keeps an idle install awake.
-- If it is a timer's tick, that tick is skipped and the timer moves on to its
-  next moment.
+- If it is a timer's tick, that tick is skipped. A repeating timer moves on to
+  its next moment; one set for a single moment does not fire.
 - If its source cannot be asked again, the event is lost, and the listener's
-  log says so. That is a WebSocket's message, an item of a stream with no
-  numbers, an event-stream event with no `id` of its own, the first event
+  log says so (`weft daemon logs` on your machine; on a cloud install, [the
+  holders' logs](cloud.md#when-something-goes-wrong)). That is a WebSocket's
+  message, an item of a stream with no numbers, an event-stream event with no `id` of its own, the first event
   of an event stream that had sent no `id` yet (there is nothing to ask again
   from), and an event of an event stream whose source numbers its events but
   does not keep them (for how weft finds that out, go and read
@@ -302,9 +304,9 @@ and by the time it offers the event again the first run has ended, or the
 offer reaches another copy of the worker. If a run must never happen twice for
 one event (it charges a card, it sends a message), make its trigger `durable`.
 
-An event with no name (a call to a webhook's address, a stream event that
-carries no `id`) is a new event every time it arrives, so if the sender
-delivers it twice, two runs start.
+An event with no name (a submitted form, a stream event that carries no `id`)
+is a new event every time it arrives, so if the sender delivers it twice, two
+runs start.
 
 ## The worker
 
