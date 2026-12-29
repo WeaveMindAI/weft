@@ -186,7 +186,7 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for PlaceOutputs<V> {
 // (`serde_json::Value`, what `weft events` and a program read), or both
 // ([`Shown`], what the dispatcher holds until it sends the event one way
 // or the other).
-// SYNC: DispatcherEvent <-> extension-vscode/src/runFollower.ts DispatcherEvent, packages/weft-graph/src/protocol.ts ValueRef, weavemind/website/src/lib/graph/dispatcher-host.ts translateDispatcherEvent
+// SYNC: DispatcherEvent <-> extension-vscode/src/runFollower.ts DispatcherEvent, packages/weft-graph/src/protocol.ts ValueRef
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 #[serde(bound(serialize = "V: Serialize", deserialize = "V: Deserialize<'de>"))]

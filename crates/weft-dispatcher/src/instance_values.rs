@@ -349,7 +349,7 @@ pub(crate) fn triggers_reading<'a>(
 /// caller looked, so a change between the look and the wait wakes it.
 /// One whose task ended without landing it is ended by `crate::lapses`,
 /// which writes its status and so announces it.
-pub(crate) async fn wait_for_activations(heard: &mut weft_task_store::pg_signal::Subscription) -> Result<(), ApiError> {
+pub(crate) async fn wait_for_activations(heard: &mut weft_task_wire::pg_signal::Subscription) -> Result<(), ApiError> {
     heard
         .woken(|channel, _| channel == crate::holders::HELD_SIGNALS_CHANNEL)
         .await

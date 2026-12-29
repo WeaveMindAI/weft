@@ -247,6 +247,12 @@ jobs:
       # Which revisions of the roles the install workflow deletes after
       # its apply, with a fake gcloud.
       - run: scripts/delete-old-role-revisions.test.sh
+      # What the install workflow's database history job is run with,
+      # and what each reset_leftovers choice asks of it, with a fake gcloud.
+      - run: scripts/database-history-job.test.sh
+      # When the install workflow stops a first install because the
+      # Google project already holds a weft install, with fakes.
+      - run: scripts/another-install.test.sh
       # Where a deploy finds its CLI: the install, then weft's release,
       # then a build, with a fake web standing in for both.
       - run: scripts/release-cli.test.sh
@@ -427,6 +433,7 @@ jobs:
           workspace: extension-browser
       - run: pnpm -C extension-browser exec tsc --noEmit
       - run: pnpm -C extension-browser check
+      - run: pnpm -C extension-browser test
 
   # The name the main ruleset requires (see the `rust` job).
   editor:

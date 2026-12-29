@@ -26,7 +26,6 @@ pub trait MachineNeeds: Send + Sync {
     fn needs_from(&self) -> NeedsFrom;
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
     use parking_lot::Mutex;

@@ -715,7 +715,7 @@ async fn db_now(pool: &Pool) -> i64 {
 /// booked (unix ms).
 fn supervisor_booking(pool: &Pool) -> (weft_task_store::drain::Booking, std::sync::Arc<weft_platform_traits::alarm::fake::FakeAlarm>) {
     let alarm = std::sync::Arc::new(weft_platform_traits::alarm::fake::FakeAlarm::default());
-    (weft_task_store::drain::Booking::new(pool.clone(), weft_platform_traits::CoreRole::Supervisor, alarm.clone()), alarm)
+    (weft_task_store::drain::Booking::new(pool.clone(), weft_process::CoreRole::Supervisor, alarm.clone()), alarm)
 }
 
 async fn booked_pass(pool: &Pool) -> Option<i64> {

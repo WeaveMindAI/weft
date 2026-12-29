@@ -1,24 +1,21 @@
 #!/usr/bin/env bash
 # Wipe what an older weft left on this machine, so ./setup.sh starts clean.
 #
-# Weft's database has started a new schema history twice: when weft moved
-# off a local Kubernetes cluster (kind) to one process beside Docker, and
-# when executions were renamed runs. A database from before the current
-# history cannot be carried forward, and the runtime refuses to boot on one.
-# This script removes all of it, whichever weft left it:
+# Weft's database starts a new schema history once in a while (it last did
+# when executions were renamed runs). A database from before the current
+# history cannot be carried forward, and the runtime refuses to boot on
+# one. `./setup.sh` offers to wipe that one install's database; this
+# script is the wider way out, removing everything weft left on the
+# machine, for every install:
 #
 #   - weft's runtime for every install, stopped and taken off the service
 #     manager (or, when a detached start left it running, stopped by its
 #     pid file);
-#   - the kind cluster `weft-local` (and the `kind` docker network once no
-#     cluster is left);
 #   - every container and volume weft started: workers, infra units and
 #     their data, the Postgres containers, the object store and its data,
-#     the tunnel, the old local image registry;
-#   - every image weft built or ran (the runtime, an older weft's system
-#     images, workers, the builder base, infra images); with --kind, the
-#     kindest/node image too, which other kind clusters on the machine
-#     share;
+#     the tunnel;
+#   - every image weft built or ran (the runtime, workers, the builder
+#     base, infra images);
 #   - ~/.local/share/weft: THE DATABASE (your projects' run history,
 #     versions and stored connections), the install's config and keys,
 #     every named install under installs/ (the question lists them), and
@@ -32,21 +29,18 @@
 # BuildKit cache.
 #
 # Usage:
-#   scripts/scrub-old-install.sh [--yes] [--kind]
+#   scripts/scrub-old-install.sh [--yes]
 #     --yes   no question before deleting
-#     --kind  also remove the kindest/node image
 # Then: ./setup.sh
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 yes=0
-kind_images=0
 for arg in "$@"; do
   case "${arg}" in
     --yes) yes=1 ;;
-    --kind) kind_images=1 ;;
-    *) echo "usage: scripts/scrub-old-install.sh [--yes] [--kind]" >&2; exit 1 ;;
+    *) echo "usage: scripts/scrub-old-install.sh [--yes]" >&2; exit 1 ;;
   esac
 done
 
@@ -72,8 +66,8 @@ fi
 
 if [[ $yes -eq 0 ]]; then
   ok "This deletes weft's database (every project's run history, versions and stored"
-  ok "connections), its containers, volumes and images, and an older weft's Kubernetes"
-  ok "cluster. Your project folders are not touched."
+  ok "connections), and its containers, volumes and images. Your project folders are"
+  ok "not touched."
   named="$(weft_named_installs)"
   [[ -n "${named}" ]] && ok "These named installs go too, with their databases: ${named}."
   read -r -p "Wipe it? [y/N] " answer
@@ -82,12 +76,8 @@ fi
 
 # The runtime first, so nothing writes while its database goes.
 weft_stop_runtimes
-weft_delete_old_cluster
 weft_remove_containers_and_volumes
 weft_remove_images || warn "docker could not list its images, so weft's are still there; run this again"
-if [[ $kind_images -eq 1 ]]; then
-  weft_remove_kind_images || warn "docker could not list the kindest/node images; run this again"
-fi
 
 # The install's files, the database's among them, keeping the person's
 # own choices.

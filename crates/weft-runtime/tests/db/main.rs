@@ -9,6 +9,7 @@ mod costs_carry;
 mod db_tick;
 mod heads_move;
 mod infra_units_move;
+mod own_key;
 mod schema_agreement;
 mod stored_documents;
 mod trigger_cuts_walk;

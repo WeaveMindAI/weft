@@ -1,5 +1,5 @@
 //! The boot's data step that fills `run_cost` from the records an older
-//! weft left (`weft_journal::costs::carry_from_records`) reads the records
+//! weft left (`weft_journal_store::costs::carry_from_records`) reads the records
 //! a page at a time, each page bounded by the size of the rows it holds as
 //! well as by their count.
 
@@ -14,7 +14,7 @@ async fn pages(pool: &Pool, caps: PageCaps) -> i64 {
     pool.execute("DELETE FROM probe_page", &[]).await.unwrap();
     let mut conn = pool.get().await.unwrap();
     let tx = conn.transaction().await.unwrap();
-    weft_journal::costs::carry_from_records_in(&tx, caps).await.expect("the data step");
+    weft_journal_store::costs::carry_from_records_in(&tx, caps).await.expect("the data step");
     tx.commit().await.unwrap();
     pool.scalar("SELECT count(*) FROM probe_page", &[]).await.unwrap()
 }
@@ -57,7 +57,7 @@ async fn the_cost_carry_reads_the_records_in_pages_bounded_by_their_size(pool: P
         .unwrap();
     }
 
-    assert_eq!(pages(&pool, weft_journal::costs::CARRY_PAGE).await, 1, "five small rows fit one page");
+    assert_eq!(pages(&pool, weft_journal_store::costs::CARRY_PAGE).await, 1, "five small rows fit one page");
     assert_eq!(pages(&pool, PageCaps { rows: 200, bytes: 1 }).await, 5, "a byte cap under one row: one row a page");
     assert_eq!(pages(&pool, PageCaps { rows: 2, bytes: i64::MAX }).await, 3, "the row cap still holds");
 }

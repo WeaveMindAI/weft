@@ -22,8 +22,8 @@ use serde_json::Value;
 
 use weft_core::run::CancelCause;
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
-use weft_task_store::StopTaggedPayload;
+use weft_task_wire::tasks::Task;
+use weft_task_wire::StopTaggedPayload;
 
 use crate::state::DispatcherState;
 
@@ -43,7 +43,7 @@ impl TaskExecutor<DispatcherState> for StopTaggedExecutor {
 
 /// Stop every live run of `project_id` the rule selects, and
 /// return the runs stopped. The SELECTION is
-/// `weft_journal::tags::select_stop_targets`, the CANCEL is
+/// `weft_journal_store::tags::select_stop_targets`, the CANCEL is
 /// `cancel_run_ids`, nothing here is a third path.
 pub async fn stop_tagged(
     state: &DispatcherState,
@@ -54,7 +54,7 @@ pub async fn stop_tagged(
     stop_self: weft_core::StopSelf,
 ) -> Result<Vec<weft_core::RunId>> {
     let live = state.runs.live_tagged_runs(project_id, tag).await?;
-    let targets = weft_journal::tags::select_stop_targets(&live, by, before_seq, stop_self);
+    let targets = weft_journal_store::tags::select_stop_targets(&live, by, before_seq, stop_self);
     tracing::info!(
         target: "weft_dispatcher::stop_tagged",
         project = %project_id,

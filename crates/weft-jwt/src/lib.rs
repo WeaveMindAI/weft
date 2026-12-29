@@ -1,5 +1,5 @@
 //! Signing and checking JSON Web Tokens, on ring: the one crypto library
-//! every other part of weft already runs on (`crate::net`'s TLS).
+//! every other part of weft already runs on (`weft_core::net`'s TLS).
 //!
 //! `jsonwebtoken` carries no crypto of its own and offers two backends:
 //! RustCrypto's, which pulls the `rsa` crate (RUSTSEC-2023-0071, a timing

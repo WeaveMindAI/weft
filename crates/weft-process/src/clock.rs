@@ -55,9 +55,8 @@ impl Clock for SystemClock {
     }
 }
 
-// ---------- fake (test-helpers) ----------
+// ---------- fake ----------
 
-#[cfg(any(test, feature = "test-helpers"))]
 mod fake {
     use super::*;
     use parking_lot::Mutex;
@@ -164,5 +163,4 @@ mod fake {
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub use fake::FakeClock;

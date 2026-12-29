@@ -187,17 +187,15 @@
 #                 install under installs/, and the coding agents and
 #                 other tools weft installed itself under needs/), this
 #                 checkout's .weft-install, and the
-#                 untracked extension build artifacts. Also deletes the
-#                 Kubernetes cluster an older weft ran, if this machine
-#                 still has it. The next install pays a full
-#                 cold-rebuild cost. Can combine with --uninstall.
+#                 untracked extension build artifacts. The next install
+#                 pays a full cold-rebuild cost. Can combine with
+#                 --uninstall.
 #
 #                 SHARED base images (commonly reused by other
 #                 docker projects on the host) are kept by default.
 #                 Add the matching flag to remove them too:
 #                   --postgres   remove postgres:18-alpine (and the
 #                                postgres:18 image --migration pulls)
-#                   --kind       remove kindest/node images (an older weft's)
 #                   --debian     remove debian:trixie-slim (and the
 #                                debian:bookworm-slim an older weft used)
 #
@@ -209,7 +207,7 @@
 #   ./setup.sh --cli --daemon           # CLI + daemon, no extensions
 #   ./setup.sh --uninstall              # remove installed pieces
 #   ./setup.sh --uninstall --purge      # remove + nuke local state
-#   ./setup.sh --uninstall --purge --postgres --kind --debian
+#   ./setup.sh --uninstall --purge --postgres --debian
 #                                       # purge including shared base images
 
 set -euo pipefail
@@ -498,7 +496,6 @@ migration_renames=()
 do_release=0
 rebuild_flag=""
 purge_debian=0
-purge_kind=0
 purge_postgres=0
 
 # Components: 0 = excluded, 1 = included. The default install set
@@ -632,7 +629,6 @@ while [[ $# -gt 0 ]]; do
     --uninstall) do_uninstall=1 ;;
     --purge)     do_purge=1 ;;
     --debian)    purge_debian=1 ;;
-    --kind)      purge_kind=1 ;;
     --postgres)  purge_postgres=1 ;;
 
     --cli)       components_flip; build_cli=1 ;;
@@ -709,8 +705,8 @@ if [[ $do_uninstall -eq 1 || $do_purge -eq 1 ]]; then
     exit 1
   fi
 else
-  if [[ $purge_postgres -eq 1 || $purge_kind -eq 1 || $purge_debian -eq 1 ]]; then
-    fail "--postgres / --kind / --debian only pick which SHARED base images a purge also removes; pass them with --purge"
+  if [[ $purge_postgres -eq 1 || $purge_debian -eq 1 ]]; then
+    fail "--postgres / --debian only pick which SHARED base images a purge also removes; pass them with --purge"
     exit 1
   fi
   if [[ $build_cli -eq 0 && $refresh_daemon -eq 0 && $build_vscode -eq 0 && $build_browser -eq 0 ]]; then
@@ -1448,11 +1444,8 @@ if [[ $do_uninstall -eq 1 || $do_purge -eq 1 ]]; then
     fi
 
     # 1. Every install's runtime, so nothing writes while its data goes
-    #    (a purge without --uninstall has not stopped it yet), then the
-    #    Kubernetes cluster an older weft ran, when this machine still
-    #    has it.
+    #    (a purge without --uninstall has not stopped it yet).
     weft_stop_runtimes
-    weft_delete_old_cluster
 
     # 2. Every container and volume weft started, then every image it
     #    built or ran. (The daemon answered the gate above, so "not
@@ -1482,12 +1475,6 @@ if [[ $do_uninstall -eq 1 || $do_purge -eq 1 ]]; then
       if [[ $purge_postgres -eq 1 ]]; then
         remove_docker_object image postgres:18-alpine " ${C_DIM}(--postgres)${C_RESET}"
         remove_docker_object image postgres:18 " ${C_DIM}(--postgres, the --migration scratch image)${C_RESET}"
-      fi
-      if [[ $purge_kind -eq 1 ]]; then
-        weft_remove_kind_images " ${C_DIM}(--kind)${C_RESET}" || {
-          fail "could not list the kindest/node images (docker stopped answering?); re-run ${C_BOLD}./setup.sh --uninstall --purge${C_RESET}"
-          exit 1
-        }
       fi
       if [[ $purge_debian -eq 1 ]]; then
         remove_docker_object image debian:trixie-slim " ${C_DIM}(--debian)${C_RESET}"
@@ -1570,15 +1557,6 @@ if [[ $do_uninstall -eq 1 || $do_purge -eq 1 ]]; then
         skipped_lines+=("postgres:18|--postgres")
       fi
     fi
-    if [[ $purge_kind -eq 0 ]]; then
-      # A failed listing must not read as "no images skipped": say so
-      # instead (only a footer line, so a warn is enough).
-      if kind_footer_ids="$(docker images kindest/node -q 2>/dev/null)"; then
-        [[ -n "${kind_footer_ids}" ]] && skipped_lines+=("kindest/node|--kind")
-      else
-        warn "could not list kindest/node images for the skipped-images footer"
-      fi
-    fi
     if [[ $purge_debian -eq 0 ]]; then
       for debian_image in debian:trixie-slim debian:bookworm-slim; do
         if docker image inspect "$debian_image" >/dev/null 2>&1; then
@@ -1596,47 +1574,13 @@ if [[ $do_uninstall -eq 1 || $do_purge -eq 1 ]]; then
           "${C_DIM}" "${SYM_ARROW}" "${C_RESET}" "${skipped_image}" \
           "${C_DIM}" "(${skipped_flag})" "${C_RESET}"
       done
-      printf '\n  %sopt in:%s ./setup.sh --uninstall --purge --postgres --kind --debian\n' \
+      printf '\n  %sopt in:%s ./setup.sh --uninstall --purge --postgres --debian\n' \
         "${C_DIM}" "${C_RESET}"
     fi
   fi
 
   printf '\n%s%s%s %sDone.%s\n' "${C_GREEN}" "${SYM_OK}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
   exit 0
-fi
-
-# ---- an older weft (every install that touches docker) -----------------
-#
-# The weft that ran on a local Kubernetes cluster cannot be upgraded in
-# place: its database starts a new schema history and the runtime
-# refuses to boot beside it. So an install that finds one offers to wipe
-# it first (scripts/scrub-old-install.sh), then carries on as a fresh
-# install. A machine with nothing to wipe sees none of this.
-if [[ $build_cli -eq 1 || $refresh_daemon -eq 1 ]] && weft_old_install_present; then
-  section "An older weft"
-  warn "an older weft (the one that ran on a local Kubernetes cluster) is on this machine,"
-  warn "and this version cannot carry it forward. It is going to be wiped: the projects on"
-  warn "your disk are not touched, but their run history, versions and stored connections are."
-  named_installs="$(weft_named_installs)"
-  if [[ -n "${named_installs}" ]]; then
-    warn "These named installs go too, with their databases: ${named_installs}."
-  fi
-  if [[ $assume_yes -eq 0 ]]; then
-    if [[ ! -t 0 ]]; then
-      fail "no terminal to ask on; run ./setup.sh --yes to wipe it and install"
-      exit 1
-    fi
-    # End of input (Ctrl-D) is a no: under set -e a failed read would
-    # otherwise end the run without a word.
-    read -r -p "  Do you want to proceed? [Y/n] " answer || answer=n
-    if [[ -n "${answer}" && "${answer}" != "y" && "${answer}" != "Y" ]]; then
-      hint "nothing wiped and nothing installed; run ./setup.sh again when you are ready"
-      exit 1
-    fi
-  fi
-  install_touched=1
-  "${here}/scripts/scrub-old-install.sh" --yes || { fail "the wipe did not finish; see above, then run ./setup.sh again"; exit 1; }
-  ok "the older weft is gone; installing this one"
 fi
 
 # ---- disk hygiene (every install) --------------------------------------
@@ -1851,6 +1795,21 @@ fail_on_missing_tools "Extensions"
 # runtime.
 # SYNC: resource names <-> crates/weft-core/src/infra/install.rs (resource_prefix)
 wipe_stale_db=0
+# 1 when this run's start is the one that gives the install its sealing
+# key (set just before the start).
+sealing_key_new=0
+# Say where the sealing key this run's start gave the install is kept
+# and why to keep it, never the key. Nothing when the install had one
+# already, or when the start stopped before writing one.
+# SYNC: this wording <-> crates/weft-cli/src/commands/daemon.rs (sealing_key_kept_line)
+sealing_key_note() {
+  [[ $sealing_key_new -eq 1 ]] || return 0
+  grep -Eq '^[[:space:]]*(export[[:space:]]+)?CREDENTIAL_ENCRYPTION_KEY[[:space:]]*=[[:space:]]*[^[:space:]]' "${install_dir}/secrets.env" 2>/dev/null || return 0
+  printf '\n'
+  warn "${C_BOLD}This install now has its own key for sealing saved connections.${C_RESET}"
+  hint "It is the CREDENTIAL_ENCRYPTION_KEY line of ${C_BOLD}${install_dir}/secrets.env${C_RESET}${C_DIM} (weft daemon which prints that path)."
+  hint "A backup of the database opens nothing without that file: back them up together."
+}
 if [[ $build_cli -eq 1 || $refresh_daemon -eq 1 ]] && command -v docker >/dev/null 2>&1; then
   if [[ "${install_env}" == "default" ]]; then install_prefix="weft"; else install_prefix="weft-${install_env}"; fi
   pg_container="${install_prefix}-postgres"
@@ -2059,8 +2018,19 @@ if [[ $refresh_daemon -eq 1 ]]; then
     # start says so, compiles it with cargo inside docker; and one whose
     # standard worker moved compiles that on this machine: as heavy as
     # the CLI build.
+    # Whether the install already has the key that seals its saved
+    # connections: the start below gives it one when it has none (a
+    # random one, or the operator's own from the shell or the .env),
+    # writing it before anything else, and this run then says where it
+    # is kept: at its end, or right here when the start fails after the
+    # key was written, so the words are never lost with a failed start.
+    # SYNC: CREDENTIAL_ENCRYPTION_KEY, secrets.env <-> crates/weft-cli/src/commands/daemon.rs (settle_sealing_key, sealing_key_kept_line)
+    if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?CREDENTIAL_ENCRYPTION_KEY[[:space:]]*=[[:space:]]*[^[:space:]]' "${install_dir}/secrets.env" 2>/dev/null; then
+      sealing_key_new=1
+    fi
     spin "starting weft (pulls or builds its images the first time)" \
-      with_build_slot "${install_env_cmd[@]}" daemon start ${rebuild_flag} ${public_url_flag}
+      with_build_slot "${install_env_cmd[@]}" daemon start ${rebuild_flag} ${public_url_flag} \
+      || { rc=$?; sealing_key_note; exit "${rc}"; }
     record_checkout_install
 
     # Drop what an engine change strands (the standard worker program of
@@ -2625,3 +2595,7 @@ if [[ $build_cli -eq 1 ]]; then
       "${C_DIM}" "${C_RESET}"
   fi
 fi
+
+# The sealing key this run's start gave the install, said last so it is
+# not scrolled past.
+sealing_key_note

@@ -22,11 +22,13 @@ use weft_dispatcher::activation_store::{
     ActivationLifecycle, ActivationStoreOps, Claimant, DownCause, Forget, LifecycleWrite, PostgresActivationStore, ProjectStatus, SignalsGoing,
 };
 use weft_dispatcher::api::signal::{instance_waiting_tokens, signals_visible_to, waiting_fires};
-use weft_task_store::parked_fires::{WaitsFor, WaitsOn};
+use weft_core::door_fire::WaitsOn;
+use weft_task_wire::parked_fires::WaitsFor;
 use weft_dispatcher::parked_drain::{due_tokens, next_due};
-use weft_journal::record::{Queued, Then};
+use weft_journal_store::record::{Queued, Then};
 use weft_journal::RunEvent;
-use weft_task_store::parked_fires::{park, ParkAppend, ParkRefusal, Waiting};
+use weft_task_store::parked_fires::{park, ParkAppend, ParkRefusal};
+use weft_task_wire::parked_fires::Waiting;
 use weft_dispatcher::store::postgres::PostgresStore;
 use weft_dispatcher::store::{BakeStore, RunStore, SignalRegistration, SignalStore, TokenStore};
 use weft_dispatcher::versions::VersionStoreOps;
@@ -109,7 +111,7 @@ async fn queued_run(store: &PostgresStore, project_id: Uuid) -> weft_core::RunId
 async fn complete(store: &PostgresStore, run_id: weft_core::RunId) -> RunEvent {
     let completed = RunEvent::RunCompleted { run_id, at_unix: 2 };
     let written = store.append(run_id, std::slice::from_ref(&completed), Then::Stays).await.unwrap();
-    assert!(matches!(written, weft_journal::record::Appended::At(_)), "{written:?}");
+    assert!(matches!(written, weft_journal_store::record::Appended::At(_)), "{written:?}");
     completed
 }
 
@@ -1267,7 +1269,7 @@ async fn news_of(pool: &Pool, run: weft_core::RunId) -> Vec<(Uuid, String)> {
 /// Claim queued run `run_id` of `project_id` for `owner`, the way
 /// a worker takes it.
 async fn claim(pool: &Pool, run_id: weft_core::RunId, project_id: Uuid, owner: &str) {
-    weft_journal::record::claim(&pool.get().await.unwrap(), run_id, project_id, owner).await.unwrap().expect("claimed");
+    weft_journal_store::record::claim(&pool.get().await.unwrap(), run_id, project_id, owner).await.unwrap().expect("claimed");
 }
 
 /// A drain counts what the project's live workers say they drive for the
@@ -1378,7 +1380,7 @@ async fn a_lost_run_is_queued_again_when_durable_and_ended_when_fast_or_asked_to
 async fn a_vouching_workers_runs_are_its_own_until_its_vouch_passes(pool: Pool) {
     use weft_dispatcher::store::Lost;
     use weft_task_store::runs::in_flight;
-    use weft_task_store::worker_door::lease_until;
+    use weft_task_wire::worker_door::lease_until;
     let (store, projects) = setup(&pool).await;
     let id = Uuid::new_v4();
     seed_project(&projects, id, "bin-A").await;
@@ -1418,7 +1420,7 @@ async fn a_vouching_workers_runs_are_its_own_until_its_vouch_passes(pool: Pool) 
     assert!(in_flight(&pool, run).await.unwrap(), "vouched: still worked on");
     assert_eq!(store.let_go_of_lost(run, now + 500, None).await.unwrap(), Lost::NotLost, "its own until its vouch passes");
     pool.execute("DELETE FROM worker_lease WHERE replica = 'worker-b'", &[]).await.unwrap();
-    let margin = weft_task_store::worker_door::WORKER_LEASE_SECS;
+    let margin = weft_task_wire::worker_door::WORKER_LEASE_SECS;
     let earliest = |at: i64| {
         let pool = pool.clone();
         async move { weft_dispatcher::lapses::earliest_lapse(&pool, at).await.unwrap() }
@@ -1519,7 +1521,7 @@ async fn a_cancel_queues_the_last_call_of_each_wait_that_carries_one(pool: Pool)
         pool.all("SELECT kind, dedup_key, run_id, payload FROM task WHERE kind = 'cancel_call'", &[]).await.unwrap();
     assert_eq!(tasks.len(), 1, "{tasks:?}");
     let (_, dedup, task_run, payload) = &tasks[0];
-    assert_eq!(dedup.as_deref(), Some(weft_task_store::kinds::cancel_call_key("tok-calling").as_str()));
+    assert_eq!(dedup.as_deref(), Some(weft_task_wire::kinds::cancel_call_key("tok-calling").as_str()));
     assert_eq!(*task_run, Some(run));
     let call: weft_core::signal::listener_protocol::CancelCallRequest = serde_json::from_value(payload.0.clone()).unwrap();
     assert_eq!(call.token, "tok-calling");
@@ -1544,7 +1546,7 @@ async fn a_cancel_queues_the_last_call_of_each_wait_that_carries_one(pool: Pool)
     // own, so the removal must not wait on that row.
     let mut holding_conn = pool.get().await.unwrap();
     let holding = holding_conn.transaction().await.unwrap();
-    weft_journal::record::lock_in(&holding, driven).await.unwrap();
+    weft_journal_store::record::lock_in(&holding, driven).await.unwrap();
     let removed = tokio::time::timeout(std::time::Duration::from_secs(10), store.signal_remove_for_run_id(driven))
         .await
         .expect("the removal never waits on the run's row")
@@ -1553,7 +1555,7 @@ async fn a_cancel_queues_the_last_call_of_each_wait_that_carries_one(pool: Pool)
     assert_eq!(removed.len(), 1);
     let queued: Vec<Option<String>> =
         pool.scalars("SELECT dedup_key FROM task WHERE kind = 'cancel_call' AND run_id = $1", &[&driven]).await.unwrap();
-    assert_eq!(queued, vec![Some(weft_task_store::kinds::cancel_call_key("tok-late"))]);
+    assert_eq!(queued, vec![Some(weft_task_wire::kinds::cancel_call_key("tok-late"))]);
 
     // A run that ended any other way takes its waits down without a call,
     // even one asked to cancel that finished before its worker saw it.
@@ -1586,9 +1588,9 @@ async fn a_cancel_queues_the_last_call_of_each_wait_that_carries_one(pool: Pool)
     let kept: Vec<Option<String>> = pool.scalars("SELECT dedup_key FROM task WHERE kind = 'cancel_call' ORDER BY dedup_key", &[])
         .await
         .unwrap();
-    assert!(kept.contains(&Some(weft_task_store::kinds::cancel_call_key("tok-stranded"))), "{kept:?}");
-    assert!(kept.contains(&Some(weft_task_store::kinds::cancel_call_key("tok-calling"))), "a queued call outlives the project: {kept:?}");
-    assert!(!kept.contains(&Some(weft_task_store::kinds::cancel_call_key("tok-kept"))), "{kept:?}");
+    assert!(kept.contains(&Some(weft_task_wire::kinds::cancel_call_key("tok-stranded"))), "{kept:?}");
+    assert!(kept.contains(&Some(weft_task_wire::kinds::cancel_call_key("tok-calling"))), "a queued call outlives the project: {kept:?}");
+    assert!(!kept.contains(&Some(weft_task_wire::kinds::cancel_call_key("tok-kept"))), "{kept:?}");
 }
 
 /// A charge an earlier drive opened and no response priced is booked
@@ -1611,7 +1613,7 @@ async fn a_cancel_books_a_parked_runs_open_charge_unknown(pool: Pool) {
         at_unix: 2,
     };
     let written = store.append(run, std::slice::from_ref(&opened), Then::Stays).await.unwrap();
-    assert!(matches!(written, weft_journal::record::Appended::At(_)), "{written:?}");
+    assert!(matches!(written, weft_journal_store::record::Appended::At(_)), "{written:?}");
     pool.execute("UPDATE run SET state = 'parked' WHERE run_id = $1", &[&run]).await.unwrap();
 
     let written = store.cancel_run(run, None, &weft_core::run::CancelCause::User).await.unwrap();
@@ -1883,16 +1885,16 @@ async fn an_answer_reaches_its_run_once(pool: Pool) {
     let driven = queued_run(&store, project).await;
     claim(&pool, driven, project, "worker-a").await;
     seed_wait(&store, "tok-driven", project, driven).await;
-    static CHANNELS: &[&str] = &[weft_task_store::parked_fires::PARKED_FIRE_CHANNEL];
+    static CHANNELS: &[&str] = &[weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
     assert!(matches!(store.answer("tok-driven", &weft_core::primitive::WaitAnswer::Given { value: json!(2) }).await.unwrap(), Answered::Reached { .. }));
     assert_eq!(news_of(&pool, driven).await, vec![(project, "answer".to_string())], "the install's news says it was handed, with the write");
     assert!(news_of(&pool, parked_run).await.is_empty(), "an answer written into a record makes no news");
-    let named = weft_task_store::runs::run_payload(project, driven);
+    let named = weft_task_wire::runs::run_payload(project, driven);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     assert!(
-        heard.woken_before(deadline, |c, p| c == weft_task_store::parked_fires::PARKED_FIRE_CHANNEL && p == named).await.unwrap(),
+        heard.woken_before(deadline, |c, p| c == weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL && p == named).await.unwrap(),
         "the database announces the answer handed, naming its run"
     );
     assert_eq!(crate::events(store.events_log(driven).await.unwrap()).len(), 1, "nothing written into a record its worker writes");
@@ -2134,7 +2136,7 @@ async fn two_drains_never_take_one_head_and_events_leave_in_order(pool: Pool) {
     other.rollback().await.unwrap();
 
     // A head that could not be handed over stays the head, backing off.
-    let turn = weft_task_store::parked_fires::Turn { attempts: 1, not_before: now + 60, waits_for: None, failures: 0 };
+    let turn = weft_task_wire::parked_fires::Turn { attempts: 1, not_before: now + 60, waits_for: None, failures: 0 };
     restamp_in(&one, &head, &turn).await.unwrap();
     one.commit().await.unwrap();
     let again = one_conn.transaction().await.unwrap();
@@ -2179,7 +2181,7 @@ async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
     let waits = waiting_fires(&pool, project).await.unwrap();
     let key = ActivationKey::new("trigger-tok-ada", Owner::from_instance(Some(ada)));
     let waiting = waits.get(&key).expect("ada's trigger waits");
-    assert_eq!((waiting.fires, waiting.on), (2, weft_task_store::parked_fires::UnclockedWait::Instance));
+    assert_eq!((waiting.fires, waiting.on), (2, weft_core::door_fire::UnclockedWait::Instance));
     assert_eq!(waiting.reason, "instance 'ada' at 'answer': 'model' is not filled", "the event parked last");
     assert_eq!(waits.len(), 1, "an event retried on its timer is not waiting on an instance");
 }
@@ -2193,7 +2195,8 @@ async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
 #[weft_db_macros::test]
 async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool: Pool) {
     use weft_dispatcher::parked_drain::tokens_waiting_on;
-    use weft_task_store::parked_fires::{restamp_in, take_head, take_head_now, waiting, Turn};
+    use weft_task_store::parked_fires::{restamp_in, take_head, take_head_now};
+    use weft_task_wire::parked_fires::{waiting, Turn};
     let (store, projects) = setup(&pool).await;
     let project = Uuid::new_v4();
     seed_project(&projects, project, "bin-A").await;
@@ -2223,7 +2226,7 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
 
     let waits = waiting_fires(&pool, project).await.unwrap();
     let stopped = waits.get(&ActivationKey::new("trigger-tok-fail", Owner::Shared)).expect("shown");
-    use weft_task_store::parked_fires::UnclockedWait;
+    use weft_core::door_fire::UnclockedWait;
     assert_eq!((stopped.fires, stopped.on, stopped.reason.as_str()), (1, UnclockedWait::Failure, "the worker could not be reached"));
     assert_eq!(tokens_waiting_on(&pool, UnclockedWait::Failure, Some(project)).await.unwrap(), ["tok-fail"]);
     assert!(tokens_waiting_on(&pool, UnclockedWait::Failure, Some(Uuid::new_v4())).await.unwrap().is_empty());
@@ -2277,7 +2280,7 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     // coming back starts it no more (a program that cannot serve would be
     // started for ever), the reason says what to do, and what a person
     // does still takes it.
-    use weft_task_store::parked_fires::{STOPPED_FOR_GOOD, STOPPED_FOR_GOOD_AT};
+    use weft_task_wire::parked_fires::{STOPPED_FOR_GOOD, STOPPED_FOR_GOOD_AT};
     let back_after_the_stop = || async {
         pool.execute(
             "UPDATE worker_lease SET alive_since = (SELECT not_before + 1 FROM parked_fire WHERE token = 'tok-fail' ORDER BY seq LIMIT 1) \
@@ -2527,7 +2530,7 @@ async fn removing_a_projects_runs_frees_every_table_they_touched(pool: Pool) {
     // Everything else a run leaves behind, on the first run.
     let mut conn = pool.get().await.unwrap();
     let tx = conn.transaction().await.unwrap();
-    weft_journal::tags::tag_run_in(&tx, first, &["user_7".to_string()], 10)
+    weft_journal_store::tags::tag_run_in(&tx, first, &["user_7".to_string()], 10)
         .await
         .expect("tag");
     tx.commit().await.unwrap();
@@ -2590,8 +2593,8 @@ async fn removing_a_project_takes_everything_kept_under_it(pool: Pool) {
         async move {
             weft_task_store::tasks::enqueue_dedup(
                 &pool,
-                weft_task_store::tasks::NewTask {
-                    kind: weft_task_store::TaskKind::RegisterSignal,
+                weft_task_wire::tasks::NewTask {
+                    kind: weft_task_wire::TaskKind::RegisterSignal,
                     project_id: Some(project),
                     dedup_key: Some(key.into()),
                     run_id: None,
@@ -2697,7 +2700,7 @@ async fn a_project_being_removed_has_no_run_born(pool: Pool) {
                 events_version: weft_journal::stored::STORED_EVENTS.version(),
             };
             let batch = Batch { head, rows: vec![row.as_slice()] };
-            let answers = weft_journal::record::record_batch(&pool.get().await.unwrap(), "w1", TENANT, "w1:0", &batch, &weft_access_store::seal_json).await.unwrap();
+            let answers = weft_journal_store::record::record_batch(&pool.get().await.unwrap(), "w1", TENANT, "w1:0", &batch, &weft_access_store::seal_json).await.unwrap();
             (answers[0].fate, run_column::<String>(&pool, "state", run_id).await)
         }
     };
@@ -2745,6 +2748,7 @@ async fn removing_a_project_takes_what_its_instances_had(pool: Pool) {
         created_at: 0,
         instance,
         connections,
+        triggers_off: false,
         expires_at,
         kind: weft_core::signal_token::TokenKind::Caller,
     };
@@ -3489,7 +3493,7 @@ async fn a_holders_load_said_wakes_the_holder_sizing(pool: Pool) {
     static CHANNELS: &[&str] = &[HELD_SIGNALS_CHANNEL];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
-    async fn woken(heard: &mut weft_task_store::pg_signal::Subscription) -> bool {
+    async fn woken(heard: &mut weft_task_wire::pg_signal::Subscription) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         heard.woken_before(deadline, |c, _| c == HELD_SIGNALS_CHANNEL).await.unwrap()
     }
@@ -3519,7 +3523,7 @@ async fn a_held_row_coming_or_going_wakes_the_holder_sizing(pool: Pool) {
     static CHANNELS: &[&str] = &[HELD_SIGNALS_CHANNEL];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
-    async fn woken(heard: &mut weft_task_store::pg_signal::Subscription) -> bool {
+    async fn woken(heard: &mut weft_task_wire::pg_signal::Subscription) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         heard.woken_before(deadline, |c, _| c == HELD_SIGNALS_CHANNEL).await.unwrap()
     }
@@ -3563,7 +3567,7 @@ async fn the_held_rows_announce_their_changes(pool: Pool) {
     static CHANNELS: &[&str] = &[ROUTES_CHANNEL, WORKER_SETTINGS_CHANNEL, INFRA_STATUS_CHANNEL];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
-    async fn heard_on(heard: &mut weft_task_store::pg_signal::Subscription, channel: &'static str, key: &str) -> bool {
+    async fn heard_on(heard: &mut weft_task_wire::pg_signal::Subscription, channel: &'static str, key: &str) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         heard.woken_before(deadline, |c, p| c == channel && p == key).await.unwrap()
     }
@@ -3713,8 +3717,8 @@ async fn an_activation_is_orphaned_only_once_its_task_is_over(pool: Pool) {
     seed_project(&projects, id, "bin-A").await;
     let task = weft_task_store::tasks::enqueue(
         &pool,
-        weft_task_store::tasks::NewTask {
-            kind: weft_task_store::TaskKind::Activate,
+        weft_task_wire::tasks::NewTask {
+            kind: weft_task_wire::TaskKind::Activate,
             project_id: Some(id),
             dedup_key: None,
             run_id: None,
@@ -3800,8 +3804,8 @@ async fn a_resting_task_claim_lapses_only_after_its_run_ended(pool: Pool) {
     seed_project(&projects, id, "bin-A").await;
     let task = weft_task_store::tasks::enqueue(
         &pool,
-        weft_task_store::tasks::NewTask {
-            kind: weft_task_store::TaskKind::ProgramCall,
+        weft_task_wire::tasks::NewTask {
+            kind: weft_task_wire::TaskKind::ProgramCall,
             project_id: Some(id),
             dedup_key: None,
             run_id: None,
@@ -4020,7 +4024,7 @@ async fn a_run_whose_workers_cannot_be_reached_waits_for_what_can_fix_it(pool: P
     assert!(next_hand_out(&pool).await.unwrap().is_some(), "its next try is booked");
 
     // Claimed by its worker before the call broke: nothing is counted.
-    assert!(weft_journal::record::claim(&pool.get().await.unwrap(), run, id, "w-1").await.unwrap().is_some());
+    assert!(weft_journal_store::record::claim(&pool.get().await.unwrap(), run, id, "w-1").await.unwrap().is_some());
     assert_eq!(unreached(&pool, run).await.unwrap(), None, "a claimed run is its worker's");
 }
 
@@ -4300,7 +4304,7 @@ async fn a_resync_keeps_builds_and_other_activations_out_until_it_lets_go(pool: 
     let driver = projects.try_begin_resyncing(id, &plan, task(TENANT, id, plan.driver)).await.unwrap().expect("entered");
     assert_eq!(transition(projects.clone()).await, "resyncing");
     let kind: String = pool.scalar("SELECT kind FROM task WHERE id = $1", &[&driver]).await.unwrap();
-    assert_eq!(kind, weft_task_store::TaskKind::Resync.as_str(), "its task is enqueued with it");
+    assert_eq!(kind, weft_task_wire::TaskKind::Resync.as_str(), "its task is enqueued with it");
     let held = projects.resync(id).await.unwrap().expect("its plan is written down");
     assert_eq!((held.plan.clone(), held.driven, held.standing_still()), (plan.clone(), true, None));
     let other = ResyncPlan { driver: Uuid::new_v4(), ..plan.clone() };

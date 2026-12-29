@@ -21,9 +21,7 @@
 
 pub mod postgres;
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake;
-#[cfg(any(test, feature = "test-helpers"))]
 pub use fake::FakeStore;
 
 use weft_core::signal_token::TokenKind;
@@ -178,16 +176,16 @@ pub trait RunStore: Send + Sync {
     /// serialization point of a run every writer but its owner goes
     /// through. Nothing is written to a run a worker drives (its owner
     /// writes its record), one that ended, or one there is no row of
-    /// (`weft_journal::record::Appended`).
+    /// (`weft_journal_store::record::Appended`).
     async fn append(
         &self,
         run_id: RunId,
         events: &[RunEvent],
-        then: weft_journal::record::Then,
-    ) -> anyhow::Result<weft_journal::record::Appended>;
+        then: weft_journal_store::record::Then,
+    ) -> anyhow::Result<weft_journal_store::record::Appended>;
 
     /// One page of a run's record, raw: its rows after `after` (from its
-    /// first when `None`), as `weft_journal::record::read_page` cuts them,
+    /// first when `None`), as `weft_journal_store::record::read_page` cuts them,
     /// empty once none is left. The one required read: every reader of a
     /// record reads it a page at a time ([`fold_record`]), so none holds a
     /// long run whole.
@@ -195,15 +193,15 @@ pub trait RunStore: Send + Sync {
 
     /// Which runs of `past` got a row after the one named beside them (any
     /// row when `None`), in one read however many it names
-    /// (`weft_journal::record::written_past`).
+    /// (`weft_journal_store::record::written_past`).
     async fn written_past(&self, past: &[(RunId, Option<i32>)]) -> anyhow::Result<Vec<RunId>>;
 
     /// The first row of a run's record, raw, which holds its birth first
-    /// (`weft_journal::record::read_first_row`); `None` without a record.
+    /// (`weft_journal_store::record::read_first_row`); `None` without a record.
     async fn record_first_row(&self, run_id: RunId) -> anyhow::Result<Option<weft_journal::record::RunLogRow>>;
 
     /// The rows of a run's record at `seqs`, raw: those that exist
-    /// (`weft_journal::record::read_rows`).
+    /// (`weft_journal_store::record::read_rows`).
     async fn record_rows(&self, run_id: RunId, seqs: &[i32]) -> anyhow::Result<weft_journal::record::RawRecord>;
 
     /// A run's whole record, each event with its place, for a reader that
@@ -239,7 +237,7 @@ pub trait RunStore: Send + Sync {
     /// (`for_activation`: the activation is the setup's own run) is queued
     /// only while that activation still owns its rows. `false` when the run
     /// is already on record (a retried start, by its id).
-    async fn queue_run(&self, queued: weft_journal::record::Queued<'_>, for_activation: bool) -> anyhow::Result<bool>;
+    async fn queue_run(&self, queued: weft_journal_store::record::Queued<'_>, for_activation: bool) -> anyhow::Result<bool>;
 
     /// THE dispatcher-side cancel of a run, in ONE transaction: strip its
     /// wake signals (the parked form, the timer, the webhook, so nothing
@@ -371,12 +369,12 @@ pub trait RunStore: Send + Sync {
     /// Every live run of `project_id` carrying `tag`, with the sequence its
     /// tag row got, oldest tag first. The read behind `ctx.stop_tagged`; the ordering and
     /// self rules are applied on top by the pure
-    /// `weft_journal::tags::select_stop_targets`.
+    /// `weft_journal_store::tags::select_stop_targets`.
     async fn live_tagged_runs(
         &self,
         project_id: uuid::Uuid,
         tag: &str,
-    ) -> anyhow::Result<Vec<weft_journal::tags::TaggedRun>>;
+    ) -> anyhow::Result<Vec<weft_journal_store::tags::TaggedRun>>;
 
     // ----- Administrative ---------------------------------------------
 
@@ -860,7 +858,7 @@ pub struct CancelWrite {
     /// rows; `None` when nothing was ended here.
     pub node_cancellations: Option<usize>,
     /// How many of `removed` carried a last call, queued for the listener
-    /// to send in the same commit (`weft_task_store::TaskKind::CancelCall`).
+    /// to send in the same commit (`weft_task_wire::TaskKind::CancelCall`).
     pub cancel_calls: usize,
 }
 
@@ -974,10 +972,20 @@ pub struct SignalToken {
     /// [`SignalToken::refused_at_caller_doors`]). It carries no instance,
     /// tag or display.
     pub connections: bool,
+    /// Whether it may switch triggers off: remove the signal of a trigger
+    /// it sees ([`SignalToken::may_switch_triggers_off`]). Chosen at the
+    /// mint, off unless asked for; only a token that sees whole projects
+    /// (no tag, no instance, no connections key) carries it.
+    pub triggers_off: bool,
     /// When it stops working (unix seconds); `None` never. An instance
     /// token always has one.
     pub expires_at: Option<u64>,
 }
+
+/// What a token made without the option is told when it asks to switch
+/// a trigger off.
+pub const TRIGGERS_OFF_REFUSED: &str = "this token may not switch triggers off: it was made without that option. \
+                                        Mint one with `weft token mint --triggers-off`, or take the trigger down with `weft deactivate`";
 
 impl SignalToken {
     /// Whether the token has stopped working at `now` (unix seconds).
@@ -1007,6 +1015,17 @@ impl SignalToken {
             (false, _) => Err("this door takes a connections key (`weft token mint --connections`, in the project's folder); \
                                this token is not one"
                 .to_string()),
+        }
+    }
+
+    /// Why this token may not switch a trigger off, or `Ok` when it may.
+    /// The one check both doors that remove a trigger's signal make:
+    /// `DELETE /signal/{token}` answers the refusal, and
+    /// `DELETE /signal-token/signals` leaves the triggers where they are.
+    pub fn may_switch_triggers_off(&self) -> Result<(), String> {
+        match self.triggers_off {
+            true => Ok(()),
+            false => Err(TRIGGERS_OFF_REFUSED.to_string()),
         }
     }
 

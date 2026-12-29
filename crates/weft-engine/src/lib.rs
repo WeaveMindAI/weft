@@ -43,7 +43,7 @@ pub mod test_runner;
 pub use context::EngineClients;
 pub use context::ProcessSettings;
 pub use journal_writer::WriterSettings;
-pub use weft_platform_traits::identity::mint_replica_id;
+pub use weft_process::identity::mint_replica_id;
 pub use worker::{identity_from_env, serve, WorkerConfig, WeftCredential};
 pub use storage::{WorkerStorage, WorkerStorageOps};
 /// The worker binary's global allocator, which the generated `main`

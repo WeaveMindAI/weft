@@ -12,8 +12,7 @@ resource "google_pubsub_topic" "machine_events" {
 }
 
 # Every infra machine is named `wi-...` (crates/weft-core/src/infra/resolve.rs,
-# resource_base). Another install in the same project shares the prefix,
-# which costs its supervisor one look that finds nothing.
+# resource_base).
 # SYNC: the `wi-` prefix <-> crates/weft-core/src/infra/resolve.rs (NodeRef::resource_base)
 resource "google_logging_project_sink" "machine_events" {
   name                   = "${var.name}-machine-events"
@@ -32,8 +31,8 @@ resource "google_logging_project_sink" "machine_events" {
 # grant to the sink's writer can name an account that does not exist yet.
 # So the agent is asked for before the sink, the way Google's docs say to
 # for infrastructure as code. All it needs here is to publish to the topic,
-# granted below. Another install in the same project shares the agent; the
-# provider never deletes one, so a destroy leaves it.
+# granted below. The provider never deletes an agent, so a destroy leaves
+# it.
 resource "google_workload_identity_service_agent" "logging" {
   parent     = "projects/${data.google_project.this.number}/locations/global/serviceProducers/logging.googleapis.com"
   depends_on = [google_project_service.apis]

@@ -177,7 +177,6 @@ pub fn terminate_order<'a>(targets: &[&'a SupervisorInfraNode]) -> Vec<&'a Super
     ordered
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
 

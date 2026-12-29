@@ -21,8 +21,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use lru::LruCache;
 use parking_lot::Mutex;
 use sha2::Sha256;
-use weft_platform_traits::identity::{Principal, REPLICA_HEADER, ROLE_HEADER};
-use weft_platform_traits::CoreRole;
+use weft_process::identity::{Principal, REPLICA_HEADER, ROLE_HEADER};
+use weft_process::CoreRole;
 use weft_task_store::db::Client as _;
 
 use crate::state::BrokerState;
@@ -169,7 +169,7 @@ pub async fn verified_principal(state: &BrokerState, headers: &HeaderMap) -> Res
     let principal = state.identity.verify(token, &state.auth.audiences).await.map_err(|refused| {
         tracing::warn!(target: "weft_broker::auth", reason = %refused, "caller refused");
         match refused {
-            weft_platform_traits::IdentityRefused::Unavailable(why) => {
+            weft_process::IdentityRefused::Unavailable(why) => {
                 (StatusCode::SERVICE_UNAVAILABLE, format!("the identity check could not run: {why}"))
             }
             _ => (StatusCode::UNAUTHORIZED, "the bearer token was not accepted".to_string()),

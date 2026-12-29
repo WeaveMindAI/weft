@@ -15,8 +15,8 @@ use crate::old_shapes::{answer, broker_state_on, CORE_TOKEN};
 fn asked(tree: &str) -> Request<Body> {
     Request::get(format!("/v1/storage/admin/install-cli/{tree}"))
         .header("authorization", format!("Bearer {CORE_TOKEN}"))
-        .header(weft_platform_traits::identity::REPLICA_HEADER, "dispatcher-1")
-        .header(weft_platform_traits::identity::ROLE_HEADER, "dispatcher")
+        .header(weft_process::identity::REPLICA_HEADER, "dispatcher-1")
+        .header(weft_process::identity::ROLE_HEADER, "dispatcher")
         .body(Body::empty())
         .unwrap()
 }

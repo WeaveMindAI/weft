@@ -14,16 +14,15 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// The variable naming the IP address to listen on.
-// SYNC: LISTEN_ENV <-> crates/weft-platform-local/src/runner.rs (worker_env)
-pub const LISTEN_ENV: &str = "WEFT_LISTEN";
+pub const LISTEN_ENV: &str = weft_process::worker::LISTEN_ENV;
 
 /// The exit code of a worker whose port is already taken: the platform's
 /// own, which a runner that started it on that port reads.
-pub const BIND_FAILED_EXIT: i32 = weft_platform_traits::runner::WORKER_PORT_TAKEN_EXIT;
+pub const BIND_FAILED_EXIT: i32 = weft_process::worker::WORKER_PORT_TAKEN_EXIT;
 
 /// The start of the one line a worker whose port is taken prints to
 /// stderr, followed by the address it tried.
-pub const BIND_FAILED_LINE: &str = weft_platform_traits::runner::WORKER_PORT_TAKEN_LINE;
+pub const BIND_FAILED_LINE: &str = weft_process::worker::WORKER_PORT_TAKEN_LINE;
 
 /// The address to listen on for `port`, from [`LISTEN_ENV`] when it is set.
 fn address(listen: Option<&str>, port: u16) -> anyhow::Result<SocketAddr> {

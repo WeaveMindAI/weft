@@ -14,17 +14,17 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
+use weft_task_wire::tasks::Task;
 
 use crate::state::DispatcherState;
 
 /// The lift of `tenant`'s install, one at a time
-/// (`weft_task_store::kinds::MAINTENANCE_LIFT_KEY`).
-pub fn task(tenant: &str) -> weft_task_store::tasks::NewTask {
-    weft_task_store::tasks::NewTask {
-        kind: weft_task_store::TaskKind::MaintenanceLift,
+/// (`weft_task_wire::kinds::MAINTENANCE_LIFT_KEY`).
+pub fn task(tenant: &str) -> weft_task_wire::tasks::NewTask {
+    weft_task_wire::tasks::NewTask {
+        kind: weft_task_wire::TaskKind::MaintenanceLift,
         project_id: None,
-        dedup_key: Some(weft_task_store::kinds::MAINTENANCE_LIFT_KEY.to_string()),
+        dedup_key: Some(weft_task_wire::kinds::MAINTENANCE_LIFT_KEY.to_string()),
         run_id: None,
         tenant_id: tenant.to_string(),
         payload: serde_json::json!({}),

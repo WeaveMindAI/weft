@@ -23,6 +23,7 @@
 	import FieldStrip from './FieldStrip.svelte';
 	import { fieldForInput, nextPortLiterals } from '../../utils/input-field';
 	import { FIELD_PX, METADATA_VALUE_BOX_PX, configStripOpenPx, containerStripFields, expressionBoxPx, type StripField } from '../../utils/config-strip';
+	import { containerMinHeightPx } from '../../utils/container-chrome';
 	import { measureTextWidth, stripFonts } from '../../utils/measure-text';
 	import type { MetadataPort, FileContent } from "../../../../protocol";
 	import { textFileRefOf, remoteTextSource, fileFieldState, fileFieldReadonly, fileFieldDisplay, fileFieldNotice, fileFieldReadonlyReason, fileFieldSave, flipFileMarker, throttledPerKey } from '../../utils/file-field';
@@ -309,20 +310,22 @@
 	function toggleConfigCollapsed(e: MouseEvent) {
 		e.stopPropagation();
 		if (!data.onUpdate) return;
-		// Toggling the config strip changes the loop's intrinsic minimum
-		// size. Snap height to the NEW min and flag the update as a resize
-		// so ELK reflows neighbours. The user's previous manual resize is
-		// intentionally overridden: toggling is a deliberate request to
-		// re-fit the container to its content.
-		const nextCollapsed = !configCollapsed;
-		const nextMinH = computeMinHeightFor(inputs.length, outputs.length, nextCollapsed);
-		data.onUpdate({
-			config: { ...data.config, configOpen: !nextCollapsed, height: nextMinH },
-			resized: true,
-		});
+		// Only the strip's state is the person's: the box is drawn tall
+		// enough for the strip whatever height it had (its floor), and its
+		// children are drawn below the strip.
+		data.onUpdate({ config: { ...data.config, configOpen: configCollapsed } });
 	}
 
-	const minExpandedHeight = $derived(computeMinHeight(inputs.length, outputs.length));
+	/// The smallest height the box draws at: its chrome (header, strip,
+	/// port rows). The editor draws it at least this tall (the same
+	/// function is its floor there), so this only bounds the resize handle.
+	const minExpandedHeight = $derived(containerMinHeightPx(
+		{ id, nodeType: data.nodeType as string, inputs, outputs },
+		!!data.simplified,
+		hasConfigStrip
+			? (configCollapsed ? CONFIG_STRIP_BAR_PX : configStripOpenPx(stripContent, stripWidth, measureTextWidth, stripFonts()))
+			: 0,
+	));
 	/// The smallest box this container draws at in the current view. The
 	/// same floor the layout engine sizes to (`expandedContainerMinPx`), set
 	/// inline on the envelope and on the resize handle; a CSS constant here
@@ -341,24 +344,6 @@
 	/// really is.
 	const portsTop = $derived(GROUP_PORTS_TOP_PX + (hasConfigStrip ? stripMeasuredPx : 0));
 
-	// Auto-enforce minimum height when ports change or on load. This is a LAYOUT
-	// change only: send just the `height` key, NOT the whole spread config. The
-	// host update handler turns width/height/expanded into a layout-file write and
-	// every OTHER config key into a source edit op; spreading the full config here
-	// would emit a no-op `set_config` for every existing value (needless source
-	// churn) and split this into a source+layout action. A bare `{height}` is a
-	// clean layout-only update that persists through the layout path.
-	let lastEnforcedMinH = 0;
-	$effect(() => {
-		if (!isExpanded || !data.onUpdate) return;
-		const currentH = (data.config?.height as number) || 0;
-		const minH = minExpandedHeight;
-		if (currentH < minH && minH !== lastEnforcedMinH) {
-			lastEnforcedMinH = minH;
-			data.onUpdate({ config: { height: minH } });
-		}
-	});
-
 	function toggleExpand() {
 		if (data.onUpdate) {
 			data.onUpdate({
@@ -367,15 +352,14 @@
 		}
 	}
 
-	// Resize end: the user dragged the resize handle. `resized: true` tells the
-	// host this is a real user resize (re-run ELK so neighbours make room), as
-	// opposed to a programmatic dimension write like the min-height auto-enforce
-	// below, which carries height too but must NOT trigger a relayout.
+	// Resize end: the user let go of the resize handle. `resized` carries
+	// the size and the place it left the box at (a handle on the top or the
+	// left edge moves the box too).
 	function handleResizeEnd(_event: unknown, params: ResizeParams) {
 		if (data.onUpdate) {
 			data.onUpdate({
 				config: { ...data.config, width: params.width, height: params.height },
-				resized: true,
+				resized: { x: params.x, y: params.y, width: params.width, height: params.height },
 			});
 		}
 	}
@@ -549,40 +533,6 @@
 		}, () => { portContextMenu = null; });
 	});
 
-	function computeMinHeightFor(numInputs: number, numOutputs: number, collapsed: boolean): number {
-		// Loops always reserve room for one extra port row on each side
-		// (the implicit index / done), and either a thin config bar or
-		// the open config strip below the header. Without this, child nodes
-		// drawn inside the body would overlap the strip. `collapsed` is the
-		// config-strip state to compute FOR (may differ from current state
-		// when called from the toggle handler).
-		// Simplified view draws one interface dot per side and no config strip:
-		// the floor is the shared one the layout engine sizes to (the padding
-		// around one square), so a box the engine hands out is never pushed
-		// taller here and past its parent's bottom edge.
-		if (data.simplified) return expandedContainerMinPx(true).h;
-		const visibleInputs = numInputs + (isLoop ? 1 : 0);
-		const visibleOutputs = numOutputs + (isLoop ? 1 : 0);
-		const portsBlock = Math.max(visibleInputs, visibleOutputs) * 30 + 24;
-		const headerArea = 44;
-		// The open strip worked out from its content at the box's width,
-		// as the layout engine works it out, so the two never disagree and
-		// nothing is measured.
-		const configArea = hasConfigStrip
-			? (collapsed ? CONFIG_STRIP_BAR_PX : configStripOpenPx(stripContent, stripWidth, measureTextWidth, stripFonts()))
-			: 0;
-		// The chrome only (header, strip, port rows), floored at the
-		// container's own minimum. The layout engine fits the body to the
-		// children; a breathing-room allowance here used to re-grow the
-		// box right after a reflow had fitted it (closing the config strip
-		// left a band of empty space at the bottom until the loop was
-		// collapsed and reopened).
-		return Math.max(expandedContainerMinPx(false).h, headerArea + configArea + portsBlock);
-	}
-
-	function computeMinHeight(numInputs: number, numOutputs: number): number {
-		return computeMinHeightFor(numInputs, numOutputs, configCollapsed);
-	}
 
 	function addPort(side: 'input' | 'output', name: string) {
 		if (!name.trim() || !data.onUpdate) return;
@@ -627,12 +577,9 @@
 			}
 			currentOutputs.push({ name: trimmed, portType: portVar('output', trimmed), required: true });
 		}
-		// Send the port change alone. If the extra port grows the group past its
-		// current height, the min-height `$effect` above fires right after this
-		// update re-renders the node and enforces the new height as its own clean
-		// bare `{height}` layout write. Bundling height in here would re-spread the
-		// whole config (emitting no-op source ops) and mix a layout change into a
-		// structural op; keeping them separate reuses the one min-height mechanism.
+		// Send the port change alone. A group with more ports than its saved
+		// height holds is drawn taller (`containerMinHeightPx` is its floor);
+		// nothing is saved for that.
 		data.onUpdate({ inputs: currentInputs, outputs: currentOutputs });
 	}
 

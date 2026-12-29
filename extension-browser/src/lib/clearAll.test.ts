@@ -1,7 +1,5 @@
-// The browser extension has no test runner of its own, so the reading
-// of a clear-all answer it shows is tested here.
 import { describe, expect, it } from 'vitest';
-import { readClearAllAnswer, sayStayed } from '../../extension-browser/src/lib/clearAll';
+import { readClearAllAnswer, sayStayed } from './clearAll';
 
 describe("a clear-all answer in the browser extension", () => {
   it('reads the counts and each project that stayed, as the install sends them with 409 or 500', () => {

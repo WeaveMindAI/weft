@@ -59,7 +59,10 @@ export interface PendingOp {
  *  cloned the entry. */
 export type HistoryEntry = { seq: number; pressStamp?: number } & (
   | { kind: 'pending'; opId: string }
-  | { kind: 'confirmed'; source?: TextEdit; layout?: LayoutOp[] }
+  // `burst` names a layout-only gesture that comes in a row (one arrow-key
+  // press of a box): the next one with the same name, recorded while this
+  // entry is still the last, is undone together with it.
+  | { kind: 'confirmed'; source?: TextEdit; layout?: LayoutOp[]; burst?: string }
   | { kind: 'reapply'; ops: EditOp[]; layout?: LayoutOp[] }
 );
 // `pressStamp` (redo-stack entries only): the global press number of the UNDO

@@ -64,7 +64,6 @@ impl TestTier {
 
 /// The serializable face of one declared test: what `list` prints and
 /// what UIs build their buttons from.
-// SYNC: NodeTestInfo <-> weavemind/website/src/lib/graph/node-tests.ts (NodeTestInfo)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeTestInfo {
     pub name: String,
@@ -89,7 +88,6 @@ pub struct NodeTestInfo {
 // harvester read them), so the protocol cannot fork.
 
 /// One node's `list` entry: its declared tests.
-// SYNC: NodeTestsListing <-> weavemind/website/src/lib/graph/node-tests.ts (NodeTestsListing)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeTestsListing {
     #[serde(rename = "nodeType")]
@@ -98,14 +96,12 @@ pub struct NodeTestsListing {
 }
 
 /// The `list` subcommand's whole output.
-// SYNC: TestListing <-> weavemind/website/src/lib/graph/node-tests.ts (TestListing)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestListing {
     pub nodes: Vec<NodeTestsListing>,
 }
 
 /// One finished run's report.
-// SYNC: TestReport <-> weavemind/website/src/lib/graph/node-tests.ts (TestReport)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestReport {
     pub node: String,

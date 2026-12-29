@@ -24,7 +24,6 @@ const TEST_POOL_WAIT: Duration = Duration::from_secs(30);
 /// for as long as it lives, shared with every test of its run, and one a
 /// test holds while it builds a template.
 const RUN_ALIVE: i32 = 0x7765_6601;
-#[cfg(feature = "migrate")]
 const TEMPLATE_BUILD: i32 = 0x7765_6602;
 
 /// The test server, from `$DATABASE_URL`.
@@ -88,7 +87,6 @@ where
 /// For a test that needs the schema to work on. A test ABOUT building it
 /// (the schema guard, a migration, a database from an older weft) calls
 /// `apply_groups` on its own database, as the boot does.
-#[cfg(feature = "migrate")]
 pub async fn with_groups(pool: &Pool, groups: &[&crate::SchemaGroup]) {
     let database = pool.config().get_dbname().expect("a test's pool names its database").to_string();
     let run = this_run();
@@ -135,16 +133,13 @@ pub async fn with_groups(pool: &Pool, groups: &[&crate::SchemaGroup]) {
 }
 
 /// How much of the schema's fingerprint a template's name carries.
-#[cfg(feature = "migrate")]
 const TEMPLATE_FINGERPRINT: usize = 16;
 /// What a template's name ends in while it is being built.
-#[cfg(feature = "migrate")]
 const BUILDING: &str = "_building";
 
 /// The run a database named like a template belongs to
 /// (`weft_template_<fingerprint>_<run>`, half built or whole); `None`
 /// for any other name.
-#[cfg(feature = "migrate")]
 fn template_run(database: &str) -> Option<&str> {
     let name = database.strip_suffix(BUILDING).unwrap_or(database);
     let (fingerprint, run) = name.strip_prefix("weft_template_")?.split_once('_')?;
@@ -157,7 +152,6 @@ fn template_run(database: &str) -> Option<&str> {
 /// its runs (one `$DATABASE_URL` names by hand), this is what keeps the
 /// templates to those of the last run; a throwaway server takes them
 /// with it.
-#[cfg(feature = "migrate")]
 async fn drop_templates_of_ended_runs(admin: &Session, this_run: &str) {
     let names: Vec<String> =
         admin.scalars("SELECT datname::text FROM pg_database WHERE datname LIKE 'weft\\_template\\_%'", &[]).await.expect("list the templates");
@@ -183,7 +177,7 @@ async fn drop_templates_of_ended_runs(admin: &Session, this_run: &str) {
     }
 }
 
-#[cfg(all(test, feature = "migrate"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -200,7 +194,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "migrate"))]
+#[cfg(test)]
 mod db_tests {
     use super::*;
 

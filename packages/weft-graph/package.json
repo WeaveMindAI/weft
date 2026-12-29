@@ -1,19 +1,11 @@
 {
   "name": "@weft/graph",
   "version": "0.1.1",
-  "description": "Shared weft graph renderer + editor. Extracted from the VS Code extension so multiple hosts render the graph from one source. Each consumer provides its own host bridge (VS Code messaging, or the dispatcher HTTP API).",
+  "description": "The weft graph renderer and editor. The VS Code extension bundles it from source and imports its protocol, status and run types by path.",
   "type": "module",
   "private": true,
   "scripts": {
     "test": "vitest run"
-  },
-  "exports": {
-    ".": "./src/index.ts",
-    "./protocol": "./src/protocol.ts",
-    "./components/*": "./src/webview/lib/components/*",
-    "./css": "./src/webview/app.css",
-    "./status": "./src/status.ts",
-    "./live-data": "./src/live-data.ts"
   },
   "peerDependencies": {
     "@xyflow/svelte": "^1.5.0",

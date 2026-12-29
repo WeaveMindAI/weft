@@ -46,19 +46,18 @@ enum Args {
     /// and `GET /_weft/tests` as the install's test runner, until stopped.
     // SYNC: Args::Serve <-> crates/weft-platform-local/src/images.rs (Program::args)
     Serve {
-        #[arg(long, env = "WEFT_BROKER_URL")]
+        #[arg(long, env = weft_process::worker::BROKER_URL_ENV)]
         broker_url: String,
-        #[arg(long, env = "WEFT_TENANT_ID")]
+        #[arg(long, env = weft_process::worker::TENANT_ID_ENV)]
         tenant_id: String,
         /// The project the tests' cost and leases belong to.
-        #[arg(long, env = "WEFT_PROJECT_ID")]
+        #[arg(long, env = weft_process::worker::PROJECT_ID_ENV)]
         project_id: uuid::Uuid,
-        #[arg(long, env = "PORT", default_value = "8080")]
+        #[arg(long, env = weft_process::worker::PORT_ENV, default_value = "8080")]
         port: u16,
         /// The platform's cap on one request, when it has one: a live
         /// test runs inside one, and stops itself before it.
-        // SYNC: WEFT_RUN_CAP_SECS <-> crates/weft-compiler/src/codegen.rs (write_main_rs Args::run_cap_secs), crates/weft-platform-gcp/src/runner.rs (container)
-        #[arg(long, env = "WEFT_RUN_CAP_SECS")]
+        #[arg(long, env = weft_process::worker::RUN_CAP_SECS_ENV)]
         run_cap_secs: Option<u64>,
     },
     /// Run every basic/fake test in the registry.
@@ -350,7 +349,7 @@ struct LiveEnv {
     broker_url: String,
     tenant_id: String,
     project_id: uuid::Uuid,
-    identity: std::sync::Arc<dyn weft_platform_traits::IdentityTokens>,
+    identity: std::sync::Arc<dyn weft_process::IdentityTokens>,
     /// The platform's cap on one request (`Args::Serve::run_cap_secs`).
     run_cap: Option<std::time::Duration>,
 }

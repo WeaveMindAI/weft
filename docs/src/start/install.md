@@ -160,19 +160,10 @@ weft, run `weft catalog update` in that folder (it replaces
 fix what it says. Then run `weft resync` there, which builds the project and
 brings back what the update took down.
 
-If you installed weft before it stopped running on Kubernetes, that update is
-the exception: its database cannot come along. `./setup.sh` finds the old
-install and asks before wiping it. The wipe deletes the old cluster, your run
-history, versions and stored connections, and every container and image weft
-made, along with every named install on the machine (the question lists them).
-Your project folders stay, and `weft run` registers them again. If
-`./setup.sh` has no terminal to ask on, run `scripts/scrub-old-install.sh`
-yourself first.
-
 If your install's database was built before executions were renamed runs,
-that update starts it over too. `./setup.sh` asks before wiping that one
-install's database: its run history, versions and stored connections go,
-and so does everything only that database gave a meaning to (the files the
+that update is the exception: the database cannot come along. `./setup.sh`
+asks before wiping that one install's database: its run history, versions and
+stored connections go, and so does everything only that database gave a meaning to (the files the
 install stored, and the workers and infra of its projects). Your project
 folders, the install's settings and every other install stay. Without a terminal to ask on, run `./setup.sh --yes`.
 

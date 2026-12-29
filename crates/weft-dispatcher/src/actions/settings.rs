@@ -311,6 +311,7 @@ pub async fn signal_tokens_list(state: &DispatcherState, actor: &Actor) -> Resul
             all_displays: t.all_displays,
             instance: t.instance,
             connections: t.connections,
+            triggers_off: t.triggers_off,
             expires_at_unix: t.expires_at,
         })
         .collect())
@@ -356,6 +357,11 @@ pub async fn signal_token_mint(state: &DispatcherState, actor: &Actor, body: Min
 /// displays would be a second credential living on the same server, and
 /// every door for those refuses a connections key anyway). Its expiry is
 /// optional: it lives on a website's server, as a caller token does.
+/// Switching triggers off is for a token that sees whole projects: the
+/// doors that do it refuse a token narrowed to tags, an instance token
+/// answers its own instance's waits, and a connections key opens neither
+/// door, so asking for it on one of those is refused here, with the flag
+/// still in the person's hand.
 fn check_mint_shape(body: &MintTokenRequest) -> Result<(), String> {
     if body.kind == TokenKind::Operator
         && (!body.allowed_projects.is_empty()
@@ -363,7 +369,8 @@ fn check_mint_shape(body: &MintTokenRequest) -> Result<(), String> {
             || !body.allowed_displays.is_empty()
             || body.all_displays
             || body.instance.is_some()
-            || body.connections)
+            || body.connections
+            || body.triggers_off)
     {
         return Err("an operator key administers the whole install and takes no scope, no \
                     instance and no grant; mint a caller token for scoped access"
@@ -383,6 +390,25 @@ fn check_mint_shape(body: &MintTokenRequest) -> Result<(), String> {
         if !body.allowed_tags.is_empty() || !body.allowed_displays.is_empty() || body.all_displays {
             return Err("a connections key reaches the program door alone, and a tag or a display would make it \
                         a key to other doors too; mint a separate caller token for those"
+                .into());
+        }
+    }
+    if body.triggers_off {
+        if body.connections {
+            return Err("a connections key reaches the program door alone, and switching triggers off is done at \
+                        another; mint a separate caller token with `--triggers-off`"
+                .into());
+        }
+        if let Some(instance) = &body.instance {
+            return Err(format!(
+                "an instance token answers and cancels its own instance's waits; switching a trigger off takes a \
+                 token that sees the whole project: drop --triggers-off for instance '{instance}', or mint a token \
+                 without --instance"
+            ));
+        }
+        if !body.allowed_tags.is_empty() {
+            return Err("switching a trigger off takes a token that sees the whole project, and --tags narrows this \
+                        one to part of it: drop --tags or --triggers-off"
                 .into());
         }
     }
@@ -493,6 +519,7 @@ pub(crate) async fn mint(state: &DispatcherState, owner: &TenantId, body: MintTo
                 created_at: now,
                 instance: None,
                 connections: body.connections,
+                triggers_off: body.triggers_off,
                 expires_at,
             };
             state.tokens.mint_signal_token(&signal_token).await.map_err(failed("tokens"))?;
@@ -513,6 +540,7 @@ pub(crate) async fn mint(state: &DispatcherState, owner: &TenantId, body: MintTo
         all_displays: body.all_displays,
         instance: body.instance,
         connections: body.connections,
+        triggers_off: body.triggers_off,
         expires_at_unix: expires_at,
     })
 }
@@ -530,6 +558,7 @@ mod tests {
             all_displays: false,
             instance: instance.map(|m| weft_core::instance::InstanceId::new(m).unwrap()),
             connections: false,
+            triggers_off: false,
             expires_in_secs: expires,
             kind: TokenKind::Caller,
         }
@@ -566,6 +595,22 @@ mod tests {
         assert!(check_mint_shape(&tags).unwrap_err().contains("separate caller token"));
         let displays = MintTokenRequest { all_displays: true, ..connections(1, None) };
         assert!(check_mint_shape(&displays).unwrap_err().contains("separate caller token"));
+    }
+
+    /// Switching triggers off is for a caller token that sees whole
+    /// projects, and each shape that cannot carry it is refused naming
+    /// what to drop.
+    #[test]
+    fn only_a_token_that_sees_whole_projects_may_switch_triggers_off() {
+        let off = |b: MintTokenRequest| MintTokenRequest { triggers_off: true, ..b };
+        assert!(check_mint_shape(&off(body(None, 0, None))).is_ok(), "every project");
+        assert!(check_mint_shape(&off(body(None, 2, Some(60)))).is_ok(), "named projects");
+        let tagged = MintTokenRequest { allowed_tags: vec!["approvals".into()], ..off(body(None, 1, None)) };
+        assert!(check_mint_shape(&tagged).unwrap_err().contains("--tags"));
+        assert!(check_mint_shape(&off(body(Some("ada"), 1, Some(60)))).unwrap_err().contains("--instance"));
+        assert!(check_mint_shape(&off(connections(1, None))).unwrap_err().contains("connections key"));
+        let operator = MintTokenRequest { kind: TokenKind::Operator, ..off(body(None, 0, None)) };
+        assert!(check_mint_shape(&operator).unwrap_err().contains("operator key"));
     }
 
     #[test]

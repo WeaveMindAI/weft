@@ -193,6 +193,10 @@ pub struct TokenSummary {
     /// and nothing else (see [`MintTokenRequest::connections`]).
     #[serde(default)]
     pub connections: bool,
+    /// Whether it may switch its projects' triggers off (see
+    /// [`MintTokenRequest::triggers_off`]).
+    #[serde(rename = "triggersOff")]
+    pub triggers_off: bool,
     #[serde(rename = "expiresAtUnix", default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<u64>,
 }
@@ -230,6 +234,15 @@ pub struct MintTokenRequest {
     /// doors too.
     #[serde(default)]
     pub connections: bool,
+    /// Whether the token may switch triggers off: remove a trigger's
+    /// signal with `DELETE /signal/{token}`, and have `DELETE
+    /// /signal-token/signals` remove every one it sees. Off unless asked
+    /// for: a token lives in a website or a browser, and a trigger it
+    /// removes stays off until its project is activated again. It needs a
+    /// token that sees whole projects, so it takes no tag and no instance,
+    /// and a connections key never has it.
+    #[serde(default, rename = "triggersOff")]
+    pub triggers_off: bool,
     /// How long the token works, in seconds from now. Required for an
     /// instance token (it lives in a browser); optional otherwise.
     #[serde(default, rename = "expiresInSecs", skip_serializing_if = "Option::is_none")]
@@ -251,6 +264,7 @@ impl MintTokenRequest {
             all_displays: false,
             instance: None,
             connections: false,
+            triggers_off: false,
             expires_in_secs: None,
             kind: TokenKind::Caller,
         }
@@ -288,6 +302,8 @@ pub struct MintedToken {
     pub instance: Option<crate::instance::InstanceId>,
     #[serde(default)]
     pub connections: bool,
+    #[serde(rename = "triggersOff")]
+    pub triggers_off: bool,
     #[serde(rename = "expiresAtUnix", default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<u64>,
 }
@@ -325,6 +341,7 @@ mod tests {
             all_displays: false,
             instance: None,
             connections: true,
+            triggers_off: false,
             expires_at_unix: None,
         };
         let wire = serde_json::to_value(&summary).unwrap();
@@ -344,11 +361,27 @@ mod tests {
             all_displays: false,
             instance: None,
             connections: true,
+            triggers_off: false,
             expires_at_unix: None,
         };
         let wire = serde_json::to_value(&minted).unwrap();
         assert_eq!(wire["connections"], serde_json::json!(true));
         assert!(serde_json::from_value::<MintedToken>(wire).unwrap().connections);
+
+        // Whether a token may switch triggers off travels as `triggersOff`
+        // on the same three shapes, and a mint that says nothing of it asks
+        // for none.
+        let off = MintTokenRequest { triggers_off: true, ..MintTokenRequest::caller("ops") };
+        let wire = serde_json::to_value(&off).unwrap();
+        assert_eq!(wire["triggersOff"], serde_json::json!(true));
+        assert!(serde_json::from_value::<MintTokenRequest>(wire).unwrap().triggers_off);
+        assert!(!plain.triggers_off, "a mint that says nothing of it may not");
+        let wire = serde_json::to_value(TokenSummary { triggers_off: true, ..summary }).unwrap();
+        assert_eq!(wire["triggersOff"], serde_json::json!(true));
+        assert!(serde_json::from_value::<TokenSummary>(wire).unwrap().triggers_off);
+        let wire = serde_json::to_value(MintedToken { triggers_off: true, ..minted }).unwrap();
+        assert_eq!(wire["triggersOff"], serde_json::json!(true));
+        assert!(serde_json::from_value::<MintedToken>(wire).unwrap().triggers_off);
     }
 
     #[test]

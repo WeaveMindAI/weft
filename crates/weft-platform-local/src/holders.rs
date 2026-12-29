@@ -13,7 +13,8 @@ use tokio::sync::broadcast;
 use weft_platform_traits::holders::{HolderHeard, HolderNews, HolderNote};
 use weft_platform_traits::news::LISTEN_CAPACITY;
 use weft_platform_traits::Listening;
-use weft_task_store::pg_signal::{Heard, PgSignalWatch};
+use weft_task_store::pg_signal::PgSignalWatch;
+use weft_task_wire::pg_signal::Heard;
 
 pub use weft_platform_traits::OneProcessHolds;
 

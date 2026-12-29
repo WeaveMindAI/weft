@@ -159,7 +159,7 @@ pub const FILE_EXPIRY_LOOP: &str = "runtime_file_expiry";
 pub const FILE_EXPIRY_CHANNEL: &str = "weft_file_expiry";
 
 /// What wakes the expiry loop.
-pub static FILE_EXPIRY_WAKE: &[weft_task_store::drain::WakeOn] = &[weft_task_store::drain::WakeOn::any(FILE_EXPIRY_CHANNEL)];
+pub static FILE_EXPIRY_WAKE: &[weft_task_wire::wake::WakeOn] = &[weft_task_wire::wake::WakeOn::any(FILE_EXPIRY_CHANNEL)];
 
 /// What the expiry loop does, in a person's words.
 pub const FILE_EXPIRY_LABEL: &str = "expire stored files";
@@ -742,8 +742,8 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
 };
 
 /// A clock seam so the expiry math is testable without wall-clock. The broker
-/// already carries a `weft_platform_traits::Clock`; the store takes one.
-pub use weft_platform_traits::Clock;
+/// already carries a `weft_process::Clock`; the store takes one.
+pub use weft_process::Clock;
 
 /// One slot a run receives the upload of ([`RuntimeStore::claim_uploads`]):
 /// the slot as the call sent it, what its token says, and the type of the

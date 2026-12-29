@@ -37,7 +37,7 @@ use serde_json::Value;
 
 use weft_core::program::ProgramCallPayload;
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
+use weft_task_wire::tasks::Task;
 
 use crate::state::DispatcherState;
 

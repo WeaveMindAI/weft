@@ -53,9 +53,10 @@ use weft_broker_client::lifecycle_command::{ISSUED_WAKE, LOOK_WAKE};
 use weft_core::net::EmptyBody;
 use weft_platform_traits::config::InstallConfig;
 use weft_platform_traits::roles::TICK_PATH;
-use weft_platform_traits::{Alarm, CoreRole, IdentityTokens, Placement, RoleAddresses};
-use weft_task_store::drain::WakeOn;
-use weft_task_store::pg_signal::{Heard, Subscription};
+use weft_platform_traits::{Alarm, Placement, RoleAddresses};
+use weft_process::{CoreRole, IdentityTokens};
+use weft_task_wire::wake::WakeOn;
+use weft_task_wire::pg_signal::{Heard, Subscription};
 use weft_task_store::unanswered::{self, Callee};
 
 use crate::server::{PASS_FAILED_HEADER, TICK_LOOP_PARAM};
@@ -382,7 +383,7 @@ mod tests {
         });
         let waker = RoleWaker {
             bells: BTreeMap::from([(CoreRole::Dispatcher, bell.clone())]),
-            tokens: Arc::new(weft_platform_traits::FixedToken("t".into())),
+            tokens: Arc::new(weft_process::FixedToken("t".into())),
             alarm: alarm.clone(),
             pool,
             http: weft_core::net::http_client().build().expect("reqwest client"),

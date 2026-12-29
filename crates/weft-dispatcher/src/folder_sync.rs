@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use weft_assets::sync::{BlobFetch, FolderCopies, FolderCopy, Notice, Notices, Reach, WorkingCopyPort};
 use weft_core::storage::key::ParsedKey;
 use weft_core::working_copy::{Applied, SyncReport, WorkingCopyId, WorkingCopyRef, WorkingState};
-use weft_task_store::pg_signal::{Heard, Subscription};
+use weft_task_wire::pg_signal::{Heard, Subscription};
 
 use crate::actions::{self, Actor, Refused};
 use crate::state::DispatcherState;

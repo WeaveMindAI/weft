@@ -1231,6 +1231,15 @@ enum TokenAction {
         /// program's keys. --expires is optional.
         #[arg(long, conflicts_with_all = ["tags", "displays", "all_displays", "instance"])]
         connections: bool,
+        /// Let the token switch triggers off: remove a trigger of its
+        /// projects (`DELETE /signal/<token>`), and have its clear-all
+        /// remove every one it sees. Without it the token still answers,
+        /// skips and cancels what waits, and leaves every trigger on. A
+        /// trigger switched off this way stays off until you activate the
+        /// project again, so give it only to something you would let do
+        /// that. It takes a token that sees whole projects.
+        #[arg(long = "triggers-off", conflicts_with_all = ["tags", "instance", "connections"])]
+        triggers_off: bool,
         /// How long the token works (`30m`, `12h`, `7d`). Required with
         /// --instance; without it a token works until revoked.
         #[arg(long, value_name = "duration", value_parser = parse_duration_secs)]
@@ -1261,7 +1270,7 @@ enum TokenAction {
 impl From<TokenAction> for commands::token::TokenAction {
     fn from(value: TokenAction) -> Self {
         match value {
-            TokenAction::Mint { name, projects, tags, displays, all_displays, instance, connections, expires } => {
+            TokenAction::Mint { name, projects, tags, displays, all_displays, instance, connections, triggers_off, expires } => {
                 commands::token::TokenAction::Mint {
                     name,
                     projects,
@@ -1270,6 +1279,7 @@ impl From<TokenAction> for commands::token::TokenAction {
                     all_displays,
                     instance,
                     connections,
+                    triggers_off,
                     expires_in_secs: expires,
                 }
             }
@@ -1658,6 +1668,23 @@ enum DaemonAction {
     /// install), env (its WEFT_INSTALL value), dir, bin (its binaries'
     /// folder), branch (when the checkout picked it), installed.
     Which,
+    /// The way out when the key this install seals its saved connections
+    /// under is gone for good, or you replaced it on purpose. If you can
+    /// put the right key back (the CREDENTIAL_ENCRYPTION_KEY line of the
+    /// install's secrets file, whose path `weft daemon which` prints), do
+    /// that instead: nothing is lost then. This lists what the install's
+    /// key does not open (saved connections and the other stored secrets,
+    /// by name), asks you to type a confirmation, stops the runtime and
+    /// its workers and forgets exactly that. What the key opens stays.
+    /// Afterwards `weft daemon start` starts the install and each field
+    /// that used a forgotten connection asks for one again.
+    ForgetUnreadable {
+        /// The confirmation of exactly the rows listed, as the listing
+        /// prints it (`forget <count> <code>`), for a script; at a
+        /// terminal you are asked to type `forget <count>`.
+        #[arg(long, value_name = "WORDS")]
+        confirm: Option<String>,
+    },
     /// Tail the runtime's log.
     Logs {
         /// Number of lines to print.
@@ -2012,6 +2039,7 @@ impl From<DaemonAction> for commands::daemon::DaemonAction {
             DaemonAction::Logs { tail, follow } => {
                 commands::daemon::DaemonAction::Logs { tail, follow }
             }
+            DaemonAction::ForgetUnreadable { confirm } => commands::daemon::DaemonAction::ForgetUnreadable { confirm },
             DaemonAction::Prepare => commands::daemon::DaemonAction::Prepare,
         }
     }
@@ -2396,6 +2424,23 @@ mod command_contract_tests {
         assert_eq!((name.as_deref(), expires), (Some("ci"), Some(7 * 24 * 3600)));
         assert!(Cli::try_parse_from(["weft", "token", "mint", "--operator"]).is_err());
         assert!(Cli::try_parse_from(["weft", "token", "mint-operator", "--projects", "x"]).is_err(), "an operator key takes no scope");
+    }
+
+    /// A token may switch triggers off only when its mint says so, and the
+    /// flag is refused on the tokens that cannot carry it.
+    #[test]
+    fn switching_triggers_off_is_asked_for_at_the_mint() {
+        let triggers_off = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Cmd::Token { action: TokenAction::Mint { triggers_off, .. } } = cli.command else { panic!("token mint") };
+            triggers_off
+        };
+        assert!(!triggers_off(&["weft", "token", "mint", "--name", "site"]), "off unless asked for");
+        assert!(triggers_off(&["weft", "token", "mint", "--triggers-off"]));
+        for narrowed in [["--tags", "approvals"], ["--instance", "ada"]] {
+            assert!(Cli::try_parse_from(["weft", "token", "mint", "--triggers-off", narrowed[0], narrowed[1]]).is_err(), "{narrowed:?}");
+        }
+        assert!(Cli::try_parse_from(["weft", "token", "mint", "--triggers-off", "--connections"]).is_err());
     }
 
     /// `deps-install --stage` takes a stage by its own name, and refuses

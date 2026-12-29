@@ -13,7 +13,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use weft_core::signed_token::{self, SignedClaims};
-use weft_platform_traits::identity::{CallerIdentity, IdentityRefused, IdentityTokens, Principal};
+use weft_process::identity::{CallerIdentity, IdentityRefused, IdentityTokens, Principal};
 
 /// The noun the token's error strings use.
 const NOUN: &str = "identity token";

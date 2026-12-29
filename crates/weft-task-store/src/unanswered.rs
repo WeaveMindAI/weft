@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn the_words_for_unreachable_workers_say_the_bound_and_what_to_do() {
         let then = Failed::Workers.then();
-        assert_eq!(crate::parked_fires::WORKER_BACK_RESTARTS, 3, "the words say three");
+        assert_eq!(weft_task_wire::parked_fires::WORKER_BACK_RESTARTS, 3, "the words say three");
         assert!(then.contains("a worker coming up tries a run it could not reach once each time, three times in a row at most"), "{then}");
         assert!(then.contains("past those only a build or `weft workers set` tries it"), "{then}");
     }

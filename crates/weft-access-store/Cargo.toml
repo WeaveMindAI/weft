@@ -23,12 +23,13 @@ url = { workspace = true }
 # a worker call.
 reqwest = { workspace = true }
 # MintJwt acquisitions (GitHub App class) sign RS256 over the pasted private
-# key (`weft_core::jwt`), exchanged for the working token at resolution time.
-weft-core = { workspace = true, features = ["jwt"] }
+# key (`weft_jwt`), exchanged for the working token at resolution time.
+weft-core = { workspace = true }
+weft-jwt = { workspace = true }
 # `SchemaGroup` + `apply_groups`: this crate declares its schema as a group
 # the boot's schema guard applies alongside every other module's, and its
-# documents' rederive steps (`documents::Rederived`) need `migrate`.
-weft-task-store = { workspace = true, features = ["migrate"] }
+# documents carry rederive steps (`documents::Rederived`).
+weft-task-store = { workspace = true }
 # Per-subscription secret mint (the token a push must echo back).
 rand = "0.10"
 # At-rest sealing of stored credential material (crypt.rs).
@@ -42,8 +43,7 @@ weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 # `#[weft_db_macros::test]` hands each Layer-3 test a fresh database of
 # its own on $DATABASE_URL, dropped after.
 weft-db-macros = { workspace = true }
-weft-task-store = { workspace = true, features = ["migrate", "test-helpers"] }
-weft-core = { workspace = true }
+weft-task-wire = { workspace = true }
 # The layer-3 tests' fake provider is a tiny in-process HTTP server.
 axum = { workspace = true }
 anyhow = { workspace = true }

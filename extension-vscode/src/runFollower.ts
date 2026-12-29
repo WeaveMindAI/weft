@@ -69,7 +69,7 @@ export const CAUGHT_UP = 'caught_up';
 // SYNC: AwaitEnd <-> crates/weft-core/src/primitive.rs AwaitEnd
 export type AwaitEnd = { type: 'answered'; value: ValueRef } | { type: 'skipped' } | { type: 'gave_up'; error: string };
 
-// SYNC: DispatcherEvent <-> crates/weft-core/src/live_event.rs DispatcherEvent, weavemind/website/src/lib/graph/dispatcher-host.ts translateDispatcherEvent
+// SYNC: DispatcherEvent <-> crates/weft-core/src/live_event.rs DispatcherEvent
 // SYNC: eventId <-> crates/weft-core/src/live_event.rs IdentifiedEvent
 export type DispatcherEvent = { eventId: string } & (
   // `phase`: a run of the graph (`fire`) or the setup an `infra start`

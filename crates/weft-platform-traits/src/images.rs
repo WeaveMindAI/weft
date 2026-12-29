@@ -168,13 +168,11 @@ pub enum BuildStatus {
 
 /// A dumb in-memory builder for layer-3 tests: records every call and
 /// returns scripted results.
-#[cfg(any(test, feature = "test-helpers"))]
 #[derive(Default)]
 pub struct FakeImageBuilder {
     inner: std::sync::Mutex<FakeImageBuilderInner>,
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 #[derive(Default)]
 struct FakeImageBuilderInner {
     existing: std::collections::HashSet<String>,
@@ -194,7 +192,6 @@ struct FakeImageBuilderInner {
     pushes: std::collections::HashMap<String, String>,
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 impl FakeImageBuilder {
     pub fn new() -> Self {
         Self::default()
@@ -240,7 +237,6 @@ impl FakeImageBuilder {
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 #[async_trait]
 impl ImageBuilder for FakeImageBuilder {
     fn image_ref(&self, tag: &str) -> String {

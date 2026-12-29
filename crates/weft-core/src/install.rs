@@ -29,7 +29,7 @@ pub const VERSION_NOTE_HEADER: &str = "x-weft-version-note";
 /// went past) from one the platform in front of it gave in its place
 /// (Cloud Run's `429` when every copy of the service it may start is busy,
 /// sent before weft ever saw the request, so nothing ran). The install's
-/// counterpart of `weft_platform_traits::WORKER_ANSWER_HEADER`.
+/// counterpart of `weft_process::WORKER_ANSWER_HEADER`.
 // SYNC: INSTALL_ANSWER_HEADER <-> extension-vscode/src/dispatcher.ts INSTALL_ANSWER_HEADER
 pub const INSTALL_ANSWER_HEADER: &str = "x-weft-install";
 

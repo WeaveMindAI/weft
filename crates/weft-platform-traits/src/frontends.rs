@@ -40,7 +40,6 @@ pub trait FrontendHosting: Send + Sync {
 }
 
 /// Records every call and hosts every frontend at a made-up address.
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
 

@@ -18,12 +18,15 @@
 //! - `role_waker`: waking the roles that scale to zero when work is
 //!   written for them.
 //! - `schema`: every table group the install's database holds.
+//! - `reset`: what a database reset does about what weft started for the
+//!   projects it forgets.
 //! - `log_file`: a local install's bounded log file.
 //! - `unit_agent`: the agent beside every infra unit.
 
 pub mod guard;
 pub mod log_file;
 pub mod platform;
+pub mod reset;
 pub mod role_waker;
 pub mod schema;
 pub mod server;
@@ -35,7 +38,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use axum::Router;
 use weft_platform_traits::config::{InstallConfig, PlatformConfig, DATABASE_ROLES};
-use weft_platform_traits::{CoreRole, Placement, Vantage};
+use weft_platform_traits::{Placement, Vantage};
+use weft_process::CoreRole;
 use weft_task_store::drain::DrainLoop;
 
 /// How often the supervisor renews its project leases: a third of the
@@ -78,7 +82,7 @@ const RECORD_POOL_WAIT: Duration = Duration::from_secs(60);
 // inside the time Cloud Run leaves it between SIGTERM and killing it, with
 // room for its last words below (`serve`'s end).
 const _: () = assert!(
-    weft_task_store::stopping::GRACE.as_secs() + weft_task_store::stopping::GIVING_BACK.as_secs() < weft_platform_gcp::STOP_GRACE.as_secs()
+    weft_task_wire::stopping::GRACE.as_secs() + weft_task_wire::stopping::GIVING_BACK.as_secs() < weft_platform_gcp::STOP_GRACE.as_secs()
 );
 
 // A holder in a pool told to stop hands on the events it read and still
@@ -92,11 +96,16 @@ const _: () = assert!(weft_listener::hold::LET_GO_WITHIN.as_secs() < weft_platfo
 // writes into the service it makes).
 const _: () = assert!(
     weft_listener::hold::LET_GO_WITHIN.as_secs()
-        + weft_task_store::stopping::GRACE.as_secs()
-        + weft_task_store::stopping::GIVING_BACK.as_secs()
+        + weft_task_wire::stopping::GRACE.as_secs()
+        + weft_task_wire::stopping::GIVING_BACK.as_secs()
         + 10
         < weft_core::install::RUNTIME_STOPS_WITHIN.as_secs()
 );
+
+/// What `weft-runtime forget-unreadable` exits with when it listed what it
+/// would forget and removed nothing, for want of the confirmation.
+// SYNC: FORGET_ASKS_EXIT <-> crates/weft-cli/src/commands/daemon.rs (forget_unreadable)
+pub const FORGET_ASKS_EXIT: i32 = 3;
 
 /// A required secret from the environment (`SECRET_ENV`).
 fn secret(name: &str) -> anyhow::Result<String> {
@@ -156,11 +165,11 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
         None => on.nest(role.internal_prefix().expect("the local process mounts only roles with internal routes"), routes),
     };
     let runs = |r: CoreRole| hosted.contains(&r);
-    let replica = weft_platform_traits::identity::mint_replica_id("runtime");
+    let replica = weft_process::identity::mint_replica_id("runtime");
     // Whether this copy is stopping: begun once the process is told to
     // stop (SIGTERM, Ctrl+C), whatever it is doing then, and every role it
-    // hosts winds down from it (`weft_task_store::stopping`).
-    let stopping = weft_task_store::stopping::Stopping::new();
+    // hosts winds down from it (`weft_task_wire::stopping`).
+    let stopping = weft_task_wire::stopping::Stopping::new();
     // A local install's process holds every held connection itself, and
     // parks events through its own broker: told to stop, its holder lets
     // go first (the events it read and still holds are handed on), while
@@ -207,6 +216,19 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
             .await
             .context("connect to the database")?;
         schema::apply(&pool).await?;
+        // The credential key must be the one this database was sealed
+        // under, checked before any role serves: a boot under another
+        // would seal new values nothing else opens.
+        if matches!(config.platform, PlatformConfig::Local(_)) {
+            // A local install's one process holds the key, and refuses to
+            // start without it, like its other secrets. An install from
+            // before it had one is carried to it first.
+            let own = weft_access_store::SealingKey::from_base64(&secret(weft_access_store::KEY_ENV)?)?;
+            schema::seal_under_own_key(&pool, &own).await?;
+        } else if let Some(key) = optional_secret(weft_access_store::KEY_ENV) {
+            // A cloud role that is handed the key (the ones that seal).
+            schema::sealing_key_opens_what_is_stored(&pool, &weft_access_store::SealingKey::from_base64(&key)?).await?;
+        }
         // A process of one role opens the database only for a role that
         // writes (a local install runs every role in its one process).
         let holder = match only {
@@ -504,7 +526,7 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
             replica: replica.clone(),
             host: parts.host.clone(),
             inside: Arc::new(weft_infra_supervisor::inside::HttpInsideRemover::new().context("build the supervisor's HTTP client")?),
-            clock: Arc::new(weft_platform_traits::SystemClock),
+            clock: Arc::new(weft_process::SystemClock),
             ownership_interval: weft_core::time_scale::scaled(SUPERVISOR_OWNERSHIP_EVERY),
             health_interval: weft_core::time_scale::scaled(SUPERVISOR_HEALTH_EVERY),
             health: Arc::default(),
@@ -743,7 +765,7 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
     }
     let served = serving.await;
     // A stopping copy lets the tasks it still ran end or be given back
-    // (`weft_task_store::stopping`) before it exits, so a running copy
+    // (`weft_task_wire::stopping`) before it exits, so a running copy
     // takes them at once rather than once their claims lapse.
     if stopping.has_begun() {
         if !stopping.wound_down().await {

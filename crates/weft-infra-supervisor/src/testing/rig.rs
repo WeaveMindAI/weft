@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::Result;
 use tokio::sync::Mutex;
 
-use weft_platform_traits::clock::FakeClock;
+use weft_process::clock::FakeClock;
 use weft_platform_traits::FakeInfraHost;
 
 use crate::broker_ops::FakeBroker;
@@ -46,7 +46,7 @@ impl SupervisorTestRig {
             replica: "test-supervisor".to_string(),
             host: host.clone() as Arc<dyn weft_platform_traits::InfraHost>,
             inside: inside.clone() as Arc<dyn crate::inside::InsideRemover>,
-            clock: clock.clone() as Arc<dyn weft_platform_traits::clock::Clock>,
+            clock: clock.clone() as Arc<dyn weft_process::clock::Clock>,
             ownership_interval: Duration::from_secs(15),
             health_interval: Duration::from_secs(30),
             health: Arc::new(Mutex::new(health::HealthRegistry::default())),

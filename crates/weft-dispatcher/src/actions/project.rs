@@ -64,7 +64,7 @@ pub(crate) async fn program_call(
         // One look that waits for nothing: the program parks on a timer
         // between looks, so no task of the dispatcher's is held open.
         ProjectCall::Follow { task } => {
-            answered(&follow(state, actor, project, *task, weft_task_store::stopping::Deadline::at(tokio::time::Instant::now())).await.map_err(StatusError::into_parts)?)
+            answered(&follow(state, actor, project, *task, weft_task_wire::stopping::Deadline::at(tokio::time::Instant::now())).await.map_err(StatusError::into_parts)?)
         }
     }
 }
@@ -433,7 +433,7 @@ pub(crate) async fn quiesce(
     }
     let not_started = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("the project is down; the wait for what it cancelled could not start: {e:#}; retry `weft rm`"));
     let tenant = state.projects.tenant_for(id).await.map_err(not_started)?.ok_or(StatusError::NotMyProject)?;
-    let payload = weft_task_store::RemovalWaitPayload { every_run: request.every_run };
+    let payload = weft_task_wire::RemovalWaitPayload { every_run: request.every_run };
     let waiting = weft_task_store::tasks::enqueue(&state.pg_pool, crate::task_kinds::removal_wait::task(&tenant, id, &payload)).await.map_err(not_started)?;
     Ok(Quiesced { waiting })
 }
@@ -503,7 +503,7 @@ pub(crate) async fn remove(state: &DispatcherState, actor: &Actor, id: uuid::Uui
     // project: a run still waking up could start a fresh worker after the
     // kill. `--force` does not get past this one: what is still running is
     // named, with how to stop it by hand.
-    state.runner.kill_workers(tenant.as_str(), id).await.map_err(|e| StatusError::Other(
+    state.runner.kill_workers(id).await.map_err(|e| StatusError::Other(
         StatusCode::BAD_GATEWAY,
         format!("the project's workers could not be stopped, so none of its data was erased: {e:#}; once they are stopped, run `weft rm` again"),
     ))?;
@@ -517,7 +517,7 @@ pub(crate) async fn remove(state: &DispatcherState, actor: &Actor, id: uuid::Uui
     // (on a cloud, the account they ran as), the same way: what cannot be
     // removed stops the removal, unless `--force`, whose answer names
     // what stays.
-    match state.runner.retire(tenant.as_str(), id).await {
+    match state.runner.retire(id).await {
         Ok(()) => {}
         Err(e) if force => left.push(format!("what the platform keeps for the project's workers: {e:#}")),
         Err(e) => {
@@ -624,7 +624,7 @@ pub(crate) async fn follow(
     actor: &Actor,
     id: uuid::Uuid,
     task: uuid::Uuid,
-    look: weft_task_store::stopping::Deadline,
+    look: weft_task_wire::stopping::Deadline,
 ) -> Result<Following, StatusError> {
     actor.may_act_on(state, id).await?;
     let internal = |what: &str, e: String| (StatusCode::INTERNAL_SERVER_ERROR, format!("{what}: {e}"));
@@ -638,9 +638,9 @@ pub(crate) async fn follow(
             .scalar_opt("SELECT kind FROM task WHERE id = $1 AND project_id = $2", &[&task, &id])
             .await
             .map_err(|e| internal("read the task", e.to_string()))?;
-        Ok::<_, StatusError>(kind.as_deref().and_then(weft_task_store::TaskKind::parse))
+        Ok::<_, StatusError>(kind.as_deref().and_then(weft_task_wire::TaskKind::parse))
     };
-    use weft_task_store::TaskKind;
+    use weft_task_wire::TaskKind;
     match outcome.status {
         weft_core::task::TaskStatus::Pending | weft_core::task::TaskStatus::Claimed => {
             let said = || async {
@@ -674,7 +674,7 @@ pub(crate) async fn follow(
         }
         weft_core::task::TaskStatus::Failed => {
             let error = outcome.error.unwrap_or_else(|| "it ended without saying why".into());
-            if kind().await? != Some(weft_task_store::TaskKind::Resync) {
+            if kind().await? != Some(weft_task_wire::TaskKind::Resync) {
                 return Err(StatusError::Other(StatusCode::CONFLICT, error));
             }
             let held = state.projects.resync(id).await.map_err(|e| internal("read the resync", format!("{e:#}")))?;

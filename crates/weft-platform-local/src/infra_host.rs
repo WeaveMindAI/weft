@@ -37,7 +37,7 @@ use weft_core::infra::{
 use weft_core::infra::wire::{LogLine, LogMark, LogStream, LogsFrom, Pipe};
 use weft_platform_traits::unit_agent::{ProbeAnswer, ProbeRequest, PROBE_PATH};
 use weft_core::ports::UNIT_AGENT;
-use weft_platform_traits::{EndpointAt, InfraHost, RestartCause, UnitObservation, UnitRestart, UnitRunState};
+use weft_platform_traits::{EndpointAt, HeldCopies, Holding, InfraHost, RestartCause, UnitObservation, UnitRestart, UnitRunState, Unread};
 
 use crate::docker::{self, labels, roles, ContainerRow, Docker};
 use crate::infra_names::{self, DiskLook, DiskPlan};
@@ -108,10 +108,10 @@ impl AgentBroker {
         let identity = match &self.identity {
             AgentIdentity::Minted(key) => {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("system clock past UNIX_EPOCH").as_secs() as i64;
-                let principal = weft_platform_traits::Principal::InfraCopy { tenant: node.tenant.clone(), project: node.project, copy_id: node.copy_id.clone() };
-                format!("token:{}", key.mint(principal, now + AGENT_TOKEN_LIFE_SECS))
+                let principal = weft_process::Principal::InfraCopy { tenant: node.tenant.clone(), project: node.project, copy_id: node.copy_id.clone() };
+                weft_process::ProcessIdentity::Token(key.mint(principal, now + AGENT_TOKEN_LIFE_SECS)).to_env()
             }
-            AgentIdentity::Machine => "gcp-metadata".to_string(),
+            AgentIdentity::Machine => weft_process::ProcessIdentity::GcpMetadata.to_env(),
         };
         vec![(AGENT_BROKER_URL_ENV, self.url.clone()), (AGENT_IDENTITY_ENV, identity)]
     }
@@ -268,6 +268,21 @@ impl LocalInfraHost {
             &[(labels::ROLE, roles::INFRA), (labels::COPY, &node.copy_id), (labels::UNIT, unit)],
         )
         .await
+    }
+
+    /// Every container this install runs for the copy `node`, by name.
+    async fn copy_containers(&self, node: &NodeRef) -> anyhow::Result<Vec<String>> {
+        Ok(docker::containers(self.docker.as_ref(), self.cfg.install.label_value(), &[(labels::ROLE, roles::INFRA), (labels::COPY, &node.copy_id)])
+            .await?
+            .into_iter()
+            .map(|c| c.name)
+            .collect())
+    }
+
+    /// Every volume this install holds for the copy `node`, with its
+    /// labels.
+    async fn copy_volumes(&self, node: &NodeRef) -> anyhow::Result<Vec<(String, BTreeMap<String, String>)>> {
+        self.volumes(&[(labels::COPY, &node.copy_id)]).await
     }
 
     async fn remove_unit_containers(&self, node: &NodeRef, unit: &str) -> anyhow::Result<()> {
@@ -855,15 +870,9 @@ impl InfraHost for LocalInfraHost {
     }
 
     async fn terminate(&self, node: &NodeRef, keep_disks: &[String]) -> anyhow::Result<()> {
-        let names: Vec<String> =
-            docker::containers(self.docker.as_ref(), self.cfg.install.label_value(), &[(labels::ROLE, roles::INFRA), (labels::COPY, &node.copy_id)])
-                .await?
-                .into_iter()
-                .map(|c| c.name)
-                .collect();
-        docker::remove_containers(self.docker.as_ref(), &names).await?;
+        docker::remove_containers(self.docker.as_ref(), &self.copy_containers(node).await?).await?;
         let gone: Vec<String> = self
-            .volumes(&[(labels::COPY, &node.copy_id)])
+            .copy_volumes(node)
             .await?
             .into_iter()
             .filter(|(_, l)| !(l.get(VOLUME_KIND).map(String::as_str) == Some("disk") && l.get(VOLUME).is_some_and(|v| keep_disks.contains(v))))
@@ -922,30 +931,42 @@ impl InfraHost for LocalInfraHost {
         Ok(out)
     }
 
-    async fn copies(&self) -> anyhow::Result<Vec<NodeRef>> {
+    async fn holdings(&self, node: &NodeRef) -> anyhow::Result<Vec<Holding>> {
+        let containers = self.copy_containers(node).await?.into_iter().map(|name| Holding { kind: "container", delete_by_hand: format!("docker rm --force {name}"), name, holds_data: false });
+        let volumes = self.copy_volumes(node).await?.into_iter().map(|(name, l)| Holding {
+            kind: "volume",
+            delete_by_hand: format!("docker volume rm {name}"),
+            name,
+            holds_data: l.get(VOLUME_KIND).map(String::as_str) == Some("disk"),
+        });
+        Ok(containers.chain(volumes).collect())
+    }
+
+    async fn copies(&self) -> anyhow::Result<HeldCopies> {
         // A running or stopped copy shows by its agents; a terminated one
         // that kept disks shows only by those disks.
         let agents = docker::containers(self.docker.as_ref(), self.cfg.install.label_value(), &[(labels::ROLE, roles::INFRA), (PART, PART_AGENT)])
             .await?
             .into_iter()
-            .map(|r| r.labels);
-        let disks = self.volumes(&[(labels::ROLE, roles::INFRA), (VOLUME_KIND, "disk")]).await?.into_iter().map(|(_, l)| l);
+            .map(|r| ("container", r.name, r.labels));
+        let disks = self.volumes(&[(labels::ROLE, roles::INFRA), (VOLUME_KIND, "disk")]).await?.into_iter().map(|(name, l)| ("volume", name, l));
         let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for l in agents.chain(disks) {
+        let mut held = HeldCopies::default();
+        for (kind, name, l) in agents.chain(disks) {
             let (Some(tenant), Some(project), Some(node), Some(copy_id)) = (
                 l.get(labels::TENANT),
                 l.get(labels::PROJECT).and_then(|p| p.parse::<uuid::Uuid>().ok()),
                 l.get(labels::NODE),
                 l.get(labels::COPY),
             ) else {
+                held.unread.push(Unread { kind, name, why: "its labels do not name a tenant, a project, a node and a copy".to_string() });
                 continue;
             };
             if seen.insert(copy_id.clone()) {
-                out.push(NodeRef { tenant: tenant.clone(), project, node: node.clone(), copy_id: copy_id.clone() });
+                held.copies.push(NodeRef { tenant: tenant.clone(), project, node: node.clone(), copy_id: copy_id.clone() });
             }
         }
-        Ok(out)
+        Ok(held)
     }
 
     async fn endpoint(&self, node: &ResolvedNode, endpoint: &str) -> anyhow::Result<EndpointAt> {
@@ -1565,8 +1586,8 @@ mod tests {
         let token = env[AGENT_IDENTITY_ENV].strip_prefix("token:").unwrap();
         let node = node_ref();
         assert_eq!(
-            weft_platform_traits::CallerIdentity::verify(key.as_ref(), token, &[]).await.unwrap(),
-            weft_platform_traits::Principal::InfraCopy { tenant: node.tenant, project: node.project, copy_id: node.copy_id }
+            weft_process::CallerIdentity::verify(key.as_ref(), token, &[]).await.unwrap(),
+            weft_process::Principal::InfraCopy { tenant: node.tenant, project: node.project, copy_id: node.copy_id }
         );
         let machine = AgentBroker { url: "http://broker".into(), identity: AgentIdentity::Machine };
         assert_eq!(machine.env(&node_ref())[1].1, "gcp-metadata");
@@ -2101,6 +2122,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_copy_s_holdings_name_what_a_terminate_removes_and_which_hold_data() {
+        let docker = Arc::new(FakeDocker::new());
+        docker.answer(&["ps"], r#"{"Names":"c-agent","State":"running","Labels":"weft.copy=i-api"}"#);
+        docker.answer(
+            &["volume", "ls"],
+            concat!(
+                r#"{"Name":"v-data","Labels":"weft.volume=data,weft.volume-kind=disk"}"#, "\n",
+                r#"{"Name":"v-tmp","Labels":"weft.volume=tmp,weft.volume-kind=scratch"}"#, "\n",
+            ),
+        );
+        let held = host(docker.clone(), false).holdings(&node_ref()).await.unwrap();
+        assert_eq!(
+            held,
+            [
+                Holding { kind: "container", name: "c-agent".into(), holds_data: false, delete_by_hand: "docker rm --force c-agent".into() },
+                Holding { kind: "volume", name: "v-data".into(), holds_data: true, delete_by_hand: "docker volume rm v-data".into() },
+                Holding { kind: "volume", name: "v-tmp".into(), holds_data: false, delete_by_hand: "docker volume rm v-tmp".into() },
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_copy_that_holds_only_kept_disks_is_still_listed() {
         let docker = Arc::new(FakeDocker::new());
         let p = uuid::Uuid::from_u128(1);
@@ -2117,7 +2160,7 @@ mod tests {
             ),
         );
         let mut copies: Vec<(String, String)> =
-            host(docker.clone(), false).copies().await.unwrap().into_iter().map(|c| (c.node, c.copy_id)).collect();
+            host(docker.clone(), false).copies().await.unwrap().copies.into_iter().map(|c| (c.node, c.copy_id)).collect();
         copies.sort();
         assert_eq!(copies, [("api".to_string(), "i-api".to_string()), ("db".to_string(), "i-db".to_string())], "each copy once, the disk-only one included");
     }

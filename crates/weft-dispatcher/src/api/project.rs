@@ -465,7 +465,7 @@ pub(crate) async fn infra_setup_in_flight(
 pub struct InfraSetupRun {
     pub(crate) run_id: weft_core::RunId,
     events: crate::events::Follower,
-    heard: weft_task_store::pg_signal::Subscription,
+    heard: weft_task_wire::pg_signal::Subscription,
     project_id: uuid::Uuid,
 }
 
@@ -541,7 +541,7 @@ pub(crate) async fn start_queued_run_with(
     events.push(start);
     events.extend(kicks);
     events.extend_from_slice(extra_rows);
-    let queued = weft_journal::record::Queued {
+    let queued = weft_journal_store::record::Queued {
         events: &events,
         tenant: tenant.as_str(),
         keep_for,
@@ -909,11 +909,11 @@ pub(crate) async fn await_infra_setup(
         tokio::select! {
             heard = heard.next() => {
                 let look = match heard {
-                    Ok(weft_task_store::pg_signal::Heard::Signal { channel, payload }) => {
+                    Ok(weft_task_wire::pg_signal::Heard::Signal { channel, payload }) => {
                         channel == weft_journal::RUN_ENDED_CHANNEL && weft_journal::run_ended_of_payload(&payload).contains(&run_id)
                     }
-                    Ok(weft_task_store::pg_signal::Heard::Recheck | weft_task_store::pg_signal::Heard::Resumed) => true,
-                    Ok(weft_task_store::pg_signal::Heard::Lost) => false,
+                    Ok(weft_task_wire::pg_signal::Heard::Recheck | weft_task_wire::pg_signal::Heard::Resumed) => true,
+                    Ok(weft_task_wire::pg_signal::Heard::Lost) => false,
                     Err(e) => {
                         return Err(SyncNotLanded::Failed(StatusCode::INTERNAL_SERVER_ERROR, format!("the signal watch stopped during infra setup: {e:#}")));
                     }
@@ -2567,7 +2567,7 @@ async fn activate_trigger_setup_window(
         }
         let listened = claimed.iter().find(|a| &a.key == key).and_then(|a| a.activating).is_some_and(|a| a.listened);
         let arming = crate::task_kinds::register_signal::RegisterSignalExecutor::arm(state,
-            weft_task_store::RegisterSignalPayload {
+            weft_task_wire::RegisterSignalPayload {
                 run_id: bake.run_id, node_id: key.trigger.clone(), frames: Vec::new(),
                 spec: capture.spec.clone(), is_resume: false, wait_index: 0,
                 port_snapshot: Some(capture.ports.clone()),
@@ -3956,7 +3956,7 @@ async fn prepare_running_image(
 
 
 /// Wait until every last call the project's cancelled runs queued
-/// (`weft_task_store::TaskKind::CancelCall`) has gone out, or failed (its
+/// (`weft_task_wire::TaskKind::CancelCall`) has gone out, or failed (its
 /// task logs why): what `weft rm` deletes next includes what a call needs
 /// to go out (an instance's connections, the project's infra addresses).
 /// No deadline: each call is bounded where it is sent
@@ -3967,7 +3967,7 @@ pub(crate) async fn last_calls_sent(state: &DispatcherState, id: uuid::Uuid) -> 
         .pg_pool
         .scalars(
             "SELECT id FROM task WHERE project_id = $1 AND kind = $2 AND status IN ('pending', 'claimed')",
-            &[&id, &weft_task_store::TaskKind::CancelCall.as_str()],
+            &[&id, &weft_task_wire::TaskKind::CancelCall.as_str()],
         )
         .await
         .map_err(|e| anyhow::anyhow!("could not read the project's last calls: {e}"))?;

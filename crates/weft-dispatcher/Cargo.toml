@@ -19,7 +19,10 @@ weft-compiler = { path = "../weft-compiler", features = ["build"] }
 weft-catalog = { workspace = true }
 weft-assets = { workspace = true }
 weft-journal = { workspace = true }
-weft-task-store = { workspace = true, features = ["serve", "migrate"] }
+weft-task-store = { workspace = true }
+weft-task-wire = { workspace = true }
+weft-journal-store = { workspace = true }
+weft-process = { workspace = true }
 weft-access-store = { workspace = true }
 weft-broker-client = { path = "../weft-broker-client" }
 weft-platform-traits = { workspace = true }
@@ -51,19 +54,13 @@ percent-encoding = "2"
 tempfile = { workspace = true }
 weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 
-[features]
-test-helpers = []
-
 [dev-dependencies]
-weft-dispatcher = { path = ".", features = ["test-helpers"] }
 # The broker's own apply insert, so a test issues an apply the way a
 # worker does in production.
 weft-broker = { path = "../weft-broker" }
-weft-platform-traits = { workspace = true, features = ["test-helpers"] }
 # `#[weft_db_macros::test]` hands each Layer-3 test a fresh database of
 # its own on $DATABASE_URL, dropped after.
 weft-db-macros = { workspace = true }
-weft-task-store = { workspace = true, features = ["serve", "migrate", "test-helpers"] }
 # `test-util`: the paused virtual clock the wake-loop tests (`pg_wake`)
 # run on, so their safety ticks pass without real waiting.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

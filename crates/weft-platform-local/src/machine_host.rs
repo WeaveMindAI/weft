@@ -14,7 +14,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use weft_core::infra::wire::{LogStream, LogsFrom};
 use weft_core::infra::{EndpointTarget, NodeRef, ResolvedNode};
-use weft_platform_traits::{EndpointAt, InfraHost, UnitObservation};
+use weft_platform_traits::{EndpointAt, HeldCopies, Holding, InfraHost, UnitObservation};
 
 use crate::infra_host::LocalInfraHost;
 use crate::process_units::ProcessUnits;
@@ -94,14 +94,23 @@ impl InfraHost for MachineInfraHost {
         Ok(seen)
     }
 
-    async fn copies(&self) -> anyhow::Result<Vec<NodeRef>> {
-        let mut copies = self.containers.copies().await?;
-        for copy in self.processes.copies().await? {
-            if !copies.iter().any(|c| c.copy_id == copy.copy_id) {
-                copies.push(copy);
+    async fn copies(&self) -> anyhow::Result<HeldCopies> {
+        let mut held = self.containers.copies().await?;
+        let processes = self.processes.copies().await?;
+        for copy in processes.copies {
+            if !held.copies.iter().any(|c| c.copy_id == copy.copy_id) {
+                held.copies.push(copy);
             }
         }
-        Ok(copies)
+        held.kept.extend(processes.kept);
+        held.unread.extend(processes.unread);
+        Ok(held)
+    }
+
+    async fn holdings(&self, node: &NodeRef) -> anyhow::Result<Vec<Holding>> {
+        let mut held = self.containers.holdings(node).await?;
+        held.extend(self.processes.holdings(node).await?);
+        Ok(held)
     }
 
     async fn endpoint(&self, node: &ResolvedNode, endpoint: &str) -> anyhow::Result<EndpointAt> {
@@ -179,7 +188,7 @@ mod tests {
         let units = Arc::new(ProcessUnits::new(
             processes.clone(),
             Arc::new(weft_platform_traits::FakeMachineNeeds::new()),
-            weft_platform_traits::FakeClock::new(),
+            weft_process::FakeClock::new(),
             ports,
             ProcessUnitsConfig {
                 dir: dir.path().join("infra-processes"),

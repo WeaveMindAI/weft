@@ -10,7 +10,7 @@
 //! a screen behind until the next event or a reload, while the action
 //! itself has its own queue.
 
-use weft_task_store::pg_signal::Heard;
+use weft_task_wire::pg_signal::Heard;
 
 use crate::events::DispatcherEvent;
 use crate::infra_event::InfraEvent;

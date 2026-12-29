@@ -15,6 +15,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use weft_core::workers::WorkerSettings;
+use weft_process::worker::{worker_auth_value, WORKER_ANSWER_HEADER};
 
 /// Everything the platform needs to run one project's workers at one
 /// image. A project can have several images live at once (a new build
@@ -43,37 +44,6 @@ pub trait ProjectFolders: Send + Sync {
     /// `project`'s folder on this machine; `None` when it has none here.
     async fn folder(&self, project: uuid::Uuid) -> anyhow::Result<Option<std::path::PathBuf>>;
 }
-
-/// The exit code a worker ends with when it cannot listen on its port
-/// because another program holds it, after printing
-/// [`WORKER_PORT_TAKEN_LINE`]: how a runner that started it on a port it
-/// was asked for tells a taken port ([`PortTaken`]) from any other end.
-/// The worker's own bind (`weft_engine::listen`) prints and exits with these.
-pub const WORKER_PORT_TAKEN_EXIT: i32 = 98;
-
-/// The line a worker prints, followed by its address, when its port is
-/// held by another program, just before it exits with
-/// [`WORKER_PORT_TAKEN_EXIT`].
-pub const WORKER_PORT_TAKEN_LINE: &str = "weft worker: the port is held by another program:";
-
-/// The header weft's own calls to a worker carry their credential in.
-///
-/// Not `Authorization`: a live caller's request is forwarded to the worker
-/// with its headers intact (they are the program's data), and a caller's
-/// own `Authorization` must reach the program untouched. Not Cloud Run's
-/// `X-Serverless-Authorization` either: a project's service takes calls
-/// from anybody, and the platform reads that one as its own. The worker
-/// takes it out of every call before the program sees it.
-// SYNC: WORKER_AUTH_HEADER <-> crates/weft-engine/src/worker.rs (WeftCredential::admits_headers)
-pub const WORKER_AUTH_HEADER: &str = "x-weft-worker-key";
-
-/// The header a worker's server sets on every answer it gives, so weft
-/// can tell an answer from the program (a route's own 404 included) from
-/// one the platform gave in its place (Cloud Run's 404 for a service that
-/// is gone, a proxy's 502). Only an answer without it can say the address
-/// is gone ([`WorkerCall::address_is_gone`]).
-// SYNC: WORKER_ANSWER_HEADER <-> crates/weft-engine/src/worker.rs (mark_worker_answer)
-pub const WORKER_ANSWER_HEADER: &str = "x-weft-worker";
 
 /// How one call to a worker's address ended, as far as the address goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,28 +318,26 @@ pub struct WorkerEndpoint {
 }
 
 impl WorkerEndpoint {
-    /// The value of [`WORKER_AUTH_HEADER`] on a call to this worker.
+    /// The value of `weft_process::WORKER_AUTH_HEADER` on a call to this worker.
     pub fn auth_value(&self) -> String {
         worker_auth_value(&self.bearer)
     }
-}
-
-/// The value of [`WORKER_AUTH_HEADER`] on a call carrying the worker key
-/// `key`.
-pub fn worker_auth_value(key: &str) -> String {
-    format!("Bearer {key}")
-}
-
-/// The worker key a [`WORKER_AUTH_HEADER`] value carries (the reverse of
-/// [`worker_auth_value`]).
-pub fn worker_auth_key(value: &str) -> Option<&str> {
-    value.strip_prefix("Bearer ")
 }
 
 impl std::fmt::Debug for WorkerEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkerEndpoint").field("base_url", &self.base_url).finish_non_exhaustive()
     }
+}
+
+/// What a platform holds that runs one project's workers, under the name
+/// the platform knows it by (a service, a process).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldWorkers {
+    /// The command a person deletes it with by hand, on this platform.
+    pub delete_by_hand: String,
+    pub project: uuid::Uuid,
+    pub name: String,
 }
 
 #[async_trait]
@@ -441,11 +409,20 @@ pub trait Runner: Send + Sync {
     /// a worker left alive would keep serving from what it remembers of a
     /// project that is gone. An error names what still runs and how to
     /// stop it by hand. Idempotent.
-    async fn kill_workers(&self, tenant: &str, project: uuid::Uuid) -> anyhow::Result<()>;
+    async fn kill_workers(&self, project: uuid::Uuid) -> anyhow::Result<()>;
 
-    /// Remove what the platform keeps for the project once its workers
-    /// are gone (on a cloud, the account its workers ran as). Idempotent.
-    async fn retire(&self, tenant: &str, project: uuid::Uuid) -> anyhow::Result<()>;
+    /// Everything this install holds that runs a project's workers,
+    /// whatever became of the project, found from what the platform
+    /// itself says is this install's (its label, its registry): what
+    /// [`Runner::kill_workers`] removes, project by project.
+    async fn held_workers(&self) -> anyhow::Result<Vec<HeldWorkers>>;
+
+    /// Remove what the platform keeps for the project beside what runs
+    /// (on a cloud, the account its workers and infra ran as).
+    /// Idempotent. A project's removal calls it once its workers are
+    /// gone; a database reset calls it first, since nothing lists what it
+    /// removes: a project whose retire failed still shows by what runs.
+    async fn retire(&self, project: uuid::Uuid) -> anyhow::Result<()>;
 
     /// Remove what the platform keeps running from `image` (a process,
     /// a service revision), for an image about to be deleted because
@@ -453,7 +430,6 @@ pub trait Runner: Send + Sync {
     async fn forget_image(&self, image: &str) -> anyhow::Result<()>;
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
     use parking_lot::Mutex;
@@ -498,11 +474,61 @@ pub mod fake {
     pub struct FakeRunner {
         pub base_url: String,
         calls: Mutex<Vec<RunnerCall>>,
+        /// What `held_workers` answers; a kill takes its project's out.
+        held: Mutex<Vec<HeldWorkers>>,
+        /// Why `held_workers` fails, when set.
+        fail_held: Mutex<Option<String>>,
+        /// Projects whose `kill_workers` fails (recorded, nothing removed).
+        fail_kill: Mutex<Vec<uuid::Uuid>>,
+        /// Projects whose `retire` fails, each from its how-manieth call
+        /// on (0: every one).
+        fail_retire: Mutex<Vec<(uuid::Uuid, usize)>>,
+        /// Workers that start later: each is held once `held_workers` was
+        /// asked that many times.
+        starting: Mutex<Vec<(u32, HeldWorkers)>>,
+        listings: Mutex<u32>,
     }
 
     impl FakeRunner {
         pub fn new(base_url: impl Into<String>) -> Self {
-            Self { base_url: base_url.into(), calls: Mutex::new(Vec::new()) }
+            Self {
+                base_url: base_url.into(),
+                calls: Mutex::new(Vec::new()),
+                held: Mutex::new(Vec::new()),
+                fail_held: Mutex::new(None),
+                fail_kill: Mutex::new(Vec::new()),
+                fail_retire: Mutex::new(Vec::new()),
+                starting: Mutex::new(Vec::new()),
+                listings: Mutex::new(0),
+            }
+        }
+
+        /// Make the platform hold `name`, running `project`'s workers.
+        pub fn hold(&self, project: uuid::Uuid, name: &str) {
+            self.held.lock().push(HeldWorkers { project, name: name.to_string(), delete_by_hand: format!("delete-service {name}") });
+        }
+
+        /// Make every `held_workers` fail with `why`.
+        pub fn fail_held_workers_with(&self, why: &str) {
+            *self.fail_held.lock() = Some(why.to_string());
+        }
+
+        /// Make the platform hold `name`, running `project`'s workers,
+        /// once `held_workers` was asked `listings` times: a worker
+        /// something else starts meanwhile.
+        pub fn hold_after(&self, listings: u32, project: uuid::Uuid, name: &str) {
+            self.starting.lock().push((listings, HeldWorkers { project, name: name.to_string(), delete_by_hand: format!("delete-service {name}") }));
+        }
+
+        /// Make every `retire` of `project` fail once `after` of them
+        /// went through (0: every one).
+        pub fn fail_retires_of(&self, project: uuid::Uuid, after: usize) {
+            self.fail_retire.lock().push((project, after));
+        }
+
+        /// Make every `kill_workers` of `project` fail.
+        pub fn fail_kills_of(&self, project: uuid::Uuid) {
+            self.fail_kill.lock().push(project);
         }
 
         pub fn calls(&self) -> Vec<RunnerCall> {
@@ -532,12 +558,40 @@ pub mod fake {
             self.calls.lock().push(RunnerCall::LetFrontGo { project });
             Ok(())
         }
-        async fn kill_workers(&self, _tenant: &str, project: uuid::Uuid) -> anyhow::Result<()> {
+        async fn kill_workers(&self, project: uuid::Uuid) -> anyhow::Result<()> {
             self.calls.lock().push(RunnerCall::KillWorkers { project });
+            if self.fail_kill.lock().contains(&project) {
+                anyhow::bail!("killing the workers of {project} failed");
+            }
+            self.held.lock().retain(|h| h.project != project);
             Ok(())
         }
-        async fn retire(&self, _tenant: &str, project: uuid::Uuid) -> anyhow::Result<()> {
-            self.calls.lock().push(RunnerCall::Retire { project });
+        async fn held_workers(&self) -> anyhow::Result<Vec<HeldWorkers>> {
+            if let Some(why) = self.fail_held.lock().clone() {
+                anyhow::bail!(why);
+            }
+            let asked = {
+                let mut listings = self.listings.lock();
+                let asked = *listings;
+                *listings += 1;
+                asked
+            };
+            let mut starting = self.starting.lock();
+            let mut held = self.held.lock();
+            held.extend(starting.iter().filter(|(after, _)| *after <= asked).map(|(_, h)| h.clone()));
+            starting.retain(|(after, _)| *after > asked);
+            Ok(held.clone())
+        }
+        async fn retire(&self, project: uuid::Uuid) -> anyhow::Result<()> {
+            let before = {
+                let mut calls = self.calls.lock();
+                let before = calls.iter().filter(|c| **c == RunnerCall::Retire { project }).count();
+                calls.push(RunnerCall::Retire { project });
+                before
+            };
+            if self.fail_retire.lock().iter().any(|(p, after)| *p == project && before >= *after) {
+                anyhow::bail!("retiring {project} failed");
+            }
             Ok(())
         }
         async fn forget_image(&self, image: &str) -> anyhow::Result<()> {

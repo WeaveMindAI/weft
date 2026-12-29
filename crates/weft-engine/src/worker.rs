@@ -60,7 +60,7 @@ use crate::plan::{ProgramTables, RunGate, Unready};
 
 /// Who may call this worker's own endpoints (`/_weft/...`): weft, which
 /// presents the project's key (`ProjectSecret::worker_door_key`) as its
-/// bearer in [`weft_platform_traits::WORKER_AUTH_HEADER`]. Anybody may
+/// bearer in [`weft_process::WORKER_AUTH_HEADER`]. Anybody may
 /// reach the worker itself (its callers do, straight).
 #[derive(Clone)]
 pub struct WeftCredential(Arc<Vec<u8>>);
@@ -77,9 +77,9 @@ impl WeftCredential {
     /// endpoints.
     pub fn admits_headers(&self, headers: &HeaderMap) -> bool {
         let presented = headers
-            .get(weft_platform_traits::WORKER_AUTH_HEADER)
+            .get(weft_process::WORKER_AUTH_HEADER)
             .and_then(|v| v.to_str().ok())
-            .and_then(weft_platform_traits::worker_auth_key)
+            .and_then(weft_process::worker_auth_key)
             .and_then(|v| hex::decode(v).ok());
         presented.is_some_and(|p| weft_core::signed_token::constant_time_eq(&p, &self.0))
     }
@@ -87,9 +87,9 @@ impl WeftCredential {
 
 
 /// This worker's identity for its calls to the broker, from
-/// `WEFT_WORKER_IDENTITY` (`weft_platform_gcp::identity_from_env`).
-pub fn identity_from_env() -> Result<Arc<dyn weft_platform_traits::IdentityTokens>> {
-    weft_platform_gcp::identity_from_env("WEFT_WORKER_IDENTITY")
+/// `WEFT_WORKER_IDENTITY` (`weft_process::ProcessIdentity`).
+pub fn identity_from_env() -> Result<Arc<dyn weft_process::IdentityTokens>> {
+    Ok(weft_process::ProcessIdentity::from_env(weft_process::worker::IDENTITY_ENV)?.tokens())
 }
 
 /// What starts a worker, besides its catalog and its broker clients.
@@ -1284,14 +1284,14 @@ pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config
     // The line is held open while runs are driven (the line watch) and
     // while records wait to be written (the writer's own calls); idle, it
     // closes as any line does, and the door's copy of its triggers reads
-    // the broker until it is back (`weft_task_store::held_copy`).
+    // the broker until it is back (`weft_task_wire::held_copy`).
     let worker = new_worker(catalog, clients, &config, door.clone());
     // The door ticks while this worker owns anything on record: a run it
     // drives that does more than wait outside, or a record still on its
     // way. With only waiting runs, it vouches for the worker until the
     // earliest of their waits gives up, and sleeps. It ticks on the io
     // runtime, apart from the threads node bodies run on.
-    let lease = weft_core::time_scale::scaled_secs(weft_task_store::worker_door::WORKER_LEASE_SECS);
+    let lease = weft_core::time_scale::scaled_secs(weft_task_wire::worker_door::WORKER_LEASE_SECS);
     let under_way = worker.clone();
     door.start_ticks(&worker.clients.io, Box::new(move || under_way.under_way(lease)));
     // It lives as long as the process.
@@ -1337,9 +1337,9 @@ pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config
 
 /// Mark an answer as this worker's, whatever its status, so weft never
 /// mistakes the program's own 404 for a worker that is gone.
-// SYNC: WORKER_ANSWER_HEADER <-> crates/weft-platform-traits/src/runner.rs
+// SYNC: WORKER_ANSWER_HEADER <-> crates/weft-process/src/worker.rs
 pub(crate) async fn mark_worker_answer(mut answer: Response) -> Response {
-    answer.headers_mut().insert(weft_platform_traits::WORKER_ANSWER_HEADER, axum::http::HeaderValue::from_static("1"));
+    answer.headers_mut().insert(weft_process::WORKER_ANSWER_HEADER, axum::http::HeaderValue::from_static("1"));
     answer
 }
 
@@ -1820,7 +1820,7 @@ impl Worker {
     /// Put `fire` in its trigger's queue, waiting on `on` for `reason`:
     /// the install's drain hands it back once it can become a run, after
     /// a backoff or on what it waits on
-    /// (`weft_task_store::parked_fires::Turn::next`).
+    /// (`weft_task_wire::parked_fires::Turn::next`).
     async fn park_fire(
         &self,
         fire: &weft_core::door_fire::DoorFire,
@@ -1828,7 +1828,7 @@ impl Worker {
         on: weft_core::door_fire::WaitsOn,
     ) -> Result<weft_core::door_fire::Fired, Response> {
         use weft_core::door_fire::Fired;
-        let parked = weft_task_store::parked_fires::waiting(fire.fire_id, fire.payload.clone(), fire.caller.clone(), fire.attempts, on, &reason);
+        let parked = weft_task_wire::parked_fires::waiting(fire.fire_id, fire.payload.clone(), fire.caller.clone(), fire.attempts, on, &reason);
         let parked = self.door.broker().park_fire(&fire.token, &parked, fire.held_by.as_deref()).await.map_err(|e| {
             tracing::error!(target: "weft_engine::door", token = %fire.token, error = %format!("{e:#}"), "a fire could not be put in its trigger's queue");
             (StatusCode::SERVICE_UNAVAILABLE, "the fire could not be queued; try again in a moment").into_response()
@@ -1915,10 +1915,10 @@ mod tests {
         assert!(!door.admits_headers(&headers), "no bearer");
         headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {key}").parse().unwrap());
         assert!(!door.admits_headers(&headers), "a caller's own Authorization is the program's, never the door's");
-        headers.insert(weft_platform_traits::WORKER_AUTH_HEADER, format!("Bearer {key}").parse().unwrap());
+        headers.insert(weft_process::WORKER_AUTH_HEADER, format!("Bearer {key}").parse().unwrap());
         assert!(door.admits_headers(&headers));
         let other = weft_core::caller_token::ProjectSecret::of(b"install", uuid::Uuid::from_u128(2)).worker_door_key();
-        headers.insert(weft_platform_traits::WORKER_AUTH_HEADER, format!("Bearer {other}").parse().unwrap());
+        headers.insert(weft_process::WORKER_AUTH_HEADER, format!("Bearer {other}").parse().unwrap());
         assert!(!door.admits_headers(&headers), "another project's key");
     }
 
@@ -2146,10 +2146,10 @@ mod tests {
         );
     }
 
-    fn cancel_heard(run_id: RunId) -> weft_task_store::pg_signal::Heard {
-        weft_task_store::pg_signal::Heard::Signal {
-            channel: weft_task_store::runs::CANCEL_CHANNEL,
-            payload: weft_task_store::runs::run_payload(uuid::Uuid::from_u128(1), run_id).into(),
+    fn cancel_heard(run_id: RunId) -> weft_task_wire::pg_signal::Heard {
+        weft_task_wire::pg_signal::Heard::Signal {
+            channel: weft_task_wire::runs::CANCEL_CHANNEL,
+            payload: weft_task_wire::runs::run_payload(uuid::Uuid::from_u128(1), run_id).into(),
         }
     }
 
@@ -2198,14 +2198,14 @@ mod tests {
             line.pushed.send(cancel_heard(driven)).unwrap();
             cancelled(&flag).await;
             assert_eq!(runs.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "a cancel of a run driven elsewhere asks nothing");
-            line.pushed.send(weft_task_store::pg_signal::Heard::Resumed).unwrap();
-            line.pushed.send(weft_task_store::pg_signal::Heard::Lost).unwrap();
+            line.pushed.send(weft_task_wire::pg_signal::Heard::Resumed).unwrap();
+            line.pushed.send(weft_task_wire::pg_signal::Heard::Lost).unwrap();
 
             let missed = weft_core::new_run_id();
             let _missed = worker.cancels.claim(missed).expect("a fresh run");
             let flag = _missed.flag.clone();
             runs.cancels.lock().unwrap().push(missed);
-            line.pushed.send(weft_task_store::pg_signal::Heard::Recheck).unwrap();
+            line.pushed.send(weft_task_wire::pg_signal::Heard::Recheck).unwrap();
             cancelled(&flag).await;
             assert_eq!(runs.asked.load(std::sync::atomic::Ordering::SeqCst), 2, "only the recheck asked again");
 
@@ -2244,14 +2244,14 @@ mod tests {
             *runs.answers.lock().unwrap() = vec![an_answer(ids[0], "a"), an_answer(ids[2], "c")];
             until("driving, the line is held open", || line.held.load(std::sync::atomic::Ordering::SeqCst) > 0).await;
 
-            line.pushed.send(weft_task_store::pg_signal::Heard::Recheck).unwrap();
+            line.pushed.send(weft_task_wire::pg_signal::Heard::Recheck).unwrap();
             let RunTold::Rechecked(answers) = told.recv().await.unwrap() else { panic!("the answers read once") };
             assert_eq!(answers.iter().map(|answer| (answer.run_id, answer.token.as_str())).collect::<Vec<_>>(), vec![(ids[0], "a"), (ids[2], "c")]);
             assert_eq!(runs.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "one read for the three runs");
 
-            let handed = |run| weft_task_store::pg_signal::Heard::Signal {
-                channel: weft_task_store::parked_fires::PARKED_FIRE_CHANNEL,
-                payload: weft_task_store::runs::run_payload(uuid::Uuid::from_u128(1), run).into(),
+            let handed = |run| weft_task_wire::pg_signal::Heard::Signal {
+                channel: weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL,
+                payload: weft_task_wire::runs::run_payload(uuid::Uuid::from_u128(1), run).into(),
             };
             line.pushed.send(handed(weft_core::new_run_id())).unwrap();
             line.pushed.send(handed(ids[1])).unwrap();

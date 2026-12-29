@@ -464,7 +464,7 @@ pub mod fake {
                             let (driving, seen) = (driving.clone(), seen.clone());
                             async move {
                                 *seen.lock() = headers
-                                    .get(weft_platform_traits::WORKER_AUTH_HEADER)
+                                    .get(weft_process::WORKER_AUTH_HEADER)
                                     .and_then(|v| v.to_str().ok())
                                     .map(str::to_string);
                                 axum::Json(serde_json::json!({ "driving": driving.load(std::sync::atomic::Ordering::SeqCst) }))

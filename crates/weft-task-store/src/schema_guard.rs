@@ -199,7 +199,7 @@ fn validate_groups(groups: &[&SchemaGroup]) -> anyhow::Result<()> {
 
 /// A plain SQL identifier (`[a-z_][a-z0-9_]*`): safe to splice into SQL
 /// and into the reset text an error prints.
-pub(crate) fn is_identifier(name: &str) -> bool {
+pub fn is_identifier(name: &str) -> bool {
     !name.is_empty()
         && name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
@@ -303,7 +303,6 @@ fn fingerprint(group: &SchemaGroup) -> String {
 /// database carries. Two lists that would build two different databases
 /// never share it, which is what a test's template database is named by
 /// (`crate::db::testing::with_groups`).
-#[cfg(any(test, feature = "test-helpers"))]
 pub(crate) fn build_fingerprint(groups: &[&SchemaGroup]) -> String {
     let mut hasher = Sha256::new();
     let mut part = |text: &str| {
@@ -492,8 +491,8 @@ pub struct BuiltBeforeTheHistory;
 
 impl BuiltBeforeTheHistory {
     /// What is wrong, without the way out.
-    pub const WHAT: &'static str = "this database was built by an older weft (from before runs were renamed, \
-         or before it moved off Kubernetes), and its tables cannot be carried forward.";
+    pub const WHAT: &'static str =
+        "this database was built by an older weft (from before runs were renamed), and its tables cannot be carried forward.";
 }
 
 impl std::fmt::Display for BuiltBeforeTheHistory {
@@ -582,8 +581,10 @@ async fn wipe_and_expand_under_lock(pool: &Pool, groups: &[&SchemaGroup], migrat
 }
 
 /// Why [`rebuild_from_before_the_history`] wipes nothing on a database at
-/// `found`: every epoch but [`Epoch::Older`].
-fn nothing_to_wipe(found: &Epoch) -> Option<String> {
+/// `found`: every epoch but [`Epoch::Older`]. A caller that has work to do
+/// before the wipe asks first, so it does none of it for a database that
+/// will not be wiped.
+pub fn nothing_to_wipe(found: &Epoch) -> Option<String> {
     let what = match found {
         Epoch::Older => return None,
         Epoch::Empty => "it holds nothing of weft's yet, and the boot builds it as it is".to_string(),
@@ -692,7 +693,7 @@ where
 /// How long a release's schema work waits for one table lock before it
 /// gives way to the writes queued behind it, and how long, in all, it keeps
 /// trying again before the boot fails naming the contention.
-pub(crate) const LOCK_WAIT: &str = "5s";
+pub const LOCK_WAIT: &str = "5s";
 const CONTENDED_FIRST: std::time::Duration = std::time::Duration::from_millis(500);
 const CONTENDED_LONGEST: std::time::Duration = std::time::Duration::from_secs(10);
 const CONTENDED_FOR: std::time::Duration = std::time::Duration::from_secs(180);

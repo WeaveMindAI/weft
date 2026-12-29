@@ -1164,10 +1164,10 @@ pub(crate) async fn mint_and_exchange(
     let private_key = values.get("private_key").ok_or_else(|| {
         AccessError::Invalid("a mint_jwt access stores its key under 'private_key'".into())
     })?;
-    let key = weft_core::jwt::EncodingKey::from_rsa_pem(private_key.as_bytes())
+    let key = weft_jwt::EncodingKey::from_rsa_pem(private_key.as_bytes())
         .map_err(|e| AccessError::Invalid(format!("the pasted private key is not RSA PEM: {e}")))?;
-    let jwt = weft_core::jwt::encode(
-        &weft_core::jwt::Header::new(weft_core::jwt::Algorithm::RS256),
+    let jwt = weft_jwt::encode(
+        &weft_jwt::Header::new(weft_jwt::Algorithm::RS256),
         &Value::Object(claim_map),
         &key,
     )

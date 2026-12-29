@@ -41,8 +41,8 @@ use crate::now_unix;
 use crate::wait_tracker::{DeliveryGate, WaitTracker};
 use weft_journal::{RunEvent, JournalClient};
 
-use weft_task_store::tasks as task_store;
-use weft_task_store::{InfraReader, TaskKind, TaskStoreClient};
+use weft_task_wire::tasks as task_store;
+use weft_task_wire::{InfraReader, TaskKind, TaskStoreClient};
 
 /// How often a run that `stop_tagged` reached warns while it waits for
 /// its own stop to land.
@@ -115,7 +115,7 @@ pub struct EngineClients {
     /// (deadlines, polling intervals). Production passes the
     /// real clock; layer-3 tests pass `FakeClock` so deadlines
     /// can be exercised without burning real wall-clock seconds.
-    pub clock: Arc<dyn weft_platform_traits::Clock>,
+    pub clock: Arc<dyn weft_process::Clock>,
     /// Worker-side storage data path (`ctx.storage(...)`): the
     /// lazily-ensured box endpoint + ensure-then-retry policy.
     /// Production: `crate::storage::WorkerStorage`; tests inject a
@@ -160,11 +160,11 @@ pub struct ProcessSettings {
 impl ProcessSettings {
     /// The writer's settings (`WriterSettings::from_env`), the shared idle
     /// window and where the worker's needs come from, which every
-    /// platform sets (`weft_platform_traits::SHARED_IDLE_ENV`,
+    /// platform sets (`weft_core::workers::SHARED_IDLE_ENV`,
     /// `weft_core::needs::NEEDS_FROM_ENV`): a worker started without them
     /// was started wrong, and says so.
     pub fn from_env() -> anyhow::Result<Self> {
-        let env = weft_platform_traits::SHARED_IDLE_ENV;
+        let env = weft_core::workers::SHARED_IDLE_ENV;
         let raw = std::env::var(env).map_err(|_| anyhow::anyhow!("{env} is not set; the platform that started this worker sets it from the project's shared_idle_seconds"))?;
         let seconds: u64 = raw.trim().parse().map_err(|e| anyhow::anyhow!("{env} is not a whole number of seconds: {e}"))?;
         let env = weft_core::needs::NEEDS_FROM_ENV;
@@ -179,7 +179,7 @@ impl ProcessSettings {
 /// worker must hear them, and when the broker cuts the line open now
 /// (`weft_broker_client::line`'s module doc).
 pub trait WorkerLine: Send + Sync {
-    fn subscribe(&self) -> weft_task_store::pg_signal::Subscription;
+    fn subscribe(&self) -> weft_task_wire::pg_signal::Subscription;
     fn stay_open(&self) -> Box<dyn Send + Sync>;
     fn cut_at(&self) -> tokio::sync::watch::Receiver<Option<weft_broker_client::line::Cut>>;
     /// Replace the open line, missing nothing and telling nobody to look
@@ -192,7 +192,7 @@ impl WorkerLine for weft_broker_client::BrokerLink {
         Box::pin(weft_broker_client::BrokerLink::replace(self))
     }
 
-    fn subscribe(&self) -> weft_task_store::pg_signal::Subscription {
+    fn subscribe(&self) -> weft_task_wire::pg_signal::Subscription {
         weft_broker_client::BrokerLink::subscribe(self)
     }
 
@@ -209,7 +209,7 @@ impl WorkerLine for weft_broker_client::BrokerLink {
 /// and whose cut is what it sets in [`TestLine::cut`].
 #[cfg(test)]
 pub(crate) struct TestLine {
-    pub pushed: tokio::sync::broadcast::Sender<weft_task_store::pg_signal::Heard>,
+    pub pushed: tokio::sync::broadcast::Sender<weft_task_wire::pg_signal::Heard>,
     /// How many holds are taken right now.
     pub held: Arc<std::sync::atomic::AtomicUsize>,
     pub cut: tokio::sync::watch::Sender<Option<weft_broker_client::line::Cut>>,
@@ -245,7 +245,7 @@ impl WorkerLine for TestLine {
         })
     }
 
-    fn subscribe(&self) -> weft_task_store::pg_signal::Subscription {
+    fn subscribe(&self) -> weft_task_wire::pg_signal::Subscription {
         self.pushed.subscribe().into()
     }
 
@@ -298,7 +298,7 @@ impl EngineClients {
             infra: crate::held::HeldInfra::new(crate::record_first::RecordFirst::new(broker_infra, writer.clone()), &link),
             infra_state: weft_broker_client::BrokerInfraStateClient::new(link.clone()),
             project: weft_broker_client::BrokerProjectClient::new(link.clone()),
-            clock: Arc::new(weft_platform_traits::clock::SystemClock),
+            clock: Arc::new(weft_process::clock::SystemClock),
             storage: crate::record_first::RecordFirst::new(broker_storage, writer.clone()),
             access_broker: crate::held::HeldAccess::new(crate::record_first::RecordFirst::new(broker_access, writer.clone()), &link),
             steering: crate::record_first::RecordFirst::new(steering, writer.clone()),
@@ -641,9 +641,7 @@ impl AccessBroker for weft_broker_client::client::BrokerAccessClient {
 
 /// Hand-rolled fake `AccessBroker`: connections in one map, every
 /// resolve/release recorded in one append-only log each.
-// Gated to `test` only (not `test-helpers`): the sole consumers are this
-// crate's own tests. Widen to `test-helpers` if a downstream crate ever needs
-// it, matching the other engine fakes.
+// Gated to `test`: the sole consumers are this crate's own tests.
 #[cfg(test)]
 pub struct FakeAccessBroker {
     /// Connections by connection id: the handoff response to answer.
@@ -2756,7 +2754,7 @@ impl RunnerHandle {
 
     /// Ask for the signal of wait `token` to be withdrawn.
     async fn withdraw(&self, token: String) -> WeftResult<()> {
-        let payload = serde_json::to_value(weft_task_store::WithdrawSignalPayload { run_id: self.run_id, token: token.clone() })
+        let payload = serde_json::to_value(weft_task_wire::WithdrawSignalPayload { run_id: self.run_id, token: token.clone() })
             .map_err(|e| WeftError::Suspension(format!("withdrawing wait {token} failed: {e}")))?;
         self.clients
             .tasks
@@ -4167,7 +4165,7 @@ async fn enqueue_register_signal_task(
         "{}/{}/{}/{}/{}",
         run_id, node_id, frames_key, is_resume, wait_index,
     );
-    let payload = serde_json::to_value(weft_task_store::RegisterSignalPayload {
+    let payload = serde_json::to_value(weft_task_wire::RegisterSignalPayload {
         run_id,
         node_id: node_id.to_string(),
         frames: frames.clone(),
@@ -4249,7 +4247,7 @@ const ENDPOINT_WAITING_BREADCRUMB: std::time::Duration = std::time::Duration::fr
 async fn wait_until_routable(
     url: &str,
     name: &str,
-    clock: &dyn weft_platform_traits::clock::Clock,
+    clock: &dyn weft_process::clock::Clock,
     cancel: &CancellationFlag,
     say: &(dyn Fn(String) + Send + Sync),
 ) -> WeftResult<()> {
@@ -4300,7 +4298,7 @@ async fn wait_until_routable(
 /// it.
 async fn wait_until_answering<F, Fut>(
     address: &str,
-    clock: &dyn weft_platform_traits::clock::Clock,
+    clock: &dyn weft_process::clock::Clock,
     cancel: &CancellationFlag,
     name: &str,
     say: &(dyn Fn(String) + Send + Sync),
@@ -4663,7 +4661,7 @@ mod runner_tests {
         calls: std::sync::Mutex<Vec<serde_json::Value>>,
     }
     #[async_trait]
-    impl weft_task_store::TaskStoreClient for ProgramTasks {
+    impl weft_task_wire::TaskStoreClient for ProgramTasks {
         async fn enqueue_dedup(&self, t: task_store::NewTask) -> anyhow::Result<task_store::DedupOutcome> {
             assert_eq!(t.kind, TaskKind::ProgramCall, "only program calls here");
             self.calls.lock().unwrap().push(t.payload);
@@ -5541,7 +5539,7 @@ mod runner_tests {
 /// caller (success is success either way).
 pub async fn apply_via_supervisor(
     infra_state: &dyn InfraStateClient,
-    clock: &dyn weft_platform_traits::Clock,
+    clock: &dyn weft_process::Clock,
     project_id: uuid::Uuid,
     place: &str,
     instance: Option<&weft_core::instance::InstanceId>,
@@ -5606,7 +5604,7 @@ mod infra_apply_tests {
     use super::*;
     use std::collections::VecDeque;
     use weft_broker_client::protocol::{InfraWaitApplyResponse, LifecycleOutcome};
-    use weft_platform_traits::clock::FakeClock;
+    use weft_process::clock::FakeClock;
 
     struct ApplyState {
         clock: Arc<FakeClock>,
@@ -6368,7 +6366,7 @@ mod endpoint_tests {
     use std::sync::Arc;
 
     use weft_core::CancellationFlag;
-    use weft_platform_traits::clock::FakeClock;
+    use weft_process::clock::FakeClock;
 
     /// A sink the tests ignore. The one test that cares about
     /// breadcrumbs collects them instead.

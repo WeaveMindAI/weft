@@ -13,7 +13,6 @@
 //!   - `images`: building images and keeping them.
 //!   - `needs`: what the machine workers run on lacks of what nodes need.
 //!   - `alarm`: waking a role at a time.
-//!   - `identity`: who is calling, on every internal call.
 //!   - `roles`: weft's own roles and where each one runs.
 //!   - `config`: the install's one config file.
 //!   - `object_store`: files.
@@ -23,20 +22,19 @@
 //!   - `holders`: what holders hear, and how a dead one is noticed.
 //!   - `news`: telling the install's other copies what happened to a run,
 //!     without the database.
-//!   - `clock`: time, abstracted so tests advance it deterministically.
 //!   - `unit_agent`: what weft asks the agent beside an infra unit.
 //!
-//! Test builds enable the `test-helpers` feature to also pull in the
-//! fakes; the gate keeps them out of release binaries.
+//! What every process stands on, a worker included (the clock, who is
+//! calling, the role names), is `weft-process`: no worker links this
+//! crate. Each trait's fake sits beside it, always compiled, for the tests
+//! of every crate that takes the trait.
 
 pub mod alarm;
-pub mod clock;
 pub mod config;
 pub mod domains;
 pub mod frontends;
 pub mod holder_pool;
 pub mod holders;
-pub mod identity;
 pub mod images;
 pub mod infra_host;
 pub mod needs;
@@ -47,23 +45,22 @@ pub mod runner;
 pub mod unit_agent;
 
 pub use alarm::{Alarm, Delivery, Wake, WakeCall, WakeQueue, WakeRefusal};
-pub use clock::{Clock, SystemClock};
 pub use config::{InstallConfig, PlatformConfig};
-pub use identity::{CallerIdentity, FixedToken, IdentityRefused, IdentityTokens, Principal};
 pub use domains::DomainHosting;
 pub use frontends::{FrontendHosting, FrontendSite, HostedFrontend};
 pub use holder_pool::HolderPool;
 pub use holders::{AlarmLiveness, HeldCheck, HolderHeard, HolderLiveness, HolderNews, HolderNote, OneProcessHolds, HELD_CHECK_PATH};
 pub use images::{BuildHandle, BuildRequest, BuildStatus, ImageBuilder, ImageDeleted, Staging};
-pub use infra_host::{EndpointAt, InfraHost, RestartCause, UnitObservation, UnitRestart, UnitRunState};
+pub use infra_host::{EndpointAt, HeldCopies, Holding, InfraHost, RestartCause, UnitObservation, UnitRestart, UnitRunState, Unread};
+pub use infra_host::refuse_unlisted;
 pub use needs::MachineNeeds;
 pub use news::{Listening, MayMiss, News, NewsHeard, NewsKind, RunNews};
 pub use object_store::{
     object_store_for, CopyProgress, GetLink, ObjectEntry, ObjectStore, ObjectStoreConfig, PresignAudience,
     S3ObjectStore, SharedObjectStore, Unfollowed,
 };
-pub use roles::{CoreRole, Placement, RoleAddresses, RolePlacement, Vantage};
-pub use runner::{event_waits_on, taken, HandOverNotTaken, NotTaken, worker_auth_key, worker_auth_value, Patience, PortTaken, ProjectFolders, Runner, WorkerCall, WorkerEndpoint, WorkerStarting, WorkerTarget, WorkerWontStart, WORKER_ANSWER_HEADER, WORKER_AUTH_HEADER, WORKER_PORT_TAKEN_EXIT, WORKER_PORT_TAKEN_LINE};
+pub use roles::{Placement, RoleAddresses, RolePlacement, Vantage};
+pub use runner::{event_waits_on, taken, HandOverNotTaken, HeldWorkers, NotTaken, Patience, PortTaken, ProjectFolders, Runner, WorkerCall, WorkerEndpoint, WorkerStarting, WorkerTarget, WorkerWontStart};
 // A worker target carries its levers, so they are this crate's words too.
 pub use weft_core::workers::{WorkerOverrides, WorkerSettings, WorkersResponse, MAX_QUEUE_WAIT_ENV, MAX_RUNS_AT_ONCE_ENV, SHARED_IDLE_ENV};
 
@@ -72,27 +69,15 @@ pub use weft_core::workers::{WorkerOverrides, WorkerSettings, WorkersResponse, M
 /// alert ([`InstallConfig::alert_after`]), and keeps it out of the
 /// process's ordinary log.
 pub const ALERT_TARGET: &str = "weft_alert";
-#[cfg(any(test, feature = "test-helpers"))]
+
 pub use alarm::fake::FakeAlarm;
-#[cfg(any(test, feature = "test-helpers"))]
-pub use clock::FakeClock;
-#[cfg(any(test, feature = "test-helpers"))]
 pub use domains::fake::FakeDomainHosting;
-#[cfg(any(test, feature = "test-helpers"))]
 pub use frontends::fake::{FakeFrontendHosting, FrontendCall};
-#[cfg(any(test, feature = "test-helpers"))]
 pub use holder_pool::fake::FakeHolderPool;
-#[cfg(any(test, feature = "test-helpers"))]
 pub use holders::fake::FakeHolderNews;
-#[cfg(any(test, feature = "test-helpers"))]
 pub use images::FakeImageBuilder;
-#[cfg(any(test, feature = "test-helpers"))]
 pub use news::fake::FakeNews;
-#[cfg(any(test, feature = "test-helpers"))]
 pub use object_store::fake::{FakeCall as ObjectStoreFakeCall, FakeObjectStore};
-#[cfg(any(test, feature = "test-helpers"))]
 pub use runner::fake::{FakeProjectFolders, FakeRunner, RunnerCall};
-#[cfg(any(test, feature = "test-helpers"))]
 pub use needs::fake::FakeMachineNeeds;
-#[cfg(any(test, feature = "test-helpers"))]
 pub use infra_host::fake::{FakeInfraHost, HostCall};

@@ -749,6 +749,15 @@ this install takes an operator key; for a target, `weft login <target>`;
 for this machine's own install, the CLI sends the key in its secrets.env,
 which `./setup.sh` writes``.
 
+If you call a cloud install with a key it does not know, it counts that
+against the address you call from. After 30 of them in one minute, every
+call from that address gets `429` with `Retry-After` until the minute ends,
+even one with a right key, so a key cannot be found by trying. A key the
+install knows is never counted. Calls from the install's own machine are
+never counted either, so a script of yours with an old key cannot lock the
+CLI or the editor out of a local install. This count is kept apart from the one for wrong tokens on the
+addresses other people call, so neither blocks the other.
+
 This key lives in `secrets.env`, not in the install's database, so `weft
 token ls` does not list it and `weft token revoke` cannot retire it. If you
 want a new one, delete its line from `secrets.env` and run `./setup.sh`
@@ -885,6 +894,9 @@ runs sits behind one of them.
 | `FrontendHosting` | Where a project's frontend runs, when the install hosts it |
 | `DomainHosting` | What stands in front of the install's own domains and holds their certificates |
 | `HolderPool` | How many holders run, for the triggers that keep a connection open |
+
+`CallerIdentity` and `IdentityTokens` live in `crates/weft-process`, because a
+worker uses them too.
 
 Files go through one more trait, `ObjectStore`. If your platform's store
 speaks S3 and you can hand it a key pair, you implement nothing: the S3

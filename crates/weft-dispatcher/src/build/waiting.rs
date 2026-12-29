@@ -779,8 +779,8 @@ pub async fn wait_ended(state: &DispatcherState, project: uuid::Uuid, id: uuid::
         }
         loop {
             match heard.next().await? {
-                weft_task_store::pg_signal::Heard::Signal { channel, payload: p } if channel == VERSION_BUILD_ENDED_CHANNEL && *p == *payload => break,
-                weft_task_store::pg_signal::Heard::Recheck | weft_task_store::pg_signal::Heard::Resumed => break,
+                weft_task_wire::pg_signal::Heard::Signal { channel, payload: p } if channel == VERSION_BUILD_ENDED_CHANNEL && *p == *payload => break,
+                weft_task_wire::pg_signal::Heard::Recheck | weft_task_wire::pg_signal::Heard::Resumed => break,
                 _ => {}
             }
         }

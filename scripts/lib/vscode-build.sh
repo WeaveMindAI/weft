@@ -6,8 +6,7 @@
 # Sourced by bash 3.2 (macOS's setup.sh) as well as bash 5.
 
 # The shared graph webview lives in the sibling `packages/weft-graph`
-# package, consumed FROM SOURCE (one renderer for the extension and the
-# website). It has no install of its own; the extension bundles it
+# package, consumed FROM SOURCE. It has no install of its own; the extension bundles it
 # through vite's `resolve.dedupe` (its bare deps resolve to the
 # extension's node_modules). svelte-check (check:webview) needs the same
 # redirect, so the package's node_modules points at the extension's

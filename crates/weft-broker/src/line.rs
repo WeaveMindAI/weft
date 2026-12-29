@@ -28,8 +28,8 @@ use tokio::sync::mpsc;
 
 use weft_broker_client::line::server::{self, Follower};
 use weft_broker_client::line::{Notice, ACCESS_CHANNEL, CANCEL_CHANNEL, INFRA_STATUS_CHANNEL, LINE_PATH, PARKED_FIRE_CHANNEL, TRIGGERS_CHANNEL};
-use weft_platform_traits::identity::Principal;
-use weft_task_store::pg_signal::{Heard, Subscription};
+use weft_process::identity::Principal;
+use weft_task_wire::pg_signal::{Heard, Subscription};
 
 use crate::state::BrokerState;
 
@@ -283,7 +283,7 @@ mod tests {
     use axum::routing::post;
     use weft_broker_client::line::{BrokerCall, CallWait, Twice};
     use weft_broker_client::{BrokerLink, TokenSource};
-    use weft_task_store::pg_signal::Heard;
+    use weft_task_wire::pg_signal::Heard;
 
     /// A call to `path` of the test's broker, never sent twice.
     fn call(path: &'static str) -> BrokerCall {
@@ -293,7 +293,7 @@ mod tests {
     fn link(address: std::net::SocketAddr) -> BrokerLink {
         BrokerLink::new(
             format!("http://{address}"),
-            TokenSource::worker(StdArc::new(weft_platform_traits::FixedToken("t".into())), "w-1"),
+            TokenSource::worker(StdArc::new(weft_process::FixedToken("t".into())), "w-1"),
         )
     }
 
@@ -305,7 +305,7 @@ mod tests {
                 "/v1/echo",
                 post(|headers: HeaderMap, body: String| async move {
                     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                    format!("{body}|{}|{}", header("authorization"), header(weft_platform_traits::identity::REPLICA_HEADER))
+                    format!("{body}|{}|{}", header("authorization"), header(weft_process::identity::REPLICA_HEADER))
                 }),
             )
             .route(
@@ -337,7 +337,7 @@ mod tests {
         async fn body() {
             let release = StdArc::new(tokio::sync::Notify::new());
             let holding = StdArc::new(tokio::sync::Notify::new());
-            let stopping = weft_task_store::stopping::Stopping::new();
+            let stopping = weft_task_wire::stopping::Stopping::new();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             // `/v1/held` says when it is running, so the copy stops with it
@@ -368,7 +368,7 @@ mod tests {
                     let (api, closed) = (served.clone(), closed.clone());
                     let (first, stopping) = match lines.fetch_add(1, Ordering::SeqCst) {
                         0 => (true, stops.clone()),
-                        _ => (false, weft_task_store::stopping::Stopping::new()),
+                        _ => (false, weft_task_wire::stopping::Stopping::new()),
                     };
                     async move {
                         server::upgrade(ws).on_upgrade(move |socket| async move {
@@ -628,7 +628,7 @@ mod tests {
             // The link is held for the whole test: a line nobody holds closes.
             let link = link(address);
             let mut heard = link.subscribe();
-            async fn next(heard: &mut weft_task_store::pg_signal::Subscription) -> Heard {
+            async fn next(heard: &mut weft_task_wire::pg_signal::Subscription) -> Heard {
                 tokio::time::timeout(Duration::from_secs(10), heard.next()).await.expect("heard in time").expect("the line is up")
             }
             assert_eq!(next(&mut heard).await, Heard::Recheck);
@@ -667,7 +667,7 @@ mod tests {
             let _server = serve(listener, app).await;
             let link = link(address);
             let mut heard = link.subscribe();
-            async fn next(heard: &mut weft_task_store::pg_signal::Subscription) -> (Heard, bool) {
+            async fn next(heard: &mut weft_task_wire::pg_signal::Subscription) -> (Heard, bool) {
                 let heard_now = tokio::time::timeout(Duration::from_secs(10), heard.next()).await.expect("heard in time").expect("the line is up");
                 (heard_now, heard.listening())
             }
@@ -684,7 +684,7 @@ mod tests {
     async fn a_recheck_reaches_every_line_whatever_the_listener() {
         let (tx, rx) = tokio::sync::broadcast::channel(8);
         let listening = StdArc::new(AtomicBool::new(false));
-        let fanout = LineFanout::start(weft_task_store::pg_signal::Subscription::with_listening(rx, listening.clone()), None);
+        let fanout = LineFanout::start(weft_task_wire::pg_signal::Subscription::with_listening(rx, listening.clone()), None);
         let (line, mut heard) = mpsc::channel(8);
         let _following = fanout.follow("t", "p", line);
         async fn next(heard: &mut mpsc::Receiver<Notice>) -> Notice {

@@ -6,12 +6,9 @@ license.workspace = true
 repository.workspace = true
 
 # The translation layer's traits (one per platform capability), the
-# S3-compatible object store every platform shares, and the fakes behind
-# `test-helpers` so production builds don't link them.
-
-[features]
-default = []
-test-helpers = ["dep:parking_lot"]
+# S3-compatible object store every platform shares, and each trait's fake
+# beside it. Only weft's roles and the CLI link this crate, never a worker:
+# what a worker shares with them is `weft-process`.
 
 [dependencies]
 async-trait = { workspace = true }
@@ -24,6 +21,8 @@ bytes = { workspace = true }
 futures = { workspace = true }
 # The infra spec an `InfraHost` runs.
 weft-core = { workspace = true }
+# The clock, the caller's identity and the role names the traits speak in.
+weft-process = { workspace = true }
 uuid = { workspace = true }
 # `WorkerCall` is read off the HTTP call weft makes to a worker.
 reqwest = { workspace = true }
@@ -39,16 +38,11 @@ aws-sdk-s3 = { workspace = true }
 aws-smithy-http-client = { workspace = true }
 aws-credential-types = { workspace = true }
 aws-smithy-types = { workspace = true }
-# Fake-only lock. parking_lot's Mutex never poisons and lints cleanly
+# The fakes' lock. parking_lot's Mutex never poisons and lints cleanly
 # against accidental cross-await holding (vs std's Mutex which clippy
-# warns on but doesn't prevent). Behind the feature so production
-# builds don't pull it.
-parking_lot = { workspace = true, optional = true }
+# warns on but doesn't prevent).
+parking_lot = { workspace = true }
 weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-# The crate's own tests build the fakes (`cfg(test)`) without the feature.
-parking_lot = { workspace = true }

@@ -48,6 +48,11 @@ your nodes' displays.
 | `--display <node>` | Also lets it read one node's display, and press the buttons on it |
 | `--displays` | Every node display in the token's projects |
 
+One more flag widens a token instead of narrowing it. If you want the popup's
+**Clear all** to switch your triggers off as well as cancel what is waiting,
+mint the token with `--triggers-off`. Without it, Clear all cancels the waiting
+runs and leaves every trigger on.
+
 The display scope is the one that grants nothing by default, because a display
 can be a credential: a bridge showing a QR code to scan, a database showing the
 password it just minted.
@@ -57,6 +62,23 @@ password it just minted.
 **The popup** is the list. It shows whether each runtime is reachable, and
 splits what is waiting into triggers, which start a new run, and questions from
 runs already going.
+
+A question that arrives while the popup is closed gets a notification, and the
+number on the extension's icon counts the questions waiting. For both, the
+extension asks your runtime every 30 seconds, and only while you are using your
+browser: one of its windows has the focus, and a key was pressed or the pointer
+moved in the last minute. If you switch to another program it stops asking at
+once, and after a minute with no input it stops too, so a cloud install nobody
+is using can go to sleep. When you come back it asks straight away, which is
+when you hear about whatever arrived meanwhile. If it had asked less than 30
+seconds before, it waits for the timer, so switching windows back and forth
+never asks more often than every 30 seconds.
+
+Three browsers differ. Chrome stops as soon as the screen locks, and Firefox is
+not told about the lock, so it stops a minute after your last input. Firefox
+for Android has no windows to ask about and goes by your input alone. Safari
+cannot tell an extension whether anybody is there, so on Safari it asks when
+the browser starts and when you open the popup or the task page.
 
 It distinguishes two kinds of failure, and says which: a host you have not
 granted, and a host it could not reach. A popup that said "Connected" while a
@@ -99,9 +121,10 @@ the trigger stays so you can fire it again.
 
 ## What it can see
 
-It holds three permissions: storage for your tokens, notifications, and alarms
-for the poller behind them. No access to any site until you add a runtime, and
-the Firefox build declares that it collects nothing.
+It holds four permissions: storage for your tokens, notifications, alarms for
+the timer behind them, and idle, which is how it knows nobody is at the computer
+and stops asking. No access to any site until you add a runtime, and the Firefox
+build declares that it collects nothing.
 
 It talks to two addresses on your runtime: one that lists what is waiting, and
 one that answers. With an instance token it also talks to the instance's connect

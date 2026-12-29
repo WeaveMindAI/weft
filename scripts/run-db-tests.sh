@@ -86,17 +86,22 @@ else
   trap 'rm -rf "${built:-}" "${frozen:-}"; machine_lock_release_mine' EXIT
 fi
 
+# The tests seal and open credential rows, and there is no key to fall
+# back on: a throwaway one for this run, unless the shell names one.
+# SYNC: CREDENTIAL_ENCRYPTION_KEY <-> crates/weft-access-store/src/crypt.rs (KEY_ENV)
+if [ -z "${CREDENTIAL_ENCRYPTION_KEY:-}" ]; then
+  CREDENTIAL_ENCRYPTION_KEY="$(head -c 32 /dev/urandom | base64)"
+  export CREDENTIAL_ENCRYPTION_KEY
+fi
+
 echo "running against $DATABASE_URL"
 # Every crate in ONE nextest run: cargo builds them all at once, and
 # nextest runs every test of every test binary side by side (cargo test
 # runs the binaries one after another). Each test makes its own database,
 # so nothing they share needs them in order.
 # The whole workspace is BUILT every time, and the crate, file and name
-# narrow only what RUNS: a build of some crates alone turns on different
-# features of the crates under them (a `test-helpers` one crate's tests
-# ask for, `serve` on the task store), so cargo would compile a second
-# copy of most of the workspace instead of reusing the one every other
-# test run builds. The `db` profile adds the rest of the selection: only
+# narrow only what RUNS, so this run reuses what every other test run
+# builds instead of compiling a second copy of most of the workspace. The `db` profile adds the rest of the selection: only
 # the database tests.
 selection=""
 for crate in "${CRATES[@]}"; do

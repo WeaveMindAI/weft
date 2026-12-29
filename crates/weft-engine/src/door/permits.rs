@@ -25,7 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The variables the platform passes the two levers in
 /// ([`weft_platform_traits::WorkerSettings`]).
-pub use weft_platform_traits::{MAX_QUEUE_WAIT_ENV, MAX_RUNS_AT_ONCE_ENV};
+pub use weft_core::workers::{MAX_QUEUE_WAIT_ENV, MAX_RUNS_AT_ONCE_ENV};
 
 /// What one run is reckoned to hold, for the default number of permits: a
 /// worker takes as many runs at once as its memory holds of these.

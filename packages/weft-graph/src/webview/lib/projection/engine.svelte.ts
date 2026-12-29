@@ -56,9 +56,11 @@ const TEXT_CHANGED_UNDO_MESSAGE =
 const TYPING_FLUSH_MS = 250;
 
 /** A gesture's layout half: a PURE transform of the current layout text to the
- *  new layout text. The engine runs it against the right layout (the durable
- *  base for a layout-only gesture, the visible layout for a source gesture)
- *  and captures the diff, so the binding never reaches into engine state. */
+ *  new layout text. The engine runs it against the layout as it stands and
+ *  captures the diff, so the binding never reaches into engine state.
+ *  Whatever the transform needs from the layout (a parent's place, a node's
+ *  size) it reads from the text it is given: a box can be drawn somewhere
+ *  else than the layout has it (in a reorganised picture). */
 export type LayoutMutator = (layout: string) => string;
 
 /** One layer in the layout log: a chronological set of forward layout ops and
@@ -119,10 +121,6 @@ export class ProjectionEngine {
 	// must not be adopted (see applyExternalSource).
 	private outstandingPersists = 0;
 	private typingFlushTimer: ReturnType<typeof setTimeout> | null = null;
-	// Gesture transaction buffer: recordEdit calls inside `transaction(fn)`
-	// coalesce into ONE pending op + ONE history entry.
-	private txBuffer: Array<{ ops: EditOp[]; mutateLayout: LayoutMutator }> | null = null;
-
 	constructor(host: EngineHost, catalog: ProjectionCatalog, initial: Truth, layoutCode: string) {
 		this.host = host;
 		this.catalog = catalog;
@@ -172,13 +170,6 @@ export class ProjectionEngine {
 	private pushLayoutLayer(owner: string, ops: LayoutOp[], routed = false): void {
 		if (ops.length === 0) return;
 		this.layoutLog = [...this.layoutLog, routed ? { owner, ops, routed } : { owner, ops }];
-	}
-
-	/** Drop every layer owned by `owner` (a rejected source op). The visible
-	 *  layout re-derives without them; later layers are untouched. No persist:
-	 *  the base never held this layer, so disk is already correct. */
-	private dropLayoutLayers(owner: string): void {
-		this.layoutLog = this.layoutLog.filter(l => l.owner !== owner);
 	}
 
 	/** Apply a layout op batch as a durable change (an undo/redo replay, or a
@@ -268,12 +259,15 @@ export class ProjectionEngine {
 	 *  Keeps the log short and restores `base == visible` at rest, and is the
 	 *  ONE place a log layer's contribution becomes durable (persisted): a
 	 *  confirmed source op's position and a layout-only drag made while ops were
-	 *  in flight both reach disk here, never while still optimistic. Idempotent. */
+	 *  in flight both reach disk here, never while still optimistic. A log
+	 *  that came to nothing writes nothing. Idempotent. */
 	private maybeRebaseLayout(): void {
 		if (this.layoutLog.length === 0) return;
 		if (this.pendingOps.length > 0) return;
-		this.layoutBase = applyLayoutOps(this.layoutBase, this.layoutLog.flatMap(l => l.ops));
+		const folded = this.layoutCode;
 		this.layoutLog = [];
+		if (folded === this.layoutBase) return;
+		this.layoutBase = folded;
 		this.persistBase();
 	}
 
@@ -311,51 +305,32 @@ export class ProjectionEngine {
 
 	// ── Recording gestures ───────────────────────────────────────────────
 
-	/** Coalesce several recordEdit calls into one gesture (one pending op,
-	 *  one undo unit). Nested transactions flatten into the outermost. */
-	transaction(fn: () => void): void {
-		if (this.txBuffer) {
-			fn();
-			return;
-		}
-		const buffer: Array<{ ops: EditOp[]; mutateLayout: LayoutMutator }> = [];
-		this.txBuffer = buffer;
-		try {
-			fn();
-		} finally {
-			this.txBuffer = null;
-		}
-		if (buffer.length === 0) return;
-		// Compose the buffered layout mutators left-to-right into one.
-		const composed: LayoutMutator = (layout) => buffer.reduce((l, e) => e.mutateLayout(l), layout);
-		this.recordGesture(buffer.flatMap(e => e.ops), composed, undefined);
-	}
-
 	/** Record a user gesture. `ops` is the source half (empty = layout-only);
 	 *  `mutateLayout` is the PURE layout half: `(currentLayout) => newLayout`,
-	 *  run by the engine against the right layout (the durable base for a
-	 *  layout-only gesture, the visible layout for a source gesture).
-	 *  `typingKey` coalesces config typing into one op per field. */
-	recordEdit(ops: EditOp[], mutateLayout: LayoutMutator = (l) => l, typingKey?: string): void {
-		if (this.txBuffer) {
-			this.txBuffer.push({ ops, mutateLayout });
-			return;
-		}
-		this.recordGesture(ops, mutateLayout, typingKey);
+	 *  run by the engine against the layout as it stands.
+	 *  `typingKey` coalesces config typing into one op per field.
+	 *  `burst` names a layout-only gesture that comes in a row (each press
+	 *  of an arrow key on a box): it is saved like any other, and when the
+	 *  last undo step is a gesture of the same name, with nothing recorded
+	 *  since, it joins that step instead of adding one. */
+	recordEdit(ops: EditOp[], mutateLayout: LayoutMutator = (l) => l, typingKey?: string, burst?: string): void {
+		this.recordGesture(ops, mutateLayout, typingKey, burst);
 	}
 
-	/** Persist a layout-only change WITHOUT an undo entry. For positions the user
-	 *  did not author: an automatic re-flow (auto-organize triggered by a node
-	 *  resizing when live-display content arrives) is not a user action, so it must
-	 *  not pollute the undo stack (a streaming run would otherwise bury real
-	 *  edits under dozens of reflow frames). Routes through the SAME durable-layout
-	 *  primitive as `recordEdit`'s layout path, just skipping `pushHistory`. */
-	persistLayoutEdit(mutateLayout: LayoutMutator): void {
-		const before = this.layoutCode;
-		this.applyLayoutChange(diffLayoutOps(before, mutateLayout(before)));
+	/** Whether a layout-only gesture named `burst` would join the last
+	 *  undo step: that step is one of the same name, with nothing recorded
+	 *  since. For a gesture finished in two parts (a fold, then the view
+	 *  reorganised around it): the second is recorded only while it can
+	 *  still be part of the first. */
+	endsWithBurst(burst: string): boolean {
+		return this.burstStep(burst) !== undefined;
+	}
+	private burstStep(burst: string | undefined): HistoryEntry | undefined {
+		const last = this.undoStack[this.undoStack.length - 1];
+		return burst !== undefined && last?.kind === 'confirmed' && last.burst === burst && !last.source ? last : undefined;
 	}
 
-	private recordGesture(ops: EditOp[], mutateLayout: LayoutMutator, typingKey: string | undefined): void {
+	private recordGesture(ops: EditOp[], mutateLayout: LayoutMutator, typingKey: string | undefined, burst?: string): void {
 		// Layout-only gesture (drag, resize, collapse): no source op, no
 		// preflight (the logic lock gates source mutations only). It is durable
 		// (no round-trip can reject it). With no source op in flight it commits
@@ -369,7 +344,19 @@ export class ProjectionEngine {
 			// quiescent, else a COMMITTED layer) so this gesture and history
 			// replay can't drift. The returned inverse is the undo entry.
 			const inverse = this.applyLayoutChange(diffLayoutOps(before, mutateLayout(before)));
-			if (inverse) this.pushHistory({ seq: this.nextHistorySeq++, kind: 'confirmed', layout: inverse });
+			if (!inverse) return;
+			const last = this.burstStep(burst);
+			if (last?.kind === 'confirmed') {
+				// Undoing both is this gesture's inverse, then the earlier
+				// one's: where both set a key, the earlier one has the say.
+				const earlier = last.layout ?? [];
+				const key = (o: LayoutOp): string => (o.op === 'setView' ? 'view' : `${o.verb ?? ''} ${o.id}`);
+				const set = new Set(earlier.map(key));
+				this.undoStack = this.undoStack.slice(0, -1);
+				this.pushHistory({ ...last, layout: [...inverse.filter(o => !set.has(key(o))), ...earlier] });
+				return;
+			}
+			this.pushHistory({ seq: this.nextHistorySeq++, kind: 'confirmed', layout: inverse, ...(burst !== undefined ? { burst } : {}) });
 			return;
 		}
 
@@ -702,7 +689,7 @@ export class ProjectionEngine {
 				}
 				// The op confirmed: its forward layout layer STAYS in the log and
 				// becomes durable at the rebase below. Op ids are monotonic and
-				// never reused, and dropLayoutLayers only ever targets an op still
+				// never reused, and a discard only ever targets an op still
 				// in the queue, so a confirmed op's layer can never be dropped;
 				// no owner conversion is needed.
 				this.pendingOps = this.pendingOps.filter(x => x.id !== p.id);

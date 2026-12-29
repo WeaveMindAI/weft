@@ -13,8 +13,7 @@
 
 	// The node body's inline file renderer (`features.display`).
 	// `mode='media'` renders the file by its OWN mime type: an image
-	// inline, audio/video with a real player (Plyr, the same library
-	// the website's media views use), anything unplayable as the file
+	// inline, audio/video with a real player (Plyr), anything unplayable as the file
 	// card; a save button rides below whatever played. `mode='link'`
 	// renders the metadata + Download card only. A key-backed file
 	// loads its bytes from the SAME presigned store link a user
@@ -106,9 +105,7 @@
 	// element or source changes, torn down first so none ever leaks.
 	// Plyr touches `document` at MODULE LOAD, so it is imported
 	// dynamically inside the effect (browser-only by construction),
-	// with a cancelled flag guarding the async gap. Same pattern as
-	// the website's MediaPlayer, so both surfaces share one media
-	// idiom.
+	// with a cancelled flag guarding the async gap.
 	let playerEl = $state<HTMLAudioElement | HTMLVideoElement | null>(null);
 	$effect(() => {
 		void mediaUrl;

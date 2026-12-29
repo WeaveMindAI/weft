@@ -6,7 +6,6 @@ import {
 	renameLayoutSubtree,
 	applyLayoutOps,
 	diffLayoutOps,
-	computeContainmentFloors,
 	expandedOf,
 	expandedToWrite,
 	parseViewMode,
@@ -14,7 +13,7 @@ import {
 	removeLayoutEntry,
 	removeLayoutEntryEveryView,
 	SIMPLIFIED_LAYOUT_VERB,
-	type ContainmentItem,
+	type LayoutOp,
 } from './layout';
 
 describe('view mode header', () => {
@@ -202,64 +201,6 @@ describe('layout round-trips', () => {
 	});
 });
 
-describe('computeContainmentFloors', () => {
-	const defaults = { w: 280, h: 120 };
-	const margin = { right: 40, bottom: 40 };
-
-	it('floors a parent by a container child that overflows it (the loop-in-group bug)', () => {
-		const items: ContainmentItem[] = [
-			{ id: 'G', container: true, x: 0, y: 0, w: 500, h: 350 },
-			{ id: 'G.L', parentId: 'G', container: true, x: 60, y: 80, w: 600, h: 500 },
-			{ id: 'G.L.py', parentId: 'G.L', container: false, x: 60, y: 100, w: 280, h: 150 },
-		];
-		const floors = computeContainmentFloors(items, defaults, margin);
-		// The loop keeps its own (already sufficient) size.
-		expect(floors.get('G.L')).toEqual({ w: 600, h: 500 });
-		// The group grows to contain the loop: 60 + 600 + 40, 80 + 500 + 40.
-		expect(floors.get('G')).toEqual({ w: 700, h: 620 });
-	});
-
-	it('recursive: a deep child grows every ancestor', () => {
-		const items: ContainmentItem[] = [
-			{ id: 'A', container: true, x: 0, y: 0, w: 400, h: 300 },
-			{ id: 'A.B', parentId: 'A', container: true, x: 50, y: 50, w: 400, h: 300 },
-			{ id: 'A.B.c', parentId: 'A.B', container: false, x: 500, y: 400, w: 200, h: 100 },
-		];
-		const floors = computeContainmentFloors(items, defaults, margin);
-		expect(floors.get('A.B')).toEqual({ w: 740, h: 540 });
-		expect(floors.get('A')).toEqual({ w: 830, h: 630 });
-	});
-
-	it('a parent already large enough keeps its saved size', () => {
-		const items: ContainmentItem[] = [
-			{ id: 'G', container: true, x: 0, y: 0, w: 1000, h: 800 },
-			{ id: 'G.n', parentId: 'G', container: false, x: 100, y: 100, w: 200, h: 100 },
-		];
-		expect(computeContainmentFloors(items, defaults, margin).get('G')).toEqual({ w: 1000, h: 800 });
-	});
-
-	it('unknown child sizes fall back to defaults; empty containers keep their size', () => {
-		const items: ContainmentItem[] = [
-			{ id: 'G', container: true, x: 0, y: 0, w: 300, h: 100 },
-			{ id: 'G.n', parentId: 'G', container: false, x: 0, y: 0 },
-			{ id: 'E', container: true, x: 0, y: 0, w: 500, h: 350 },
-		];
-		const floors = computeContainmentFloors(items, defaults, margin);
-		expect(floors.get('G')).toEqual({ w: 320, h: 160 });
-		expect(floors.get('E')).toEqual({ w: 500, h: 350 });
-	});
-
-	it('a malformed parent cycle terminates with the nodes own sizes', () => {
-		const items: ContainmentItem[] = [
-			{ id: 'A', parentId: 'B', container: true, x: 0, y: 0, w: 400, h: 300 },
-			{ id: 'B', parentId: 'A', container: true, x: 0, y: 0, w: 400, h: 300 },
-		];
-		const floors = computeContainmentFloors(items, defaults, margin);
-		expect(floors.get('A')!.w).toBeGreaterThanOrEqual(400);
-		expect(floors.get('B')!.w).toBeGreaterThanOrEqual(400);
-	});
-});
-
 describe('the one layout writer (parse-modify-serialize)', () => {
 	it('diff + apply round-trips a CLEARED size (undo of a resize restores no-explicit-size)', () => {
 		const before = 'L @layout 5 5 600x500';
@@ -358,5 +299,45 @@ describe('expandedToWrite: what the layout entry keeps', () => {
 		const entry = parseLayoutCode(written).g;
 		expect(entry.expanded).toBeUndefined();
 		expect(expandedOf(entry.expanded, { anonymous: true })).toBe(true);
+	});
+});
+
+describe('applyLayoutOps on a large batch', () => {
+	const many = 300;
+	const layout = Array.from({ length: many }, (_, i) => `n${i} @layout ${i * 10} ${i * 7} 200x100 expanded`).join('\n')
+		+ '\n@view simplified\n'
+		+ Array.from({ length: many }, (_, i) => `n${i} @slayout ${i} ${i}`).join('\n') + '\n';
+	const ops: LayoutOp[] = [];
+	for (let i = 0; i < many; i++) {
+		ops.push({ op: 'setEntry', id: `n${i}`, entry: { x: i * 3, y: i * 5 } });
+		if (i % 7 === 0) ops.push({ op: 'removeEntry', id: `n${i}`, verb: SIMPLIFIED_LAYOUT_VERB });
+		if (i % 50 === 0) ops.push({ op: 'setView', mode: i % 100 === 0 ? 'builder' : 'simplified' });
+		if (i % 11 === 0) ops.push({ op: 'setEntry', id: `new${i}`, entry: { x: 1, y: 2, w: 30, h: 40, configOpen: true }, verb: SIMPLIFIED_LAYOUT_VERB });
+	}
+	const oneAtATime = (code: string): string => ops.reduce((c, op) => applyLayoutOps(c, [op]), code);
+
+	it('gives the text that applying the ops one at a time gives', () => {
+		expect(applyLayoutOps(layout, ops)).toBe(oneAtATime(layout));
+	});
+
+	it('finding 6: parses the text once for a run of ops, not once per op', () => {
+		// 300 placements in a row, the batch an arranged view carried: one
+		// parse around 300 map writes. Compared against the same ops applied
+		// one at a time on the same machine, so no clock is assumed.
+		const run: LayoutOp[] = Array.from({ length: many }, (_, i) => ({ op: 'setEntry', id: `n${i}`, entry: { x: i, y: i } }));
+		const time = (fn: () => void): number => {
+			fn();
+			const start = performance.now();
+			for (let i = 0; i < 5; i++) fn();
+			return (performance.now() - start) / 5;
+		};
+		const batched = time(() => applyLayoutOps(layout, run));
+		const single = time(() => run.reduce((c, op) => applyLayoutOps(c, [op]), layout));
+		console.log(`[applyLayoutOps cost, 300 ops on 300 nodes] one pass: ${batched.toFixed(2)} ms; one parse per op: ${single.toFixed(2)} ms`);
+		expect(batched * 10).toBeLessThan(single);
+	});
+
+	it('refuses half a size, as the single write does', () => {
+		expect(() => applyLayoutOps('', [{ op: 'setEntry', id: 'a', entry: { x: 0, y: 0, w: 10 } }])).toThrow(/set or cleared together/);
 	});
 });
