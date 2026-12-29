@@ -2,18 +2,14 @@
 //! (lowering, joining, enrich, validate) against the standard library.
 
 use serde_json::json;
-use weft_catalog::{stdlib_root, FsCatalog};
+use crate::rig::stdlib;
 use weft_compiler::validate::ValidationMode;
 use weft_compiler::{compile_strict, CompileFs, Diagnostic, Severity};
 use weft_core::ProjectDefinition;
 
-fn catalog() -> FsCatalog {
-    FsCatalog::discover(&stdlib_root().expect("stdlib root")).expect("stdlib catalog")
-}
-
 /// The pipeline `weft validate` runs, on an entry file.
 fn check(source: &str) -> (ProjectDefinition, Vec<Diagnostic>) {
-    compile_strict(source, uuid::Uuid::new_v4(), CompileFs::none(), &catalog(), ValidationMode::Structural, None)
+    compile_strict(source, uuid::Uuid::new_v4(), CompileFs::none(), stdlib(), ValidationMode::Structural, None)
 }
 
 fn error_codes(diagnostics: &[Diagnostic]) -> Vec<&str> {
@@ -462,7 +458,7 @@ fn project_with_search_file() -> tempfile::TempDir {
 fn an_included_files_metadata_port_reaches_through_each_call() {
     let dir = project_with_search_file();
     let (project, diagnostics) =
-        compile_strict(USES_THE_FILE, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), &catalog(), ValidationMode::Structural, None);
+        compile_strict(USES_THE_FILE, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), stdlib(), ValidationMode::Structural, None);
     assert!(error_codes(&diagnostics).is_empty(), "{diagnostics:#?}");
     let tools = node(&project, "tools");
     for site in ["one", "two"] {
@@ -476,7 +472,7 @@ fn an_included_files_metadata_port_reaches_through_each_call() {
 fn the_editors_view_of_an_include_carries_its_metadata_ports() {
     let dir = project_with_search_file();
     let (project, diagnostics) =
-        weft_compiler::parse_only(USES_THE_FILE, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), &catalog(), None);
+        weft_compiler::parse_only(USES_THE_FILE, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), stdlib(), None);
     assert!(error_codes(&diagnostics).is_empty(), "{diagnostics:#?}");
     let one = node(&project, "one");
     assert_eq!(one.metadata_ports.len(), 1);
@@ -591,12 +587,12 @@ Group() -> (*tools: List[{ name: String }]) {
     .expect("write");
     let main = "kit = @include(\"lib/kit.weft\")\ntools = Debug {}\ntools.data = kit.tools\n";
     let (project, diagnostics) =
-        weft_compiler::parse_only(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), &catalog(), None);
+        weft_compiler::parse_only(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), stdlib(), None);
     assert!(error_codes(&diagnostics).is_empty(), "{diagnostics:#?}");
     assert_eq!(node(&project, "kit").metadata_ports[0].value, Some(json!([{ "name": "part" }])));
     assert_eq!(node(&project, "tools").port_literals.get("data"), Some(&json!([{ "name": "part" }])));
     let (project, diagnostics) =
-        compile_strict(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), &catalog(), ValidationMode::Structural, None);
+        compile_strict(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), stdlib(), ValidationMode::Structural, None);
     assert!(error_codes(&diagnostics).is_empty(), "{diagnostics:#?}");
     assert_eq!(node(&project, "tools").port_literals.get("data"), Some(&json!([{ "name": "part" }])));
 }
@@ -786,7 +782,7 @@ other = Debug {}
 other.data = b.tool
 "#;
     let (_, diagnostics) =
-        compile_strict(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), &catalog(), ValidationMode::Structural, None);
+        compile_strict(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), stdlib(), ValidationMode::Structural, None);
     // Said once, where the file writes it, however many sites read it.
     assert_eq!(error_codes(&diagnostics).iter().filter(|code| **code == "unknown-source-node").count(), 1, "{diagnostics:#?}");
 }

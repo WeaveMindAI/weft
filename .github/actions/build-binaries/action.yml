@@ -1,23 +1,34 @@
-# The CLI, the runtime it installs and the standard worker, built on this
-# runner and uploaded as three artifacts, for release.yml's linux and macos jobs. A local
-# install runs `weft-runtime` as a process next to `weft`.
+# The CLI and the runtime it installs, built on this runner and uploaded
+# as two artifacts, for release.yml's linux-binaries and macos jobs; and,
+# unless the caller builds it in a job of its own, the standard worker as
+# a third. A local install runs `weft-runtime` as a process next to `weft`.
 name: build-binaries
-description: build weft + weft-runtime in release mode and the standard worker, and upload all three as artifacts
+description: build weft + weft-runtime in release mode, and the standard worker unless told not to, and upload each as an artifact
 inputs:
   asset:
     description: >-
       The CLI's asset name (`weft-<arch>-<os>`); the runtime's is the
       same with `weft-` turned into `weft-runtime-`.
     required: true
+  standard-worker:
+    description: >-
+      Whether this job also compiles and uploads the standard worker.
+      `false` when another job does (release.yml's linux-worker), so
+      what needs only the two binaries does not wait for it.
+    default: "true"
 runs:
   using: composite
   steps:
-    # rustup reads rust-toolchain.toml (the single source of the
-    # version and components; see ci.yml's rust job for why no
-    # third-party toolchain action).
-    - shell: bash
-      run: rustup toolchain install
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+    # The pinned toolchain alone, then the build cache, which every run
+    # saves (a release only ever runs on main). With the standard worker
+    # built here, the cache also keeps the folder it compiles in (the
+    # machine's seed, `MachineLayout::compile_caches`), so its
+    # dependencies are not compiled from nothing at every release.
+    # SYNC: the seed's folder <-> crates/weft-platform-local/src/layout.rs (compile_caches), release.yml (linux-worker)
+    - uses: ./.github/actions/setup-rust
+      with:
+        save-if: "true"
+        cache-directories: ${{ inputs.standard-worker == 'true' && '~/.local/share/weft/worker-target' || '' }}
     # SYNC: the runtime asset name (weft- -> weft-runtime-) <-> setup.sh
     #       (prebuilt artifacts block: runtime_asset)
     - shell: bash
@@ -33,8 +44,10 @@ runs:
     # install's projects run when their nodes are all the standard
     # library's, so setup.sh downloads it and a first run compiles nothing.
     # SYNC: the worker asset name (weft- -> weft-worker-) and its layout <->
-    #       setup.sh (install_prebuilt_standard_worker), crates/weft-cli/src/host_programs.rs (pack_standard_program)
+    #       setup.sh (install_prebuilt_standard_worker), crates/weft-cli/src/host_programs.rs (pack_standard_program),
+    #       release.yml (linux-worker)
     - shell: bash
+      if: inputs.standard-worker == 'true'
       env:
         ASSET: ${{ inputs.asset }}
       run: |
@@ -51,6 +64,7 @@ runs:
         path: ${{ env.RUNTIME_ASSET }}
         if-no-files-found: error
     - uses: actions/upload-artifact@v7
+      if: inputs.standard-worker == 'true'
       with:
         name: ${{ env.WORKER_ASSET }}
         path: ${{ env.WORKER_ASSET }}

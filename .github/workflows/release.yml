@@ -50,27 +50,85 @@ permissions:
 jobs:
   # ---- the gate --------------------------------------------------------
   #
-  # The full CI suite (tests, clippy, schema agreement, editor checks)
-  # runs and every publishing job below waits on it. What only builds
-  # (the binaries, the .vsix, the browser zips) starts at once beside it,
-  # so the slow compiles overlap the checks; nothing it makes leaves the
-  # run's own artifacts until the gate is green. A commit that fails the
-  # checks publishes NOTHING: no images, no binaries, no store uploads. Whoever pulls such a commit builds from source and
+  # Every publishing job below waits on the `ci` job: the full CI suite
+  # (tests, clippy, schema agreement, editor checks) passed on this very
+  # code. What only builds (the binaries, the .vsix, the browser zips)
+  # starts at once beside it, so the slow compiles overlap the checks;
+  # nothing it makes leaves the run's own artifacts until the gate is
+  # green. A commit that fails the checks publishes NOTHING: no images, no
+  # binaries, no store uploads. Whoever pulls such a commit builds from source and
   # hits the same loud local failure the dev did; their data is safe
   # either way (the boot refuses on schema drift instead of guessing).
   #
+  # The suite passed on this code in one of two ways. The ruleset on main
+  # wants a pull request up to date with main before it merges, so the
+  # merge usually holds exactly the tree its checks just passed on:
+  # `proven` reads that back from GitHub (scripts/release-gate.sh says
+  # what it takes), and then the suite is not run a second time. In every
+  # other case (a push with no pull request, a tree that differs, a check
+  # that is not green, a lookup that fails, the `proven` job itself
+  # failing) `suite` runs all of ci.yml here, as it always did.
+  #
   # Only on weft's own repository: a fork that turns its workflows on (to
   # run "install on GCP") must never publish images, binaries or store
-  # versions. Every job below waits on this one, so skipping it skips
+  # versions. Every publishing job waits on `ci`, so skipping it skips
   # the whole release.
-  ci:
+  proven:
+    name: did the pull request's checks pass on this code
     if: github.repository == 'WeaveMindAI/weft'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      rerun: ${{ steps.decide.outputs.rerun }}
+    steps:
+      - uses: actions/checkout@v7
+      # The script always answers: `rerun=false` when it is proven,
+      # `rerun=true` with the reason in the log otherwise.
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-gate.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+  # Runs unless `proven` answered `false` in so many words: with no
+  # answer (the job failed, or was cancelled half-way) the suite runs.
+  suite:
+    needs: proven
+    if: ${{ !cancelled() && github.repository == 'WeaveMindAI/weft' && needs.proven.outputs.rerun != 'false' }}
     uses: ./.github/workflows/ci.yml
+
+  # The verdict every publishing job waits on, under the name they
+  # already needed: green when the suite ran here and passed, or when
+  # `proven` went through and answered that it had passed on this code.
+  #
+  # A job that needs this one says so with `needs.ci.result == 'success'`
+  # in an `if` of its own: when the suite did not have to run, `suite` is
+  # a skipped job further up, and GitHub skips a job below a skipped one
+  # unless its `if` decides for itself.
+  ci:
+    name: the checks passed on this code
+    needs: [proven, suite]
+    if: ${{ !cancelled() && github.repository == 'WeaveMindAI/weft' }}
+    runs-on: ubuntu-latest
+    env:
+      PROVEN: ${{ needs.proven.result }}
+      RERUN: ${{ needs.proven.outputs.rerun }}
+      SUITE: ${{ needs.suite.result }}
+    steps:
+      - run: |
+          echo "proven: $PROVEN (rerun: ${RERUN:-no answer}), suite: $SUITE"
+          if [ "$SUITE" = success ]; then exit 0; fi
+          if [ "$PROVEN" = success ] && [ "$RERUN" = false ] && [ "$SUITE" = skipped ]; then exit 0; fi
+          echo "::error::the checks did not pass on this code: nothing publishes"
+          exit 1
 
   # ---- Linux binaries, and the shared images -> ghcr ------------------
   #
   # Each leg builds the CLI and the runtime for its architecture, then the
-  # shared images, on its NATIVE runner (no qemu), pushing `<ref>-<arch>`;
+  # shared images and, beside them, the standard worker (linux-worker),
+  # on its NATIVE runner (no qemu), pushing `<ref>-<arch>`;
   # images-manifest then publishes the bare `<ref>` as a multi-arch
   # manifest list, so an Apple-silicon / ARM machine pulls arm64 and an
   # x86 machine pulls amd64 from the same content-addressed tag. The tag
@@ -104,12 +162,62 @@ jobs:
       - uses: ./.github/actions/build-binaries
         with:
           asset: ${{ matrix.asset }}
+          standard-worker: false
+
+  # The standard worker as a program for each Linux machine type: what a
+  # local install's projects run when their nodes are all the standard
+  # library's, so setup.sh downloads it and a first run compiles nothing.
+  # Compiled by the CLI the leg above built, in a job of its own, so the
+  # images (which carry the CLI and the runtime only) start as soon as
+  # those two exist instead of after this compile too. On the same old
+  # Ubuntu as the binaries, for the same reason: its glibc.
+  linux-worker:
+    name: ${{ matrix.worker }}
+    needs: [linux-binaries]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # SYNC: the matrix <-> the linux-binaries job's matrix
+          - { runner: ubuntu-22.04, asset: weft-x86_64-linux, worker: weft-worker-x86_64-linux }
+          - { runner: ubuntu-22.04-arm, asset: weft-aarch64-linux, worker: weft-worker-aarch64-linux }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      # The checkout is what the CLI compiles the worker from: it finds
+      # the weft it stands in.
+      - uses: actions/checkout@v7
+      # The toolchain the worker compiles with, and a cache of this job's
+      # own holding the folder the worker compiles in (the machine's
+      # seed), so a release recompiles what moved in weft and not every
+      # dependency under it.
+      # SYNC: the seed's folder <-> crates/weft-platform-local/src/layout.rs (compile_caches), .github/actions/build-binaries
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: standard-worker
+          save-if: "true"
+          cache-directories: ~/.local/share/weft/worker-target
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ runner.temp }}/bin
+      - run: chmod +x "$RUNNER_TEMP"/bin/*
+      # SYNC: the worker asset name (weft- -> weft-worker-) and its layout <->
+      #       setup.sh (install_prebuilt_standard_worker), crates/weft-cli/src/host_programs.rs (pack_standard_program),
+      #       .github/actions/build-binaries
+      - run: |
+          "$RUNNER_TEMP/bin/${{ matrix.asset }}" build-standard-worker --out "${{ matrix.worker }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.worker }}
+          path: ${{ matrix.worker }}
+          if-no-files-found: error
 
   # The images push to ghcr, so they wait on the gate; the binaries they
-  # carry come from the leg above.
+  # carry come from the linux-binaries leg.
   linux:
     name: ${{ matrix.asset }} images
     needs: [ci, linux-binaries]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs['linux-binaries'].result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -125,9 +233,13 @@ jobs:
       - uses: actions/checkout@v7
       # The builder base alone is >1GB and the builds run through
       # BuildKit on this disk; the preinstalled Android/.NET/GHC
-      # toolchains are dead weight here.
-      - name: free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      # toolchains are dead weight here. Deleting them takes over a
+      # minute on the x86 runner, and the space is wanted late (when the
+      # builder base exports its layers), so it runs beside the steps
+      # below instead of in front of them; the runner keeps a step's
+      # background process until the job ends.
+      - name: free disk space, beside the steps below
+        run: nohup sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup > "$RUNNER_TEMP/free-disk-space.log" 2>&1 &
       - uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.asset }}
@@ -193,6 +305,7 @@ jobs:
     name: publish multi-arch image tags
     runs-on: ubuntu-latest
     needs: [linux]
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     permissions:
       contents: read
       packages: write
@@ -255,7 +368,7 @@ jobs:
   # saves any more goes on its own after seven days unused.
   prune-caches:
     name: keep one copy of each build cache
-    needs: [ci, linux-binaries, macos]
+    needs: [ci, linux-binaries, linux-worker, macos]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
@@ -293,12 +406,12 @@ jobs:
         with:
           workspace: extension-vscode
           borrow-packages: packages/weft-graph packages/weft-syntax packages/weft-connect
-      - run: pnpm -C extension-vscode run compile
-      - run: pnpm -C extension-vscode run bundle:webview
-      - run: pnpm -C extension-vscode run bundle:markdown-preview
       # The repo LICENSE rides inside the .vsix (both stores refuse a
       # licenseless extension); copied, not tracked twice.
       - run: cp LICENSE extension-vscode/LICENSE
+      # vsce compiles and bundles before it packages (package.json's
+      # `vscode:prepublish`: tsc, svelte-check, the webview and the
+      # markdown preview bundles), so no step compiles them first.
       # working-directory, not `pnpm -C`: dlx spawns the tool in the
       # PROCESS cwd, so with -C vsce would look for package.json at the
       # repo root and refuse.
@@ -358,17 +471,18 @@ jobs:
   release:
     name: update latest release
     runs-on: ubuntu-latest
-    needs: [ci, linux, vsix, browser, images-manifest]
+    needs: [ci, linux, linux-worker, vsix, browser, images-manifest]
     # Runs even when the browser packaging failed (one unbuildable
     # artifact must not strand every other's assets), but never without
-    # the vsix job (it supplies the version the manifest needs) and never
+    # the vsix job (it supplies the version the manifest needs), never
+    # without both standard workers, and never
     # without the stitched images (which also means both Linux binaries
     # built): manifest.json is
     # the "prebuilts for this commit are ready" signal setup.sh keys
     # on, and publishing it while no image is pullable would hand a
     # toolchain-less user a prebuilt CLI whose first `daemon start`
     # falls back to a multi-GB local docker build.
-    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.vsix.result == 'success' && needs['images-manifest'].result == 'success' }}
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.vsix.result == 'success' && needs['images-manifest'].result == 'success' && needs['linux-worker'].result == 'success' }}
     permissions:
       contents: write
     env:
@@ -510,7 +624,7 @@ jobs:
     needs: [ci, vsix]
     # `contains` on the pending ARRAY fails closed: an unknown store
     # name simply is not in it.
-    if: ${{ contains(fromJSON(needs.vsix.outputs.pending), 'marketplace') }}
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.vsix.result == 'success' && contains(fromJSON(needs.vsix.outputs.pending), 'marketplace') }}
     # The environment carries the federated credential the Azure managed
     # identity trusts; vsce then publishes with that identity's token.
     # Its own job so any protection on the environment never gates the
@@ -552,7 +666,7 @@ jobs:
     name: publish to Open VSX
     runs-on: ubuntu-latest
     needs: [ci, vsix]
-    if: ${{ contains(fromJSON(needs.vsix.outputs.pending), 'openvsx') }}
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.vsix.result == 'success' && contains(fromJSON(needs.vsix.outputs.pending), 'openvsx') }}
     permissions:
       contents: write
     steps:
@@ -595,7 +709,7 @@ jobs:
     # rejected review or a broken credential in one store never blocks
     # another's submit or retry. The job-level `if` exists because an
     # EMPTY matrix vector is a workflow error, not an empty job.
-    if: ${{ needs.browser.outputs.pending != '[]' }}
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.browser.result == 'success' && needs.browser.outputs.pending != '[]' }}
     strategy:
       fail-fast: false
       matrix:

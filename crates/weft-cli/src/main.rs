@@ -1009,6 +1009,9 @@ enum Cmd {
     ///                     uses, the shared build crates no program on it
     ///                     was built from, and the builder bases and
     ///                     node-test images an older weft left
+    ///   --images --all --keep-workers
+    ///                     the same, leaving the unused worker programs
+    ///                     this machine keeps for the next build of each
     ///   --build-cache     drop the docker buildkit cache, the node-test cache
     ///                     and the worker compile caches
     ///   --all             with the journal subject: nuke every run
@@ -1073,6 +1076,14 @@ enum Cmd {
         /// and every dependency again).
         #[arg(long, default_value_t = false)]
         build_cache: bool,
+        /// With `--images --all`: leave the unused worker programs this
+        /// machine keeps for the next build of each (it keeps some once a
+        /// clean ran with `WEFT_KEEP_WORKERS_GB` set, as the e2e runner's
+        /// do). Without it they go with everything else nothing uses, and
+        /// the machine keeps none from then on. setup.sh passes it: an
+        /// update is not a request for the disk back.
+        #[arg(long, requires_all = ["images", "all"])]
+        keep_workers: bool,
         /// Answer the confirmation a journal deletion asks for.
         /// Required when there is no terminal to ask on. Image and
         /// build-cache sweeps ask nothing: the next build re-makes
@@ -2349,14 +2360,14 @@ async fn run(cli: Cli, wanted: Result<weft_core::infra::Wanted, String>) -> anyh
             FilesAction::Usage => commands::files::usage(ctx).await,
         },
         Cmd::Clean {
-            run_id, keep_days, all, images, build_plane, build_cache, project, instance, status, node, tag, cancel_running, yes,
+            run_id, keep_days, all, images, build_plane, build_cache, keep_workers, project, instance, status, node, tag, cancel_running, yes,
         } => {
             if build_plane {
                 return commands::runs::clean_build_plane().await.map(|()| std::process::ExitCode::SUCCESS);
             }
             let narrow = commands::runs::CleanNarrowing { instance, status, node, tag, cancel_running };
             commands::runs::clean(
-                ctx, run_id, keep_days, all, images, build_cache, project, narrow, yes,
+                ctx, run_id, keep_days, all, images, keep_workers, build_cache, project, narrow, yes,
             )
             .await
         }

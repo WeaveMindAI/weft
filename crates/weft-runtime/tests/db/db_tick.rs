@@ -22,7 +22,7 @@ fn tick(pool: &Pool) -> Tick {
 /// Where a ring not answered is written down, with the run columns every
 /// write of a failure reads.
 async fn setup(pool: &Pool) {
-    weft_task_store::apply_groups(pool, &[&unanswered::GROUP]).await.expect("schema");
+    weft_task_store::db::testing::with_groups(pool, &[&unanswered::GROUP]).await;
     unanswered::judged_run_columns(pool).await.expect("the run columns");
 }
 

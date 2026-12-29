@@ -23,7 +23,7 @@ const TENANT: &str = "t1";
 /// The schema, and the project the runs are born in: a birth for a
 /// project that is not there is refused.
 async fn schema(pool: &Pool) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     pool.execute(
         "INSERT INTO project (id, name, tenant_id, status, project_json, updated_at, project_json_version, resync_version, running_build_inputs_version) \
          VALUES ($1, 'p', $2, 'inactive', '{}', 0, $3, 1, 1)",

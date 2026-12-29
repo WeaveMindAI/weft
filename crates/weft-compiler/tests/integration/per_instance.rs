@@ -1,19 +1,14 @@
 //! `@per_instance` and `@instance_filled`: the two starting points, where each
 //! may stand, and the slice the compiler grows from them along the wires.
 
-use weft_catalog::{stdlib_root, FsCatalog};
 use weft_compiler::validate::validate;
-use crate::rig::{compile, enrich};
+use crate::rig::{compile, enrich, stdlib};
 use weft_compiler::CompileFs;
 use weft_core::instance::PerInstance;
 
-fn catalog() -> FsCatalog {
-    FsCatalog::discover(&stdlib_root().expect("stdlib root")).expect("stdlib catalog")
-}
-
 fn build(source: &str) -> weft_core::ProjectDefinition {
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     project
 }
 
@@ -22,7 +17,7 @@ fn per_instance(project: &weft_core::ProjectDefinition, id: &str) -> Option<PerI
 }
 
 fn codes(project: &weft_core::ProjectDefinition) -> Vec<String> {
-    validate(project, &catalog()).into_iter().filter_map(|d| d.code).collect()
+    validate(project, stdlib()).into_iter().filter_map(|d| d.code).collect()
 }
 
 const BRIDGE: &str = r#"
@@ -107,7 +102,7 @@ fn only_an_infra_node_carries_the_mark() {
     let project = build("t = Text {\n  value: \"x\"\n  @per_instance\n}\n");
     assert!(codes(&project).contains(&"per-instance-ineligible".to_string()), "{:?}", codes(&project));
     let access = build("ws = SlackAccess {\n  @per_instance\n}\n");
-    let found = validate(&access, &catalog());
+    let found = validate(&access, stdlib());
     let refusal = found.iter().find(|d| d.code.as_deref() == Some("per-instance-ineligible")).expect("refused");
     assert!(refusal.message.contains("`account: @instance_filled`"), "{}", refusal.message);
 }
@@ -119,7 +114,7 @@ fn only_an_infra_node_carries_the_mark() {
 fn an_instance_filled_connection_needs_no_pick() {
     use weft_compiler::validate::{validate_with_mode, ValidationMode};
     let project = build("ws = SlackAccess { account: @instance_filled }\n");
-    let runtime = validate_with_mode(&project, &catalog(), ValidationMode::Runtime);
+    let runtime = validate_with_mode(&project, stdlib(), ValidationMode::Runtime);
     assert!(runtime.is_empty(), "{runtime:?}");
 }
 
@@ -206,7 +201,7 @@ fn a_fallback_may_be_a_file() {
     let source = "t = Text { value: @instance_filled(@file(\"prompts/default.md\")) }\n\
                   a = Text { value: @instance_filled(@asset(\"https://example.com/p.md\", String)) }\n";
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::disk(dir.path())).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     let node = |id: &str| project.nodes.iter().find(|n| n.id == id).unwrap();
     let text = weft_core::instance::as_instance_filled(&node("t").port_literals["value"]).expect("a marker").fallback.cloned();
     assert_eq!(text, Some(serde_json::json!("Be kind.")));
@@ -223,12 +218,12 @@ fn a_fallback_may_be_a_file() {
 #[test]
 fn a_fallback_is_checked_now_and_a_bare_marker_later() {
     let bad = build("c = Cron { cron: @instance_filled(\"0 3 * * *\") }\n");
-    let found = validate(&bad, &catalog());
+    let found = validate(&bad, stdlib());
     assert!(found.iter().any(|d| d.message.contains("needs six fields")), "{found:?}");
     let wrong_type = build("t = Text { value: @instance_filled(5) }\nr = Range { from: @instance_filled(\"x\") }\n");
     assert!(codes(&wrong_type).contains(&"config-type-mismatch".to_string()), "{:?}", codes(&wrong_type));
     let bare = build("c = Cron { cron: @instance_filled }\n");
-    assert!(validate(&bare, &catalog()).iter().all(|d| !d.message.contains("six fields")));
+    assert!(validate(&bare, stdlib()).iter().all(|d| !d.message.contains("six fields")));
     assert_eq!(per_instance(&bare, "c"), Some(PerInstance::Filled));
 }
 
@@ -303,7 +298,7 @@ fn build_with(main: &str, files: &[(&str, &str)]) -> weft_core::ProjectDefinitio
         std::fs::write(path, text).unwrap();
     }
     let mut project = compile(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path())).expect("compile ok");
-    enrich(&mut project, &catalog()).expect("enrich ok");
+    enrich(&mut project, stdlib()).expect("enrich ok");
     project
 }
 
@@ -431,7 +426,7 @@ send.bridge = bridge.bridge
 send._should_flow = tick.scheduledTime
 "#,
     );
-    let found = validate(&project, &catalog());
+    let found = validate(&project, stdlib());
     let refusal = found
         .iter()
         .find(|d| d.code.as_deref() == Some("shared-trigger-reaches-per-instance"))
@@ -533,7 +528,7 @@ d.data = g.out
 
 fn try_build(source: &str) -> Result<weft_core::ProjectDefinition, String> {
     let mut project = compile(source, uuid::Uuid::new_v4(), CompileFs::none()).map_err(|e| format!("{e:?}"))?;
-    enrich(&mut project, &catalog())?;
+    enrich(&mut project, stdlib())?;
     Ok(project)
 }
 
@@ -558,7 +553,7 @@ fn a_field_filled_with_a_null_fallback_may_stay_empty() {
         ("get = HttpRequest { url: \"http://localhost:1\", body: @instance_filled(null) }\n", "", "get", "body"),
     ] {
         let project = build(marked);
-        let runtime = validate_with_mode(&project, &catalog(), ValidationMode::Runtime);
+        let runtime = validate_with_mode(&project, stdlib(), ValidationMode::Runtime);
         assert!(runtime.is_empty(), "{marked}: {runtime:?}");
         let node = project.nodes.iter().find(|n| n.id == id).unwrap();
         assert!(weft_core::instance::may_stay_empty(node, field), "{marked}");

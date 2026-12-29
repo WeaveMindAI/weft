@@ -30,7 +30,14 @@ pub async fn claimed_task(pool: &Pool, replica: &str) -> anyhow::Result<Option<t
 
 /// Apply the task and worker-process schema to a fresh test database.
 pub async fn setup(pool: &Pool) {
-    weft_task_store::apply_groups(pool, &[&weft_task_store::announce::GROUP, &weft_task_store::worker_door::GROUP, &tasks::GROUP])
-        .await
-        .expect("tasks schema");
+    setup_with(pool, &[]).await;
+}
+
+/// The same, and `more` groups with it: a test's database takes its whole
+/// schema in one copy (`with_groups`).
+#[allow(dead_code)]
+pub async fn setup_with(pool: &Pool, more: &[&weft_task_store::SchemaGroup]) {
+    let mut groups = vec![&weft_task_store::announce::GROUP, &weft_task_store::worker_door::GROUP, &tasks::GROUP];
+    groups.extend_from_slice(more);
+    weft_task_store::db::testing::with_groups(pool, &groups).await;
 }

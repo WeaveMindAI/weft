@@ -2,7 +2,7 @@
 //! `_should_flow` alone, the shape an API builder writes. The compiler is
 //! real; the check is on the program the fire runs: the whole group comes
 //! along with the route, and nothing behind the other route does.
-use crate::rig::{compile, enrich};
+use crate::rig::{compile, enrich, stdlib};
 use weft_compiler::CompileFs;
 use weft_core::run_spec::compute_trigger_fire;
 
@@ -29,8 +29,7 @@ fn program() -> weft_core::ProjectDefinition {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("deep.weft"), DEEP).unwrap();
     let mut project = compile(MAIN, uuid::Uuid::new_v4(), CompileFs::disk(dir.path())).expect("compile");
-    let catalog = weft_catalog::FsCatalog::discover(&weft_catalog::stdlib_root().unwrap()).unwrap();
-    enrich(&mut project, &catalog).expect("enrich");
+    enrich(&mut project, stdlib()).expect("enrich");
     project
 }
 

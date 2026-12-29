@@ -14,7 +14,7 @@ use weft_broker::held_signals::{
 use weft_broker_client::protocol::{HeldNow, HeldServing, ProjectStatus};
 
 async fn schema(pool: &Pool) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
 }
 
 async fn project(pool: &Pool, id: uuid::Uuid) {

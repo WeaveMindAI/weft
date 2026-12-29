@@ -11,7 +11,7 @@ use weft_task_store::locks::{with_lease, with_lease_waiting, Leased, LEASE_RELEA
 use weft_task_store::pg_signal::{Listening, PgSignalWatch};
 
 async fn setup(pool: &Pool) -> Arc<PgSignalWatch> {
-    weft_task_store::apply_groups(pool, &[&weft_task_store::locks::GROUP]).await.expect("lease schema");
+    weft_task_store::db::testing::with_groups(pool, &[&weft_task_store::locks::GROUP]).await;
     PgSignalWatch::start(pool.config(), &[LEASE_RELEASED_CHANNEL], Listening::Always).await.expect("start the signal watch")
 }
 
@@ -202,7 +202,7 @@ async fn a_holder_dropped_while_giving_back_still_gives_it_back(pool: Pool) {
 /// refused a wait at once: it would only look again on each lapse.
 #[weft_db_macros::test]
 async fn waiting_without_hearing_releases_is_refused(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&weft_task_store::locks::GROUP]).await.expect("lease schema");
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_task_store::locks::GROUP]).await;
     let deaf = PgSignalWatch::start(pool.config(), &["some_other_channel"], Listening::Always).await.expect("start the signal watch");
     let refused = with_lease_waiting(&pool, &deaf, "front/p", "the test's front", || async { anyhow::Ok(()) }).await;
     let error = format!("{:#}", refused.expect_err("refused"));

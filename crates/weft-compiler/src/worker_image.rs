@@ -1577,7 +1577,8 @@ mod tests {
     }
 
     /// A fake cargo target dir for the sweep: `release/` and the JSON
-    /// messages a build wrote, each unit named by a sixteen-hex hash.
+    /// messages a build wrote, each unit a folder
+    /// `build/<package>/<sixteen-hex hash>/`.
     struct FakeCache {
         _root: tempfile::TempDir,
         release: std::path::PathBuf,
@@ -1589,62 +1590,61 @@ mod tests {
         fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let release = root.path().join("release");
-            for dir in ["deps", ".fingerprint", "build"] {
-                std::fs::create_dir_all(release.join(dir)).unwrap();
-            }
+            std::fs::create_dir_all(release.join("build")).unwrap();
             let script = root.path().join(CACHE_GC_SCRIPT_NAME);
             std::fs::write(&script, CACHE_GC_SCRIPT).unwrap();
             let messages = root.path().join("messages.json");
             Self { release, messages, script, _root: root }
         }
 
-        fn deps(&self) -> std::path::PathBuf {
-            self.release.join("deps")
+        fn unit(&self, package: &str, hash: &str) -> std::path::PathBuf {
+            self.release.join("build").join(package).join(hash)
         }
 
-        fn fingerprints(&self) -> std::path::PathBuf {
-            self.release.join(".fingerprint")
+        /// A unit of `package` holding `files` in its `out/`.
+        fn write(&self, package: &str, hash: &str, files: &[String]) {
+            let unit = self.unit(package, hash);
+            std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+            std::fs::create_dir_all(unit.join("out")).unwrap();
+            for file in files {
+                std::fs::write(unit.join("out").join(file), b"x").unwrap();
+            }
         }
 
         /// A library unit of `package`: its outputs and dep-info under the
-        /// crate's name (`_` where the package has `-`), its fingerprint
-        /// under the package's.
+        /// crate's name (`_` where the package has `-`).
         fn lib(&self, package: &str, hash: &str) {
             let krate = package.replace('-', "_");
-            for file in [format!("lib{krate}-{hash}.rlib"), format!("lib{krate}-{hash}.rmeta"), format!("{krate}-{hash}.d")] {
-                std::fs::write(self.deps().join(file), b"x").unwrap();
-            }
-            std::fs::create_dir_all(self.fingerprints().join(format!("{package}-{hash}"))).unwrap();
+            self.write(package, hash, &[format!("lib{krate}-{hash}.rlib"), format!("lib{krate}-{hash}.rmeta"), format!("{krate}-{hash}.d")]);
         }
 
         /// A binary unit, and the hard link of it cargo puts at the top
         /// of `release/` when it is what the build asked for.
-        fn bin(&self, krate: &str, hash: &str, linked_as: Option<&str>) {
-            let unit = self.deps().join(format!("{krate}-{hash}"));
-            std::fs::write(&unit, b"bin").unwrap();
-            std::fs::write(self.deps().join(format!("{krate}-{hash}.d")), b"x").unwrap();
-            std::fs::create_dir_all(self.fingerprints().join(format!("{krate}-{hash}"))).unwrap();
+        fn bin(&self, package: &str, hash: &str, linked_as: Option<&str>) {
+            let krate = package.replace('-', "_");
+            self.write(package, hash, &[krate.clone(), format!("{krate}.d")]);
             if let Some(name) = linked_as {
-                std::fs::hard_link(&unit, self.release.join(name)).unwrap();
+                std::fs::hard_link(self.unit(package, hash).join("out").join(krate), self.release.join(name)).unwrap();
             }
         }
 
-        /// The messages of a build that used `libs` (crate, hash), ran
-        /// the build script units `scripts` (`build/<dir>`), and linked
-        /// `top` at the top of `release/`, the way cargo writes them
-        /// (fresh units included).
-        fn used(&self, libs: &[(&str, &str)], scripts: &[&str], top: &str) {
+        /// The messages of a build that used the library units `libs`
+        /// (package, hash), ran the build script units `scripts` (package,
+        /// hash), and linked `top` at the top of `release/`, the way cargo
+        /// writes them (fresh units included).
+        fn used(&self, libs: &[(&str, &str)], scripts: &[(&str, &str)], top: &str) {
             let release = self.release.display();
             let mut lines: Vec<String> = libs
                 .iter()
-                .map(|(krate, hash)| {
+                .map(|(package, hash)| {
+                    let krate = package.replace('-', "_");
                     format!(
-                        r#"{{"reason":"compiler-artifact","filenames":["{release}/deps/lib{krate}-{hash}.rlib","{release}/deps/lib{krate}-{hash}.rmeta"],"executable":null,"fresh":true}}"#
+                        r#"{{"reason":"compiler-artifact","filenames":["{release}/build/{package}/{hash}/out/lib{krate}-{hash}.rlib","{release}/build/{package}/{hash}/out/lib{krate}-{hash}.rmeta"],"executable":null,"fresh":true}}"#
                     )
                 })
                 .collect();
-            for dir in scripts {
-                lines.push(format!(r#"{{"reason":"build-script-executed","out_dir":"{release}/build/{dir}/out"}}"#));
+            for (package, hash) in scripts {
+                lines.push(format!(r#"{{"reason":"build-script-executed","out_dir":"{release}/build/{package}/{hash}/out"}}"#));
             }
             lines.push(format!(r#"{{"reason":"compiler-artifact","filenames":["{release}/{top}"],"executable":"{release}/{top}","fresh":false}}"#));
             lines.push(r#"{"reason":"build-finished","success":true}"#.to_string());
@@ -1679,7 +1679,8 @@ mod tests {
     /// (known only through the hard link), the build scripts it ran, and
     /// as many incremental directories per crate as it used units of
     /// that crate; a superseded dependency version, an engine unit of an
-    /// older lock and an older binary go, fingerprints included.
+    /// older lock and an older binary go whole, and so does the folder of
+    /// a package none of whose units is left.
     #[test]
     fn a_this_build_sweep_keeps_exactly_what_the_build_used() {
         let cache = FakeCache::new();
@@ -1687,34 +1688,29 @@ mod tests {
         cache.lib("serde", H[1]); // an older version: goes
         cache.lib("weft-core", H[2]); // used
         cache.lib("weft-core", H[3]); // built against an older lock: goes
-        cache.bin("weft_runtime", H[4], Some("weft-runtime")); // linked by this build
-        cache.bin("weft_runtime", H[5], None); // an older link: goes
-        let build = cache.release.join("build");
-        for dir in [format!("ring-{}", H[6]), format!("ring-{}", H[7])] {
-            std::fs::create_dir_all(build.join(&dir).join("out")).unwrap();
-        }
-        std::fs::write(cache.deps().join("not-a-unit.txt"), b"x").unwrap();
+        cache.bin("weft-runtime", H[4], Some("weft-runtime")); // linked by this build
+        cache.bin("weft-runtime", H[5], None); // an older link: goes
+        cache.write("ring", H[6], &[]); // a build script this build ran
+        cache.write("ring", H[7], &[]); // one it did not: goes
+        cache.lib("gone-crate", H[7]); // a package the build no longer has
+        std::fs::write(cache.release.join("build/serde/not-a-unit.txt"), b"x").unwrap();
         let incremental = cache.release.join("incremental");
         for (dir, days) in [("weft_core-newest", 0), ("weft_core-older", 2), ("weft_runtime-x", 1), ("gone_crate-y", 0)] {
             std::fs::create_dir_all(incremental.join(dir)).unwrap();
             cache.age(&incremental.join(dir), days);
         }
-        cache.used(&[("serde", H[0]), ("weft_core", H[2])], &[&format!("ring-{}", H[6])], "weft-runtime");
+        cache.used(&[("serde", H[0]), ("weft-core", H[2])], &[("ring", H[6])], "weft-runtime");
 
         cache.sweep(&["this-build"]);
 
-        let deps = cache.deps();
-        for kept in [format!("libserde-{}.rlib", H[0]), format!("weft_core-{}.d", H[2]), format!("weft_runtime-{}", H[4])] {
-            assert!(deps.join(&kept).exists(), "{kept} was used and stays");
+        for (package, hash) in [("serde", H[0]), ("weft-core", H[2]), ("weft-runtime", H[4]), ("ring", H[6])] {
+            assert!(cache.unit(package, hash).join("fingerprint").exists(), "{package} {hash} was used and stays");
         }
-        for gone in [format!("libserde-{}.rlib", H[1]), format!("serde-{}.d", H[1]), format!("libweft_core-{}.rmeta", H[3]), format!("weft_runtime-{}", H[5])] {
-            assert!(!deps.join(&gone).exists(), "{gone} was not used and goes");
+        for (package, hash) in [("serde", H[1]), ("weft-core", H[3]), ("weft-runtime", H[5]), ("ring", H[7])] {
+            assert!(!cache.unit(package, hash).exists(), "{package} {hash} was not used and goes");
         }
-        let fingerprints = cache.fingerprints();
-        assert!(fingerprints.join(format!("weft-core-{}", H[2])).exists() && fingerprints.join(format!("weft_runtime-{}", H[4])).exists());
-        assert!(!fingerprints.join(format!("weft-core-{}", H[3])).exists() && !fingerprints.join(format!("serde-{}", H[1])).exists());
-        assert!(build.join(format!("ring-{}", H[6])).exists() && !build.join(format!("ring-{}", H[7])).exists());
-        assert!(deps.join("not-a-unit.txt").exists(), "a file no hash names is not the sweep's business");
+        assert!(!cache.release.join("build/gone-crate").exists(), "a package with no unit left leaves no folder");
+        assert!(cache.release.join("build/serde/not-a-unit.txt").exists(), "a file no hash names is not the sweep's business");
         assert!(cache.release.join("weft-runtime").exists(), "the linked binary stays");
         assert!(incremental.join("weft_core-newest").exists() && incremental.join("weft_runtime-x").exists());
         assert!(!incremental.join("weft_core-older").exists(), "one weft_core unit used, one incremental dir kept");
@@ -1729,13 +1725,13 @@ mod tests {
     fn a_this_build_sweep_that_cannot_see_the_whole_build_removes_nothing() {
         let cache = FakeCache::new();
         cache.lib("serde", H[1]);
-        cache.bin("weft_runtime", H[4], None);
+        cache.bin("weft-runtime", H[4], None);
         std::fs::write(cache.release.join("weft-runtime"), b"a copy").unwrap();
         cache.sweep(&["this-build"]);
-        assert!(cache.deps().join(format!("libserde-{}.rlib", H[1])).exists(), "no messages: nothing goes");
+        assert!(cache.unit("serde", H[1]).exists(), "no messages: nothing goes");
         cache.used(&[("serde", H[0])], &[], "weft-runtime");
         cache.sweep(&["this-build"]);
-        assert!(cache.deps().join(format!("libserde-{}.rlib", H[1])).exists(), "an untraced binary: nothing goes");
-        assert!(cache.deps().join(format!("weft_runtime-{}", H[4])).exists());
+        assert!(cache.unit("serde", H[1]).exists(), "an untraced binary: nothing goes");
+        assert!(cache.unit("weft-runtime", H[4]).exists());
     }
 }

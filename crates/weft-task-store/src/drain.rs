@@ -1303,7 +1303,7 @@ mod db_tests {
     const ROLE: CoreRole = CoreRole::Dispatcher;
 
     async fn schema(pool: &Pool) {
-        crate::apply_groups(pool, &[&GROUP, &crate::unanswered::GROUP]).await.expect("role_loop_due schema");
+        crate::db::testing::with_groups(pool, &[&GROUP, &crate::unanswered::GROUP]).await;
         crate::unanswered::judged_run_columns(pool).await.expect("the run columns");
     }
 

@@ -9,7 +9,7 @@ use weft_task_store::{PostgresInfraReader, Reached};
 const PROJECT: uuid::Uuid = uuid::Uuid::from_u128(1);
 
 async fn schema(pool: &Pool) {
-    weft_task_store::apply_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
 }
 
 /// The copy of `node` is `status`, its endpoints `endpoints` (name to

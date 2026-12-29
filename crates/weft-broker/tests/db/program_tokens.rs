@@ -48,7 +48,7 @@ fn asked<'a>(project: Uuid, instance: &'a InstanceId) -> InstanceTokenMint<'a> {
 /// does not exist.
 #[weft_db_macros::test]
 async fn a_replayed_mint_replaces_its_token_and_holds_the_project_to_the_owner(pool: Pool) {
-    weft_task_store::apply_groups(&pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(&pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let store = PostgresStore::from_pool(pool.clone());
     let own = project(&pool, TENANT).await;
     let sibling = project(&pool, TENANT).await;

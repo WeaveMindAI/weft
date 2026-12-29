@@ -3,6 +3,7 @@
 //! the way a trigger's fire and a setup cut it. The compiler and the
 //! standard catalog are real: a broken part stops only the cuts that need
 //! it, and a mistake in the entry file stops everything.
+use crate::rig::stdlib;
 use weft_compiler::CompileFs;
 use weft_core::frames::Located;
 use weft_core::run_spec::{compute_trigger_fire, setup_cut};
@@ -22,10 +23,6 @@ const DRAFT: &str = "Group(text: String) -> (out: String) {
   f = Format(t: String) { template: \"{{t}}\", t: self.text
 ";
 
-fn catalog() -> weft_catalog::FsCatalog {
-    weft_catalog::FsCatalog::discover(&weft_catalog::stdlib_root().unwrap()).unwrap()
-}
-
 fn compile_in(files: &[(&str, &str)], main: &str) -> Result<weft_core::ProjectDefinition, Vec<weft_compiler::Diagnostic>> {
     let dir = tempfile::tempdir().unwrap();
     for (rel, body) in files {
@@ -33,7 +30,7 @@ fn compile_in(files: &[(&str, &str)], main: &str) -> Result<weft_core::ProjectDe
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
     }
-    weft_compiler::compile_program(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), &catalog())
+    weft_compiler::compile_program(main, uuid::Uuid::new_v4(), CompileFs::disk(dir.path()), stdlib())
 }
 
 /// An included file that does not parse is a placeholder at its site, its
@@ -184,10 +181,10 @@ fn a_broken_part_is_named_the_same_through_a_symlinked_root() {
     let linked = dir.path().join("linked");
     std::os::unix::fs::symlink(&real, &linked).unwrap();
     let main = MAIN.replace("@include(\"draft.weft\")", "@include(\"lib/draft.weft\")");
-    let catalog = catalog();
+    let catalog = stdlib();
     let compiled: Vec<_> = [&real, &linked]
         .into_iter()
-        .map(|root| weft_compiler::compile_program_with_contents(&main, uuid::Uuid::nil(), CompileFs::disk(root), &catalog, None).expect("compiles"))
+        .map(|root| weft_compiler::compile_program_with_contents(&main, uuid::Uuid::nil(), CompileFs::disk(root), catalog, None).expect("compiles"))
         .collect();
     let own = compiled[0].definition.broken.iter().find(|part| part.parts == ["draft"]).expect("the file's errors, pinned to its site");
     assert!(own.why.starts_with("lib/draft.weft:"), "{}", own.why);
@@ -196,7 +193,7 @@ fn a_broken_part_is_named_the_same_through_a_symlinked_root() {
     assert_eq!(compiled[0].definition.broken, compiled[1].definition.broken);
     for program in &compiled {
         for root in [&real, &linked] {
-            let left = weft_compiler::unsettled(program, &catalog, CompileFs::disk(root));
+            let left = weft_compiler::unsettled(program, catalog, CompileFs::disk(root));
             assert!(left.is_empty(), "{root:?}: {left:?}");
         }
     }
@@ -225,16 +222,16 @@ fn the_gate_places_findings_through_the_reader_that_compiled() {
     let root = std::path::Path::new("/weft-virtual/proj");
     let reader = weft_compiler::MapFileReader::new([(root.join("lib/looped.weft"), LOOPED.to_string())].into());
     let fs = CompileFs::with_reader(&reader, Some(root));
-    let catalog = catalog();
-    let program = weft_compiler::compile_program_with_contents(main, uuid::Uuid::nil(), fs, &catalog, None).expect("compiles");
+    let catalog = stdlib();
+    let program = weft_compiler::compile_program_with_contents(main, uuid::Uuid::nil(), fs, catalog, None).expect("compiles");
     assert!(
         program.definition.broken.iter().any(|part| part.why.starts_with("lib/looped.weft:") && part.why.contains("inside a Loop")),
         "{:?}",
         program.definition.broken
     );
-    let left = weft_compiler::unsettled(&program, &catalog, fs);
+    let left = weft_compiler::unsettled(&program, catalog, fs);
     assert!(left.is_empty(), "{left:?}");
-    assert!(!weft_compiler::unsettled(&program, &catalog, CompileFs::disk(root)).is_empty());
+    assert!(!weft_compiler::unsettled(&program, catalog, CompileFs::disk(root)).is_empty());
 }
 
 /// A finding about one place of a file included twice breaks that place

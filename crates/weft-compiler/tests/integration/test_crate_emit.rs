@@ -2,21 +2,9 @@
 //! (`codegen::emit_test_crate`) and the worker-side guarantee that
 //! tests never compile into a worker binary.
 
+use crate::rig::{copy_dir, stdlib};
 use weft_catalog::FsCatalog;
-use weft_compiler::codegen::{emit_test_crate, EmitPaths};
-
-fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
-    std::fs::create_dir_all(dst).expect("mkdir");
-    for entry in std::fs::read_dir(src).expect("read dir") {
-        let entry = entry.expect("dir entry");
-        let to = dst.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_dir(&entry.path(), &to);
-        } else {
-            std::fs::copy(entry.path(), &to).expect("copy file");
-        }
-    }
-}
+use weft_compiler::codegen::{emit_test_crate, emit_test_workspace, EmitPaths};
 
 /// The emitted package crate's directory: `<ident>-<slot>`, where the
 /// slot is a content digest (`codegen::write_package_crates`), so tests
@@ -38,11 +26,6 @@ fn local(root: &std::path::Path) -> EmitPaths {
     EmitPaths::Local { weft_root: weft_catalog::weft_repo_root().expect("weft root"), package_crates: root.to_path_buf() }
 }
 
-fn stdlib() -> FsCatalog {
-    FsCatalog::discover(&weft_catalog::stdlib_root().expect("stdlib root"))
-        .expect("stdlib discovers")
-}
-
 /// The emitted test crate: runner main + registry + the one package
 /// crate with the `node-tests` feature ENABLED, locked to the
 /// workspace's versions, on the pinned toolchain.
@@ -52,7 +35,7 @@ fn emitted_test_crate_has_the_expected_shape() {
     let dir = tempfile::tempdir().expect("temp dir");
     let test_crate = emit_test_crate(
         dir.path(),
-        &catalog,
+        catalog,
         "slack",
         &local(dir.path()),
     )
@@ -111,6 +94,33 @@ fn emitted_test_crate_has_the_expected_shape() {
     );
 }
 
+/// The test workspace compiles under the weft workspace's own dev
+/// profile, so the third-party crates the two build into one target
+/// folder are one copy: the same `debug` for the members and for every
+/// other crate, and line tables named back in for the crates that are
+/// weft's or the project's and are path dependencies here.
+#[test]
+fn the_test_workspace_builds_under_the_weft_workspaces_dev_profile() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let package_crates = dir.path().join("package-crates");
+    let paths = EmitPaths::Local { weft_root: weft_catalog::weft_repo_root().expect("weft root"), package_crates: package_crates.clone() };
+    emit_test_crate(&dir.path().join("slack"), stdlib(), "slack", &paths).expect("emit");
+    emit_test_workspace(dir.path(), &["slack".to_string()], &package_crates).expect("emit the workspace");
+
+    let read = |path: std::path::PathBuf| -> toml::Value { toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap() };
+    let emitted = read(dir.path().join("Cargo.toml"));
+    let root = read(weft_catalog::weft_repo_root().unwrap().join("Cargo.toml"));
+    let (emitted, root) = (&emitted["profile"]["dev"], &root["profile"]["dev"]);
+    assert_eq!(emitted["debug"], root["debug"]);
+    assert_eq!(emitted["package"]["*"], root["package"]["*"], "every other crate, as in the weft workspace");
+    let named: Vec<&String> = emitted["package"].as_table().unwrap().keys().filter(|name| *name != "*").collect();
+    for own in ["weft-core", "weft-engine", "pkg_slack"] {
+        assert_eq!(emitted["package"][own]["debug"], root["debug"], "{own} keeps what a member has: {named:?}");
+    }
+    assert!(named.iter().all(|name| name.starts_with("weft-") || name.starts_with("pkg_")), "{named:?}");
+    assert!(!named.iter().any(|name| *name == "weft-workspace-hack"), "{named:?}");
+}
+
 /// A package whose nodes publish a connection bakes the recipe of each
 /// service they publish into the runner's main, resolved against the
 /// whole catalog the way a project build resolves it, so the fake rig
@@ -119,7 +129,7 @@ fn emitted_test_crate_has_the_expected_shape() {
 fn emitted_test_crate_bakes_the_services_its_nodes_publish() {
     let catalog = stdlib();
     let dir = tempfile::tempdir().expect("temp dir");
-    emit_test_crate(dir.path(), &catalog, "postgres", &local(dir.path()))
+    emit_test_crate(dir.path(), catalog, "postgres", &local(dir.path()))
         .expect("emit");
 
     let main_rs = std::fs::read_to_string(dir.path().join("src/main.rs")).unwrap();
@@ -185,8 +195,8 @@ fn a_package_crate_slot_follows_its_content() {
     let stock = stdlib();
     let first = tempfile::tempdir().expect("temp dir");
     let second = tempfile::tempdir().expect("temp dir");
-    emit_test_crate(first.path(), &stock, "slack", &local(first.path())).expect("emit");
-    emit_test_crate(second.path(), &stock, "slack", &local(second.path())).expect("emit");
+    emit_test_crate(first.path(), stock, "slack", &local(first.path())).expect("emit");
+    emit_test_crate(second.path(), stock, "slack", &local(second.path())).expect("emit");
     let slot = |root: &std::path::Path| package_dir(root, "pkg_slack").file_name().unwrap().to_owned();
     assert_eq!(slot(first.path()), slot(second.path()), "same content, same slot");
 
@@ -212,7 +222,7 @@ fn re_emission_wipes_stale_files() {
     std::fs::write(stale.join("Cargo.toml"), "[package]\nname = \"old\"").expect("stale file");
     emit_test_crate(
         dir.path(),
-        &catalog,
+        catalog,
         "slack",
         &local(dir.path()),
     )
@@ -291,7 +301,7 @@ fn unknown_package_is_refused_with_the_known_set() {
     let dir = tempfile::tempdir().expect("temp dir");
     let err = emit_test_crate(
         dir.path(),
-        &catalog,
+        catalog,
         "nope",
         &local(dir.path()),
     )
@@ -397,7 +407,7 @@ fn worker_emission_declares_but_never_enables_node_tests() {
 fn a_test_crate_compiles_the_packages_its_package_uses() {
     let catalog = stdlib();
     let dir = tempfile::tempdir().expect("temp dir");
-    let test_crate = emit_test_crate(dir.path(), &catalog, "agents", &local(dir.path())).expect("emit");
+    let test_crate = emit_test_crate(dir.path(), catalog, "agents", &local(dir.path())).expect("emit");
     assert_eq!(test_crate.package_crates.keys().map(String::as_str).collect::<Vec<_>>(), ["agents", "computer"]);
     assert!(test_crate.compiled_node_types.iter().any(|t| t == "RunCommand"), "the used package compiles whole");
     assert!(!test_crate.node_types.iter().any(|t| t == "RunCommand"), "the registry holds the tested package alone");

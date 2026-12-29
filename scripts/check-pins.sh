@@ -98,7 +98,7 @@ check "@vscode/vsce" ".github/workflows/release.yml" \
 check "ovsx" ".github/workflows/release.yml" \
   "$(pin_in .github/workflows/release.yml 'ovsx@([0-9.]+)')" "$(npm_tag ovsx latest)"
 check "cargo-hakari" ".github/workflows/ci.yml" \
-  "$(pin_in .github/workflows/ci.yml 'cargo-hakari --version ([0-9.]+)')" "$(crate_latest cargo-hakari)"
+  "$(pin_in .github/workflows/ci.yml 'HAKARI_VERSION: ([0-9.]+)')" "$(crate_latest cargo-hakari)"
 check "cargo-nextest" ".github/workflows/ci.yml" \
   "$(pin_in .github/workflows/ci.yml 'NEXTEST_VERSION: ([0-9.]+)')" "$(github_release_prefixed nextest-rs/nextest cargo-nextest-)"
 check "mdbook" ".github/workflows/docs.yml" \

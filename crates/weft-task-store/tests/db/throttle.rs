@@ -30,7 +30,7 @@ async fn written(pool: &Pool) -> Vec<throttle::Stretch> {
 /// other, and say nothing.
 #[weft_db_macros::test]
 async fn a_request_that_waited_and_got_through_is_written_down(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&throttle::GROUP]).await.expect("throttle schema");
+    weft_task_store::db::testing::with_groups(&pool, &[&throttle::GROUP]).await;
     let capacity = Capacity { max_connections: 100, reserved: 3, limit: None };
     throttle::record_into(pool.clone(), DatabaseHolder::Machine, &capacity, 1);
     let held_for = db::SLOW_WAIT + Duration::from_millis(500);
@@ -64,7 +64,7 @@ async fn a_request_that_waited_and_got_through_is_written_down(pool: Pool) {
 /// longer than the pool's wait is busy, and is written down.
 #[weft_db_macros::test]
 async fn a_pool_used_at_its_size_is_not_busy_and_one_whose_wait_ran_out_is(pool: Pool) {
-    weft_task_store::apply_groups(&pool, &[&throttle::GROUP]).await.expect("throttle schema");
+    weft_task_store::db::testing::with_groups(&pool, &[&throttle::GROUP]).await;
     let one = Pool::open(pool.config().clone(), 1, Duration::from_millis(300), Waits::Said);
     let capacity = Capacity { max_connections: 100, reserved: 3, limit: None };
     throttle::record_into(pool.clone(), DatabaseHolder::Machine, &capacity, 1);

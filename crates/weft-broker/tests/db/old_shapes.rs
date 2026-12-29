@@ -208,7 +208,7 @@ async fn a_body_that_is_not_json_is_refused_as_a_stranger_before_it_is_read(pool
 /// can never be taken), and one that reads is handled.
 #[weft_db_macros::test]
 async fn a_holders_check_of_another_shape_is_answered_as_unreadable(pool: Pool) {
-    weft_task_store::apply_groups(&pool, weft_dispatcher::app::DISPATCHER_GROUPS).await.expect("core schema");
+    weft_task_store::db::testing::with_groups(&pool, weft_dispatcher::app::DISPATCHER_GROUPS).await;
     let router = weft_broker::held_check_route(broker_state(pool).await);
     let check = |body: serde_json::Value| {
         Request::post(weft_platform_traits::HELD_CHECK_PATH)

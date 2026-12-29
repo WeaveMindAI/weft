@@ -26,6 +26,13 @@ members = [
     "crates/weft-workspace-hack",
 ]
 
+[workspace.lints.cargo]
+# Every crate depends on `weft-workspace-hack` for the features it turns
+# on and uses nothing from it, and a dependency only a feature's code uses
+# reads as unused in a build without that feature. Cargo has no way to
+# say so for one dependency, so its warning is wrong on every build here.
+unused_dependencies = "allow"
+
 [workspace.lints.clippy]
 # CI runs clippy with -D warnings, so what is allowed is POLICY and it
 # lives here, once. Doc comments in this workspace are long-form prose;
@@ -54,6 +61,14 @@ result_large_err = "allow"
 # and big binaries while it is set).
 [profile.dev]
 debug = "line-tables-only"
+
+# And only weft's own crates carry them. Every test binary links the
+# whole dependency graph again, so the line tables of crates nobody here
+# edits were most of each binary's size and of its link. A backtrace
+# still names every frame; inside a third-party crate it gives the
+# function without the line.
+[profile.dev.package."*"]
+debug = false
 
 # The runtime (`deploy/docker/runtime.Dockerfile`, and the host binary
 # `setup.sh` installs) and the CLI build `--release`, locally after every

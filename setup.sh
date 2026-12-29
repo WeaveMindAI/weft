@@ -374,7 +374,7 @@ sha256() {
 # and weft_record_checkout_install (.weft-install).
 # shellcheck source=scripts/lib/checkout-install.sh
 . "${here}/scripts/lib/checkout-install.sh"
-# weft_vscode_link_borrowers and weft_vscode_compile, shared with
+# weft_vscode_link_borrowers and weft_vscode_install, shared with
 # scripts/dev-editor.sh.
 # shellcheck source=scripts/lib/vscode-build.sh
 . "${here}/scripts/lib/vscode-build.sh"
@@ -2104,8 +2104,12 @@ if [[ $refresh_daemon -eq 1 ]]; then
     # No address passed: the CLI reads the port the start above just
     # saved in ports.json (a WEFT_DISPATCHER_URL the user exported still
     # reaches it through the environment).
+    # --keep-workers: the worker programs the machine keeps for the next
+    # build of each (the e2e runner's, see scripts/run-e2e.sh) are not
+    # what an update strands; `weft clean --images --all` by hand removes
+    # them.
     if spin "removing weft images nothing runs any more" \
-      "${install_env_cmd[@]}" clean --images --all; then
+      "${install_env_cmd[@]}" clean --images --all --keep-workers; then
       :
     else
       warn "the image reclaim failed; re-run ${C_BOLD}weft clean --images --all${C_RESET} by hand once the daemon is settled"
@@ -2369,12 +2373,14 @@ if [[ $build_vscode -eq 1 ]]; then
   if [[ -f "${vsix}" && "${current_hash}" == "${prior_hash}" ]]; then
     ok "no source changes (compiled ${C_DIM}v${current_ver}${C_RESET})"
   else
-    weft_vscode_compile "${ext_dir}" spin
+    weft_vscode_install "${ext_dir}" spin
     rm -f weft-vscode-*.vsix
     # The repo LICENSE rides inside the .vsix (the stores refuse a
     # licenseless extension; the local package matches CI's).
     cp "${here}/LICENSE" LICENSE
-    spin "package .vsix" pnpm dlx @vscode/vsce package --no-dependencies
+    # vsce compiles and bundles before it packages (package.json's
+    # `vscode:prepublish`), so nothing is compiled here first.
+    spin "compile, bundle and package .vsix" pnpm dlx @vscode/vsce package --no-dependencies
     mkdir -p "${hash_dir}"
     printf '%s' "${current_hash}" >"${hash_file}"
   fi

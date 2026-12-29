@@ -297,6 +297,35 @@ fn fingerprint(group: &SchemaGroup) -> String {
     fingerprint_of(group.ddl, group.seed)
 }
 
+/// One name for what [`apply_groups`] builds out of `groups` on an empty
+/// database: the groups in the order given, each with its tables, its DDL
+/// and seeds, its frozen origin and its migrations, and the ledgers every
+/// database carries. Two lists that would build two different databases
+/// never share it, which is what a test's template database is named by
+/// (`crate::db::testing::with_groups`).
+#[cfg(any(test, feature = "test-helpers"))]
+pub(crate) fn build_fingerprint(groups: &[&SchemaGroup]) -> String {
+    let mut hasher = Sha256::new();
+    let mut part = |text: &str| {
+        hasher.update((text.len() as u64).to_be_bytes());
+        hasher.update(text.as_bytes());
+    };
+    part(HISTORY_EPOCH);
+    part(BOOKKEEPING_DDL);
+    for group in groups {
+        part(group.name);
+        part(&group.tables.join(","));
+        part(&fingerprint(group));
+        part(embedded_origin(group.name).unwrap_or_default());
+        for migration in for_group(MIGRATIONS, group.name) {
+            part(migration.id);
+            part(if migration.draft { "draft" } else { "released" });
+            part(migration.sql);
+        }
+    }
+    hex(hasher.finalize().as_slice())
+}
+
 fn fingerprint_of(ddl: &[&str], seed: &[&str]) -> String {
     let mut hasher = Sha256::new();
     for stmt in ddl {

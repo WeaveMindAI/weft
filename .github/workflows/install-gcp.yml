@@ -194,10 +194,12 @@ jobs:
             rc=$?
             [ "$rc" -eq 2 ] || exit "$rc"
           fi
-      - if: steps.release.outputs.found != 'yes'
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # The pinned toolchain alone, then the build cache (saved by every
+      # run that builds).
+      - uses: ./.github/actions/setup-rust
         if: steps.release.outputs.found != 'yes'
+        with:
+          save-if: "true"
       - name: build the weft CLI and runtime
         if: steps.release.outputs.found != 'yes'
         run: cargo build --release --locked -p weft-cli -p weft-runtime

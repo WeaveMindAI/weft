@@ -43,6 +43,12 @@
 # Ctrl-C (or a TERM) stops every running test, and everything each one
 # started, before the runner exits; the tests it cut short and the ones it
 # never started are what --failed runs next.
+#
+# The worker programs the tests' projects compile are kept between runs,
+# up to WEFT_KEEP_WORKERS_GB gigabytes (10 unless you set it), the least
+# recently used going first: a test whose fixture and whose weft have not
+# changed since finds its worker built. `weft clean --images --all` by
+# hand, with that variable unset, removes them all.
 set -u
 # `wait -n -p` is bash 5.1; associative arrays and mapfile are bash 4.
 if [ "${BASH_VERSINFO[0]:-0}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -lt 1 ]; }; then
@@ -103,6 +109,15 @@ if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ ]]; then
   echo "-j takes a positive number, not '$JOBS'" >&2
   exit 1
 fi
+
+# ---------- The workers kept between runs ----------
+# Every `weft clean` this run starts (setup.sh's, the sweep of what failed
+# runs kept, the reclaim at the end) reads this: it records the size on
+# the machine, and from then on the runtime leaves a worker program whose
+# project was removed where the next build of it finds it, instead of
+# removing it with the project.
+# SYNC: WEFT_KEEP_WORKERS_GB <-> crates/weft-platform-local/src/images.rs (KEEP_WORKERS_GB_ENV)
+export WEFT_KEEP_WORKERS_GB="${WEFT_KEEP_WORKERS_GB:-10}"
 
 # ---------- One run (or clean) at a time on the machine ----------
 # A clean during a run would remove what a running test is using, and
@@ -188,7 +203,8 @@ logged() { # log cmd...
 # and selecting only `--test e2e` leaves the other crates' dev-dependencies
 # out, which turns on different features of the crates under them. The
 # same build makes the clean binary below (a package's binaries are built
-# for its integration tests), beside the test binary's `deps/` folder.
+# for its integration tests), at the top of the profile folder the test
+# binary is compiled under (`<profile>/build/<package>/<hash>/out/`).
 # `--clean` runs no test, so it builds the clean binary alone: the cleanup
 # needs no test of any crate to compile.
 BUILD_OUT="$E2E_DIR/build.log"
@@ -214,7 +230,7 @@ else
     /*) ;;
     *) BINARY="$REPO_ROOT/$BINARY" ;;
   esac
-  CLEAN_BINARY="$(dirname "$(dirname "$BINARY")")/weft-e2e-clean"
+  CLEAN_BINARY="${BINARY%/build/*}/weft-e2e-clean"
 fi
 if [ ! -x "$CLEAN_BINARY" ]; then
   echo "the build made no clean binary (looked for '$CLEAN_BINARY'); its output is in $BUILD_OUT" >&2
@@ -589,13 +605,15 @@ printf 'the tests ran in %dm%02ds\n' $(( ELAPSED / 60 )) $(( ELAPSED % 60 ))
 # Reclaim what the run left, pass or fail: a passing test removed what it
 # made, so nothing references its fixtures' worker programs any more; a
 # failed test kept its projects, and the reclaim keeps every program a
-# project still points at. The same pass drops the worker compile caches
-# no install on the machine uses, which a long session of rebuilds
+# project still points at. The worker programs nothing points at stay for
+# the next run while they fit in WEFT_KEEP_WORKERS_GB (set above), the
+# least recently used going first. The same pass drops the worker compile
+# caches no install on the machine uses, which a long session of rebuilds
 # otherwise piles up by the tens of gigabytes.
 RECLAIMED=1
 without_machine_locks "$INSTALL_WEFT" clean --images --all >"$E2E_DIR/reclaim.log" 2>&1 || RECLAIMED=0
 if [ $RECLAIMED -eq 0 ]; then
-  echo "The final reclaim failed; its output is in $E2E_DIR/reclaim.log. Re-run '$INSTALL_WEFT clean --images --all' by hand (WEFT_INSTALL=$WEFT_INSTALL)." >&2
+  echo "The final reclaim failed; its output is in $E2E_DIR/reclaim.log. Re-run 'WEFT_KEEP_WORKERS_GB=$WEFT_KEEP_WORKERS_GB $INSTALL_WEFT clean --images --all' by hand (WEFT_INSTALL=$WEFT_INSTALL); without WEFT_KEEP_WORKERS_GB it also removes the workers kept for the next run." >&2
 fi
 if [ ${#FAILED[@]} -gt 0 ]; then
   echo "${#FAILED[@]} failed, ${#PASSED[@]} passed, $NOT_RUN not started."

@@ -1621,7 +1621,7 @@ mod db_tests {
     /// inherited the value from.
     #[weft_db_macros::test]
     async fn the_values_a_run_and_its_seeded_run_name_read_back_off_the_record(pool: Pool) {
-        weft_task_store::apply_groups(&pool, crate::app::DISPATCHER_GROUPS).await.unwrap();
+        weft_task_store::db::testing::with_groups(&pool, crate::app::DISPATCHER_GROUPS).await;
         let store = PostgresStore::from_pool(pool.clone());
         let project = uuid::Uuid::new_v4();
         let definition = serde_json::from_value(serde_json::json!({ "id": project, "nodes": [], "edges": [] })).unwrap();

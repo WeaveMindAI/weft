@@ -1728,9 +1728,7 @@ mod db_tests {
     /// asks again without saying nothing was done.
     #[weft_db_macros::test]
     async fn a_delete_that_loses_its_connection_after_the_fence_never_says_nothing_was_done(pool: Pool) {
-        weft_task_store::apply_groups(&pool, &[&crate::runtime_store::GROUP, &weft_task_store::unanswered::GROUP])
-            .await
-            .unwrap();
+        weft_task_store::db::testing::with_groups(&pool, &[&crate::runtime_store::GROUP, &weft_task_store::unanswered::GROUP]).await;
         weft_task_store::unanswered::judged_run_columns(&pool).await.unwrap();
         // One connection, waited for briefly, so the step after the bucket's
         // delete finds none.
@@ -1784,9 +1782,7 @@ mod db_tests {
     /// says so, the caller sends it again, and that one deletes the file.
     #[weft_db_macros::test]
     async fn a_delete_with_no_first_connection_says_nothing_was_done(pool: Pool) {
-        weft_task_store::apply_groups(&pool, &[&crate::runtime_store::GROUP, &weft_task_store::unanswered::GROUP])
-            .await
-            .unwrap();
+        weft_task_store::db::testing::with_groups(&pool, &[&crate::runtime_store::GROUP, &weft_task_store::unanswered::GROUP]).await;
         weft_task_store::unanswered::judged_run_columns(&pool).await.unwrap();
         let one = Pool::open(pool.config().clone(), 1, Duration::from_secs(1), db::Waits::Expected);
         let bucket = Arc::new(FakeObjectStore::new());

@@ -1856,7 +1856,7 @@ mod db_tests {
     /// Trigger `door` of a fresh project, activated, its live route at
     /// `users/{id}` on program `bin-A`.
     async fn an_active_route(pool: &Pool) -> (uuid::Uuid, PostgresActivationStore) {
-        weft_task_store::apply_groups(pool, crate::app::DISPATCHER_GROUPS).await.unwrap();
+        weft_task_store::db::testing::with_groups(pool, crate::app::DISPATCHER_GROUPS).await;
         let store = PostgresStore::from_pool(pool.clone());
         let projects = crate::PostgresProjectStore::new(pool.clone());
         let id = uuid::Uuid::new_v4();

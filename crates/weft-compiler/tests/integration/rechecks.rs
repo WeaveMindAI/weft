@@ -4,12 +4,12 @@
 //! that arrive (`weft_core::rules::recheck`). The real compiler and the
 //! standard catalog: FetchToStorage refuses a `url` that is no web
 //! address.
+use crate::rig::stdlib;
 use weft_compiler::CompileFs;
 
 fn built(main: &str) -> weft_core::ProjectDefinition {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = weft_catalog::FsCatalog::discover(&weft_catalog::stdlib_root().unwrap()).unwrap();
-    weft_compiler::compile_program(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), &catalog).expect("compiles")
+    weft_compiler::compile_program(main, uuid::Uuid::nil(), CompileFs::disk(dir.path()), stdlib()).expect("compiles")
 }
 
 fn fetch(program: &weft_core::ProjectDefinition) -> &weft_core::project::NodeDefinition {
