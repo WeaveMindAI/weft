@@ -22,7 +22,6 @@
 
 mod client;
 mod session;
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod testing;
 mod text;
 mod tls;

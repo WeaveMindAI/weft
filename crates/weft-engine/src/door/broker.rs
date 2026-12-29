@@ -23,7 +23,7 @@ use weft_broker_client::protocol::{
     MemoryNote,
 };
 use weft_core::instance::InstanceId;
-use weft_task_store::held_copy::{Changed, HeldCopy};
+use weft_task_wire::held_copy::{Changed, HeldCopy};
 
 /// See the module doc. The broker's own answers, behind a trait so the
 /// door's rules are tested against a fake.
@@ -49,7 +49,7 @@ pub trait DoorBroker: Send + Sync {
     /// is nearly full, `None` once it has room again (`MemoryNote`).
     async fn memory(&self, full: Option<MemoryNote>) -> anyhow::Result<()>;
     /// Put a fire in its trigger's queue.
-    async fn park_fire(&self, token: &str, fire: &weft_task_store::parked_fires::Waiting, held_by: Option<&str>) -> anyhow::Result<DoorParked>;
+    async fn park_fire(&self, token: &str, fire: &weft_task_wire::parked_fires::Waiting, held_by: Option<&str>) -> anyhow::Result<DoorParked>;
 }
 
 /// The version of a copy holding `answer`: read off what it holds, so two
@@ -233,7 +233,7 @@ impl DoorBroker for HeldDoorBroker {
         self.client.memory(full).await
     }
 
-    async fn park_fire(&self, token: &str, fire: &weft_task_store::parked_fires::Waiting, held_by: Option<&str>) -> anyhow::Result<DoorParked> {
+    async fn park_fire(&self, token: &str, fire: &weft_task_wire::parked_fires::Waiting, held_by: Option<&str>) -> anyhow::Result<DoorParked> {
         self.client.park_fire(token, fire, held_by).await
     }
 }

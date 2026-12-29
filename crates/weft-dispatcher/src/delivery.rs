@@ -28,7 +28,8 @@ use anyhow::Context;
 use weft_core::RunId;
 use weft_platform_traits::NotTaken;
 use weft_task_store::db::{self, Client, FromRow, Pool, Row};
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn};
+use weft_task_store::drain::{DrainLoop, DrainStep};
+use weft_task_wire::wake::WakeOn;
 
 use crate::state::DispatcherState;
 
@@ -94,12 +95,12 @@ pub const UNREACHED_TO_STOP: i16 = RETRY_WAITS.len() as i16 + 1;
 /// The `unreached` of a stopped run from which a worker of its project
 /// coming alive no longer takes it: the tries that stopped it, then one
 /// per return of a worker, as many returns as a stopped trigger queue
-/// gets (`weft_task_store::parked_fires::WORKER_BACK_RESTARTS`, where the
+/// gets (`weft_task_wire::parked_fires::WORKER_BACK_RESTARTS`, where the
 /// number and its reason are). Without it, a worker that comes alive and
 /// dies before it serves would have the run handed out, and the program
 /// started, again and again on an install nobody uses. Past it, a build
 /// of the project or `weft workers set` still takes the run.
-pub const UNREACHED_TO_END_RETURNS: i16 = UNREACHED_TO_STOP + weft_task_store::parked_fires::WORKER_BACK_RESTARTS as i16;
+pub const UNREACHED_TO_END_RETURNS: i16 = UNREACHED_TO_STOP + weft_task_wire::parked_fires::WORKER_BACK_RESTARTS as i16;
 
 /// One queued run taken for delivery.
 #[derive(Debug)]
@@ -334,7 +335,7 @@ pub async fn retry_stopped(conn: &impl Client, project_id: uuid::Uuid) -> anyhow
         )
         .await?;
     if retried > 0 {
-        weft_journal::record::notify_queued_in(conn, project_id).await?;
+        weft_journal_store::record::notify_queued_in(conn, project_id).await?;
     }
     Ok(())
 }
@@ -779,7 +780,7 @@ async fn run_on_worker(
     let resp = state
         .http
         .post(format!("{}/_weft/run/{run_id}", endpoint.base_url.trim_end_matches('/')))
-        .header(weft_platform_traits::WORKER_AUTH_HEADER, endpoint.auth_value())
+        .header(weft_process::WORKER_AUTH_HEADER, endpoint.auth_value())
         .json(&weft_core::door_fire::RunDelivery { definition_hash: definition_hash.to_string() })
         .send()
         .await

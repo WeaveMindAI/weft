@@ -16,14 +16,14 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use weft_task_store::executor::TaskExecutor;
-use weft_task_store::tasks::Task;
+use weft_task_wire::tasks::Task;
 
 use crate::state::DispatcherState;
 
 /// The task that waits for what removing project `project_id` cancelled.
-pub fn task(tenant: &str, project_id: uuid::Uuid, payload: &weft_task_store::RemovalWaitPayload) -> weft_task_store::tasks::NewTask {
-    weft_task_store::tasks::NewTask {
-        kind: weft_task_store::TaskKind::RemovalWait,
+pub fn task(tenant: &str, project_id: uuid::Uuid, payload: &weft_task_wire::RemovalWaitPayload) -> weft_task_wire::tasks::NewTask {
+    weft_task_wire::tasks::NewTask {
+        kind: weft_task_wire::TaskKind::RemovalWait,
         project_id: Some(project_id),
         dedup_key: None,
         run_id: None,
@@ -38,7 +38,7 @@ pub struct RemovalWaitExecutor;
 impl TaskExecutor<DispatcherState> for RemovalWaitExecutor {
     async fn execute(&self, state: &DispatcherState, task: &Task) -> Result<Value> {
         let id = task.project_id.ok_or_else(|| anyhow::anyhow!("a removal wait names no project"))?;
-        let weft_task_store::RemovalWaitPayload { every_run } = serde_json::from_value(task.payload.clone())?;
+        let weft_task_wire::RemovalWaitPayload { every_run } = serde_json::from_value(task.payload.clone())?;
         // The runs first: one still going may queue a last call of its own
         // as it lets go.
         if every_run {

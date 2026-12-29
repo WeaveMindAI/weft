@@ -31,7 +31,7 @@ use weft_core::access::verify::{
 use weft_broker_client::protocol::{CallerVerified, CallerVerifyRequest};
 
 use crate::state::BrokerState;
-use weft_core::wire_shape::Json;
+use crate::wire_shape::Json;
 
 type ApiError = (StatusCode, String);
 
@@ -49,14 +49,14 @@ async fn caller_verify(
     Json(req): Json<CallerVerifyRequest>,
 ) -> Result<Json<CallerVerified>, ApiError> {
     match crate::auth::verified_principal(&state, &headers_in).await? {
-        weft_platform_traits::identity::Principal::Worker { tenant, project } => {
+        weft_process::identity::Principal::Worker { tenant, project } => {
             let own = tenant == req.tenant && req.for_instance.as_ref().is_none_or(|scope| scope.project_id == project);
             if !own {
                 return Err((StatusCode::FORBIDDEN, "a worker checks callers of its own project's routes only".into()));
             }
         }
-        weft_platform_traits::identity::Principal::Core => crate::auth::control_plane(&state, &headers_in).await?,
-        weft_platform_traits::identity::Principal::InfraCopy { .. } => return Err(crate::auth::infra_copy_refused()),
+        weft_process::identity::Principal::Core => crate::auth::control_plane(&state, &headers_in).await?,
+        weft_process::identity::Principal::InfraCopy { .. } => return Err(crate::auth::infra_copy_refused()),
     }
     let now = chrono::Utc::now().timestamp();
     match verify_caller(&state.verifiers, &state.pool, state.install, &req, now).await {
@@ -108,13 +108,13 @@ pub struct VerifierKey {
 /// (`weft_broker_client::line::ACCESS_CHANNEL`). The process already holds
 /// the key that opens every stored connection, so keeping one open adds
 /// nothing a look at its memory would not already give.
-pub type HeldVerifiers = weft_task_store::held_copy::HeldCopy<VerifierKey, std::collections::BTreeMap<String, String>>;
+pub type HeldVerifiers = weft_task_wire::held_copy::HeldCopy<VerifierKey, std::collections::BTreeMap<String, String>>;
 
 /// Which verifiers a notice on `weft_access` drops (its payload is
 /// `weft_access_store`'s `access_notify`).
-pub fn verifiers_changed(payload: &str) -> weft_task_store::held_copy::Changed<VerifierKey, std::collections::BTreeMap<String, String>> {
+pub fn verifiers_changed(payload: &str) -> weft_task_wire::held_copy::Changed<VerifierKey, std::collections::BTreeMap<String, String>> {
     let payload = payload.to_string();
-    weft_task_store::held_copy::Changed::Matching(Box::new(move |key: &VerifierKey, _| names(&payload, key)))
+    weft_task_wire::held_copy::Changed::Matching(Box::new(move |key: &VerifierKey, _| names(&payload, key)))
 }
 
 /// Whether a change announced with `payload` reaches the verifier under
@@ -204,7 +204,7 @@ pub async fn verify_caller(
     // Signature, issuer, audience and expiry. The claims ARE the
     // identity: the program reads `sub`, `email`, roles, whatever the
     // issuer put there, off the request's `caller`.
-    let mut validation = weft_core::jwt::Validation::new(weft_core::jwt::Algorithm::RS256);
+    let mut validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
     validation.set_issuer(&issuers.iter().map(|t| t.0.as_str()).collect::<Vec<_>>());
     validation.set_audience(&[audience]);
     let claims: Value = crate::events::decode_jwt(token, &validation, &jwks_url.0).await?;
@@ -235,17 +235,17 @@ mod tests {
 
     /// jsonwebtoken carries no crypto of its own; a build that hands it none
     /// compiles and then panics at the first signature it checks, which is
-    /// how every genuine token once took the broker down. `weft_core::jwt`
+    /// how every genuine token once took the broker down. `weft_jwt`
     /// hands it ring.
     #[test]
     fn the_jwt_library_has_a_crypto_backend() {
-        let key = weft_core::jwt::EncodingKey::from_secret(b"k").unwrap();
-        let token = weft_core::jwt::encode(&weft_core::jwt::Header::default(), &serde_json::json!({ "sub": "x", "exp": 4_000_000_000u64 }), &key)
+        let key = weft_jwt::EncodingKey::from_secret(b"k").unwrap();
+        let token = weft_jwt::encode(&weft_jwt::Header::default(), &serde_json::json!({ "sub": "x", "exp": 4_000_000_000u64 }), &key)
             .expect("signs");
-        let data = weft_core::jwt::decode::<serde_json::Value>(
+        let data = weft_jwt::decode::<serde_json::Value>(
             &token,
-            &weft_core::jwt::DecodingKey::from_secret(b"k").unwrap(),
-            &weft_core::jwt::Validation::new(weft_core::jwt::Algorithm::HS256),
+            &weft_jwt::DecodingKey::from_secret(b"k").unwrap(),
+            &weft_jwt::Validation::new(weft_jwt::Algorithm::HS256),
         )
         .expect("verifies");
         assert_eq!(data.claims["sub"], "x");

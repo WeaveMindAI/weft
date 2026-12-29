@@ -1,0 +1,33 @@
+[package]
+name = "weft-task-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# What a worker and the install's database crate (`weft-task-store`) share,
+# with no database driver: the task kinds and payloads, the client traits a
+# worker reaches the store through, the channel names, a waiter's view of a
+# watch, a held copy of rows, and a copy of a role winding down. A worker
+# links this crate, so everything in it is something a worker compiles.
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { version = "0.7" }
+tracing = { workspace = true }
+uuid = { workspace = true }
+weft-core = { workspace = true }
+weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
+
+[dev-dependencies]
+# `weft_core::stress_test!` expands to `futures::FutureExt::catch_unwind`.
+futures = { workspace = true }
+# `test-util` enables tokio's paused virtual clock.
+tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
+
+[lints]
+workspace = true

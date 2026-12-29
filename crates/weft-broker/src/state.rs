@@ -6,9 +6,11 @@ use std::sync::Arc;
 use weft_task_store::db::Pool;
 
 use weft_task_store::pg_signal::PgSignalWatch;
-use weft_task_store::{PostgresInfraReader, PostgresTaskStoreClient, TaskStoreClient};
+use weft_task_store::{PostgresInfraReader, PostgresTaskStoreClient};
+use weft_task_wire::TaskStoreClient;
 
-use weft_platform_traits::{CallerIdentity, ObjectStore};
+use weft_platform_traits::ObjectStore;
+use weft_process::CallerIdentity;
 
 use crate::auth::{AuthConfig, IdentityCache};
 use crate::credential::CredentialSource;
@@ -25,7 +27,7 @@ pub const BROKER_CHANNELS: &[&str] = &[
     weft_task_store::terminal::TERMINAL_CHANNEL,
     // An answer handed to a run a worker drives, which its line pushes
     // (`crate::line`).
-    weft_task_store::parked_fires::PARKED_FIRE_CHANNEL,
+    weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL,
     weft_broker_client::lifecycle_command::INFRA_COMMAND_CHANNEL,
     // What a line pushes to the workers following it (`crate::line`).
     weft_broker_client::line::INFRA_STATUS_CHANNEL,
@@ -119,7 +121,7 @@ pub struct BrokerState {
     /// See [`BrokerSettings::supervisor_booking`].
     pub supervisor_booking: Option<weft_task_store::drain::Booking>,
     /// See [`BrokerSettings::stopping`].
-    pub stopping: weft_task_store::stopping::Stopping,
+    pub stopping: weft_task_wire::stopping::Stopping,
     /// When the log last said a sender's calls do not read
     /// (`crate::wire`).
     pub unreadable_shapes: crate::wire::UnreadableShapes,
@@ -161,10 +163,10 @@ pub struct BrokerSettings {
     /// ownership sync, on a supervisor that scales to zero.
     pub supervisor_booking: Option<weft_task_store::drain::Booking>,
     /// Whether this copy of the broker is stopping
-    /// (`weft_task_store::stopping`): once it is, each of its lines takes
+    /// (`weft_task_wire::stopping`): once it is, each of its lines takes
     /// no new call, answers the ones in flight and closes, and its
     /// caller's next call opens a line on a running copy (`crate::line`).
-    pub stopping: weft_task_store::stopping::Stopping,
+    pub stopping: weft_task_wire::stopping::Stopping,
 }
 
 impl BrokerState {
@@ -195,20 +197,20 @@ impl BrokerState {
             signals.require(channel)?;
         }
         let notices = crate::notices::Notices::start(pool.clone(), settings.dispatcher_alarm);
-        let verifiers = weft_task_store::held_copy::HeldCopy::follow(
-            &signals,
+        let verifiers = weft_task_wire::held_copy::HeldCopy::following(
+            signals.subscribe_on(weft_broker_client::line::ACCESS_CHANNEL)?,
             weft_broker_client::line::ACCESS_CHANNEL,
             4096,
             crate::caller_auth::verifiers_changed,
             |_| true,
-        )?;
+        );
         let lines = crate::line::LineFanout::start(signals.subscribe(), settings.line_max_age);
         let tasks: Arc<dyn TaskStoreClient> = Arc::new(PostgresTaskStoreClient::new(pool.clone(), signals.clone())?);
         let infra = Arc::new(PostgresInfraReader::new(pool.clone()));
         let runtime_store = Arc::new(RuntimeStore::new(
             pool.clone(),
             settings.object_store.clone(),
-            Arc::new(weft_platform_traits::clock::SystemClock),
+            Arc::new(weft_process::clock::SystemClock),
         ));
         let address = weft_task_store::install_address::InstallAddress::follow(pool.clone(), &signals, &settings.service_url, settings.internet)?;
         Ok(Arc::new(Self {

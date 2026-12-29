@@ -8,7 +8,7 @@
 //! first out: it takes the head under `FOR UPDATE SKIP LOCKED` in its own
 //! transaction, hands it over (an entry's event to the worker's door, an
 //! answer to its run), and removes it, or stamps it with what it waits on
-//! next (`weft_task_store::parked_fires::Turn`) and stops: one trigger's
+//! next (`weft_task_wire::parked_fires::Turn`) and stops: one trigger's
 //! events never overtake each other. Two drains never hand one event over,
 //! and a drain that dies mid-way leaves its head to the next.
 //!
@@ -40,7 +40,8 @@ use axum::http::StatusCode;
 use weft_core::door_fire::{UnclockedWait, WaitsOn};
 use weft_task_store::db::{self, Client as _};
 use weft_task_store::drain::DrainStep;
-use weft_task_store::parked_fires::{take_head, take_head_now, Head, Turn};
+use weft_task_store::parked_fires::{take_head, take_head_now, Head};
+use weft_task_wire::parked_fires::Turn;
 
 use crate::api::signal::{Landed, NotDone};
 use crate::state::DispatcherState;
@@ -60,7 +61,7 @@ pub(crate) enum Due {
 /// SQL true for a row `alias` of `parked_fire` that waits on `on`
 /// (`parked_fire.waits_for`).
 pub(crate) fn waits_on_sql(alias: &str, on: UnclockedWait) -> String {
-    // SYNC: the spelling <-> weft_task_store::parked_fires::WaitsFor (`<kind>: <reason>`)
+    // SYNC: the spelling <-> weft_task_wire::parked_fires::WaitsFor (`<kind>: <reason>`)
     format!("{alias}.waits_for LIKE '{}: %'", on.as_str())
 }
 
@@ -245,7 +246,7 @@ pub async fn due_tokens(pool: &db::Pool, now: i64) -> anyhow::Result<Vec<String>
 /// are whole seconds, and a worker the failing hand-over started itself
 /// can come alive in the very second the head is stamped. A head that
 /// failed through this road
-/// [`weft_task_store::parked_fires::WORKER_BACK_RESTARTS`] times in a row
+/// [`weft_task_wire::parked_fires::WORKER_BACK_RESTARTS`] times in a row
 /// is no longer taken by it: a worker that comes alive after the stamp
 /// and cannot serve (one slower to start than the hand-over waits, which
 /// dies before it takes anything) would otherwise start the queue, and
@@ -263,7 +264,7 @@ pub async fn worker_back_tokens(pool: &db::Pool) -> anyhow::Result<Vec<String>> 
                 weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
                 waits_on_sql("p", UnclockedWait::Failure),
             ),
-            &[&i32::try_from(weft_task_store::parked_fires::STOPPED_FOR_GOOD_AT).unwrap_or(i32::MAX)],
+            &[&i32::try_from(weft_task_wire::parked_fires::STOPPED_FOR_GOOD_AT).unwrap_or(i32::MAX)],
         )
         .await?)
 }

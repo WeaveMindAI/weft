@@ -29,7 +29,7 @@ use weft_broker_client::protocol::{
 use crate::auth::{AuthedCaller, CallerIdentity, Role};
 use crate::handlers::unavailable_or_internal;
 use crate::state::BrokerState;
-use weft_core::wire_shape::Json;
+use crate::wire_shape::Json;
 
 type Resp<T> = Result<Json<T>, (StatusCode, String)>;
 
@@ -326,9 +326,9 @@ pub async fn tick(pool: &Pool, worker: DoorWorker<'_>, req: &DoorTickRequest) ->
     let keys: Vec<&str> = req.counts.iter().map(|c| c.key.as_str()).collect();
     let hits: Vec<i64> = req.counts.iter().map(|c| c.hits).collect();
     let reasons: Vec<Option<&str>> = req.counts.iter().map(|c| c.reason.as_deref()).collect();
-    let leased_until = weft_task_store::worker_door::lease_until(
+    let leased_until = weft_task_wire::worker_door::lease_until(
         now,
-        weft_core::time_scale::scaled_secs(weft_task_store::worker_door::WORKER_LEASE_SECS),
+        weft_core::time_scale::scaled_secs(weft_task_wire::worker_door::WORKER_LEASE_SECS),
         req.vouch_until,
     );
     let (memory_full_at, memory_used, memory_limit) = weft_task_store::worker_door::memory_columns(req.memory_full.as_ref())?;
@@ -409,7 +409,7 @@ pub struct DoorWorker<'a> {
 pub async fn let_go(pool: &Pool, worker: DoorWorker<'_>, run_id: weft_core::RunId, why: LetGo) -> anyhow::Result<bool> {
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
-    let Some(locked) = weft_journal::record::lock_in(&tx, run_id).await? else { return Ok(false) };
+    let Some(locked) = weft_journal_store::record::lock_in(&tx, run_id).await? else { return Ok(false) };
     if locked.project_id != worker.project {
         return Ok(false);
     }
@@ -439,14 +439,14 @@ pub async fn let_go(pool: &Pool, worker: DoorWorker<'_>, run_id: weft_core::RunI
         &[&run_id, &to],
     )
     .await?;
-    let locked = weft_journal::record::Locked { state: to.to_string(), owner: None, ..locked };
+    let locked = weft_journal_store::record::Locked { state: to.to_string(), owner: None, ..locked };
     // An answer handed to the run while its worker drove it, and not taken
     // before it let go, goes on its record now, and the run is queued to
     // carry on with it.
-    let resolved = weft_journal::record::resolve_handed_in(&tx, run_id, &locked, worker.replica).await?;
+    let resolved = weft_journal_store::record::resolve_handed_in(&tx, run_id, &locked, worker.replica).await?;
     match to {
         _ if resolved => {}
-        "queued" => weft_journal::record::notify_queued_in(&tx, worker.project).await?,
+        "queued" => weft_journal_store::record::notify_queued_in(&tx, worker.project).await?,
         // Parked for good, not queued again at once with an answer it was
         // handed: whoever follows the run hears that it now waits (`weft
         // wait --waiting-for-input`), which no record row would tell them.

@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 weft-core = { path = "../weft-core" }
 weft-task-store = { workspace = true }
+weft-task-wire = { workspace = true }
+weft-process = { workspace = true }
 weft-broker-client = { path = "../weft-broker-client" }
 weft-platform-traits = { workspace = true }
 
@@ -44,16 +46,12 @@ uuid = { workspace = true }
 weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 
 [dev-dependencies]
-weft-platform-traits = { workspace = true, features = ["test-helpers"] }
 # Paused time for the waits a holder and a down signal sleep through.
 tokio = { workspace = true, features = ["full", "test-util"] }
 # The provider_events contract tests hold a real in-process websocket
 # gateway + fake broker; the stress harness needs weft-core's
 # test-support macro + futures' catch_unwind.
-weft-core = { workspace = true, features = ["test-helpers"] }
 futures = { workspace = true }
-# The fake brokers serve the line the listener's broker clients speak.
-weft-broker-client = { path = "../weft-broker-client", features = ["line-server"] }
 
 [lints]
 workspace = true

@@ -18,7 +18,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Pool;
-use crate::tasks::{claim_duration_secs, claim_heartbeat_interval, Task};
+use crate::tasks::{claim_duration_secs, claim_heartbeat_interval};
+use weft_task_wire::Task;
 
 #[async_trait]
 pub trait TaskExecutor<Ctx: Send + Sync>: Send + Sync {
@@ -27,7 +28,7 @@ pub trait TaskExecutor<Ctx: Send + Sync>: Send + Sync {
 
 /// The executor of every task kind.
 pub struct TaskRegistry<Ctx: Send + Sync> {
-    inner: HashMap<crate::kinds::TaskKind, Arc<dyn TaskExecutor<Ctx>>>,
+    inner: HashMap<weft_task_wire::TaskKind, Arc<dyn TaskExecutor<Ctx>>>,
     _phantom: PhantomData<Ctx>,
 }
 
@@ -44,9 +45,9 @@ impl<Ctx: Send + Sync> TaskRegistry<Ctx> {
     /// The registry holding `executor_for(kind)` for every kind. Give it a
     /// function with an exhaustive `match`: a kind added with no executor
     /// is then a compile error, never a task failed at run time.
-    pub fn every_kind(executor_for: impl Fn(crate::kinds::TaskKind) -> Arc<dyn TaskExecutor<Ctx>>) -> Self {
+    pub fn every_kind(executor_for: impl Fn(weft_task_wire::TaskKind) -> Arc<dyn TaskExecutor<Ctx>>) -> Self {
         Self {
-            inner: crate::kinds::TaskKind::VARIANTS.iter().map(|&kind| (kind, executor_for(kind))).collect(),
+            inner: weft_task_wire::TaskKind::VARIANTS.iter().map(|&kind| (kind, executor_for(kind))).collect(),
             _phantom: PhantomData,
         }
     }
@@ -54,7 +55,7 @@ impl<Ctx: Send + Sync> TaskRegistry<Ctx> {
     /// The executor of the kind stored as `kind` on a row, `None` for a tag
     /// this build does not know (a row another weft version wrote).
     pub fn get(&self, kind: &str) -> Option<Arc<dyn TaskExecutor<Ctx>>> {
-        self.inner.get(&crate::kinds::TaskKind::parse(kind)?).cloned()
+        self.inner.get(&weft_task_wire::TaskKind::parse(kind)?).cloned()
     }
 }
 
@@ -66,7 +67,7 @@ impl<Ctx: Send + Sync> TaskRegistry<Ctx> {
 pub const DISPATCHER_PICKER_CONCURRENCY: usize = 8;
 
 /// A task that became claimable.
-pub static DISPATCHER_READY: &[crate::drain::WakeOn] = &[crate::drain::WakeOn::any(crate::tasks::TASK_READY_CHANNEL)];
+pub static DISPATCHER_READY: &[weft_task_wire::wake::WakeOn] = &[weft_task_wire::wake::WakeOn::any(crate::tasks::TASK_READY_CHANNEL)];
 
 /// The dispatcher's picker as a drain loop: each pass claims one task and
 /// runs it on a task of its own (under the concurrency cap), until none
@@ -76,9 +77,9 @@ pub static DISPATCHER_READY: &[crate::drain::WakeOn] = &[crate::drain::WakeOn::a
 /// nothing read too, or sleeps until a task is announced when no claim is
 /// out.
 ///
-/// Once its copy is stopping (`stopping`, `crate::stopping`), it claims
+/// Once its copy is stopping (`stopping`, `weft_task_wire::stopping`), it claims
 /// nothing more, and each task it still runs gets
-/// [`crate::stopping::GRACE`] to finish before it is given back to be
+/// [`weft_task_wire::stopping::GRACE`] to finish before it is given back to be
 /// claimed again elsewhere; each is counted in flight until its ending is
 /// written.
 pub fn dispatcher_picker_loop<Ctx>(
@@ -86,7 +87,7 @@ pub fn dispatcher_picker_loop<Ctx>(
     ctx: Ctx,
     registry: TaskRegistry<Ctx>,
     replica: String,
-    stopping: crate::stopping::Stopping,
+    stopping: weft_task_wire::stopping::Stopping,
 ) -> crate::drain::DrainLoop
 where
     Ctx: Send + Sync + Clone + 'static,
@@ -132,7 +133,7 @@ async fn run_dispatcher_task<Ctx>(
     registry: TaskRegistry<Ctx>,
     replica: String,
     task: Task,
-    stopping: crate::stopping::Stopping,
+    stopping: weft_task_wire::stopping::Stopping,
 ) where
     Ctx: Send + Sync + Clone + 'static,
 {
@@ -274,7 +275,7 @@ enum LeaseLoss {
     /// `pending` for any process (including us) to claim again.
     Unrenewable,
     /// This copy of the dispatcher is stopping and the task outlived the
-    /// grace it was given (`crate::stopping`): it did not fail, so it is
+    /// grace it was given (`weft_task_wire::stopping`): it did not fail, so it is
     /// surrendered for a running copy to run again.
     Stopping,
 }

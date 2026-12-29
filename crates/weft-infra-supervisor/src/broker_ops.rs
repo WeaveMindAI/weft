@@ -4,7 +4,7 @@
 //!
 //! Production: `BrokerSupervisorClient` from `weft-broker-client`
 //! implements this via HTTP.
-//! Tests: `FakeBroker` (gated behind `test-helpers`) implements it
+//! Tests: `FakeBroker` implements it
 //! against in-memory state.
 
 use std::collections::{BTreeMap, HashMap};
@@ -432,8 +432,6 @@ pub fn production(client: Arc<BrokerSupervisorClient>) -> Arc<dyn BrokerSupervis
 
 // ---------- fake ----------
 
-#[cfg(any(test, feature = "test-helpers"))]
 mod fake;
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub use fake::{BrokerCall, FakeBroker};

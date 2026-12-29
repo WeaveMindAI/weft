@@ -895,6 +895,9 @@ runs sits behind one of them.
 | `DomainHosting` | What stands in front of the install's own domains and holds their certificates |
 | `HolderPool` | How many holders run, for the triggers that keep a connection open |
 
+`CallerIdentity` and `IdentityTokens` live in `crates/weft-process`, because a
+worker uses them too.
+
 Files go through one more trait, `ObjectStore`. If your platform's store
 speaks S3 and you can hand it a key pair, you implement nothing: the S3
 client (`object_store_for`) talks to it, the way it talks to SeaweedFS on your

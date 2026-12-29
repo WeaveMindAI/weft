@@ -12,7 +12,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use weft_platform_traits::{CallerIdentity, Principal};
+use weft_process::{CallerIdentity, Principal};
 
 #[derive(Clone)]
 pub struct CoreOnly {

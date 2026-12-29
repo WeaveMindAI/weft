@@ -18,14 +18,14 @@ use axum::{
 use weft_broker_client::lifecycle_command::{InfraCommandSignal, INFRA_COMMAND_CHANNEL, ISSUED_WAKE};
 use weft_broker_client::protocol::*;
 use weft_task_store::db::{self, Client as _, Row};
-use weft_task_store::stopping::Deadline;
-use weft_task_store::tasks::DedupOutcome;
-use weft_task_store::TaskKind;
+use weft_task_wire::stopping::Deadline;
+use weft_task_wire::tasks::DedupOutcome;
+use weft_task_wire::TaskKind;
 
 use crate::auth::{AuthedCaller, CallerIdentity, Role};
 use crate::scope;
 use crate::state::BrokerState;
-use weft_core::wire_shape::Json;
+use crate::wire_shape::Json;
 
 type Resp<T> = Result<Json<T>, (StatusCode, String)>;
 
@@ -86,7 +86,7 @@ pub async fn run_tag(
     weft_core::tag::validate_tags(&req.tags)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     require_worker_drives(&state, &caller, req.run_id).await?;
-    weft_journal::tags::tag_run_in(&state.pool, req.run_id, &req.tags, unix_now_secs())
+    weft_journal_store::tags::tag_run_in(&state.pool, req.run_id, &req.tags, unix_now_secs())
         .await
         .map_err(|e| unavailable_or_internal(e.into()))?;
     Ok(Json(RunTagResponse {}))
@@ -118,7 +118,7 @@ pub async fn run_stop_tagged(
     weft_core::tag::validate_tag(&req.tag)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let run_id_scope = require_worker_drives(&state, &caller, run_id).await?;
-    let own_seq = weft_journal::tags::tag_seq(&state.pool, run_id, &req.tag)
+    let own_seq = weft_journal_store::tags::tag_seq(&state.pool, run_id, &req.tag)
         .await
         .map_err(|e| unavailable_or_internal(anyhow::Error::from(e).context("read the asker's tag")))?;
     let before_seq = match req.stop_self {
@@ -126,7 +126,7 @@ pub async fn run_stop_tagged(
         weft_core::StopSelf::Keep => Some(match own_seq {
             Some(own) => own,
             None => {
-                weft_journal::tags::max_tag_seq(&state.pool)
+                weft_journal_store::tags::max_tag_seq(&state.pool)
                     .await
                     .map_err(|e| unavailable_or_internal(anyhow::Error::from(e).context("read the newest tag")))?
                     + 1
@@ -142,14 +142,14 @@ pub async fn run_stop_tagged(
         weft_core::StopSelf::Keep => false,
         weft_core::StopSelf::Include => {
             let live =
-                weft_journal::tags::live_tagged_runs(&state.pool, run_id_scope.project, &req.tag)
+                weft_journal_store::tags::live_tagged_runs(&state.pool, run_id_scope.project, &req.tag)
                     .await
                     .map_err(|e| unavailable_or_internal(anyhow::Error::from(e).context("read the runs carrying the tag")))?;
-            weft_journal::tags::select_stop_targets(&live, run_id, before_seq, req.stop_self)
+            weft_journal_store::tags::select_stop_targets(&live, run_id, before_seq, req.stop_self)
                 .contains(&run_id)
         }
     };
-    let payload = weft_task_store::StopTaggedPayload {
+    let payload = weft_task_wire::StopTaggedPayload {
         project_id: run_id_scope.project,
         tag: req.tag,
         by: run_id,
@@ -159,7 +159,7 @@ pub async fn run_stop_tagged(
     // Every ask is its own task: a second stop for the same tag from
     // the same run is a new decision with a new anchor, never a
     // duplicate to collapse, so it has no dedup key.
-    let task = weft_task_store::tasks::NewTask {
+    let task = weft_task_wire::tasks::NewTask {
         kind: TaskKind::StopTagged,
         project_id: Some(run_id_scope.project),
         dedup_key: None,
@@ -297,7 +297,7 @@ pub async fn task_enqueue_dedup(
         // A listener's answer to a waiting run: the signal token is the
         // tenant anchor, and the signal must be the wait of the run the
         // answer names.
-        let fire: weft_task_store::kinds::FireSignalPayload = serde_json::from_value(req.spec.payload.clone())
+        let fire: weft_task_wire::kinds::FireSignalPayload = serde_json::from_value(req.spec.payload.clone())
             .map_err(|e| unreadable_payload(&state, &caller, &e))?;
         let t = scope::require_signal_owned_by(&state.scope_cache, &state.pool, &caller, &fire.token).await?;
         merge_anchor_tenant(&mut anchor_tenant, t)?;
@@ -345,7 +345,7 @@ pub async fn task_enqueue_dedup(
             StatusCode::BAD_REQUEST,
             format!("a {kind} task names the run it is for (run_id)"),
         ))?;
-        let register: weft_task_store::RegisterSignalPayload = serde_json::from_value(req.spec.payload.clone())
+        let register: weft_task_wire::RegisterSignalPayload = serde_json::from_value(req.spec.payload.clone())
             .map_err(|e| unreadable_payload(&state, &caller, &e))?;
         if register.run_id != named {
             return Err((
@@ -362,7 +362,7 @@ pub async fn task_enqueue_dedup(
             StatusCode::BAD_REQUEST,
             format!("a {kind} task names the run it is for (run_id)"),
         ))?;
-        let withdraw: weft_task_store::WithdrawSignalPayload = serde_json::from_value(req.spec.payload.clone())
+        let withdraw: weft_task_wire::WithdrawSignalPayload = serde_json::from_value(req.spec.payload.clone())
             .map_err(|e| unreadable_payload(&state, &caller, &e))?;
         let signal: Option<(bool, Option<weft_core::RunId>)> = state
             .pool
@@ -579,8 +579,8 @@ pub async fn infra_look(
     Json(req): Json<InfraLookRequest>,
 ) -> Resp<InfraLookResponse> {
     match crate::auth::verified_principal(&state, &headers).await? {
-        weft_platform_traits::identity::Principal::InfraCopy { project, .. } if project == req.project_id => {}
-        weft_platform_traits::identity::Principal::InfraCopy { .. } => {
+        weft_process::identity::Principal::InfraCopy { project, .. } if project == req.project_id => {}
+        weft_process::identity::Principal::InfraCopy { .. } => {
             return Err((StatusCode::FORBIDDEN, "an infra machine asks for a look at its own project only".into()))
         }
         _ => {
@@ -1755,7 +1755,7 @@ pub async fn infra_pushed(
     headers: axum::http::HeaderMap,
     Json(values): Json<weft_core::infra::bake::PushedValues>,
 ) -> Resp<serde_json::Value> {
-    let weft_platform_traits::identity::Principal::InfraCopy { project, copy_id, .. } = crate::auth::verified_principal(&state, &headers).await? else {
+    let weft_process::identity::Principal::InfraCopy { project, copy_id, .. } = crate::auth::verified_principal(&state, &headers).await? else {
         return Err((StatusCode::FORBIDDEN, "only the agent beside an infra copy pushes that copy's values".into()));
     };
     weft_access_store::write_pushed_values(&state.pool, project, &copy_id, &values).await.map_err(|e| {

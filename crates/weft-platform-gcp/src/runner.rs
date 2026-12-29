@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use weft_platform_traits::config::GcpPlatform;
 use weft_platform_traits::runner::{PlatformRefused, WorkerWontStart};
 use weft_platform_traits::{HeldWorkers, Patience, Runner, WorkerEndpoint, WorkerSettings, WorkerStarting, WorkerTarget};
+use weft_process::worker;
 
 use crate::api::{is_status, Google};
 use crate::names;
@@ -512,34 +513,28 @@ impl CloudRunRunner {
         crate::accounts::ensure_project_account(&self.google, &self.gcp, project, &[]).await
     }
 
-    // SYNC: the worker's environment <-> crates/weft-compiler/src/codegen.rs (write_main_rs Args),
-    //       crates/weft-platform-local/src/runner.rs (worker_env),
-    //       crates/weft-core/src/caller_token.rs (ProjectSecret::from_env),
-    //       crates/weft-engine/src/worker.rs (identity_from_env),
-    //       crates/weft-engine/src/test_runner.rs (Args::Serve run_cap_secs, the test server's WEFT_RUN_CAP_SECS),
-    //       crates/weft-core/src/needs.rs (NEEDS_FROM_ENV)
+    /// The worker's container: its environment is what every platform
+    /// sets (`weft_process::worker::WorkerEnv`) and Cloud Run's own two.
     fn container(&self, target: &WorkerTarget) -> anyhow::Result<Value> {
-        let secret = self.secret_of(target.project)?;
-        let mut env = vec![
-            json!({ "name": "WEFT_PROJECT_ID", "value": target.project.to_string() }),
-            json!({ "name": "WEFT_TENANT_ID", "value": target.tenant }),
-            json!({ "name": "WEFT_BROKER_URL", "value": self.broker_url }),
-            json!({ "name": "WEFT_WORKER_IDENTITY", "value": "gcp-metadata" }),
-            json!({ "name": "WEFT_PROJECT_SECRET", "value": secret.to_hex() }),
+        let shared = worker::WorkerEnv {
+            project: target.project,
+            tenant: target.tenant.clone(),
+            broker_url: self.broker_url.clone(),
+            identity: weft_process::ProcessIdentity::GcpMetadata,
+            project_secret: self.secret_of(target.project)?.to_hex(),
             // Google's front end appends the caller's address, the way it
             // does for the install's own public door.
-            json!({ "name": "WEFT_TRUSTED_HOPS", "value": self.edge.trusted_proxy_hops.public.to_string() }),
-            json!({ "name": "WEFT_INVALID_TOKENS_PER_MINUTE", "value": weft_platform_traits::config::invalid_tokens_env(self.edge.invalid_tokens_per_minute) }),
-            json!({ "name": weft_core::needs::NEEDS_FROM_ENV, "value": weft_core::needs::NeedsFrom::Image.env_value() }),
-        ];
-        env.extend(target.settings.worker_env().into_iter().map(|(name, value)| json!({ "name": name, "value": value })));
-        if let Some(binary_hash) = &target.binary_hash {
-            env.push(json!({ "name": "WEFT_BINARY_HASH", "value": binary_hash }));
-        }
-        env.push(json!({ "name": "WEFT_RUN_CAP_SECS", "value": REQUEST_CAP.as_secs().to_string() }));
+            trusted_hops: self.edge.trusted_proxy_hops.public,
+            invalid_tokens_per_minute: self.edge.invalid_tokens_per_minute,
+            needs_from: weft_core::needs::NeedsFrom::Image,
+            settings: target.settings.worker_env(),
+            binary_hash: target.binary_hash.clone(),
+        };
+        let mut env: Vec<Value> = shared.to_env().into_iter().map(|(name, value)| json!({ "name": name, "value": value })).collect();
+        env.push(json!({ "name": worker::RUN_CAP_SECS_ENV, "value": REQUEST_CAP.as_secs().to_string() }));
         // Cloud Run may stop an instance no request holds open, so a run
         // left with no caller moves under weft's own held call.
-        env.push(json!({ "name": "WEFT_RESUME_WHEN_CALLER_LEAVES", "value": "true" }));
+        env.push(json!({ "name": worker::RESUME_WHEN_CALLER_LEAVES_ENV, "value": "true" }));
         let mut c = json!({
             "image": target.image,
             "env": env,
@@ -1161,7 +1156,7 @@ mod tests {
 
     fn runner(broker: &str) -> CloudRunRunner {
         CloudRunRunner::new(
-            Google::new(Arc::new(crate::metadata::MetadataTokens::new())),
+            Google::new(Arc::new(weft_process::MetadataTokens::new())),
             gcp(),
             broker.into(),
             weft_core::infra::Install::default_install(),
@@ -1176,7 +1171,7 @@ mod tests {
     #[test]
     fn a_runner_built_for_removal_starts_no_worker() {
         let r = CloudRunRunner::for_removal(
-            Google::new(Arc::new(crate::metadata::MetadataTokens::new())),
+            Google::new(Arc::new(weft_process::MetadataTokens::new())),
             gcp(),
             "https://broker.run.app".into(),
             weft_core::infra::Install::default_install(),

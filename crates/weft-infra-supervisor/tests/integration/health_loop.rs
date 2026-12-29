@@ -15,7 +15,7 @@ use std::time::Duration;
 use weft_broker_client::protocol::InfraNodeStatus as Status;
 use weft_infra_supervisor::broker_ops::{BrokerCall, BrokerSupervisorOps};
 use weft_infra_supervisor::testing::SupervisorTestRig;
-use weft_platform_traits::clock::Clock;
+use weft_process::clock::Clock;
 use weft_platform_traits::UnitRunState;
 
 /// A one-unit roster (unit named `unit`, at `status`, default windows).

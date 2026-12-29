@@ -235,7 +235,7 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
         // next unit change, which on an idle install never comes. One
         // notice per command, so nothing is held open or looked at again.
         // SYNC: the payloads <-> weft_broker_client::lifecycle_command::InfraCommandSignal,
-        //       weft_task_store::infra_command::look_payload
+        //       weft_task_wire::infra_command::look_payload
         // SYNC: 'deactivate', 'reactivate' <-> InfraLifecycleVerb::{Deactivate, Reactivate}
         r#"CREATE OR REPLACE FUNCTION infra_command_notify() RETURNS trigger AS $$
             BEGIN
@@ -684,7 +684,7 @@ pub async fn held_command_outcome(
     signals: &weft_task_store::pg_signal::PgSignalWatch,
     project_id: uuid::Uuid,
     command_id: i64,
-    deadline: weft_task_store::stopping::Deadline,
+    deadline: weft_task_wire::stopping::Deadline,
 ) -> Result<Option<WaitOutcome>> {
     use weft_broker_client::lifecycle_command::{InfraCommandSignal, INFRA_COMMAND_CHANNEL};
     let mut heard = signals.subscribe();

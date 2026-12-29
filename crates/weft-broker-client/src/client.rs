@@ -1,5 +1,5 @@
 //! HTTP-backed implementations of the trait surfaces defined in
-//! `weft-journal::traits` and `weft-task-store::traits`. Drop-in
+//! `weft-journal::traits` and `weft-task-wire::traits`. Drop-in
 //! replacements for the Postgres clients for everything that reaches the
 //! database through the broker (workers, the listener, the supervisor).
 
@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use weft_core::RunId;
 use weft_journal::{BatchError, RecordClient};
-use weft_task_store::tasks::{DedupOutcome, NewTask, TaskOutcome};
-use weft_task_store::{InfraReader, TaskStoreClient};
+use weft_task_wire::tasks::{DedupOutcome, NewTask, TaskOutcome};
+use weft_task_wire::{InfraReader, TaskStoreClient};
 
 use crate::line::{Answer, BrokerCall, BrokerLink, CallWait, LineError, DEFAULT_CALL_WAIT};
 use crate::protocol::*;
@@ -291,8 +291,8 @@ const BUSY_FIRST: Duration = Duration::from_millis(50);
 const BUSY_LONGEST: Duration = Duration::from_secs(5);
 
 /// The calls this process sent again because the broker was busy, said in
-/// its log at most once a minute (`weft_task_store::throttle::Tally`).
-static BUSY: weft_task_store::throttle::Tally = weft_task_store::throttle::Tally::new();
+/// its log at most once a minute (`weft_task_wire::throttle::Tally`).
+static BUSY: weft_task_wire::throttle::Tally = weft_task_wire::throttle::Tally::new();
 
 /// The wait after `last`: doubled, up to [`BUSY_LONGEST`].
 fn busy_wait(last: Duration) -> Duration {
@@ -467,7 +467,7 @@ impl BrokerSignalClient {
     /// Put an entry's event in its trigger's queue: its worker could not be
     /// reached (`/v1/door/park_fire`). `held_by`: the holder it was picked
     /// up under.
-    pub async fn park_fire(&self, token: &str, fire: &weft_task_store::parked_fires::Waiting, held_by: Option<&str>) -> Result<DoorParked> {
+    pub async fn park_fire(&self, token: &str, fire: &weft_task_wire::parked_fires::Waiting, held_by: Option<&str>) -> Result<DoorParked> {
         self.http
             .post(DOOR_PARK_FIRE, &DoorParkRequest { token: token.to_string(), fire: fire.clone(), held_by: held_by.map(str::to_string) })
             .await
@@ -698,7 +698,7 @@ impl BrokerDoorClient {
 
     /// Put `fire` in the queue of the trigger `token`; `held_by`: the
     /// holder it was picked up under.
-    pub async fn park_fire(&self, token: &str, fire: &weft_task_store::parked_fires::Waiting, held_by: Option<&str>) -> Result<DoorParked> {
+    pub async fn park_fire(&self, token: &str, fire: &weft_task_wire::parked_fires::Waiting, held_by: Option<&str>) -> Result<DoorParked> {
         self.http
             .post(DOOR_PARK_FIRE, &DoorParkRequest { token: token.to_string(), fire: fire.clone(), held_by: held_by.map(str::to_string) })
             .await

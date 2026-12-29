@@ -2240,7 +2240,7 @@ async fn only_a_publish_that_changes_the_connection_announces_it(pool: Pool) {
     static CHANNELS: &[&str] = &["weft_access"];
     let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
     let mut heard = watch.subscribe();
-    async fn heard_it(heard: &mut weft_task_store::pg_signal::Subscription) -> bool {
+    async fn heard_it(heard: &mut weft_task_wire::pg_signal::Subscription) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         let tenant = format!("tenant:{TENANT_A}");
         heard.woken_before(deadline, |c, p| c == "weft_access" && p == tenant).await.unwrap()

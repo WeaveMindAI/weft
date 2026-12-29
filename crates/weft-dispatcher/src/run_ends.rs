@@ -26,7 +26,8 @@
 
 use weft_core::RunId;
 use weft_task_store::db::{self, Client, FromRow, Row};
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn, SAFETY_POLL_INTERVAL};
+use weft_task_store::drain::{DrainLoop, DrainStep, SAFETY_POLL_INTERVAL};
+use weft_task_wire::wake::WakeOn;
 
 use crate::state::DispatcherState;
 

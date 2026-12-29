@@ -299,7 +299,7 @@ pub async fn cancel_run_ids(
 /// under the run's row lock: its wake signals go, and then
 ///
 ///   - a run a worker drives gets its `cancel_requested` set and the
-///     cancel announced (`weft_task_store::runs::CANCEL_CHANNEL`): the
+///     cancel announced (`weft_task_wire::runs::CANCEL_CHANNEL`): the
 ///     broker pushes it down the worker's line, the worker fires the
 ///     run's flag and writes its ending with this cause, and a worker
 ///     that claims the run later reads the cancel with its claim;
@@ -363,7 +363,7 @@ pub fn cancel_terminal_events(
 
 /// What a run nobody drives owed when it ended (`owed`, its record's
 /// `weft_journal::OwedCalls`), as the listener sends it
-/// (`weft_task_store::TaskKind::CancelCall`): every call, since its
+/// (`weft_task_wire::TaskKind::CancelCall`): every call, since its
 /// firings end without their worker. One request per call, named by the
 /// run, the node and its number, so each is queued once.
 pub fn owed_call_requests(

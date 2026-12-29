@@ -22,7 +22,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use weft_task_store::db::Pool;
-use weft_platform_traits::{Alarm, CoreRole, IdentityTokens, RoleAddresses, Wake, WakeCall, WakeRefusal};
+use weft_platform_traits::{Alarm, RoleAddresses, Wake, WakeCall, WakeRefusal};
+use weft_process::{CoreRole, IdentityTokens};
 
 /// How long a claimed wake is this loop's before it comes due again (a
 /// delivery that never finished, the process gone mid-call).

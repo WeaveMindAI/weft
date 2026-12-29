@@ -27,7 +27,7 @@ pub(crate) async fn recorded(db: &impl weft_task_store::db::Client, run_id: weft
     let mut events = Vec::new();
     let mut after = None;
     loop {
-        let page = weft_journal::record::read_page(db, run_id, after).await.unwrap();
+        let page = weft_journal_store::record::read_page(db, run_id, after).await.unwrap();
         let Some(last) = page.rows.last().map(|row| row.seq) else { return events };
         events.extend(page.events(run_id).unwrap());
         after = Some(last);

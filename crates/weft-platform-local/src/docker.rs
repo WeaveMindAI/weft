@@ -538,7 +538,6 @@ pub async fn ensure_network(docker: &dyn Docker) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
     use parking_lot::Mutex;

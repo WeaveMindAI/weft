@@ -1410,6 +1410,9 @@ fn edge_config(kept: Option<KeptEdge>) -> Result<EdgeConfig> {
     // there or every internet caller would count as 127.0.0.1.
     let kept = kept.unwrap_or(KeptEdge { trusted_proxy_hops: KeptHops { public: 0, outside: 1 }, invalid_tokens_per_minute: Some(30) });
     let hops = std::env::var("WEFT_TRUSTED_PROXY_HOPS").ok().filter(|v| !v.trim().is_empty());
+    // SYNC: WEFT_INVALID_TOKENS_PER_MINUTE <-> crates/weft-process/src/worker.rs (INVALID_TOKENS_ENV),
+    //       crates/weft-compiler/src/codegen.rs (the generated main's Args),
+    //       crates/weft-core/src/caller_token.rs (ProjectSecret::from_env)
     let invalid = std::env::var("WEFT_INVALID_TOKENS_PER_MINUTE").ok().filter(|v| !v.trim().is_empty());
     Ok(EdgeConfig {
         trusted_proxy_hops: ProxyHops {

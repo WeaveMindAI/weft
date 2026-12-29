@@ -18,7 +18,8 @@ use weft_core::signal::listener_protocol::ProcessTarget;
 use crate::authenticator::{authorize_project, CallerTenant};
 use crate::state::DispatcherState;
 
-pub use weft_task_store::parked_fires::{park, park_backoff_secs, ParkAppend, ParkRefusal, Waiting};
+pub use weft_task_store::parked_fires::{park, ParkAppend, ParkRefusal};
+pub use weft_task_wire::parked_fires::{park_backoff_secs, Waiting};
 
 /// What became of an entry's event handed to the worker's door.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +60,7 @@ pub async fn waiting_fires(
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("signal.instance_id for trigger {trigger}: {e}"))?;
             let key = weft_core::activation::ActivationKey::new(trigger, weft_core::instance::Owner::from_instance(instance));
-            let waits = weft_task_store::parked_fires::WaitsFor::parse(&waits_for)?;
+            let waits = weft_task_wire::parked_fires::WaitsFor::parse(&waits_for)?;
             Ok((key, weft_core::program::WaitingFires { fires: fires as u32, on: waits.on, reason: waits.reason }))
         })
         .collect()
@@ -334,7 +335,7 @@ pub(crate) async fn answer_run(
         // there is no run to hand it to now, or later.
         weft_core::arrival::Arrival::Refused => Err(NotDone::refused(StatusCode::GONE, "This no longer takes answers.")),
         weft_core::arrival::Arrival::Wait => {
-            let waiting = weft_task_store::parked_fires::waiting_answer(uuid::Uuid::new_v4(), answer);
+            let waiting = weft_task_wire::parked_fires::waiting_answer(uuid::Uuid::new_v4(), answer);
             // The shared park names its refusal; never swallow one under a
             // 200.
             match park(&state.pg_pool, token, &waiting, None).await.context("park")? {
@@ -535,7 +536,7 @@ pub(crate) async fn fire_entry(state: &DispatcherState, routing: &FireGateInfo, 
         Ok(Fired::Parked { reason, on }) => return Ok(Landed::Waits { reason, on }),
         Err(e) => (format!("its worker could not take it: {e:#}"), weft_platform_traits::event_waits_on(&e)),
     };
-    let parked = weft_task_store::parked_fires::waiting(fire.fire_id, fire.payload, fire.caller, fire.attempts, on, &reason);
+    let parked = weft_task_wire::parked_fires::waiting(fire.fire_id, fire.payload, fire.caller, fire.attempts, on, &reason);
     match park(&state.pg_pool, &fire.token, &parked, None).await? {
         ParkAppend::Parked | ParkAppend::Refused(ParkRefusal::AlreadyQueued) => {
             tracing::warn!(target: "weft_dispatcher::signal", token = %fire.token, %project_id, "a fire waits in its trigger's queue: {reason}");

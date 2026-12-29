@@ -22,9 +22,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use weft_platform_traits::roles::TICK_PATH;
-use weft_platform_traits::{Alarm, CoreRole, WakeCall};
+use weft_platform_traits::{Alarm, WakeCall};
+use weft_process::CoreRole;
 use weft_task_store::drain::{Pass, PassFailed, TickBody};
-use weft_task_store::stopping::Stopping;
+use weft_task_wire::stopping::Stopping;
 use weft_task_store::unanswered::{self, Callee};
 
 /// One pass of a role's loops ([`Tick::run`]): what the tick was called
@@ -164,7 +165,7 @@ pub async fn serve(listener: tokio::net::TcpListener, app: Router, stopping: Sto
 
 /// Begin `stopping` once `told` ends: the one place a process's copy
 /// learns it stops, given [`shutdown`] by the runtime. Everything holding
-/// `stopping` winds down from there (`weft_task_store::stopping`).
+/// `stopping` winds down from there (`weft_task_wire::stopping`).
 pub async fn stop_on(told: impl std::future::Future<Output = ()>, stopping: Stopping) {
     told.await;
     stopping.begin();

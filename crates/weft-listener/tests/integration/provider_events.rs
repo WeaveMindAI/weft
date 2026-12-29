@@ -24,19 +24,19 @@ use weft_listener::ListenerConfig;
 struct FakeTasks;
 
 #[async_trait::async_trait]
-impl weft_task_store::TaskStoreClient for FakeTasks {
+impl weft_task_wire::TaskStoreClient for FakeTasks {
 
     async fn enqueue_dedup(
         &self,
-        _: weft_task_store::tasks::NewTask,
-    ) -> anyhow::Result<weft_task_store::tasks::DedupOutcome> {
+        _: weft_task_wire::tasks::NewTask,
+    ) -> anyhow::Result<weft_task_wire::tasks::DedupOutcome> {
         unreachable!("an entry's event never becomes a task")
     }
     async fn wait_for_terminal(
         &self,
         _: uuid::Uuid,
         _: std::time::Duration,
-    ) -> anyhow::Result<weft_task_store::tasks::TaskOutcome> {
+    ) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
         unreachable!("not used by the serving side")
     }
 }
@@ -306,9 +306,9 @@ fn rig(run_id: &str, broker_base: String) -> Rig {
         weft_broker_client::BrokerLink::new(
             broker_base,
             weft_broker_client::TokenSource::role(
-                Arc::new(weft_platform_traits::FixedToken("test-token".into())),
+                Arc::new(weft_process::FixedToken("test-token".into())),
                 format!("test-listener-{run_id}"),
-                weft_platform_traits::CoreRole::Listener,
+                weft_process::CoreRole::Listener,
             ),
         ),
         Arc::new(weft_platform_traits::FakeAlarm::new()),
@@ -779,7 +779,7 @@ weft_core::stress_test!(
 
         // The process's stop, as the runtime builds it: told, then the
         // holder lets go, and only then does the stop begin.
-        let stopping = weft_task_store::stopping::Stopping::new();
+        let stopping = weft_task_wire::stopping::Stopping::new();
         let told = Arc::new(tokio::sync::Notify::new());
         tokio::spawn({
             let (told, holder, stopping) = (told.clone(), holder.clone(), stopping.clone());

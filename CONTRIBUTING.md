@@ -109,8 +109,8 @@ We sort tests into four layers, and a test's place tells you which one it is.
    its serialization, next to the type. This catches a renamed field breaking
    the other side.
 3. **Contracts with fakes.** One subsystem's real code against in-memory fakes
-   of its I/O. The fakes are hand-rolled, named `Fake*`, and sit behind the
-   crate's `test-helpers` feature. We do not use mock libraries, because a
+   of its I/O. The fakes are hand-rolled, named `Fake*`, and sit next to the
+   trait they stand in for. We do not use mock libraries, because a
    generated mock hides what the test actually checks.
 4. **End to end.** Real binaries on a real install with a real Postgres,
    through `scripts/run-e2e.sh` below.

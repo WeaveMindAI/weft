@@ -449,14 +449,12 @@ impl WorkingCopyStoreOps for PostgresWorkingCopyStore {
 /// In-memory store for layer-3 tests: plain rows, the same refusals as
 /// the table (one folder per place, one program copy per project). Each
 /// write it lands is told on `changed`, standing in for the notification.
-#[cfg(any(test, feature = "test-helpers"))]
 #[derive(Default)]
 pub struct FakeWorkingCopyStore {
     rows: std::sync::Mutex<Vec<WorkingCopyRow>>,
     pub changed: std::sync::Mutex<Vec<WorkingCopyId>>,
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 impl FakeWorkingCopyStore {
     pub fn new() -> Self {
         Self::default()
@@ -494,7 +492,6 @@ impl FakeWorkingCopyStore {
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 #[async_trait]
 impl WorkingCopyStoreOps for FakeWorkingCopyStore {
     async fn list(&self, project: uuid::Uuid) -> anyhow::Result<Vec<WorkingCopyRow>> {

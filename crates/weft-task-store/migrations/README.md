@@ -26,9 +26,8 @@ and collapsed into a single released file by
 on a database that never saw one runs the released file on it right there.
 
 Nothing lists these files. The crate's build script walks this directory, so a
-file being here is the whole of it being a migration. It does so only with the
-crate's `migrate` feature, which the roles that boot a database turn on. A
-worker's build is given the crate without this folder, so adding a migration
-does not rebuild any program or ask anyone to resync. How to write one, and the
+file being here is the whole of it being a migration. No worker links this
+crate, so adding a migration does not rebuild any program or ask anyone to
+resync. How to write one, and the
 test that keeps the two sides honest, is in
 [CONTRIBUTING](../../../CONTRIBUTING.md#working-on-the-database).

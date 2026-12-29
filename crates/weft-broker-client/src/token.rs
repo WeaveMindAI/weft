@@ -7,12 +7,12 @@
 //! token the cloud mints for the process's own service account on a cloud.
 //! It is asked for on every call, so a platform that rotates tokens needs
 //! no refresh logic here. The replica id names this running copy of the
-//! caller (`weft_platform_traits::identity::REPLICA_HEADER`).
+//! caller (`weft_process::identity::REPLICA_HEADER`).
 
 use std::sync::Arc;
 
-use weft_platform_traits::identity::{IdentityTokens, REPLICA_HEADER, ROLE_HEADER};
-use weft_platform_traits::CoreRole;
+use weft_process::identity::{IdentityTokens, REPLICA_HEADER, ROLE_HEADER};
+use weft_process::CoreRole;
 
 #[derive(Clone)]
 pub struct TokenSource {

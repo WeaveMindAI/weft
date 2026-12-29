@@ -31,7 +31,7 @@ pub enum Principal {
     /// program, so it acts for that project and nothing else.
     Worker { tenant: String, project: uuid::Uuid },
     /// The agent beside one copy of an infra node
-    /// (`crate::unit_agent::VALUES_PATH`). Runs weft's code, next to the
+    /// (`weft_platform_traits::unit_agent::VALUES_PATH`). Runs weft's code, next to the
     /// user's containers, so it may tell weft what changed of that copy's
     /// values and do nothing else.
     InfraCopy { tenant: String, project: uuid::Uuid, copy_id: String },
@@ -98,6 +98,58 @@ impl IdentityTokens for FixedToken {
     }
 }
 
+/// How a process weft starts is told who it is, in one variable its
+/// starter sets (a worker's is `WEFT_WORKER_IDENTITY`): a token
+/// the install signed and handed it, or the word that says to ask the
+/// platform it runs on. Every platform writes the variable with
+/// [`Self::to_env`] and every process reads it with [`Self::from_env`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessIdentity {
+    /// `token:<token>`: a token the install signed for this process (the
+    /// local platform).
+    Token(String),
+    /// `gcp-metadata`: the service account the process runs as, asked of
+    /// Google Cloud's metadata server.
+    GcpMetadata,
+}
+
+impl ProcessIdentity {
+    const TOKEN_PREFIX: &'static str = "token:";
+    const GCP_METADATA: &'static str = "gcp-metadata";
+
+    /// The variable's value.
+    pub fn to_env(&self) -> String {
+        match self {
+            Self::Token(token) => format!("{}{token}", Self::TOKEN_PREFIX),
+            Self::GcpMetadata => Self::GCP_METADATA.to_string(),
+        }
+    }
+
+    /// The identity a variable's value names, `None` for a value that
+    /// names none.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            Self::GCP_METADATA => Some(Self::GcpMetadata),
+            other => other.strip_prefix(Self::TOKEN_PREFIX).filter(|t| !t.is_empty()).map(|t| Self::Token(t.to_string())),
+        }
+    }
+
+    /// The identity the variable `var` names.
+    pub fn from_env(var: &str) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let raw = std::env::var(var).with_context(|| format!("{var} is required: `token:<token>` or `gcp-metadata`"))?;
+        Self::parse(&raw).with_context(|| format!("{var} is `token:<token>` or `gcp-metadata`"))
+    }
+
+    /// The tokens this identity presents.
+    pub fn tokens(self) -> std::sync::Arc<dyn IdentityTokens> {
+        match self {
+            Self::Token(token) => std::sync::Arc::new(FixedToken(token)),
+            Self::GcpMetadata => std::sync::Arc::new(crate::metadata::MetadataTokens::new()),
+        }
+    }
+}
+
 /// The header a worker process names itself with on every call to the
 /// broker: a random replica id it mints at boot. The principal says WHICH
 /// project; this says which running process of it, so a claim, the
@@ -140,6 +192,19 @@ mod tests {
             assert_eq!(serde_json::from_value::<Principal>(v).unwrap(), p);
         }
         assert_eq!(serde_json::to_value(Principal::Core).unwrap(), serde_json::json!({ "kind": "core" }));
+    }
+
+    #[test]
+    fn a_process_identity_reads_back_what_it_wrote() {
+        for identity in [ProcessIdentity::Token("abc".into()), ProcessIdentity::GcpMetadata] {
+            assert_eq!(ProcessIdentity::parse(&identity.to_env()), Some(identity));
+        }
+        assert_eq!(ProcessIdentity::Token("abc".into()).to_env(), "token:abc");
+        assert_eq!(ProcessIdentity::GcpMetadata.to_env(), "gcp-metadata");
+        assert_eq!(ProcessIdentity::parse(" gcp-metadata\n"), Some(ProcessIdentity::GcpMetadata));
+        for bad in ["", "token:", "abc", "gcp"] {
+            assert_eq!(ProcessIdentity::parse(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

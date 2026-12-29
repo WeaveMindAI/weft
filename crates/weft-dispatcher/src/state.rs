@@ -170,10 +170,10 @@ pub struct DispatcherState {
     /// on its own.
     pub booking: Option<weft_task_store::drain::Booking>,
     /// Whether this copy of the dispatcher is stopping
-    /// (`weft_task_store::stopping`): once it is, the picker claims nothing
+    /// (`weft_task_wire::stopping`): once it is, the picker claims nothing
     /// more and every event stream ends, so its followers open their
     /// stream again on a running copy.
-    pub stopping: weft_task_store::stopping::Stopping,
+    pub stopping: weft_task_wire::stopping::Stopping,
 }
 
 /// Parsed programs by project and definition hash, bounded by what they

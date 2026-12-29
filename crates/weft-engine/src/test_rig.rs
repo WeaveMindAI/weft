@@ -590,9 +590,9 @@ mod tests {
             self.answers.keep(token, value);
             self.line
                 .pushed
-                .send(weft_task_store::pg_signal::Heard::Signal {
-                    channel: weft_task_store::parked_fires::PARKED_FIRE_CHANNEL,
-                    payload: weft_task_store::runs::run_payload(self.project_id, self.runner.run_id()).into(),
+                .send(weft_task_wire::pg_signal::Heard::Signal {
+                    channel: weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL,
+                    payload: weft_task_wire::runs::run_payload(self.project_id, self.runner.run_id()).into(),
                 })
                 .unwrap();
         }

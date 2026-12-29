@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use weft_task_store::db::{Client as _, Pool};
-use weft_task_store::pg_signal::{Heard, Subscription};
+use weft_task_wire::pg_signal::{Heard, Subscription};
 use weft_task_store::tasks::{self, TASK_READY_CHANNEL};
 
 use support::{claimed_task, setup, signals};
@@ -19,9 +19,9 @@ use support::{claimed_task, setup, signals};
 /// machine, so "nothing arrived" means nothing was sent.
 const QUIET: Duration = Duration::from_millis(700);
 
-fn task(dedup: &str) -> tasks::NewTask {
-    tasks::NewTask {
-        kind: weft_task_store::TaskKind::RegisterSignal,
+fn task(dedup: &str) -> weft_task_wire::NewTask {
+    weft_task_wire::NewTask {
+        kind: weft_task_wire::TaskKind::RegisterSignal,
         project_id: None,
         dedup_key: Some(dedup.to_string()),
         run_id: None,

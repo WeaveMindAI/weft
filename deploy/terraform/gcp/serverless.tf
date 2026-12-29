@@ -6,7 +6,7 @@
 
 locals {
   # Every role that is a service of its own.
-  # SYNC: these roles <-> crates/weft-platform-traits/src/roles.rs (CoreRole)
+  # SYNC: these roles <-> crates/weft-process/src/role.rs (CoreRole)
   serverless_roles = ["dispatcher", "broker", "listener", "supervisor"]
   # A Cloud Run service's own address is fixed by its name, the project
   # number and the region.

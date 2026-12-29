@@ -20,7 +20,7 @@ use weft_core::program::MintedInstanceToken;
 
 use crate::auth::{AuthedCaller, Role};
 use crate::state::BrokerState;
-use weft_core::wire_shape::Json;
+use crate::wire_shape::Json;
 
 pub async fn mint_instance_token(
     State(state): State<Arc<BrokerState>>,

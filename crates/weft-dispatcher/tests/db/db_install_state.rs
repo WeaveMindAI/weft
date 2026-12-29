@@ -191,7 +191,7 @@ async fn a_refused_new_domain_is_forgotten_and_wakes_the_door(pool: Pool) {
     let mut heard = watch.subscribe();
     let domain = Domain { name: "a.example.com".into(), serves: DomainServes::Install };
     let new = add(&pool, &domain, 1).await.unwrap() == Added::New;
-    async fn woken(heard: &mut weft_task_store::pg_signal::Subscription) -> bool {
+    async fn woken(heard: &mut weft_task_wire::pg_signal::Subscription) -> bool {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
         heard.woken_before(deadline, |c, _| c == DOMAINS_CHANNEL).await.unwrap()
     }

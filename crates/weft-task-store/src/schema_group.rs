@@ -1,13 +1,8 @@
 //! What a module declares about its tables: a [`SchemaGroup`] and its
 //! [`DataStep`]s.
 //!
-//! Apart from the machinery that applies them (`crate::schema_guard`,
-//! `crate::documents`) because a worker links this crate and never touches
-//! the schema. The declarations sit beside code a worker runs; the runner,
-//! the generator and the migration history the build script embeds are
-//! behind the `migrate` feature, which only the roles that boot a database
-//! turn on. The worker's copy of this crate leaves `migrations/` out
-//! (`[package.metadata.weft]` in `Cargo.toml`), so writing a migration
+//! The machinery that applies them is `crate::schema_guard` and
+//! `crate::documents`. No worker links this crate, so writing a migration
 //! names no new worker and asks nobody to resync.
 
 use futures::future::BoxFuture;
@@ -104,7 +99,6 @@ pub enum Until {
     Indexed(&'static str),
 }
 
-#[cfg(feature = "migrate")]
 impl Until {
     /// The column or index the condition is about.
     pub(crate) fn name(self) -> &'static str {
@@ -114,7 +108,6 @@ impl Until {
     }
 }
 
-#[cfg(feature = "migrate")]
 impl DataStep {
     /// What the step is on, for its errors: `table.column`, or the table
     /// and the index it waits on.

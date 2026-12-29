@@ -46,7 +46,7 @@
     }
 
     #[async_trait]
-    impl weft_task_store::InfraReader for Copy {
+    impl weft_task_wire::InfraReader for Copy {
         async fn endpoint_address(
             &self,
             _: RunId,

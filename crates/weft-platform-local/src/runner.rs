@@ -56,11 +56,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use weft_platform_traits::identity::Principal;
-use weft_platform_traits::{
-    Clock, HeldWorkers, Patience, PortTaken, ProjectFolders, Runner, WorkerEndpoint, WorkerSettings, WorkerTarget, WorkerWontStart, WORKER_AUTH_HEADER,
-    WORKER_PORT_TAKEN_EXIT, WORKER_PORT_TAKEN_LINE,
-};
+use weft_process::identity::Principal;
+use weft_platform_traits::{HeldWorkers, Patience, PortTaken, ProjectFolders, Runner, WorkerEndpoint, WorkerSettings, WorkerTarget, WorkerWontStart};
+use weft_process::{worker, Clock, WORKER_AUTH_HEADER, WORKER_PORT_TAKEN_EXIT, WORKER_PORT_TAKEN_LINE};
 
 use crate::identity::LocalIdentity;
 use crate::layout::InstallLayout;
@@ -280,7 +278,7 @@ impl LocalRunner {
     async fn healthy(&self, base_url: &str, key: &str) -> bool {
         self.http
             .get(format!("{base_url}/_weft/healthz"))
-            .header(WORKER_AUTH_HEADER, weft_platform_traits::worker_auth_value(key))
+            .header(WORKER_AUTH_HEADER, weft_process::worker_auth_value(key))
             .send()
             .await
             .is_ok_and(|r| r.status().is_success())
@@ -542,7 +540,7 @@ impl LocalRunner {
         let answer = self
             .http
             .get(format!("{base_url}/_weft/healthz"))
-            .header(WORKER_AUTH_HEADER, weft_platform_traits::worker_auth_value(key))
+            .header(WORKER_AUTH_HEADER, weft_process::worker_auth_value(key))
             .send()
             .await
             .ok()
@@ -902,15 +900,8 @@ pub fn worker_name(project: uuid::Uuid, image: &str, settings: &WorkerSettings) 
 }
 
 /// The worker's whole environment: what of the machine's own it gets,
-/// where it listens (`listen`), its scratch folder, and what it is.
-// SYNC: the worker's environment <-> crates/weft-compiler/src/codegen.rs (write_main_rs Args, PORT),
-//       crates/weft-engine/src/test_runner.rs (Args::Serve, PORT),
-//       crates/weft-engine/src/listen.rs (LISTEN_ENV),
-//       crates/weft-engine/src/scratch.rs (SCRATCH_DIR_ENV),
-//       crates/weft-platform-gcp/src/runner.rs (container),
-//       crates/weft-core/src/caller_token.rs (ProjectSecret::from_env),
-//       crates/weft-engine/src/worker.rs (identity_from_env),
-//       crates/weft-core/src/needs.rs (NEEDS_FROM_ENV)
+/// where it listens (`listen`), its scratch folder, and what it is
+/// (`weft_process::worker::WorkerEnv`, the part every platform sets).
 fn worker_env(
     target: &WorkerTarget,
     cfg: &LocalRunnerConfig,
@@ -923,24 +914,25 @@ fn worker_env(
     let mut set = |k: &str, v: String| {
         env.insert(k.to_string(), v);
     };
-    set("PORT", listen.port().to_string());
-    set("WEFT_LISTEN", listen.ip().to_string());
-    set("WEFT_SCRATCH_DIR", scratch.display().to_string());
-    set("WEFT_PROJECT_ID", target.project.to_string());
-    set("WEFT_TENANT_ID", target.tenant.clone());
-    set("WEFT_BROKER_URL", cfg.broker_url.clone());
-    set("WEFT_WORKER_IDENTITY", format!("token:{token}"));
-    set("WEFT_PROJECT_SECRET", secret.to_hex());
-    if let Some(binary_hash) = &target.binary_hash {
-        set("WEFT_BINARY_HASH", binary_hash.clone());
-    }
-    // A local worker's callers reach it straight on the machine (its
-    // front's port), or through the install's relay, which says who they
-    // are itself.
-    set("WEFT_TRUSTED_HOPS", "0".into());
-    set("WEFT_INVALID_TOKENS_PER_MINUTE", weft_platform_traits::config::invalid_tokens_env(cfg.edge.invalid_tokens_per_minute));
-    set(weft_core::needs::NEEDS_FROM_ENV, weft_core::needs::NeedsFrom::Machine.env_value().into());
-    for (name, value) in target.settings.worker_env() {
+    set(worker::PORT_ENV, listen.port().to_string());
+    set(worker::LISTEN_ENV, listen.ip().to_string());
+    set(worker::SCRATCH_DIR_ENV, scratch.display().to_string());
+    let shared = worker::WorkerEnv {
+        project: target.project,
+        tenant: target.tenant.clone(),
+        broker_url: cfg.broker_url.clone(),
+        identity: weft_process::ProcessIdentity::Token(token.to_string()),
+        project_secret: secret.to_hex(),
+        // A local worker's callers reach it straight on the machine (its
+        // front's port), or through the install's relay, which says who
+        // they are itself.
+        trusted_hops: 0,
+        invalid_tokens_per_minute: cfg.edge.invalid_tokens_per_minute,
+        needs_from: weft_core::needs::NeedsFrom::Machine,
+        settings: target.settings.worker_env(),
+        binary_hash: target.binary_hash.clone(),
+    };
+    for (name, value) in shared.to_env() {
         set(name, value);
     }
     if cfg.time_scale != 1.0 {
@@ -953,7 +945,8 @@ fn worker_env(
 mod tests {
     use super::*;
     use crate::processes::fake::{Behaviour, FakeProcesses};
-    use weft_platform_traits::{FakeClock, FakeProjectFolders};
+    use weft_platform_traits::FakeProjectFolders;
+    use weft_process::FakeClock;
 
     /// Where a worker built by hand for an environment test listens.
     const LISTEN: std::net::SocketAddr = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 14200);

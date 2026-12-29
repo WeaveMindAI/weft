@@ -1116,7 +1116,7 @@
         project: ProjectDefinition,
         kicked: &[&str],
         journal: Arc<MemJournal>,
-        tasks: Arc<dyn weft_task_store::TaskStoreClient>,
+        tasks: Arc<dyn weft_task_wire::TaskStoreClient>,
         answers: Arc<super::engine_test_rig::Answers>,
     ) -> (tokio::task::JoinHandle<anyhow::Result<RunOutcome>>, RunId) {
         spawn_run_holding(project, kicked, journal, tasks, answers, weft_core::run_settings::DEFAULT_HOLD_SECS)
@@ -1127,7 +1127,7 @@
         project: ProjectDefinition,
         kicked: &[&str],
         journal: Arc<MemJournal>,
-        tasks: Arc<dyn weft_task_store::TaskStoreClient>,
+        tasks: Arc<dyn weft_task_wire::TaskStoreClient>,
         answers: Arc<super::engine_test_rig::Answers>,
         hold_secs: u32,
     ) -> (tokio::task::JoinHandle<anyhow::Result<RunOutcome>>, RunId) {
@@ -1142,7 +1142,7 @@
         kicked: &[&str],
         journal: Arc<MemJournal>,
         base: EngineClients,
-        tasks: Arc<dyn weft_task_store::TaskStoreClient>,
+        tasks: Arc<dyn weft_task_wire::TaskStoreClient>,
         answers: Arc<super::engine_test_rig::Answers>,
         settings: weft_core::run_settings::RunSettings,
     ) -> (tokio::task::JoinHandle<anyhow::Result<RunOutcome>>, RunId) {
@@ -1840,7 +1840,7 @@
         journal: Arc<MemJournal>,
         run_id: RunId,
         caller: Option<Arc<dyn CallerConnection>>,
-        tasks: Arc<dyn weft_task_store::TaskStoreClient>,
+        tasks: Arc<dyn weft_task_wire::TaskStoreClient>,
     ) -> RunOutcome {
         let clients = EngineClients { tasks, ..super::engine_test_rig::clients_on_paused_clock(journal.clone()) };
         run_with_caller_on(project, catalog, journal, run_id, caller, clients).await

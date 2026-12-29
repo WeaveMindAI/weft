@@ -101,7 +101,6 @@ impl<H: MayMiss> Listening<H> {
 }
 
 /// Records every announcement, and hands every listener what a test sends.
-#[cfg(any(test, feature = "test-helpers"))]
 pub mod fake {
     use super::*;
 

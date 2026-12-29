@@ -23,8 +23,8 @@ fn held_claim() -> Request<Body> {
     };
     Request::post("/v1/supervisor/claim_command")
         .header("authorization", format!("Bearer {CORE_TOKEN}"))
-        .header(weft_platform_traits::identity::REPLICA_HEADER, "supervisor-1")
-        .header(weft_platform_traits::identity::ROLE_HEADER, "supervisor")
+        .header(weft_process::identity::REPLICA_HEADER, "supervisor-1")
+        .header(weft_process::identity::ROLE_HEADER, "supervisor")
         .header("content-type", "application/json")
         .body(Body::from(serde_json::to_vec(&req).unwrap()))
         .unwrap()

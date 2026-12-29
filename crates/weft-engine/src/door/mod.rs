@@ -66,10 +66,10 @@ impl Edge {
     /// `WEFT_TRUSTED_HOPS` and `WEFT_INVALID_TOKENS_PER_MINUTE`, both set by
     /// the platform that starts the worker (`none` for no bound).
     pub fn from_env() -> anyhow::Result<Self> {
-        let hops = std::env::var("WEFT_TRUSTED_HOPS")
+        let hops = std::env::var(weft_process::worker::TRUSTED_HOPS_ENV)
             .map_err(|_| anyhow::anyhow!("WEFT_TRUSTED_HOPS is required: how many proxies in front of this worker append to X-Forwarded-For"))?;
         let trusted_hops = hops.trim().parse().map_err(|e| anyhow::anyhow!("WEFT_TRUSTED_HOPS is not a count: {e}"))?;
-        let bound = std::env::var("WEFT_INVALID_TOKENS_PER_MINUTE")
+        let bound = std::env::var(weft_process::worker::INVALID_TOKENS_ENV)
             .map_err(|_| anyhow::anyhow!("WEFT_INVALID_TOKENS_PER_MINUTE is required: a count, or `none`"))?;
         let invalid_tokens_per_minute = match bound.trim() {
             "none" => None,
@@ -818,7 +818,7 @@ pub(crate) mod fake {
         /// What a tick hears: the other copies' counts, and the copies alive.
         pub heard: Mutex<(Vec<weft_broker_client::protocol::DoorCount>, u32)>,
         /// The fires parked, in order, with their token.
-        pub parked: Mutex<Vec<(String, weft_task_store::parked_fires::Waiting)>>,
+        pub parked: Mutex<Vec<(String, weft_task_wire::parked_fires::Waiting)>>,
         /// The memory states kept, in order: a note while full, `None`
         /// once it had room.
         pub memory_states: Mutex<Vec<Option<weft_broker_client::protocol::MemoryNote>>>,
@@ -892,7 +892,7 @@ pub(crate) mod fake {
         async fn park_fire(
             &self,
             token: &str,
-            fire: &weft_task_store::parked_fires::Waiting,
+            fire: &weft_task_wire::parked_fires::Waiting,
             _held_by: Option<&str>,
         ) -> anyhow::Result<weft_broker_client::protocol::DoorParked> {
             self.parked.lock().unwrap().push((token.to_string(), fire.clone()));

@@ -29,7 +29,7 @@ pub async fn run(
 ) -> Result<Json<RunNodeTestResponse>, (StatusCode, String)> {
     authorize_project(&state, &caller.0, id).await?;
 
-    let payload = weft_task_store::RunNodeTestPayload {
+    let payload = weft_task_wire::RunNodeTestPayload {
         project_id: id,
         tenant: caller.0 .0.clone(),
         image_ref: body.image_ref,
@@ -40,8 +40,8 @@ pub async fn run(
     };
     let task_id = weft_task_store::tasks::enqueue(
         &state.pg_pool,
-        weft_task_store::NewTask {
-            kind: weft_task_store::TaskKind::RunNodeTest,
+        weft_task_wire::NewTask {
+            kind: weft_task_wire::TaskKind::RunNodeTest,
             project_id: Some(id),
             dedup_key: None,
             run_id: None,

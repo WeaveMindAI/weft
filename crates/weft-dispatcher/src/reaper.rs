@@ -18,7 +18,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use weft_task_store::db::Client as _;
-use weft_task_store::drain::{DrainLoop, DrainStep, WakeOn};
+use weft_task_store::drain::{DrainLoop, DrainStep};
+use weft_task_wire::wake::WakeOn;
 use weft_task_store::locks::Leased;
 
 use crate::state::DispatcherState;
@@ -33,7 +34,7 @@ const NOTHING: &[WakeOn] = &[];
 /// of its work): a worker back takes the queues a failing hand-over to it
 /// stopped (`crate::parked_drain::worker_back_tokens`).
 pub(crate) static ON_PARKED_FIRE: &[WakeOn] = &[
-    WakeOn::any(weft_task_store::parked_fires::PARKED_FIRE_CHANNEL),
+    WakeOn::any(weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL),
     WakeOn::any(weft_task_store::worker_door::LEASE_ALIVE_CHANNEL),
 ];
 pub(crate) static ON_STORAGE_SWEEP: &[WakeOn] = &[WakeOn::any(STORAGE_SWEEP_CHANNEL)];

@@ -22,7 +22,7 @@
 //!
 //! The broker pushes the notifications a caller may see (`Notice`): a
 //! worker hears when its project's infra copies or connections change,
-//! which is what lets it keep them in memory (`weft_task_store::held_copy`
+//! which is what lets it keep them in memory (`weft_task_wire::held_copy`
 //! over [`BrokerLink::subscribe`]). While the line is down nothing is
 //! heard, and the subscription says so ([`Heard::Lost`]) so a copy kept on
 //! it stops trusting itself until the line is back ([`Heard::Recheck`]).
@@ -83,7 +83,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
-use weft_task_store::pg_signal::{Heard, Subscription};
+use weft_task_wire::pg_signal::{Heard, Subscription};
 
 use crate::token::TokenSource;
 
@@ -286,7 +286,7 @@ pub fn unframe<H: for<'de> Deserialize<'de>>(bytes: &[u8]) -> anyhow::Result<(H,
 
 /// The notification channels a line may carry, by name: what turns a
 /// name the broker sent back into the `&'static str` a [`Heard`] holds.
-// SYNC: LINE_CHANNELS <-> crates/weft-broker/src/line.rs (audience), crates/weft-task-store/src/runs.rs (CANCEL_CHANNEL), crates/weft-task-store/src/parked_fires.rs (PARKED_FIRE_CHANNEL), triggers_notify_project, crates/weft-dispatcher/src/infra_node.rs (infra_node_status_notify), crates/weft-dispatcher/src/project_store.rs (project_declared_infra_notify), crates/weft-access-store/src/lib.rs (access_notify)
+// SYNC: LINE_CHANNELS <-> crates/weft-broker/src/line.rs (audience), crates/weft-task-wire/src/runs.rs (CANCEL_CHANNEL), crates/weft-task-wire/src/parked_fires.rs (PARKED_FIRE_CHANNEL), triggers_notify_project, crates/weft-dispatcher/src/infra_node.rs (infra_node_status_notify), crates/weft-dispatcher/src/project_store.rs (project_declared_infra_notify), crates/weft-access-store/src/lib.rs (access_notify)
 pub const LINE_CHANNELS: &[&str] = &[INFRA_STATUS_CHANNEL, ACCESS_CHANNEL, CANCEL_CHANNEL, TRIGGERS_CHANNEL, PARKED_FIRE_CHANNEL];
 
 /// Announced with a tenant's id when one of its routes changes: a public
@@ -317,13 +317,13 @@ pub const ACCESS_CHANNEL: &str = "weft_access";
 /// Announced with `<project id> <run id>` when a running run
 /// is asked to stop: the worker driving it fires its flag
 /// (`weft_task_store::runs`).
-pub use weft_task_store::runs::CANCEL_CHANNEL;
+pub use weft_task_wire::runs::CANCEL_CHANNEL;
 
 /// Announced with `<project id> <run id>` when an answer is handed to
 /// a running run (and with a project's id alone when an event waits
 /// for its trigger, which rides no line): the worker driving the run reads
 /// its answers (`weft_task_store::parked_fires`).
-pub use weft_task_store::parked_fires::PARKED_FIRE_CHANNEL;
+pub use weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL;
 
 /// A process's way to the broker. Every broker client of the process
 /// holds the same one, so the process has one line, opened on the first
@@ -1444,7 +1444,7 @@ mod tests {
     }
 
     fn worker_link(broker: &FakeBroker) -> BrokerLink {
-        BrokerLink::new(broker.address.clone(), TokenSource::worker(Arc::new(weft_platform_traits::FixedToken("t".into())), "w-1"))
+        BrokerLink::new(broker.address.clone(), TokenSource::worker(Arc::new(weft_process::FixedToken("t".into())), "w-1"))
     }
 
     /// A call the fake broker answers with its line's number.
@@ -1659,7 +1659,6 @@ mod tests {
 /// the router the request would have reached, and its answer framed back.
 /// The broker serves it (`weft-broker`'s `line`), and so does any test that
 /// stands a fake broker up from routes ([`server::with_line`]).
-#[cfg(feature = "line-server")]
 pub mod server {
     use std::sync::Arc;
 
@@ -1698,12 +1697,12 @@ pub mod server {
     /// `api` with the line beside it, pushing no notices: a fake broker's
     /// routes, reachable by the clients that speak only the line.
     pub fn with_line(api: Router) -> Router {
-        with_line_stopping(api, weft_task_store::stopping::Stopping::new())
+        with_line_stopping(api, weft_task_wire::stopping::Stopping::new())
     }
 
     /// [`with_line`] for a fake broker copy that stops when `stopping`
     /// says so ([`serve`]).
-    pub fn with_line_stopping(api: Router, stopping: weft_task_store::stopping::Stopping) -> Router {
+    pub fn with_line_stopping(api: Router, stopping: weft_task_wire::stopping::Stopping) -> Router {
         let served = api.clone();
         Router::new()
             .route(
@@ -1738,7 +1737,7 @@ pub mod server {
     /// so nothing kept on it is ever trusted.
     ///
     /// Once this copy of the broker is stopping (`stopping`,
-    /// `weft_task_store::stopping`), it says so on the line
+    /// `weft_task_wire::stopping`), it says so on the line
     /// ([`Notice::Stopping`]), and the caller replaces the line with one
     /// on a running copy, moving its new calls there. This line takes no
     /// new call: one that arrives anyway (written before the caller heard)
@@ -1748,14 +1747,14 @@ pub mod server {
     /// the stopping process waits for before it exits), and the caller
     /// closes the line once it owes nothing. A caller that does not close it
     /// (its replacement would not open) has it closed once nothing runs and
-    /// [`weft_task_store::stopping::GRACE`] has passed since the stop began,
+    /// [`weft_task_wire::stopping::GRACE`] has passed since the stop began,
     /// or sooner when the process exits because nothing runs anywhere.
-    pub async fn serve(socket: WebSocket, api: Router, follower: Option<Follower>, stopping: weft_task_store::stopping::Stopping) {
+    pub async fn serve(socket: WebSocket, api: Router, follower: Option<Follower>, stopping: weft_task_wire::stopping::Stopping) {
         let (mut sink, mut stream) = socket.split();
         // Each message carries the work in flight it answers, if any, let
         // go once the message is on the socket: a stopping process waits for
         // an answer to be sent, not only made.
-        let (out, mut outgoing) = mpsc::channel::<(Message, Option<weft_task_store::stopping::InFlight>)>(1024);
+        let (out, mut outgoing) = mpsc::channel::<(Message, Option<weft_task_wire::stopping::InFlight>)>(1024);
         let writer = tokio::spawn(async move {
             while let Some((message, _answering)) = outgoing.recv().await {
                 if sink.send(message).await.is_err() {

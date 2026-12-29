@@ -19,7 +19,7 @@ use weft_broker::runtime_store::{
 };
 use weft_core::storage::key::CallerAuth;
 use weft_core::storage::{bytes_stream, ByteRange, KeepTtl, PartAsk, StorageScope, StoredFileMeta};
-use weft_platform_traits::clock::{Clock, FakeClock};
+use weft_process::clock::{Clock, FakeClock};
 use weft_platform_traits::object_store::fake::FakeObjectStore;
 use weft_platform_traits::{CopyProgress, ObjectStore, PresignAudience};
 use weft_task_store::db::{Client as _, Pool, Session, Transaction};

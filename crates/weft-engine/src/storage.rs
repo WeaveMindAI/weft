@@ -852,10 +852,10 @@ impl WorkerStorageOps for WorkerStorage {
 /// canonical storage key, behind the same tenant wall the broker enforces
 /// (`check_key_access`). Dumb: state in a map, no business logic beyond the
 /// wall and a file's deadline.
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 pub use fake::FakeWorkerStorage;
 
-#[cfg(any(test, feature = "test-helpers"))]
+#[cfg(test)]
 mod fake {
     use super::*;
     use parking_lot::Mutex;
@@ -1197,7 +1197,7 @@ mod claim_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_platform_traits::identity::FixedToken("t".into())), "r1");
+        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_process::identity::FixedToken("t".into())), "r1");
         (WorkerStorage::new(format!("http://{addr}"), token), asked)
     }
 
@@ -1319,7 +1319,7 @@ mod busy_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_platform_traits::identity::FixedToken("t".into())), "r1");
+        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_process::identity::FixedToken("t".into())), "r1");
         WorkerStorage::new(format!("http://{addr}"), token)
     }
 
@@ -1412,7 +1412,7 @@ mod abort_tests {
                 }),
             );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_platform_traits::identity::FixedToken("t".into())), "r1");
+        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_process::identity::FixedToken("t".into())), "r1");
         WorkerStorage::new(format!("http://{addr}"), token)
     }
 

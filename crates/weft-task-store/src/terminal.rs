@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::db::Pool;
 use crate::pg_signal::PgSignalWatch;
-use crate::stopping::Deadline;
+use weft_task_wire::stopping::Deadline;
 
 /// The channel a terminal task write is announced on, with the task's id
 /// as the payload, through the announcement outbox (`crate::announce`):
@@ -29,7 +29,7 @@ pub async fn wait_for_terminal(
     signals: &PgSignalWatch,
     task_id: Uuid,
     timeout: Duration,
-) -> Result<crate::tasks::TaskOutcome> {
+) -> Result<weft_task_wire::tasks::TaskOutcome> {
     let deadline = Deadline::at(weft_core::deadline::after(tokio::time::Instant::now(), timeout));
     wait_for_terminal_before(pool, signals, task_id, deadline).await
 }
@@ -41,7 +41,7 @@ pub async fn wait_for_terminal_before(
     signals: &PgSignalWatch,
     task_id: Uuid,
     deadline: Deadline,
-) -> Result<crate::tasks::TaskOutcome> {
+) -> Result<weft_task_wire::tasks::TaskOutcome> {
     wait_until_terminal(signals, task_id, deadline, || crate::tasks::peek(pool, task_id))
         .await?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} disappeared"))
@@ -56,7 +56,7 @@ pub async fn wait_for_terminal_in_project(
     task_id: Uuid,
     project_id: Uuid,
     timeout: Duration,
-) -> Result<Option<crate::tasks::TaskOutcome>> {
+) -> Result<Option<weft_task_wire::tasks::TaskOutcome>> {
     let deadline = Deadline::at(weft_core::deadline::after(tokio::time::Instant::now(), timeout));
     wait_for_terminal_in_project_before(pool, signals, task_id, project_id, deadline).await
 }
@@ -69,7 +69,7 @@ pub async fn wait_for_terminal_in_project_before(
     task_id: Uuid,
     project_id: Uuid,
     deadline: Deadline,
-) -> Result<Option<crate::tasks::TaskOutcome>> {
+) -> Result<Option<weft_task_wire::tasks::TaskOutcome>> {
     wait_until_terminal(signals, task_id, deadline, || {
         crate::tasks::peek_for_project(pool, task_id, project_id)
     })
@@ -84,10 +84,10 @@ async fn wait_until_terminal<F, Fut>(
     task_id: Uuid,
     deadline: Deadline,
     peek: F,
-) -> Result<Option<crate::tasks::TaskOutcome>>
+) -> Result<Option<weft_task_wire::tasks::TaskOutcome>>
 where
     F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<Option<crate::tasks::TaskOutcome>>>,
+    Fut: std::future::Future<Output = Result<Option<weft_task_wire::tasks::TaskOutcome>>>,
 {
     // Subscribed before the first read, so a finish between the read and
     // the wait is still heard.

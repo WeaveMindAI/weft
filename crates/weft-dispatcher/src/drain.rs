@@ -30,7 +30,7 @@ use tokio::time::Instant;
 
 use weft_core::RunId;
 use weft_task_store::db::{self, Client as _};
-use weft_task_store::drain::WakeOn;
+use weft_task_wire::wake::WakeOn;
 
 use crate::infra_reach::InfraReach;
 use crate::state::DispatcherState;

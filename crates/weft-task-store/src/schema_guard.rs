@@ -303,7 +303,6 @@ fn fingerprint(group: &SchemaGroup) -> String {
 /// database carries. Two lists that would build two different databases
 /// never share it, which is what a test's template database is named by
 /// (`crate::db::testing::with_groups`).
-#[cfg(any(test, feature = "test-helpers"))]
 pub(crate) fn build_fingerprint(groups: &[&SchemaGroup]) -> String {
     let mut hasher = Sha256::new();
     let mut part = |text: &str| {

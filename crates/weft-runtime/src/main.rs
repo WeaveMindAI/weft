@@ -186,7 +186,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Command::Serve { role, .. } => {
             weft_core::time_scale::announce();
             let config = config.expect("the config of `serve` is read above");
-            let role = role.as_deref().map(weft_platform_traits::CoreRole::parse).transpose().map_err(anyhow::Error::msg)?;
+            let role = role.as_deref().map(weft_process::CoreRole::parse).transpose().map_err(anyhow::Error::msg)?;
             let platform = config.platform.clone();
             weft_runtime::serve(config, role).await.map_err(|e| weft_runtime::schema::explain(e, &platform))
         }

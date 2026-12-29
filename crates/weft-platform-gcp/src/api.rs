@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use serde_json::Value;
 
-use crate::metadata::MetadataTokens;
+use weft_process::MetadataTokens;
 
 /// Where Compute Engine's API is.
 pub const COMPUTE: &str = "https://compute.googleapis.com/compute/v1";

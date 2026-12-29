@@ -13,7 +13,8 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use weft_core::infra::Install;
 
-use crate::roles::{CoreRole, Placement, RoleAddresses, RolePlacement, Vantage, INTERNAL_DOOR};
+use crate::roles::{Placement, RoleAddresses, RolePlacement, Vantage, INTERNAL_DOOR};
+use weft_process::CoreRole;
 use weft_core::workers::{WorkerOverrides, WorkerSettings};
 
 // SYNC: InstallConfig <-> deploy/terraform/gcp/serverless.tf (local.install_config)
@@ -425,13 +426,6 @@ pub struct EdgeConfig {
     /// from reading a missing `Option` as `None`).
     #[serde(rename = "invalidTokensPerMinute", deserialize_with = "Option::deserialize")]
     pub invalid_tokens_per_minute: Option<u32>,
-}
-
-/// The bound on refused tokens as a worker's environment spells it
-/// (`WEFT_INVALID_TOKENS_PER_MINUTE`): a count, or `none`.
-// SYNC: the spelling <-> crates/weft-engine/src/door/mod.rs (Edge::from_env)
-pub fn invalid_tokens_env(bound: Option<u32>) -> String {
-    bound.map_or_else(|| "none".to_string(), |n| n.to_string())
 }
 
 /// The trusted proxy hops in front of each listener that serves outside

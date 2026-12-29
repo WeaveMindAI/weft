@@ -29,9 +29,7 @@ use weft_core::activation::ActivationKey;
 use weft_core::instance::{InstanceId, Owner};
 use weft_core::project::hash::ProgramIdentity;
 
-#[cfg(any(test, feature = "test-helpers"))]
 use std::collections::HashMap;
-#[cfg(any(test, feature = "test-helpers"))]
 use tokio::sync::RwLock;
 
 pub use weft_broker_client::activation::{aggregate, ActivationLifecycle};
@@ -298,7 +296,7 @@ pub struct Activating {
 
 /// Backing store for activations. Implementations:
 /// - `PostgresActivationStore` (production)
-/// - `FakeActivationStore` (tests, behind `test-helpers`).
+/// - `FakeActivationStore` (tests).
 #[async_trait]
 pub trait ActivationStoreOps: Send + Sync {
     /// Every activation row of a project.
@@ -1398,7 +1396,6 @@ fn project_keys(rows: Vec<(uuid::Uuid, String, Option<String>)>) -> anyhow::Resu
 
 /// One fake row: the lifecycle, the code and version its setup recorded,
 /// its cut, and the task that claimed it with where its activation stands.
-#[cfg(any(test, feature = "test-helpers"))]
 #[derive(Clone)]
 struct FakeRow {
     lifecycle: ActivationLifecycle,
@@ -1409,7 +1406,6 @@ struct FakeRow {
     activating: Option<Activating>,
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 impl FakeRow {
     fn activation(&self, key: &ActivationKey) -> Activation {
         Activation {
@@ -1425,7 +1421,6 @@ impl FakeRow {
 }
 
 /// In-memory store for the dispatcher's contract tests.
-#[cfg(any(test, feature = "test-helpers"))]
 #[derive(Default)]
 pub struct FakeActivationStore {
     rows: RwLock<HashMap<(uuid::Uuid, ActivationKey), FakeRow>>,
@@ -1433,14 +1428,12 @@ pub struct FakeActivationStore {
     building: RwLock<std::collections::HashSet<uuid::Uuid>>,
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 impl FakeActivationStore {
     pub fn new() -> Self {
         Self::default()
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 #[async_trait]
 impl ActivationStoreOps for FakeActivationStore {
     async fn list(&self, project_id: uuid::Uuid) -> anyhow::Result<Vec<Activation>> {

@@ -28,8 +28,8 @@ use weft_core::ports::UNIT_AGENT;
 /// container is stopped.
 pub async fn serve() -> anyhow::Result<()> {
     let broker_url = std::env::var(AGENT_BROKER_URL_ENV).with_context(|| format!("{AGENT_BROKER_URL_ENV} is required: where this agent reaches the broker"))?;
-    let tokens = weft_platform_gcp::identity_from_env(AGENT_IDENTITY_ENV)?;
-    let link = weft_broker_client::BrokerLink::new(broker_url, weft_broker_client::TokenSource::worker(tokens, weft_platform_traits::identity::mint_replica_id("unit-agent")));
+    let tokens = weft_process::ProcessIdentity::from_env(AGENT_IDENTITY_ENV)?.tokens();
+    let link = weft_broker_client::BrokerLink::new(broker_url, weft_broker_client::TokenSource::worker(tokens, weft_process::identity::mint_replica_id("unit-agent")));
     let broker = weft_broker_client::BrokerInfraClient::new(link);
     let app = Router::new().route(PROBE_PATH, post(probe)).route(VALUES_PATH, post(push)).with_state(broker);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", UNIT_AGENT))
@@ -380,7 +380,7 @@ async fn attribute(key: &str) -> anyhow::Result<String> {
 #[derive(Clone)]
 struct Host {
     local: std::sync::Arc<weft_platform_local::LocalInfraHost>,
-    tokens: std::sync::Arc<weft_platform_gcp::MetadataTokens>,
+    tokens: std::sync::Arc<weft_process::MetadataTokens>,
     registry: String,
     /// Held for the whole of an apply, so one runs at a time and `observe`
     /// can tell one is running; holds why the last one failed, until one
@@ -585,7 +585,7 @@ pub async fn host() -> anyhow::Result<()> {
     ));
     let host = Host {
         local,
-        tokens: std::sync::Arc::new(weft_platform_gcp::MetadataTokens::new()),
+        tokens: std::sync::Arc::new(weft_process::MetadataTokens::new()),
         registry,
         applying: std::sync::Arc::default(),
         queued: std::sync::Arc::default(),

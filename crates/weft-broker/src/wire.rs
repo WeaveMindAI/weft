@@ -1,6 +1,6 @@
 //! Who the broker says sent a call it could not read, and how it answers.
 //!
-//! Every handler reads its call with `weft_core::wire_shape::Json` (or
+//! Every handler reads its call with `crate::wire_shape::Json` (or
 //! `Query`), which answers a call that does not read only once the
 //! broker knows its caller (a stranger gets the identity refusal), and a
 //! body of another shape through the broker's [`AnswersUnreadable`]:
@@ -17,9 +17,11 @@
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
-use weft_core::wire_shape::{unreadable_shape, AnswersUnreadable, OnceAWhile, UNREADABLE_SHAPE};
-use weft_platform_traits::identity::{Principal, ROLE_HEADER};
-use weft_platform_traits::CoreRole;
+use weft_core::wire_shape::{unreadable_shape, OnceAWhile, UNREADABLE_SHAPE};
+
+use crate::wire_shape::AnswersUnreadable;
+use weft_process::identity::{Principal, ROLE_HEADER};
+use weft_process::CoreRole;
 
 use crate::auth::{CallerIdentity, CallerScope, Role};
 use crate::state::BrokerState;

@@ -4,7 +4,74 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
-## Unreleased
+## 2026-12-29 (0.2.296)
+
+**What you need to do:**
+
+**Back up `secrets.env` together with your database.** A local install used
+to seal saved connections under a key written in weft's public source, so a
+copy of the database was enough to read them. Each install now makes its own
+key at its next `./setup.sh` and seals what it already holds again under it.
+The key is the `CREDENTIAL_ENCRYPTION_KEY` line of the install's `secrets.env`
+(`~/.local/share/weft/secrets.env` for the default install, and
+`weft daemon which` prints the path of any other). A database backup opens
+nothing without that file. If the file is lost for good, the install no
+longer starts on a new key by itself: `weft daemon forget-unreadable` lists
+what the new key does not open, asks you to confirm, and forgets exactly
+that, and then you connect every service again. An install that already had its own `CREDENTIAL_ENCRYPTION_KEY` keeps
+it and nothing is sealed again, and cloud installs, which always had one, do
+not change.
+
+**A different key in your shell or `.env` now stops the start.** It used to
+replace the key the install kept, which made every saved connection
+unreadable. The start now changes nothing and tells you where the kept key
+is. An install also refuses to start under a key that does not open what its
+database holds, naming the file and what to put back. And a start whose
+runtime keeps ending now says why after half a minute of new tries, where it
+used to wait three minutes and name the log.
+
+**A token made before this update can no longer switch a trigger off.** A
+token covering a whole project could remove that project's triggers, and the
+browser extension's "Clear all" did so. That is now an option chosen when the
+token is made, and it is off unless you ask: `weft token mint --triggers-off`.
+Tokens you already handed out keep working for everything else. Asked to
+remove a trigger, they are refused with a message naming the option, and
+"Clear all" cancels the waiting runs and leaves your triggers on. If a site or
+an extension of yours relied on removing triggers, make it a new token with
+the option.
+
+**What breaks after this update:**
+
+**Resetting a cloud install's database now takes two runs of the install
+workflow.** A run with `reset_database` on used to wipe at once, and
+everything weft had started for your projects (their workers, their infra
+nodes' machines and disks) kept running and being billed with nothing left
+that knew them. Now the first run only lists them from Google Cloud, by
+project, with the disks that hold data marked, and prints a code. The second
+run, with `reset_code` set to that code and `reset_leftovers` set to `remove`
+or `keep`, does it. `remove` deletes what was listed, then wipes. `keep`
+leaves it all running: the infra nodes' machines, addresses and disks get the
+label `weft-kept`, weft never deletes them afterwards, and the log ends with
+the `gcloud` command that deletes each one. A later reset lists what an
+earlier one kept and leaves it alone. For the whole walk, go and read the
+reset part of [Running weft in the cloud](docs/src/running/cloud.md).
+
+**`weft-runtime database-history --wipe-older` needs the install config**
+(`--config`, or `WEFT_CONFIG`), and takes the decision as `--leftovers
+remove|keep` with `--seen <code>`. With no terminal and no decision it lists
+and wipes nothing. On a local install it sends you to `./setup.sh`, which
+already does this.
+
+**One Google project takes one weft install.** Two in one Google project
+delete each other's machines and disks, because both label them the same
+way. On a first install, the workflow now stops before creating anything if
+the Google project already holds a weft install, and names the account it
+found. An install you update is never stopped.
+
+**`./setup.sh` and `weft daemon start` no longer look for the Kubernetes
+cluster an older weft ran,** and `./setup.sh --uninstall --purge` no longer
+takes `--kind`. If a machine still has that cluster, remove its container
+yourself with `docker rm -f -v weft-local-control-plane`.
 
 **What gets better:**
 
@@ -46,45 +113,9 @@ and a minute after your last key press or pointer move, so a cloud install
 nobody is using can go to sleep. For this the extension holds one more
 permission, `idle`.
 
-**What you need to do:**
-
-**Back up `secrets.env` together with your database.** A local install used
-to seal saved connections under a key written in weft's public source, so a
-copy of the database was enough to read them. Each install now makes its own
-key at its next `./setup.sh` and seals what it already holds again under it.
-The key is the `CREDENTIAL_ENCRYPTION_KEY` line of the install's `secrets.env`
-(`~/.local/share/weft/secrets.env` for the default install, and
-`weft daemon which` prints the path of any other). A database backup opens
-nothing without that file. If the file is lost for good, the install no
-longer starts on a new key by itself: `weft daemon forget-unreadable` lists
-what the new key does not open, asks you to confirm, and forgets exactly
-that, and then you connect every service again. An install that already had its own `CREDENTIAL_ENCRYPTION_KEY` keeps
-it and nothing is sealed again, and cloud installs, which always had one, do
-not change.
-
-**A different key in your shell or `.env` now stops the start.** It used to
-replace the key the install kept, which made every saved connection
-unreadable. The start now changes nothing and tells you where the kept key
-is. An install also refuses to start under a key that does not open what its
-database holds, naming the file and what to put back. And a start whose
-runtime keeps ending now says why after half a minute of new tries, where it
-used to wait three minutes and name the log.
-
-**A token made before this update can no longer switch a trigger off.** A
-token covering a whole project could remove that project's triggers, and the
-browser extension's "Clear all" did so. That is now an option chosen when the
-token is made, and it is off unless you ask: `weft token mint --triggers-off`.
-Tokens you already handed out keep working for everything else. Asked to
-remove a trigger, they are refused with a message naming the option, and
-"Clear all" cancels the waiting runs and leaves your triggers on. If a site or
-an extension of yours relied on removing triggers, make it a new token with
-the option.
-
-**What gets better:**
-
-Repeated wrong tokens on a program's own address (`/program/...`) are now
-slowed down like on weft's other doors, so a token cannot be guessed there.
-A caller with a right token notices nothing.
+**A client's token can no longer be guessed on a program's own address**
+(`/program/...`). Repeated wrong tokens are now slowed down there like on
+weft's other doors. A caller with a right token notices nothing.
 
 The API the CLI and the editor talk to slows down repeated wrong operator
 keys the same way: after 30 from one address in a minute, that address gets
@@ -92,38 +123,8 @@ keys the same way: after 30 from one address in a minute, that address gets
 counted, and wrong keys there and wrong tokens on a program's address are
 counted apart, so one never blocks the other.
 
-**What breaks after this update:**
-
-**Resetting a cloud install's database now takes two runs of the install
-workflow.** A run with `reset_database` on used to wipe at once, and
-everything weft had started for your projects (their workers, their infra
-nodes' machines and disks) kept running and being billed with nothing left
-that knew them. Now the first run only lists them from Google Cloud, by
-project, with the disks that hold data marked, and prints a code. The second
-run, with `reset_code` set to that code and `reset_leftovers` set to `remove`
-or `keep`, does it. `remove` deletes what was listed, then wipes. `keep`
-leaves it all running: the infra nodes' machines, addresses and disks get the
-label `weft-kept`, weft never deletes them afterwards, and the log ends with
-the `gcloud` command that deletes each one. A later reset lists what an
-earlier one kept and leaves it alone. For the whole walk, go and read the
-reset part of [Running weft in the cloud](docs/src/running/cloud.md).
-
-**`weft-runtime database-history --wipe-older` needs the install config**
-(`--config`, or `WEFT_CONFIG`), and takes the decision as `--leftovers
-remove|keep` with `--seen <code>`. With no terminal and no decision it lists
-and wipes nothing. On a local install it sends you to `./setup.sh`, which
-already does this.
-
-**One Google project takes one weft install.** Two in one Google project
-delete each other's machines and disks, because both label them the same
-way. On a first install, the workflow now stops before creating anything if
-the Google project already holds a weft install, and names the account it
-found. An install you update is never stopped.
-
-**`./setup.sh` and `weft daemon start` no longer look for the Kubernetes
-cluster an older weft ran,** and `./setup.sh --uninstall --purge` no longer
-takes `--kind`. If a machine still has that cluster, remove its container
-yourself with `docker rm -f -v weft-local-control-plane`.
+**The first build after this update takes longer.** weft and your programs
+are now built with Rust 1.101, so everything is compiled once again.
 
 ## 2026-12-29 (0.2.295)
 

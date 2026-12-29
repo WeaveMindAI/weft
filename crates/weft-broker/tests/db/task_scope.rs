@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use weft_broker::auth::{CallerIdentity, CallerScope, Role};
 use weft_broker::scope::require_task_owned_by;
 use weft_task_store::db::Pool;
-use weft_task_store::{NewTask, TaskKind};
+use weft_task_wire::{NewTask, TaskKind};
 
 use super::run_claim::{queued, PROJECT, TENANT};
 
