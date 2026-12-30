@@ -1760,6 +1760,25 @@ async fn referenced_images_cover_projects_runs_workers_maps_and_unit_refs(
         }
     }
 
+    // A trigger that is on fires the build it was switched on with, while
+    // hand runs since registered newer ones and its idle front holds no
+    // lease; one switched off names no program any more.
+    let fired_by = |binary: &str| {
+        weft_task_store::db::Json(weft_core::project::hash::ProgramIdentity {
+            definition_hash: "graph".into(),
+            binary_hash: binary.into(),
+            implementations: Default::default(),
+        })
+    };
+    pool.execute(
+        "INSERT INTO trigger_activation (project_id, trigger, status, accepting_fires, fires_visible_to_consumers, updated_at, \
+         activation_program, activation_program_version) VALUES ($1, 'on', 'active', TRUE, TRUE, 0, $2, 1), \
+         ($1, 'off', 'inactive', FALSE, FALSE, 0, NULL, 1)",
+        &[&plain, &fired_by("hash-triggers-on")],
+    )
+    .await
+    .expect("seed trigger activations");
+
     let referenced = weft_dispatcher::api::project::referenced_images_query(&pool.get().await.expect("a connection"), weft_dispatcher::build::prune::ImageScope::All)
         .await
         .expect("referenced set");
@@ -1771,11 +1790,19 @@ async fn referenced_images_cover_projects_runs_workers_maps_and_unit_refs(
             "hash-current".to_string(),
             "hash-infra-project".to_string(),
             "hash-live-worker".to_string(),
+            "hash-triggers-on".to_string(),
             "hash-waiting-run".to_string(),
         ],
-        "project hashes + live workers' images + the images of runs that have not ended; \
-         a lapsed worker's image and finished runs' images out"
+        "project hashes + the build triggers that are on fire + live workers' images + the images of runs \
+         that have not ended; a lapsed worker's image and finished runs' images out"
     );
+    let one = weft_dispatcher::api::project::referenced_images_query(
+        &pool.get().await.expect("a connection"),
+        weft_dispatcher::build::prune::ImageScope::Worker("hash-triggers-on"),
+    )
+    .await
+    .expect("one image's re-check");
+    assert_eq!(one.worker_hashes, vec!["hash-triggers-on".to_string()], "the re-check under the image's lock sees it too");
     assert_eq!(
         referenced.infra_refs,
         vec![
@@ -4693,4 +4720,40 @@ async fn a_bake_whose_captured_values_hold_a_nul_is_kept_exactly(pool: Pool) {
     assert_eq!(saved[0].captured["entry"].ports, ports);
     let source: String = pool.scalar("SELECT source_version FROM trigger_bake WHERE project_id = $1", &[&id]).await.unwrap();
     assert_eq!(source, bake.source_version);
+}
+
+/// A reference to a run is a range of ids: every run of the tenant in
+/// it is counted, the newest come back with when they started, and a
+/// run outside it is never named.
+#[weft_db_macros::test]
+async fn a_run_reference_names_the_runs_in_its_range(pool: Pool) {
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    // Three runs born in the same millisecond, and one a minute later.
+    let born = |tail: u128| weft_core::RunId::from_u128((0x0195_a3b2_7c41_u128 << 80) | tail);
+    let (a, b, c) = (born(0x7001_8000_0000_0000_0001), born(0x7002_8000_0000_0000_0002), born(0x7002_8000_0000_0000_0003));
+    let later = weft_core::RunId::from_u128((0x0195_a3b3_0000_u128 << 80) | 0x7001_8000_0000_0000_0001);
+    for run in [a, b, c, later] {
+        assert!(queue(&store, &[birth(run, project, weft_core::context::Phase::Fire, "bin-A")], false).await.unwrap());
+    }
+    let named = |reference: &str, shown: usize| {
+        let store = &store;
+        let range = weft_core::run_id::RunRef::parse(reference).expect("a run reference");
+        async move { store.runs_named(TENANT, &range, shown).await.expect("runs named") }
+    };
+    // What weft prints for a run names that run alone.
+    let one = named(&weft_core::run_id::short(a), 5).await;
+    assert_eq!((one.total, one.newest.iter().map(|(run, _)| *run).collect::<Vec<_>>()), (1, vec![a]));
+    assert!(one.newest[0].1 > 0, "with when it started");
+    // The old eight characters name every run of that minute: all are
+    // counted, however few are shown.
+    let minute = named("0195a3b2", 2).await;
+    assert_eq!((minute.total, minute.newest.len()), (3, 2));
+    assert!(minute.newest.iter().all(|(run, _)| [a, b, c].contains(run)), "{:?}", minute.newest);
+    assert_eq!(named(&a.to_string(), 5).await.total, 1, "a whole id");
+    assert_eq!(named("0195a3b4", 5).await.total, 0);
+    // Another tenant's run in the same range is never named.
+    let range = weft_core::run_id::RunRef::parse("0195a3b2").unwrap();
+    assert_eq!(store.runs_named("someone-else", &range, 5).await.unwrap().total, 0);
 }

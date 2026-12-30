@@ -105,7 +105,7 @@ fn copy_name(copy: &WorkingCopy, mine: Option<WorkingCopyId>) -> String {
 /// changed since, and the conflict copies its folder holds.
 fn copy_line(copy: &WorkingCopy, mine: Option<WorkingCopyId>) -> String {
     let at = match (&copy.head.head_version, copy.head.head_run) {
-        (Some(version), Some(run)) => format!("at run {} on version {}", short(&run.to_string()), short(version)),
+        (Some(version), Some(run)) => format!("at run {} on version {}", weft_core::run_id::short(run), short(version)),
         (Some(version), None) => format!("at version {}", short(version)),
         (None, _) => "at no version yet".to_string(),
     };
@@ -162,7 +162,7 @@ fn render_version<'a>(
     };
     let fired = match (v.trigger_runs, v.last_trigger_run) {
         (0, _) => String::new(),
-        (runs, Some(last)) => format!(" [{runs} trigger run{}, last {}]", if runs == 1 { "" } else { "s" }, short(&last.to_string())),
+        (runs, Some(last)) => format!(" [{runs} trigger run{}, last {}]", if runs == 1 { "" } else { "s" }, weft_core::run_id::short(last)),
         (runs, None) => format!(" [{runs} trigger run{}]", if runs == 1 { "" } else { "s" }),
     };
     out.push(format!("{indent}{} {}{label}{change}{fired}{mark}", short(&v.id), when(v.created_at)));
@@ -174,7 +174,7 @@ fn render_version<'a>(
             .map(|copy| format!("HEAD run of {}", copy_name(copy, mine)))
             .collect();
         let head = if heads.is_empty() { String::new() } else { format!(" <- {}", heads.join(", ")) };
-        let seed = r.seed_run_id.map(|s| format!(" seed {} ({} stale)", short(&s.to_string()), r.stale.len())).unwrap_or_default();
+        let seed = r.seed_run_id.map(|s| format!(" seed {} ({} stale)", weft_core::run_id::short(s), r.stale.len())).unwrap_or_default();
         let scope = r.spec.as_ref().map(started_by).unwrap_or_default();
         let example = r.example.as_deref().map(|e| format!(" example {e}")).unwrap_or_default();
         let listing = r.listing.as_ref();
@@ -184,7 +184,7 @@ fn render_version<'a>(
         let cause = match listing.and_then(|l| l.cancel_cause.as_ref()) {
             Some(weft_core::run::CancelCause::User) => " (a person stopped it)".to_string(),
             Some(weft_core::run::CancelCause::Run { by, .. }) => {
-                format!(" (run {} stopped it)", short(&by.to_string()))
+                format!(" (run {} stopped it)", weft_core::run_id::short(*by))
             }
             Some(weft_core::run::CancelCause::CallerGone) => {
                 " (the caller went away)".to_string()
@@ -198,7 +198,7 @@ fn render_version<'a>(
             _ => String::new(),
         };
         let status = listing.map_or("unknown", |l| l.status.as_str());
-        out.push(format!("{indent}  run {} {}{ended} {status}{cause}{skipped}{seed}{scope}{example}{head}", short(&r.run_id.to_string()), when(r.started_at)));
+        out.push(format!("{indent}  run {} {}{ended} {status}{cause}{skipped}{seed}{scope}{example}{head}", weft_core::run_id::short(r.run_id), when(r.started_at)));
     }
     for child in children.get(&Some(v.id.as_str())).cloned().unwrap_or_default() {
         render_version(tree, mine, child, depth + 1, children, runs, when, shown, out);
@@ -296,11 +296,11 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "this folder at run c2000000 on version v2000000",
+                "this folder at run c2000000-0000-0000 on version v2000000",
                 "v1000000 t0 (base) root",
-                "  run c1000000 t0 -> t9 completed",
+                "  run c1000000-0000-0000 t0 -> t9 completed",
                 "  v2000000 t0 ~main.weft <- HEAD of this folder",
-                "    run c2000000 t0 running seed c1000000 (1 stale) <- HEAD run of this folder",
+                "    run c2000000-0000-0000 t0 running seed c1000000-0000-0000 (1 stale) <- HEAD run of this folder",
                 "  v3000000 t0 ~prompts/p.txt",
             ]
         );
@@ -348,7 +348,7 @@ mod tests {
         let tree = VersionTree { working_copies: vec![], activated_versions: vec![], versions: vec![fired, once], runs: vec![] };
         assert_eq!(
             render(&tree, None, &|t| format!("t{t}")),
-            vec!["v1000000 t0 root [1200 trigger runs, last f9000000]", "  v2000000 t0 ~main.weft [1 trigger run]"]
+            vec!["v1000000 t0 root [1200 trigger runs, last f9000000-0000-0000]", "  v2000000 t0 ~main.weft [1 trigger run]"]
         );
     }
 

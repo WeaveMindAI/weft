@@ -39,6 +39,7 @@ pub use weft_core::run_spec::KickPlan as Kick;
 /// so under-reporting here deletes an image something still runs.
 /// `worker_hashes` are binary hashes (the tag of `<registry>/weft-worker:<hash>`):
 /// each project's `running_binary_hash` (what a fresh spawn would run),
+/// the one each trigger that is on fires (`trigger_activation.activation_program`),
 /// the `binary_hash` stamped on every pending/claimed task, and every live
 /// run's. `infra_refs` are full infra image refs, registry-qualified as the
 /// build registered them: every project's complete infra image-tag map
@@ -102,15 +103,22 @@ pub async fn referenced_images_query(
     scope: crate::build::prune::ImageScope<'_>,
 ) -> anyhow::Result<ReferencedImages> {
     // Every image something may still run: each project's current one,
-    // each run's that has not ended (a run waiting on a form or a timer
-    // resumes on the image it started on, however many times the project
-    // was rebuilt since), and each live worker's (it may be driving a run
-    // its door just bore, before anything of it is on record). `$1`
-    // narrows every arm to one binary hash; NULL keeps them all.
+    // the one each trigger that is on fires (it stays on the build it was
+    // switched on with while hand runs register newer ones, and its idle
+    // front holds no lease), each run's that has not ended (a run waiting
+    // on a form or a timer resumes on the image it started on, however
+    // many times the project was rebuilt since), and each live worker's
+    // (it may be driving a run its door just bore, before anything of it
+    // is on record). `$1` narrows every arm to one binary hash; NULL keeps
+    // them all.
     let query = format!(
         "SELECT DISTINCT running_binary_hash FROM project \
          WHERE running_binary_hash IS NOT NULL AND running_binary_hash <> '' \
            AND ($1::TEXT IS NULL OR running_binary_hash = $1) \
+         UNION \
+         SELECT DISTINCT activation_program->>'{binary_hash}' FROM trigger_activation \
+         WHERE activation_program IS NOT NULL \
+           AND ($1::TEXT IS NULL OR activation_program->>'{binary_hash}' = $1) \
          UNION \
          SELECT DISTINCT binary_hash FROM run \
          WHERE state <> 'ended' AND binary_hash IS NOT NULL \
@@ -120,6 +128,7 @@ pub async fn referenced_images_query(
          WHERE {alive} AND binary_hash IS NOT NULL \
            AND ($1::TEXT IS NULL OR binary_hash = $1)",
         alive = weft_task_store::worker_alive!("l"),
+        binary_hash = weft_core::project::hash::ProgramIdentity::BINARY_HASH_KEY,
     );
     let rows: Vec<(String,)> = if scope.covers_workers() {
         db.all(&query, &[&scope.worker_hash()]).await?

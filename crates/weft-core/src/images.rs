@@ -32,7 +32,7 @@ pub struct PruneReport {
 /// What one local install uses of what every install on the machine
 /// shares, kept in its folder (`<install dir>/image-refs`) so a
 /// machine-wide cleanup keeps every install's and drops only what none of
-/// them uses. A `weft daemon start` writes it whole before it builds or
+/// them uses. A `./setup.sh` writes it whole before it builds or
 /// pulls anything it names.
 ///
 /// It is a record between versions of weft: one install per branch means
@@ -69,7 +69,7 @@ impl ImageRefs {
         let path = dir.join(IMAGE_REFS_FILE);
         match std::fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str(&raw).map(Some).with_context(|| {
-                format!("{} is not a valid image record; a `weft daemon start` of its install writes it anew", path.display())
+                format!("{} is not a valid image record; `./setup.sh` for its install writes it anew", path.display())
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
@@ -152,6 +152,6 @@ mod tests {
         assert!(left.iter().all(|f| !f.ends_with(".tmp")), "no partial file left behind: {left:?}");
         std::fs::write(dir.path().join(IMAGE_REFS_FILE), "{}").unwrap();
         let error = format!("{:#}", ImageRefs::load(dir.path()).unwrap_err());
-        assert!(error.contains("weft daemon start"), "a record missing a field fails loud, naming the fix: {error}");
+        assert!(error.contains("./setup.sh"), "a record missing a field fails loud, naming the fix: {error}");
     }
 }

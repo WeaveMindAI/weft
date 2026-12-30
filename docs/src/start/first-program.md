@@ -44,9 +44,9 @@ building hello
 registered hello (3f2a1c4e-9b81-4d0a-8e55-7c2f1a6b30de)
 started run 9b81d0a2-4e17-4a33-bc90-51d8e2f4a7c1 on version a1b2c3d4
 2 nodes
-→ started run=9b81d0a2 entry=greeting
+→ started run=9b81d0a2-4e17-4a33 entry=greeting
   …
-✓ completed run=9b81d0a2
+✓ completed run=9b81d0a2-4e17-4a33
 ```
 
 `hello` uses only the standard library's nodes, so on your machine it runs
@@ -64,8 +64,11 @@ indented under the rest:
 The `; its log: <url>` part shows only when the build has a log to point at.
 
 That long id after `started run` is the run's id, and it is how you
-point at this one run later. Everything that reads a run takes it, and the
-first eight characters are enough as long as they name only one.
+point at this one run later. Everything that reads a run takes it. Where weft
+has less room it prints the id's first three groups (`9b81d0a2-4e17-4a33`),
+and you can paste that back anywhere a run is asked for. Any shorter start of
+the id works too, from four characters up, as long as it names only one run.
+If it names several, weft lists them in full with when each started.
 
 If `weft` is not found, open a new terminal; the installer's `PATH` line only
 takes effect in a fresh one. If the run stops saying it cannot reach the

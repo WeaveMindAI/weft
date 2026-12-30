@@ -48,6 +48,7 @@ import {
   PROJECT_BEING_REMOVED,
 } from '../../packages/weft-graph/src/status';
 import type { GoingRun } from '../../packages/weft-graph/src/status';
+import { shortRunId } from '../../packages/weft-graph/src/run-id';
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   // Which `weft` this window runs, and so which install it talks to:
@@ -1466,7 +1467,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const out = await treeVerb(['diff', n.run.runId, head, '--full']);
     if (!out) return;
     const channel = getWeftOutputChannel();
-    channel.appendLine(`weft diff ${n.run.runId.slice(0, 8)} ${head.slice(0, 8)}`);
+    channel.appendLine(`weft diff ${shortRunId(n.run.runId)} ${shortRunId(head)}`);
     channel.appendLine(JSON.stringify(out, null, 2));
     channel.show(true);
   }
@@ -1475,7 +1476,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     const name = await vscode.window.showInputBox({ prompt: 'Example name (writes examples/<name>.json from this run)' });
     if (!name) return;
     const out = await treeVerb(['freeze', name, n.run.runId]);
-    if (out) void vscode.window.showInformationMessage(`Weft: froze examples/${name}.json from ${n.run.runId.slice(0, 8)}.`);
+    if (out) void vscode.window.showInformationMessage(`Weft: froze examples/${name}.json from ${shortRunId(n.run.runId)}.`);
   }
 
   /** Returns true when the row is gone. False = the delete was
@@ -1734,7 +1735,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (e.affectsConfiguration('weft.dispatcherUrl')) void followLocalAddress();
     }),
   );
-  // A `weft daemon start` on another port while VS Code is open moves
+  // A `./setup.sh` on another port while VS Code is open moves
   // the local install; follow it without a reload. With no CLI there is
   // no install to follow (the reason was shown).
   if (!('error' in cli)) {

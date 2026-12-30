@@ -58,33 +58,42 @@ async fn authorize(state: &DispatcherState, actor: &Actor, run_id: RunId) -> Res
 /// How many ambiguous matches an error names before it stops. Enough to
 /// recognise the run you meant, few enough that the instruction after
 /// them is still on screen.
-const AMBIGUOUS_PREFIX_SHOWN: usize = 5;
+const AMBIGUOUS_SHOWN: usize = 5;
 
-/// The one run of the actor's owner whose id starts with `prefix` (a full
-/// uuid resolves to itself). 404 when nothing matches, 409 when the prefix
-/// is short enough to match several, naming them.
-pub async fn resolve(state: &DispatcherState, actor: &Actor, prefix: &str) -> Result<ResolvedRun, Refused> {
-    let prefix = prefix.to_ascii_lowercase();
-    if prefix.len() < 4 || !prefix.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-        return Err((StatusCode::BAD_REQUEST, format!("'{prefix}' is not the start of a run id: give at least four hex characters")));
-    }
-    let matches = state.runs.run_ids_with_prefix(actor.tenant().as_str(), &prefix).await.map_err(failed("run_ids_with_prefix"))?;
-    match matches.as_slice() {
-        [] => Err((StatusCode::NOT_FOUND, format!("no run starts with '{prefix}'"))),
-        [one] => Ok(ResolvedRun { run_id: *one }),
-        // A count and a few short ids, never the whole list: an empty or
-        // one-character prefix matches everything the project ever ran,
-        // and printing a hundred full uuids buries the one sentence that
-        // says what to do about it.
-        several => Err((
-            StatusCode::CONFLICT,
-            format!(
-                "'{prefix}' starts {} runs ({}{}); give more characters",
-                several.len(),
-                several.iter().take(AMBIGUOUS_PREFIX_SHOWN).map(|c| c.to_string()[..8].to_string()).collect::<Vec<_>>().join(", "),
-                if several.len() > AMBIGUOUS_PREFIX_SHOWN { ", ..." } else { "" },
-            ),
-        )),
+/// The one run of the actor's owner that `reference` names: a whole id,
+/// the short form weft prints, or any start of an id
+/// (`weft_core::run_id::RunRef`). 404 when it names none, 409 when it
+/// names several, listing them.
+pub async fn resolve(state: &DispatcherState, actor: &Actor, reference: &str) -> Result<ResolvedRun, Refused> {
+    let range = weft_core::run_id::RunRef::parse(reference).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let named = state.runs.runs_named(actor.tenant().as_str(), &range, AMBIGUOUS_SHOWN).await.map_err(failed("runs_named"))?;
+    the_one_named(reference, &named).map(|run_id| ResolvedRun { run_id })
+}
+
+/// [`resolve`]'s answer from what the store found. Several runs are
+/// listed by their whole ids, newest first, each with its start: a
+/// shortened id here would be one the person could not use.
+fn the_one_named(reference: &str, named: &crate::store::RunsNamed) -> Result<RunId, Refused> {
+    match (named.total, named.newest.as_slice()) {
+        (0, _) | (_, []) => Err((StatusCode::NOT_FOUND, format!("no run starts with '{reference}'"))),
+        (1, [(one, _)]) => Ok(*one),
+        (total, newest) => {
+            let started = |unix: u64| {
+                i64::try_from(unix)
+                    .ok()
+                    .and_then(|s| chrono::DateTime::<chrono::Utc>::from_timestamp(s, 0))
+                    .map_or_else(|| unix.to_string(), |at| at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            };
+            let list = newest.iter().map(|(run_id, at)| format!("  {run_id}  started {}", started(*at))).collect::<Vec<_>>().join("\n");
+            // The store stops counting one past its cap.
+            let counted = crate::store::RUNS_NAMED_COUNTED;
+            let (many, more) = match total.saturating_sub(newest.len() as u64) {
+                _ if total > counted => (format!("more than {counted}"), "\n  and more, older".to_string()),
+                0 => (total.to_string(), String::new()),
+                more => (total.to_string(), format!("\n  and {more} older")),
+            };
+            Err((StatusCode::CONFLICT, format!("'{reference}' starts {many} runs; give more of the id, or a whole one:\n{list}{more}")))
+        }
     }
 }
 
@@ -1122,6 +1131,41 @@ pub(crate) async fn program_call(
             let deleted = delete(state, actor, *run).await.map_err(|e| (e.status(), e.message().to_string()))?;
             super::answered(&deleted)
         }
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+    use crate::store::RunsNamed;
+
+    /// Several runs under one reference are named by whole ids a person
+    /// can paste back, with when each started and how many there are in
+    /// all, however few are listed.
+    #[test]
+    fn several_runs_are_listed_by_whole_ids_with_a_true_count() {
+        let newest: Vec<(RunId, u64)> = (0..5u64).map(|n| (RunId::from_u128((0x0195_a3b2_u128 << 96) | u128::from(n)), 1_800_000_000 + n)).collect();
+        let (status, said) = the_one_named("0195a3b2", &RunsNamed { total: 7, newest: newest.clone() }).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(said.contains("starts 7 runs") && said.contains("and 2 older"), "{said}");
+        for (run_id, _) in &newest {
+            assert!(said.contains(&run_id.to_string()), "{said}");
+        }
+        assert!(said.contains("started 2027-01-15 08:00:00 UTC"), "{said}");
+        let (_, two) = the_one_named("0195a3b2", &RunsNamed { total: 2, newest: newest[..2].to_vec() }).unwrap_err();
+        assert!(two.contains("starts 2 runs") && !two.contains("older"), "{two}");
+        // Past what the store counts, the count is said as a floor.
+        let past = crate::store::RUNS_NAMED_COUNTED + 1;
+        let (_, many) = the_one_named("0195", &RunsNamed { total: past, newest }).unwrap_err();
+        assert!(many.contains("starts more than 1000 runs") && many.contains("and more, older"), "{many}");
+    }
+
+    #[test]
+    fn one_run_is_the_answer_and_none_says_so() {
+        let run_id = RunId::from_u128(9);
+        assert_eq!(the_one_named("0000", &RunsNamed { total: 1, newest: vec![(run_id, 5)] }).unwrap(), run_id);
+        let (status, said) = the_one_named("abcd", &RunsNamed { total: 0, newest: vec![] }).unwrap_err();
+        assert_eq!((status, said.as_str()), (StatusCode::NOT_FOUND, "no run starts with 'abcd'"));
     }
 }
 

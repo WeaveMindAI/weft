@@ -183,10 +183,11 @@ fn reap_lapsed(now_param: &str) -> String {
 /// nobody holds now ([`RuntimeStore::mark_reap_failed`]): no claim, so no
 /// look is booked for it and the expiry loop never retries it on its own.
 /// It is shown in `weft status`, and retried, once each time, by exactly
-/// these: a delete of its key ([`RuntimeStore::delete`]), a wipe of a
-/// prefix holding it ([`RuntimeStore::wipe_prefix`], the deletion of a
-/// run's files among them), and a begin (or a slot's
-/// check) of its tenant refused for space ([`RuntimeStore::reap_marked`]).
+/// these ([`RuntimeStore::reap_marked`] for the last three): a delete of
+/// its key ([`RuntimeStore::delete`]), a wipe of a prefix holding it
+/// ([`RuntimeStore::wipe_prefix`], the deletion of a run's files among
+/// them), a begin (or a slot's check) of its tenant refused for space, an
+/// expiry pass that just removed a file, and `weft files retry-removals`.
 const MARKED: &str = "(status = 'reaping' AND reap_error IS NOT NULL AND progressed_at_unix = 0)";
 
 /// SQL: when the call holding an in-flight row ('pending', 'completing'
@@ -1099,6 +1100,18 @@ fn expiry_honoring_links(param: &str) -> String {
 }
 
 
+/// What one try of the marked reaps did ([`RuntimeStore::reap_marked`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MarkedRetry {
+    /// Removed now.
+    pub removed: u64,
+    /// Not removed by this try: refused again, not tried after a
+    /// refusal, or taken by another call meanwhile.
+    pub left: u64,
+    /// The first refusal, as `<key>: <why>`.
+    pub refused: Option<String>,
+}
+
 impl RuntimeStore {
     pub fn new(pool: Pool, bucket: Arc<dyn ObjectStore>, clock: Arc<dyn Clock>) -> Self {
         Self { pool, bucket, clock, rung: Default::default() }
@@ -1163,49 +1176,78 @@ impl RuntimeStore {
         if !matches!(decided, Err(RuntimeStoreError::QuotaExceeded(_))) {
             return decided;
         }
-        match self.reap_marked(tenant).await.map_err(RuntimeStoreError::Other)? {
+        match self.reap_marked(Some(tenant), false).await.map_err(RuntimeStoreError::Other)?.removed {
             0 => decided,
             // The reaps just committed come before this decision.
             _ => decide().await.map_err(RuntimeStoreError::after_writes),
         }
     }
 
-    /// Try `tenant`'s marked reaps ([`MARKED`]) once each, with no lock
-    /// held: what a begin refused for space does before it decides again
-    /// ([`Self::deciding_with_space`]). The first row the bucket still
-    /// refuses stays marked and ends the pass (a bucket refusing one
-    /// removal is all but always refusing the rest). Answers how many went.
-    async fn reap_marked(&self, tenant: &str) -> Result<u64> {
+    /// Try the marked reaps ([`MARKED`]) once each, with no lock held:
+    /// `tenant`'s, or every tenant's. What a begin refused for space does
+    /// before it decides again ([`Self::deciding_with_space`]), what an
+    /// expiry pass that just removed a file does ([`Self::expire`]), and
+    /// what `weft files retry-removals` asks for
+    /// ([`Self::retry_marked_removals`]). With `past_refusals` off, the
+    /// first row the bucket still refuses stays marked and ends the pass (a
+    /// bucket refusing one removal is all but always refusing the rest).
+    async fn reap_marked(&self, tenant: Option<&str>, past_refusals: bool) -> Result<MarkedRetry> {
         let entries: Vec<SweepEntry> = self
             .pool
             .all(
                 &format!(
-                    "SELECT key, upload_id, replaces FROM runtime_file WHERE tenant_id = $1 AND {MARKED} \
+                    "SELECT key, upload_id, replaces FROM runtime_file WHERE ($1::TEXT IS NULL OR tenant_id = $1) AND {MARKED} \
                      ORDER BY key"
                 ),
                 &[&tenant],
             )
             .await
             .context("marked reap scan")?;
-        let now = self.clock.now_unix();
         let mut record = false;
         let pass = async {
-            let mut removed = 0;
-            for entry in &entries {
-                if self.fence_for_reap(&entry.key, &format!("AND {MARKED}"), now).await? != Fence::Fenced {
-                    continue;
+            let mut retry = MarkedRetry::default();
+            for (tried, entry) in entries.iter().enumerate() {
+                // Claimed at its own fence: a claim stamped with the
+                // pass's start would be born old in a long pass, and one
+                // born lapsed is reaped by two calls at once.
+                match self.fence_for_reap(&entry.key, &format!("AND {MARKED}"), self.clock.now_unix()).await? {
+                    Fence::Fenced => {}
+                    Fence::Gone => continue,
+                    // Another call took it since the scan: its to finish,
+                    // and not removed by this try.
+                    Fence::Completing | Fence::Spared => {
+                        retry.left += 1;
+                        continue;
+                    }
                 }
+                // This try holds a claim it may die holding: the expiry
+                // loop looks at its lapse, whoever asked for the try.
+                self.ring_for_abandon(CLAIM_LEASE_SECS).await;
                 let reaped = self.reap_unrecorded(entry, &[]).await?;
                 record |= reaped.changes_record;
-                if reaped.refused.is_some() {
-                    break;
+                match reaped.refused {
+                    None => retry.removed += 1,
+                    Some(why) => {
+                        retry.left += 1;
+                        retry.refused.get_or_insert_with(|| format!("{}: {why:#}", entry.key));
+                        if !past_refusals {
+                            retry.left += (entries.len() - tried - 1) as u64;
+                            break;
+                        }
+                    }
                 }
-                removed += 1;
             }
-            Ok(removed)
+            Ok(retry)
         }
         .await;
         self.finish_pass(record, pass).await
+    }
+
+    /// Try `tenant`'s marked reaps once each, every one of them whatever
+    /// the bucket answers: what a person asks for with `weft files
+    /// retry-removals` once the bucket is taking removals again.
+    pub async fn retry_marked_removals(&self, tenant: &str) -> StoreResult<MarkedRetry> {
+        self.reap_marked(Some(tenant), true).await.map_err(RuntimeStoreError::Other)
     }
 
     /// The end of a pass over many rows: when a reap in it changed the
@@ -4663,7 +4705,9 @@ impl RuntimeStore {
         let pass: Result<u64> = async {
             let mut removed = 0;
             for entry in &entries {
-                if self.fence_for_reap(&entry.key, &format!("AND {}", doomed("$2")), now).await? != Fence::Fenced {
+                // Judged and claimed at its own fence, not at the scan's
+                // time: see [`Self::reap_marked`].
+                if self.fence_for_reap(&entry.key, &format!("AND {}", doomed("$2")), self.clock.now_unix()).await? != Fence::Fenced {
                     continue;
                 }
                 let reaped = self.reap_unrecorded(entry, &REAP_RETRY_PAUSES).await?;
@@ -4678,6 +4722,25 @@ impl RuntimeStore {
         let removed = self.finish_pass(record, pass).await?;
         if removed > 0 {
             tracing::info!(target: "weft_broker::runtime_store", removed, "expired stored files removed");
+            // The bucket just took a removal, so the removals it refused
+            // before (marked rows, which book no look of their own) are
+            // tried once now. No timer and no wake: this pass was running
+            // anyway, and a bucket that still refuses ends it at the first
+            // row.
+            // A try that fails may leave a claim behind: the look booked
+            // below is what ends it, so the failure never skips the booking.
+            match self.reap_marked(None, false).await {
+                Ok(retried) if retried.removed > 0 => tracing::info!(
+                    target: "weft_broker::runtime_store", removed = retried.removed, left = retried.left,
+                    "stored files the bucket had refused to remove are removed"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::error!(
+                    target: "weft_broker::runtime_store", error = %format!("{e:#}"),
+                    "the removals the bucket refused before could not be tried again; the next removal, or `weft files \
+                     retry-removals`, tries them"
+                ),
+            }
         }
         let next: Option<i64> = self
             .pool
@@ -4701,7 +4764,7 @@ impl RuntimeStore {
         Ok(match next {
             // An expiry and a claim's lapse are a second's mark: the row
             // is doomed once it passed.
-            Some(at) => DrainStep::RetryIn(std::time::Duration::from_secs(u64::try_from(at + 1 - now).unwrap_or(0))),
+            Some(at) => DrainStep::RetryIn(std::time::Duration::from_secs(u64::try_from(at + 1 - self.clock.now_unix()).unwrap_or(0))),
             None => DrainStep::Done,
         })
     }
@@ -4713,8 +4776,9 @@ impl RuntimeStore {
     async fn mark_reap_failed(&self, key: &str, error: &anyhow::Error) -> Result<()> {
         tracing::error!(
             target: "weft_broker::runtime_store", key = %key, error = %format!("{error:#}"),
-            "a stored file could not be removed from the bucket; it stays marked until a removal, a wipe, its run's \
-             end or its tenant running short of space tries it again"
+            "a stored file could not be removed from the bucket; it stays marked until `weft files retry-removals`, a \
+             removal, a wipe, its run's end, the next expired file that is removed, or its tenant running short of \
+             space tries it again"
         );
         let reap_error = format!("{error:#}");
         self.pool

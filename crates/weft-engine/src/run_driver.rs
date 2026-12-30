@@ -2188,7 +2188,7 @@ async fn drive(
                 // phase (`settle_table`).
                 ready.push((
                     loc.node_id.clone(),
-                    weft_core::run::ready::kicked_group(node, info, &loc.frames, run_id, project, program_idx, given),
+                    weft_core::run::ready::kicked_group(node, info, &loc.frames, run_id, project, program_idx, given, weft_core::run::ready::Texts::PutBack),
                 ));
             }
             kicked.set_dispatched(&loc, true);
@@ -2463,7 +2463,9 @@ async fn drive(
             if let Some(err) = &group.error {
                 // Pre-dispatch failure: the body never ran, so no port
                 // was ever emitted. Empty mentioned set → close every
-                // declared output port.
+                // declared output port. Said here, by the engine that
+                // runs the firing, never by a reader folding the run.
+                tracing::error!(target: "weft::run::ready", node = %node_id, "{err}");
                 let mentioned = std::collections::HashSet::new();
                 handle_node_failure(
                     &node_id, &mentioned, group.run_id, &group.frames, err, None, false,

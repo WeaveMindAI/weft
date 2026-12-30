@@ -480,7 +480,7 @@ jobs:
     # built): manifest.json is
     # the "prebuilts for this commit are ready" signal setup.sh keys
     # on, and publishing it while no image is pullable would hand a
-    # toolchain-less user a prebuilt CLI whose first `daemon start`
+    # toolchain-less user a prebuilt CLI whose first `./setup.sh`
     # falls back to a multi-GB local docker build.
     if: ${{ !cancelled() && needs.ci.result == 'success' && needs.vsix.result == 'success' && needs['images-manifest'].result == 'success' && needs['linux-worker'].result == 'success' }}
     permissions:

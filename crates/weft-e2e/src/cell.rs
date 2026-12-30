@@ -49,7 +49,8 @@ impl Cell {
         // From here on the cell exists, whole or in part: the guard keeps
         // it for inspection if anything below fails.
         let mut cell = Self { install: install.clone(), dispatcher: None, finished: false };
-        cell.daemon("start").await?;
+        // What `./setup.sh` runs for an install: it makes the cell.
+        cell.daemon("reconcile").await?;
         let port = public_port(&install)?;
         let dispatcher = Dispatcher::for_install(&format!("http://127.0.0.1:{port}"), install)?;
         crate::ensure::wait_healthy(&dispatcher).await?;
@@ -57,9 +58,10 @@ impl Cell {
         Ok(cell)
     }
 
-    /// Stop the cell's runtime process and start it again, keeping
-    /// everything it stored, and wait until its dispatcher answers: what a
-    /// machine's reboot or an upgrade does to an install.
+    /// Stop the cell's runtime process and start it again as it was set
+    /// up (`weft daemon start` changes nothing), keeping everything it
+    /// stored, and wait until its dispatcher answers: what a machine's
+    /// reboot does to an install.
     pub async fn restart(&self) -> Result<()> {
         self.daemon("stop").await?;
         self.daemon("start").await?;

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use uuid::Uuid;
 use weft_task_store::db::{self, Client as _, Pool, Session};
-use weft_task_store::worker_door::{prune, LEASE_ALIVE_CHANNEL, LEASES_KEPT_SECS};
+use weft_task_store::worker_door::{lost_margin_secs, process_gone, prune, LEASE_ALIVE_CHANNEL, LEASES_KEPT_SECS};
 
 use support::setup;
 
@@ -75,6 +75,35 @@ async fn a_lease_coming_alive_is_announced_once_per_stretch(pool: Pool) {
     tick(&pool, "worker-a", now + 15).await;
     assert_eq!(heard(&mut listener).await.as_deref(), Some("worker-a"), "alive again");
     assert!(alive_since(&pool).await >= now - 1, "and alive since then");
+}
+
+/// A worker whose process is gone owns nothing from then on, however long
+/// its lease was to hold: the lease is over with no margin to wait out,
+/// the look at lapsed leases is rung, and no other worker's lease
+/// moves. A lease that ran out long ago, or was never written, rings
+/// nothing.
+#[weft_db_macros::test]
+async fn a_worker_whose_process_is_gone_owns_nothing_from_then_on(pool: Pool) {
+    setup(&pool).await;
+    let now = chrono::Utc::now().timestamp();
+    let waits_for_days = now + 3 * 24 * 3600;
+    tick(&pool, "gone", waits_for_days).await;
+    tick(&pool, "alive", waits_for_days).await;
+    tick(&pool, "long-gone", now - lost_margin_secs() - 60).await;
+    let mut listener = Session::connect(pool.config()).await.unwrap();
+    listener.listen([LEASE_ALIVE_CHANNEL]).await.unwrap();
+
+    for quiet in ["long-gone", "never-ticked"] {
+        process_gone(&pool, quiet).await.unwrap();
+    }
+    process_gone(&pool, "gone").await.unwrap();
+    assert_eq!(heard(&mut listener).await.as_deref(), Some("gone"), "the first and only ring");
+    let until = |replica: &'static str| {
+        let pool = &pool;
+        async move { pool.scalar::<i64>("SELECT leased_until_unix FROM worker_lease WHERE replica = $1", &[&replica]).await.unwrap() }
+    };
+    assert_eq!(until("gone").await, 0, "held by nobody: its runs are let go of now");
+    assert_eq!(until("alive").await, waits_for_days);
 }
 
 /// When the one worker's lease last came alive.

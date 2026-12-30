@@ -497,6 +497,34 @@ pub async fn rm(ctx: Ctx, target: String, yes: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `weft files retry-removals`.
+pub async fn retry_removals(ctx: Ctx) -> anyhow::Result<()> {
+    // It takes as long as removing every one of them.
+    let resp = ctx.client()?.waiting_on_its_work().post_json("/storage/removals/retry", &serde_json::json!({})).await?;
+    if ctx.json_out(&resp)? {
+        return Ok(());
+    }
+    let retried: weft_core::storage::RemovalsRetried = serde_json::from_value(resp).context("read what the retry did")?;
+    println!("{}", retried_line(&retried));
+    Ok(())
+}
+
+/// What a person reads after `weft files retry-removals`.
+fn retried_line(retried: &weft_core::storage::RemovalsRetried) -> String {
+    match (retried.removed, retried.left, &retried.refused) {
+        (0, 0, _) => "nothing was waiting to be removed".to_string(),
+        (removed, 0, _) => format!("removed {removed} file(s); none is left"),
+        // Nothing refused: what is left is in another call's hands.
+        (removed, left, None) => format!(
+            "removed {removed} file(s); another call is removing {left} right now. Run this again to see what is left"
+        ),
+        (removed, left, Some(why)) => format!(
+            "removed {removed} file(s); {left} are still there, the bucket refused ({why}). They stay listed in `weft \
+             status` and count against your storage until removed; run this again once the bucket takes removals"
+        ),
+    }
+}
+
 /// `weft files usage`.
 pub async fn usage(ctx: Ctx) -> anyhow::Result<()> {
     let client = ctx.client()?;
@@ -516,10 +544,22 @@ pub async fn usage(ctx: Ctx) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{download_to_tmp, mint_download_url, parse_content_range_start, scope_key, space_of};
+    use super::{download_to_tmp, mint_download_url, parse_content_range_start, retried_line, scope_key, space_of};
     use crate::client::DispatcherClient;
     use axum::{body::Body, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::{get, post}, Json, Router};
     use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
+
+    /// What `weft files retry-removals` says for nothing waiting, all
+    /// gone, and some still refused (named, with what to do).
+    #[test]
+    fn a_retry_of_removals_says_what_went_and_what_is_left() {
+        let retried = |removed, left, refused: Option<&str>| retried_line(&weft_core::storage::RemovalsRetried { removed, left, refused: refused.map(str::to_string) });
+        assert_eq!(retried(0, 0, None), "nothing was waiting to be removed");
+        assert_eq!(retried(3, 0, None), "removed 3 file(s); none is left");
+        let some = retried(1, 2, Some("t1/a: access denied"));
+        assert!(some.starts_with("removed 1 file(s); 2 are still there, the bucket refused (t1/a: access denied)") && some.contains("`weft status`"), "{some}");
+        assert_eq!(retried(1, 2, None), "removed 1 file(s); another call is removing 2 right now. Run this again to see what is left");
+    }
 
     const CONTENT: &[u8] = b"the whole content of one stored file, cut midway by the network";
     const CUT_AT: usize = 20;

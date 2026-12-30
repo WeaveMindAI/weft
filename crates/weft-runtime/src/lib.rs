@@ -25,6 +25,7 @@
 
 pub mod guard;
 pub mod log_file;
+pub mod open_files;
 pub mod platform;
 pub mod reset;
 pub mod role_waker;
@@ -208,6 +209,9 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
             Some(_) => weft_task_store::budget::Sharing::Copies(config.max_copies.clone()),
         };
         let pools = weft_task_store::budget::pools(&capacity, &sharing, &opens_database)?;
+        // Before any pool opens: a process short of files for them is
+        // refused here, by name, instead of failing calls later.
+        open_files::settle(pools.share)?;
         tracing::info!(
             target: "weft_runtime",
             max_connections = capacity.max_connections, share = pools.share, work = pools.work,
@@ -246,6 +250,7 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
             .context("write down whether the install alerts on its stuck failures")?;
         Some((url, pool))
     } else {
+        open_files::settle(0)?;
         None
     };
     let parts = platform::build(&config, pool.as_ref().map(|(_, p)| p)).await?;
@@ -649,8 +654,14 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
     }
     for (name, work) in parts.background {
         weft_dispatcher::app::spawn_supervised(name, async move {
+            let Err(e) = work.await;
+            tracing::error!(target: "weft_runtime", work = name, error = %format!("{e:#}"), "platform work stopped");
+        });
+    }
+    for (name, work) in parts.at_start {
+        tokio::spawn(async move {
             if let Err(e) = work.await {
-                tracing::error!(target: "weft_runtime", work = name, error = %format!("{e:#}"), "platform work stopped");
+                tracing::warn!(target: "weft_runtime", work = name, error = %format!("{e:#}"), "work done once at the start failed");
             }
         });
     }

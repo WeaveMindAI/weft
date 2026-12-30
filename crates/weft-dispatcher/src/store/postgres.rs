@@ -1611,19 +1611,27 @@ impl RunStore for PostgresStore {
         Ok(RunPage { runs, total: total.max(0) as u64 })
     }
 
-    async fn run_ids_with_prefix(&self, tenant: &str, prefix: &str) -> anyhow::Result<Vec<RunId>> {
-        // `LIKE` on the text form with the prefix escaped: a prefix is hex
-        // and dashes, but the escape keeps a stray `%` or `_` from widening
-        // the match.
-        let pattern = format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        Ok(self
+    async fn runs_named(&self, tenant: &str, reference: &weft_core::run_id::RunRef, shown: usize) -> anyhow::Result<super::RunsNamed> {
+        // A reference is a range of ids, so this walks the table's key,
+        // newest id first (an id starts with its time), and stops one past
+        // what is counted: a short reference never counts and sorts weeks
+        // of runs.
+        let (first, last) = reference.bounds();
+        let rows: Vec<(RunId, i64, i64)> = self
             .pool
-            .scalars(
-                "SELECT run_id FROM run WHERE tenant_id = $1 AND kind = 'project' AND run_id::text LIKE $2 \
-                 ORDER BY started_at DESC LIMIT 2",
-                &[&tenant, &pattern],
+            .all(
+                "SELECT run_id, started_at, COUNT(*) OVER () FROM ( \
+                     SELECT run_id, started_at FROM run \
+                     WHERE run_id BETWEEN $2 AND $3 AND tenant_id = $1 AND kind = 'project' \
+                     ORDER BY run_id DESC LIMIT $5 \
+                 ) named ORDER BY started_at DESC, run_id DESC LIMIT $4",
+                &[&tenant, &first, &last, &(shown as i64), &(super::RUNS_NAMED_COUNTED as i64 + 1)],
             )
-            .await?)
+            .await?;
+        Ok(super::RunsNamed {
+            total: rows.first().map_or(0, |(_, _, total)| (*total).max(0) as u64),
+            newest: rows.into_iter().map(|(run_id, started, _)| (run_id, started.max(0) as u64)).collect(),
+        })
     }
 
     async fn run_summary(&self, run_id: RunId) -> anyhow::Result<Option<RunSummary>> {

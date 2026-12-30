@@ -25,6 +25,7 @@
 //! the CLI `weft files` verbs proxy through the dispatcher to here):
 //!   POST   /v1/storage/admin/tenant-list    one tenant's files
 //!   POST   /v1/storage/admin/tenant-usage   one tenant's (count, bytes)
+//!   POST   /v1/storage/admin/retry-removals try once the removals the bucket refused
 //!   DELETE /v1/storage/admin/files/{*key}   delete one file
 //!   POST   /v1/storage/admin/link           a download link, for a person, weft or the outside
 //!   POST   /v1/storage/admin/wipe-prefix    a removed project's files, `weft files rm --prefix`
@@ -159,6 +160,7 @@ pub fn router() -> Router<Arc<BrokerState>> {
         .route("/v1/storage/admin/assets-held", post(admin_assets_held))
         .route("/v1/storage/admin/asset-references", post(admin_asset_references))
         .route("/v1/storage/admin/tenant-usage", post(admin_tenant_usage))
+        .route("/v1/storage/admin/retry-removals", post(admin_retry_removals))
         .route("/v1/storage/admin/files/{*key}", delete(admin_delete_file))
         .route("/v1/storage/admin/meta/{*key}", get(admin_meta))
         .route("/v1/storage/admin/install-cli/{tree}", get(admin_install_cli))
@@ -686,7 +688,7 @@ where
         tracing::error!(target: "weft_broker::runtime_storage", error = format!("{e:#}"), "the install's internet address could not be read");
         ApiError::from((
             StatusCode::SERVICE_UNAVAILABLE,
-            "the install's tunnel does not say its address right now; `weft daemon start` opens it again".to_string(),
+            "the install's tunnel does not say its address right now; `./setup.sh --public-url` opens it again".to_string(),
         ))
     })?;
     Ok(match internet {
@@ -1255,6 +1257,16 @@ async fn admin_tenant_usage(
     let store = &state.runtime_store;
     let (file_count, stored_bytes) = store.tenant_usage(&req.tenant).await.map_err(map_err)?;
     Ok(Json(TenantUsage { stored_bytes, file_count }))
+}
+
+async fn admin_retry_removals(
+    State(state): State<Arc<BrokerState>>,
+    headers: HeaderMap,
+    Json(req): Json<TenantScopeRequest>,
+) -> Result<Json<weft_core::storage::RemovalsRetried>, ApiError> {
+    control_plane(&state, &headers).await?;
+    let retry = state.runtime_store.retry_marked_removals(&req.tenant).await.map_err(map_err)?;
+    Ok(Json(weft_core::storage::RemovalsRetried { removed: retry.removed, left: retry.left, refused: retry.refused }))
 }
 
 async fn admin_delete_file(

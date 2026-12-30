@@ -73,7 +73,7 @@ remove_docker_images_by_id() { # label ids
 # nothing writes while its data goes and nothing comes back at the next
 # login, then every worker process each one started. Covers the default
 # install (`weft-runtime`) and every named one (`weft-<name>-runtime`),
-# and a runtime `weft daemon start` detached without a service manager,
+# and a runtime weft started detached without a service manager,
 # which only its pid file names. A pid is signalled only while its
 # command line is that install's runtime (the pid may have been reused by
 # anything since).
@@ -222,7 +222,7 @@ weft_started_mark() { # pid
     set -- ${rest}
     printf '%s' "${20:-}"
   else
-    ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//'
+    TZ=UTC LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//'
   fi
 }
 

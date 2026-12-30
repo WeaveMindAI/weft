@@ -2,9 +2,9 @@
 //! a container, whose network is its own, and the address
 //! [`LISTEN_ENV`] names when it runs as a plain process on a person's
 //! machine, where any port it takes is the machine's (the local runner
-//! passes the install's public address for the project's front, which
-//! listens on the project's own port, and `127.0.0.1` for every other
-//! worker).
+//! passes `127.0.0.1`). There, weft asks the worker how it is on a second
+//! port (`crate::ask_port`), and a project's front listens on the
+//! project's own address besides (`crate::front_port`), for its callers.
 //!
 //! A port already taken is the one failure the runner that started the
 //! worker has to tell apart from a broken worker, so it ends the process
@@ -36,18 +36,43 @@ fn address(listen: Option<&str>, port: u16) -> anyhow::Result<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
+/// The whole address (`<ip>:<port>`) the variable `name` holds, when it is
+/// set.
+pub(crate) fn address_from_env(name: &str) -> anyhow::Result<Option<SocketAddr>> {
+    match std::env::var(name) {
+        Err(_) => Ok(None),
+        Ok(addr) => Ok(Some(addr.trim().parse().map_err(|_| anyhow::anyhow!("{name} is `{addr}`, which is not an address (`<ip>:<port>`)"))?)),
+    }
+}
+
 /// Take `port` on the address [`LISTEN_ENV`] names. A port already taken
 /// ends the process (see the module doc); any other failure is returned.
 pub async fn bind(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
     let addr = address(std::env::var(LISTEN_ENV).ok().as_deref(), port)?;
-    match tokio::net::TcpListener::bind(addr).await {
+    match try_bind(addr).await? {
         Ok(listener) => Ok(listener),
-        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-            eprintln!("{BIND_FAILED_LINE} {addr}");
-            std::process::exit(BIND_FAILED_EXIT);
-        }
+        Err(PortHeld(addr)) => end_port_held(addr),
+    }
+}
+
+/// `addr` is held by another program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortHeld(pub SocketAddr);
+
+/// Take `addr`, or say that another program holds it.
+pub async fn try_bind(addr: SocketAddr) -> anyhow::Result<Result<tokio::net::TcpListener, PortHeld>> {
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => Ok(Ok(listener)),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(Err(PortHeld(addr))),
         Err(error) => Err(anyhow::anyhow!("could not listen on {addr}: {error}")),
     }
+}
+
+/// End the process the way a worker whose port is taken does (see the
+/// module doc).
+pub fn end_port_held(addr: SocketAddr) -> ! {
+    eprintln!("{BIND_FAILED_LINE} {addr}");
+    std::process::exit(BIND_FAILED_EXIT);
 }
 
 #[cfg(test)]
