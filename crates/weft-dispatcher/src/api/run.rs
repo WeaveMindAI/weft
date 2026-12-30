@@ -382,6 +382,7 @@ pub fn owed_call_requests(
             for_instance: for_instance.clone(),
             call: owed.call,
             access: owed.access,
+            written_hosts: Vec::new(),
         })
         .collect()
 }

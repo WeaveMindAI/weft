@@ -201,7 +201,23 @@ async fn an_instance_picks_its_connection_and_runs_with_it() -> anyhow::Result<(
     let shared = json!({ "spec": fields[0]["spec"], "door": "shared", "values": {} });
     let (status, body) = instance_door(&disp, Method::POST, "connections/direct", &token, Some(&shared)).await?;
     anyhow::ensure!(status == 403 && body.contains("the shared key is the program author's"), "{status}: {body}");
-    let own = json!({ "spec": fields[0]["spec"], "door": "own", "values": { "keys": "k-ada" } });
+    // The program decides what an instance connects and how: a service it
+    // does not ask for is refused at each connect door, and a recipe that
+    // reads otherwise than its own (an older copy, one written by hand)
+    // only names the service.
+    let mut other = fields[0]["spec"].clone();
+    other["service"] = json!("not_asked_for");
+    for (door, body) in [
+        ("doors", json!({ "spec": other })),
+        ("connections/direct", json!({ "spec": other, "door": "own", "values": { "keys": "k-ada" } })),
+        ("connections/begin", json!({ "spec": other, "door": "own", "redirectUri": "", "permissions": [] })),
+    ] {
+        let (status, body) = instance_door(&disp, Method::POST, door, &token, Some(&body)).await?;
+        anyhow::ensure!(status == 400 && body.contains("asks for no 'not_asked_for' connection"), "{door}: {status}: {body}");
+    }
+    let mut older = fields[0]["spec"].clone();
+    older["test"] = json!({ "url": "http://127.0.0.1:9/nothing-listens-here" });
+    let own = json!({ "spec": older, "door": "own", "values": { "keys": "k-ada" } });
     let (status, body) = instance_door(&disp, Method::POST, "connections/direct", &token, Some(&own)).await?;
     anyhow::ensure!(status == 200, "{status}: {body}");
     let grant = serde_json::from_str::<Value>(&body)?["grant"]["id"].as_str().map(str::to_string).expect("a grant id");

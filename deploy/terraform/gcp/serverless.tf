@@ -71,6 +71,7 @@ locals {
       zone                     = var.zone
       network                  = google_compute_network.vpc.id
       subnet                   = google_compute_subnetwork.main.id
+      privateHosts             = var.private_hosts
       artifactRegistry         = local.images_registry
       buildBucket              = google_storage_bucket.builds.name
       builderServiceAccount    = google_service_account.builder.email

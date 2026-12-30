@@ -7,7 +7,9 @@
 
 use anyhow::{Context, Result};
 use weft_broker_client::protocol::{ListenerResolveRequest, ListenerResolvedSource};
-use weft_core::access::client::{authed_client, plain_client, resolve_steps};
+use weft_core::access::client::{resolve_steps, AppliedStep};
+use weft_core::outside::services::{for_owner, on_behalf_of, Outside};
+use weft_core::outside::HostEntry;
 use weft_core::primitive::AccessRef;
 use weft_core::reqwest_middleware;
 
@@ -53,18 +55,34 @@ pub fn refused(ctx: &SpawnCtx) {
     ctx.reach.refused(ctx.fire.token());
 }
 
-/// The client one outbound use of this signal makes its calls with:
+/// What a signal's calls through its connection (`source`) go out with:
+/// for whoever connected it, who may also call `named`, the host the
+/// address called writes, when the program's author wrote it
+/// (`written_hosts`, [`weft_core::primitive::SignalSpec::written_hosts`]).
+pub fn outside_of(source: &ListenerResolvedSource, written_hosts: &[HostEntry], named: Option<HostEntry>) -> Outside {
+    on_behalf_of(source.connected_by.as_ref()).also_at(named.filter(|host| written_hosts.contains(host)))
+}
+
+/// The client one outbound use of this signal calls `address`, a URL, with:
 /// signed in through the signal's connection when one is set, plain
-/// otherwise, and whether its credentials were fetched just now.
+/// otherwise, and whether its credentials were fetched just now. A call
+/// signed in through an instance's connection reaches what that instance
+/// may ([`outside_of`]). Any other, through the owner's connection or
+/// none, reaches what the owner may, whoever filled in the address.
 pub async fn client_for(
     access: &Option<AccessRef>,
+    written_hosts: &[HostEntry],
+    address: &str,
     ctx: &SpawnCtx,
 ) -> Result<(reqwest_middleware::ClientWithMiddleware, bool)> {
-    let Some(access) = access else { return Ok((plain_client(), false)) };
+    let Some(access) = access else { return Ok((for_owner().client(), false)) };
     let resolved = resolve(access, ctx).await?;
     let steps = resolve_steps(&resolved.source.auth, &resolved.source.values)
         .map_err(|e| anyhow::anyhow!("applying the connection's sign-in: {e}"))?;
-    Ok((authed_client(steps), resolved.fresh))
+    // A connection's own base address replaces the signal's.
+    let rebased = steps.iter().any(|step| matches!(step, AppliedStep::BaseUrl { .. }));
+    let named = if rebased { None } else { HostEntry::of_address(address) };
+    Ok((outside_of(&resolved.source, written_hosts, named).signed_in(steps), resolved.fresh))
 }
 
 /// Whether the broker's answer about a signal's connection is one that

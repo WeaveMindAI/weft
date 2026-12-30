@@ -377,6 +377,13 @@ If you want to show it to your customers, there are two places:
 The picker never offers an instance the shared key, because it spends your
 credits.
 
+An instance connects the services your program asks it for, and no others.
+How weft signs in to each one is read from the program your install last
+built, so a page somebody opened before you updated the program still
+connects the way the new version does. If the new version no longer asks for
+that service, the connect is refused with "the program asks for no '...'
+connection here", and reloading the page shows the fields it asks for now.
+
 If you want to test that page from the terminal, two commands do what it does
 (each mints its own instance token that lasts one hour and revokes it when
 done, so the instance's own tokens are untouched):
@@ -605,3 +612,4 @@ weft cannot tell when an instance is no longer needed, so your backend says so.
 | `this token has expired; ask for a new one` | The instance token's expiry has passed. Mint a new one |
 | `this door takes an instance token` | A token that is not an instance token (a plain api token, say) reached an instance's settings page. Mint one with `weft token mint --instance <id>` or `ctx.tokens().mint_for_instance` |
 | `an instance connects its own account; the shared key is the program author's` | Somebody tried to connect an instance with the shared key. Connect the instance's own account |
+| `the program asks for no 'shop' connection here; ...` | The connect names a service your program does not ask its instances for. Reload the page to get the fields it asks for now, or write `@instance_filled` on the connection field you want them to fill and build again |

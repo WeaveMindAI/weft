@@ -13,7 +13,9 @@ use base64::Engine as _;
 use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::task::JoinHandle;
-use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, SignalSurface};
+use weft_core::access::spec::Template;
+use weft_core::outside::services::{for_owner, Outside};
+use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::{Signal, SocketFrame, StreamListen};
 
 use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget};
@@ -53,15 +55,15 @@ impl KindHandler for StreamListenHandler {
     ) -> Result<Option<JoinHandle<()>>> {
         let cfg: StreamListen = serde_json::from_value(spec.config.clone())
             .map_err(|e| anyhow::anyhow!("malformed stream_listen spec: {e}"))?;
-        let access = spec.access.clone();
+        let spec = spec.clone();
         let fire = ctx.fire.clone();
         let prepare_ctx = ctx.clone();
         let prepare = Box::new(move || {
             let cfg = cfg.clone();
-            let access = access.clone();
+            let spec = spec.clone();
             let ctx = prepare_ctx.clone();
             async move {
-                let plan = prepare_cycle(&cfg, &access, &ctx).await;
+                let plan = prepare_cycle(&cfg, &spec, &ctx).await;
                 if let Err(PrepareError::Fatal(e)) = &plan {
                     ctx.fire.give_up(&format!("{e:#}")).await;
                 }
@@ -115,18 +117,23 @@ impl KindHandler for StreamListenHandler {
 /// already vouched for them; a spec reaching here broken would spin).
 async fn prepare_cycle(
     cfg: &StreamListen,
-    access: &Option<AccessRef>,
+    spec: &SignalSpec,
     ctx: &SpawnCtx,
 ) -> Result<StreamPlan, PrepareError> {
-    let values: BTreeMap<String, String> = match access {
-        None => BTreeMap::new(),
+    let (values, outside): (BTreeMap<String, String>, Outside) = match &spec.access {
+        None => (BTreeMap::new(), for_owner().clone()),
         Some(access) => {
             let resolved = crate::listener_access::resolve(access, ctx)
                 .await
                 .map_err(PrepareError::of_resolve)?;
+            let outside = crate::listener_access::outside_of(
+                &resolved.source,
+                &spec.written_hosts,
+                Template::new(cfg.address.as_str()).written_host(),
+            );
             let mut v = resolved.source.values;
             v.extend(resolved.source.recipe_values);
-            v
+            (v, outside)
         }
     };
 
@@ -160,6 +167,7 @@ async fn prepare_cycle(
 
     Ok(StreamPlan {
         address,
+        outside,
         tls: cfg.tls,
         framing: cfg.framing.clone(),
         script,

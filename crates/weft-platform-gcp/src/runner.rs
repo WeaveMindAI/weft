@@ -1121,6 +1121,7 @@ mod tests {
             zone: "us-central1-a".into(),
             network: "weft".into(),
             subnet: "weft-sub".into(),
+            private_hosts: Vec::new(),
             artifact_registry: "us-central1-docker.pkg.dev/acme/weft".into(),
             build_bucket: "acme-weft-builds".into(),
             builder_service_account: "weft-builder@acme.iam.gserviceaccount.com".into(),

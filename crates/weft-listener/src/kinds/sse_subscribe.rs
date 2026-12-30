@@ -51,7 +51,7 @@ impl KindHandler for SseSubscribeHandler {
     ) -> Result<Option<JoinHandle<()>>> {
         let sse: SseSubscribe = serde_json::from_value(spec.config.clone())
             .map_err(|e| anyhow::anyhow!("malformed sse_subscribe spec: {e}"))?;
-        Ok(Some(spawn_loop(sse.url, sse.event_name, spec.access.clone(), ctx)))
+        Ok(Some(spawn_loop(sse.url, sse.event_name, spec.clone(), ctx)))
     }
 
     fn process_entry(
@@ -208,7 +208,7 @@ fn parse_message(block: &str) -> Option<SseMessage> {
 fn spawn_loop(
     url: String,
     event_filter: String,
-    access: Option<weft_core::primitive::AccessRef>,
+    spec: SignalSpec,
     ctx: SpawnCtx,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -220,7 +220,7 @@ fn spawn_loop(
             // The connection and the address are kept between connects
             // (`crate::reach`); a refusal fetches the credential again, a
             // failed connect to an infra endpoint asks where it is again.
-            let (client, fresh) = match crate::listener_access::client_for(&access, &ctx).await {
+            let (client, fresh) = match crate::listener_access::client_for(&spec.access, &spec.written_hosts, &url, &ctx).await {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(target: "weft_listener::sse_subscribe", %url, error = %format!("{e:#}"), "connection resolve failed");
@@ -244,7 +244,7 @@ fn spawn_loop(
                 Ok(r) => {
                     let status = r.status();
                     // Only a connection's credential can be refused.
-                    let refused = access.is_some() && crate::listener_access::is_refusal(r).await;
+                    let refused = spec.access.is_some() && crate::listener_access::is_refusal(r).await;
                     if refused && fresh {
                         let why = format!("the endpoint refused the connection's credential, fetched just now ({status})");
                         said.stopped(&why);
@@ -260,6 +260,7 @@ fn spawn_loop(
                     continue;
                 }
                 Err(e) => {
+                    let e = weft_core::access::client::send_error(e);
                     warn!(target: "weft_listener::sse_subscribe", %url, error = %e, "connect failed; retrying");
                     said.down(format!("connect failed: {e}"));
                     backoff.wait_then_climb().await;

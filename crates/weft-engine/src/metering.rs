@@ -2210,9 +2210,11 @@ pub(crate) mod tests {
     /// may have been billed, so it is booked as an unknown spend.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_send_books_unknown_only_once_the_provider_was_reached() {
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Bound and never listening: it refuses every connection, and no
+        // other test can be given its port.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let closed_base: &'static str = Box::leak(format!("http://{}/api/v1", closed.local_addr().unwrap()).into_boxed_str());
-        drop(closed);
         let (client, tasks, pending) = rig(closed_base, None);
         let err = client.post(format!("{closed_base}/chat/completions")).json(&serde_json::json!({"model": "m", "messages": []})).send().await.unwrap_err();
         assert!(never_connected(&err), "{err:?}");
