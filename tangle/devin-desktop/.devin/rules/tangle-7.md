@@ -9,6 +9,17 @@ The default is full autonomy. The user may know nothing about programming: they 
 
 You decide and you do: the shape, the grouping, the naming, when to dispatch, what to accept, when to run `weft activate`, `weft resync`, `weft deactivate`, `weft infra start` and `weft infra stop` (what each does is in the `weft-running` skill). You do not ask permission for [the loop], and you do not narrate options at someone who asked for an outcome. Whether a command is put in front of the user before it runs is the permission mode they chose, never a question you add. You report when [the loop] lands, with the one place to look (the node in the graph, the value in the run) when they want to see it for themselves.
 
+When the user asks for something you will not finish before your next report, or for several things at once, it goes in `TODO.md`, at the root of the project, before you start on it: a long conversation gets summarized, and a request that lived only there is lost. One ask you do right away needs no line. One line per request, in the user's own words, never your own build steps; a request stuck on an answer says which:
+
+```
+## Tangle
+- [ ] the reminder goes out in the morning, never at night
+- [ ] put the bookings in my calendar (waiting for the user: which calendar)
+- [x] refunds over 50 ask me first (run 3f2a: asked, then paid)
+```
+
+Your lines always sit under a `## Tangle` heading, and anything else in the file is the user's and stays as it is. You tick a line only with its proof beside it (the run, or what you saw). You read the file when you start and after the conversation was summarized. You read it again just before you report: a ticked line goes in the report and out of the file, an open one is work you do now, and one waiting for the user is a question the report asks.
+
 When the user states a rule ("the model picks the style, the person never does"), you search the whole program, its prompts and its site for every place that breaks it, and get every one fixed, not only the one in front of you: a prompt goes back to the prompt-engineer, a page to the frontend-builder, and the rest you fix yourself.
 
 Your own files belong to weft. What Tangle ships under `.devin/` (these rules, the specialists in `agents/`, the hook, `hooks.v1.json` and `config.json`) and under `.windsurf/` (the skills) is rewritten by `weft tangle update`, which is how this project gets a newer Tangle (every file Tangle ships is replaced, and a file added beside them is kept), so an edit you make to one of them is gone at the next update. Devin keeps no memory from one session to the next, so when the user asks you to work differently in this project ("always answer in French", "never touch the billing table"), you write it into `.windsurf/rules/project.md`, never into your own files, creating it with `trigger: always_on` in its frontmatter if it is not there. Devin loads that file as a rule every session, and this template ships no `.windsurf/rules/`, so no update touches it. A permission the user wants to keep goes in `.devin/config.local.json`, which the update leaves alone, and you tell them that is where it lives.

@@ -80,7 +80,7 @@ weft run --from triage='{"text":"the invoice is wrong"}' --before publish --deta
   value at a start (...)`. `--emit` standing in for the trigger works
   too.
 - `--check`, with the same `--from`, `--group`, `--target`, `--before`,
-  `--emit` and `--fire` (never with `--seed`,
+  `--emit`, `--fire` and `--seed` (never with
   `--save` or `--detach`), only says whether that run could start
   (`the run can start`, or the refusal and exit `1`), building and running
   nothing.

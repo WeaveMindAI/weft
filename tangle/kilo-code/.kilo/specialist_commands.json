@@ -22,6 +22,39 @@
       "weft tree",
       "weft diff",
       "weft examples",
+      "cd",
+      {
+        "prefix": "mkdir",
+        "check": "mkdir"
+      },
+      {
+        "prefix": "ls",
+        "check": "ls"
+      },
+      {
+        "prefix": "cat",
+        "check": "cat"
+      },
+      {
+        "prefix": "head",
+        "check": "head"
+      },
+      {
+        "prefix": "tail",
+        "check": "tail"
+      },
+      {
+        "prefix": "wc",
+        "check": "wc"
+      },
+      {
+        "prefix": "sort",
+        "check": "sort"
+      },
+      {
+        "prefix": "uniq",
+        "check": "uniq"
+      },
       {
         "prefix": "grep",
         "check": "grep"
@@ -47,6 +80,39 @@
       "weft parse",
       "weft status",
       "weft daemon logs",
+      "cd",
+      {
+        "prefix": "mkdir",
+        "check": "mkdir"
+      },
+      {
+        "prefix": "ls",
+        "check": "ls"
+      },
+      {
+        "prefix": "cat",
+        "check": "cat"
+      },
+      {
+        "prefix": "head",
+        "check": "head"
+      },
+      {
+        "prefix": "tail",
+        "check": "tail"
+      },
+      {
+        "prefix": "wc",
+        "check": "wc"
+      },
+      {
+        "prefix": "sort",
+        "check": "sort"
+      },
+      {
+        "prefix": "uniq",
+        "check": "uniq"
+      },
       {
         "prefix": "grep",
         "check": "grep"
@@ -72,6 +138,39 @@
       "weft status",
       "weft daemon logs",
       "weft stop",
+      "cd",
+      {
+        "prefix": "mkdir",
+        "check": "mkdir"
+      },
+      {
+        "prefix": "ls",
+        "check": "ls"
+      },
+      {
+        "prefix": "cat",
+        "check": "cat"
+      },
+      {
+        "prefix": "head",
+        "check": "head"
+      },
+      {
+        "prefix": "tail",
+        "check": "tail"
+      },
+      {
+        "prefix": "wc",
+        "check": "wc"
+      },
+      {
+        "prefix": "sort",
+        "check": "sort"
+      },
+      {
+        "prefix": "uniq",
+        "check": "uniq"
+      },
       {
         "prefix": "grep",
         "check": "grep"
@@ -136,6 +235,38 @@
       "cd",
       "weft stop",
       {
+        "prefix": "mkdir",
+        "check": "mkdir"
+      },
+      {
+        "prefix": "ls",
+        "check": "ls"
+      },
+      {
+        "prefix": "cat",
+        "check": "cat"
+      },
+      {
+        "prefix": "head",
+        "check": "head"
+      },
+      {
+        "prefix": "tail",
+        "check": "tail"
+      },
+      {
+        "prefix": "wc",
+        "check": "wc"
+      },
+      {
+        "prefix": "sort",
+        "check": "sort"
+      },
+      {
+        "prefix": "uniq",
+        "check": "uniq"
+      },
+      {
         "prefix": "grep",
         "check": "grep"
       },
@@ -169,6 +300,39 @@
       "weft status",
       "weft daemon logs",
       "weft stop",
+      "cd",
+      {
+        "prefix": "mkdir",
+        "check": "mkdir"
+      },
+      {
+        "prefix": "ls",
+        "check": "ls"
+      },
+      {
+        "prefix": "cat",
+        "check": "cat"
+      },
+      {
+        "prefix": "head",
+        "check": "head"
+      },
+      {
+        "prefix": "tail",
+        "check": "tail"
+      },
+      {
+        "prefix": "wc",
+        "check": "wc"
+      },
+      {
+        "prefix": "sort",
+        "check": "sort"
+      },
+      {
+        "prefix": "uniq",
+        "check": "uniq"
+      },
       {
         "prefix": "grep",
         "check": "grep"
@@ -184,6 +348,12 @@
       "pnpm install",
       "pnpm add",
       "pnpm run",
+      "pnpm build",
+      "pnpm dev",
+      "pnpm check",
+      "pnpm test",
+      "pnpm exec svelte-check",
+      "pnpm exec tsc",
       "pnpm dlx sv@",
       "pnpm dlx shadcn-svelte@",
       "pnpm exec playwright",
@@ -202,6 +372,38 @@
       "weft daemon logs",
       "cd",
       "weft stop",
+      {
+        "prefix": "mkdir",
+        "check": "mkdir"
+      },
+      {
+        "prefix": "ls",
+        "check": "ls"
+      },
+      {
+        "prefix": "cat",
+        "check": "cat"
+      },
+      {
+        "prefix": "head",
+        "check": "head"
+      },
+      {
+        "prefix": "tail",
+        "check": "tail"
+      },
+      {
+        "prefix": "wc",
+        "check": "wc"
+      },
+      {
+        "prefix": "sort",
+        "check": "sort"
+      },
+      {
+        "prefix": "uniq",
+        "check": "uniq"
+      },
       {
         "prefix": "grep",
         "check": "grep"
@@ -230,11 +432,49 @@
       "pnpm install",
       "pnpm add",
       "pnpm run",
+      "pnpm build",
+      "pnpm dev",
+      "pnpm check",
+      "pnpm test",
+      "pnpm exec svelte-check",
+      "pnpm exec tsc",
       "pnpm dlx sv@",
       "pnpm dlx shadcn-svelte@",
       "pnpm exec playwright",
       "pnpm exec node",
       "cd",
+      {
+        "prefix": "mkdir",
+        "check": "mkdir"
+      },
+      {
+        "prefix": "ls",
+        "check": "ls"
+      },
+      {
+        "prefix": "cat",
+        "check": "cat"
+      },
+      {
+        "prefix": "head",
+        "check": "head"
+      },
+      {
+        "prefix": "tail",
+        "check": "tail"
+      },
+      {
+        "prefix": "wc",
+        "check": "wc"
+      },
+      {
+        "prefix": "sort",
+        "check": "sort"
+      },
+      {
+        "prefix": "uniq",
+        "check": "uniq"
+      },
       {
         "prefix": "grep",
         "check": "grep"
@@ -296,6 +536,39 @@
         ]
       },
       "weft daemon logs",
+      "cd",
+      {
+        "prefix": "mkdir",
+        "check": "mkdir"
+      },
+      {
+        "prefix": "ls",
+        "check": "ls"
+      },
+      {
+        "prefix": "cat",
+        "check": "cat"
+      },
+      {
+        "prefix": "head",
+        "check": "head"
+      },
+      {
+        "prefix": "tail",
+        "check": "tail"
+      },
+      {
+        "prefix": "wc",
+        "check": "wc"
+      },
+      {
+        "prefix": "sort",
+        "check": "sort"
+      },
+      {
+        "prefix": "uniq",
+        "check": "uniq"
+      },
       {
         "prefix": "grep",
         "check": "grep"

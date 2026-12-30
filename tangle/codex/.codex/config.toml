@@ -8,8 +8,9 @@
 # and `pnpm` fetches packages, so the rules cover the `weft` verbs of the
 # loop, the deployer's reads and domains, the `pnpm` forms the frontend work
 # uses, `node --env-file=.env build`, the script that stops a server and the
-# prompt-engineer's trial. `weft daemon start`, `stop` and
-# `restart` are forbidden there, since they re-run the weft install. A
+# prompt-engineer's trial. `weft daemon stop` and
+# `restart` are forbidden there, since they cut off every project on the
+# machine. A
 # specialist cannot answer an approval prompt (`hooks/refuse_specialist_prompts.py`
 # refuses it), so a command missing from those rules that needs more than the
 # sandbox gives is one it reports BLOCKED. `on-request` keeps the loop moving

@@ -11,8 +11,8 @@
 // `bash` tool's `command`, and the `command` of a `background_process` start
 // or monitor (that tool runs a command too). For a call from inside a
 // subagent session (one with a parent) whose agent the file names:
-//   - every command in the line (split on &&, ||, ;, | and &) starts with one
-//     of that agent's commands: the call goes on, and its call id is noted in
+//   - every command in the line (split on &&, ||, ;, |, & and the end of a
+//     line) starts with one of that agent's commands: the call goes on, and its call id is noted in
 //     `approved`, so a permission prompt Kilo raises for it is answered "once"
 //     by `.kilo/plugin/refuse-specialist-prompts.ts`;
 //   - anything else: the hook throws, which stops the call, and the message
@@ -25,7 +25,7 @@
 // that could not be made is a no.
 
 import { isAbsolute, resolve } from "node:path"
-import { approved, loadLists, refusal, refusalMessage } from "../lib/specialist-commands.ts"
+import { approved, inside, loadLists, refusal, refusalMessage } from "../lib/specialist-commands.ts"
 
 const SERVICE = "specialist-commands"
 
@@ -73,7 +73,9 @@ const plugin = async ({ client, directory }: { client: any; directory: string })
     if (!entry) return
 
     const cwd = call.workdir ? (isAbsolute(call.workdir) ? call.workdir : resolve(directory, call.workdir)) : directory
-    const reason = refusal(call.command, entry, cwd, directory)
+    const reason = !inside(cwd, directory, directory)
+      ? "the command runs only from a folder inside the project"
+      : refusal(call.command, entry, cwd, directory)
     if (reason !== null) throw new Error(refusalMessage(agent, reason, entry))
     approved.add(input.callID)
   },

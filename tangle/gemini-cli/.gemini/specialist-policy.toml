@@ -8,7 +8,7 @@
 # it runs, the exact frontend commands the two that build the site use, and,
 # for the five that write files, their edits, in `default` mode as well as
 # `autoEdit`. Every block refuses, above its allows, the daemon's lifecycle
-# (`weft daemon start`, its alias `restart`, `stop` and `remove`), any
+# (`weft daemon start`, `restart`, `stop` and `remove`), any
 # command naming another install (`--on`, `--dispatcher`; the deployer's
 # block alone allows those), a quote or backslash glued to a flag name, any
 # redirection other than the validate run's stdin and the prompt-engineer's

@@ -14,9 +14,11 @@ Every command talks to that one unless it is given `--on <target>`, a cloud
 install named in `weft.toml` (the `weft-deploying` skill says what you do
 there yourself and what you ask the user first). The user's install (`setup.sh`) starts it, once per
 machine.
-`weft daemon start`, `stop` and `restart` re-run that install, and a restart
-from a project has wiped shared keys before, so you never run them. A `.env`
-near the project auto-loads.
+If it does not answer, `weft daemon start` starts it as the last install left
+it: it builds nothing, reads no `.env`, changes no key or setting, and leaves
+one that already answers alone, so you may run it, once. `weft daemon stop` and
+`restart` cut off every project on the machine, so they are the user's. A
+`.env` near the project auto-loads.
 
 Each run has its own id (a UUID minted when it starts). Everything in it
 is journaled, node by node, with the values on the wires. Every command that
@@ -200,11 +202,11 @@ and the graph print back.
 | `weft activate [--held run\|drop] [--port <n>]` | build, then turn on every trigger in its reach that is off (with no flag the shared ones; Whose triggers, below), new ones included, and leave the ones that are on alone (with nothing off it says so and succeeds). It prints the project's own address, where its routes answer at the root (a local port here, the Cloud Run address on a cloud). It never starts [infra] and never touches a run going now. `--held` is what happens to the work the triggers held while they were down (Taking triggers down, below) |
 | `weft deactivate [--door ...] [--held ...] [--running ...]` | take triggers down, answering the three questions under Taking triggers down |
 | `weft instances` | the project's instances: each one weft holds anything for, how many of its triggers are on, how many of its infra copies are up, and its last run |
-| `weft resync [--door ...] [--held ...] [--running ...] [--resume]` | build, then move every trigger that is on and behind the build onto it: each goes down, the runs going on the old version finish (or are cancelled), and it comes back on the new version. A trigger that is off is never turned on: the answer names it with the `weft activate --trigger` that would. With nothing behind, it says so and succeeds. Which triggers it reaches is under Taking triggers down |
+| `weft resync [--check] [--setup after] [--door ...] [--held ...] [--running ...] [--resume]` | build, then move every trigger that is on and behind the build onto it: the setup runs once on the new version while everything is still on, then each trigger goes down, the runs going on the old version finish (or are cancelled), and it comes back on the new version, which runs the setup again. A trigger you deleted from the source goes down for good. `--check` only says whether it would be refused. A trigger that is off is never turned on: the answer names it with the `weft activate --trigger` that would. With nothing behind, it says so and succeeds. Which triggers it reaches is under Taking triggers down |
 | `weft infra start` / `status` / `stop` / `upgrade` / `terminate` / `cancel` / `look` / `logs` / `show` / `press` / `env` / `list-doors` / `rebake` | the project's [infra] (see The infra verbs) |
 | `weft connect-lib` | copy weft's connect library into the frontend (`front/src/lib/weft-connect`, `--into <dir>` for another folder) so its pages show the editor's connection pickers; the `weft-frontend` skill has when and how. Replaces that folder each run |
 | `weft token mint` / `ls` / `revoke` | signal tokens: scoped access for an outside listener such as the browser extension. `mint` prints the connect URL, then the bare token on its own line for a script |
-| `weft daemon start` / `status` / `logs` | [the daemon]; only `status` and `logs` are yours |
+| `weft daemon start` / `status` / `logs` | [the daemon]: start it when it is not running, see whether it answers, read its log |
 | `weft catalog update` | re-sync `nodes/base_catalog/` to the installed weft's stdlib |
 | `weft options <node> <field> --search <text>` | the choices a field with a searchable list offers (a model id, a spreadsheet), the same list the editor shows, through the node's picked connection; write the id it prints. Before you write such a value as a default (`@instance_filled("...")` included), check it here: nothing else checks it before a run fails |
 | `weft describe-nodes --list` | one line per node type; how you find one |
@@ -270,8 +272,8 @@ when a node you expected is missing. The fix is a picked
 connection (`weft connect <id> --grant <id>`, or the user on the
 node's Connect button), never a source edit.
 
-Activate and resync refuse the same way while any connection the program
-picks on the install is missing. They also name picks left under an old
+Activate and resync refuse the same way while a connection is missing that the
+triggers they turn on use, in their setup or when they fire. They also name picks left under an old
 address when a node moved (into a group, into another file): `weft connect
 --move OLD NEW` moves the install's picks and every instance's values to the
 new address.
@@ -416,6 +418,25 @@ on. With none
 behind it says so and succeeds,
 and it never turns on a trigger that is off: it names the `weft activate
 --trigger <node>` that would.
+
+**What a resync does with the setup, and with a trigger you deleted or
+renamed.** The setup (everything wired in front of a trigger) runs first while
+the old version is still on, so a setup that fails takes nothing down: fix it
+and run `weft resync` again. It then runs a second time as the triggers come
+back on, so it has to be safe to repeat, and a paid call in it is paid each
+time. `--setup after` runs it only once the old version is down: use it when
+the setup breaks what the old version reads (it drops a column), knowing a
+failure then leaves the triggers down. Its time grows with the number of
+triggers that are on and with the runs still finishing. Stopping the command
+stops only your view of it: `weft status` says where it is.
+
+A deleted trigger that still holds arrivals, paused runs or dated events makes
+the resync refuse, naming it, before anything goes down. Put the trigger back
+if that work matters; `weft deactivate --trigger <old> --held drop` throws away
+that one's, and `weft resync --held drop` throws away what every trigger it
+takes down holds, so ask the user before either. A trigger you renamed while
+keeping its `path` is a deleted one and a new one: run `weft resync` (or `weft
+deactivate --trigger <old>`), then `weft activate --trigger <new>`.
 
 **One build answers a project's routes.** So `weft activate` and `weft
 resync` refuse to leave the triggers that are on split across two builds:

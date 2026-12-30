@@ -57,6 +57,7 @@
       "Bash(weft ps:*)",
       "Bash(weft follow:*)",
       "Bash(weft daemon status)",
+      "Bash(weft daemon start)",
       "Bash(weft daemon logs:*)",
       "Bash(weft catalog update)",
       "Bash(weft activate:*)",

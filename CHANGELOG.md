@@ -4,7 +4,7 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
-## Unreleased
+## 2026-12-30 (0.2.302)
 
 **What you need to do:**
 
@@ -20,6 +20,10 @@ to wire it into a `List[Number]`. If you want another type, declare it:
 `List(a: String, b: String) -> (list: List[Json])`. If one of the inputs declares
 no type, or they differ, nothing changes: the wires decide as before. The same
 goes for the `value` of `FirstInOrder`.
+
+**If you build with Tangle, run `weft tangle update` in each project.** Tangle's
+files are copied into your project when you create it, and nothing else brings
+them forward.
 
 **What is new:**
 
@@ -92,6 +96,24 @@ run fails](packages/weft-connect/README.md#when-a-run-fails).
 "keepEnd"` keeps its end, `"trim": "never"` fails the node instead of cutting.
 Without it, the start is kept. For more, go and read
 [outputs](docs/src/nodes/metadata.md#outputs).
+
+**Tangle works better in long conversations, and knows the new features:**
+
+- Tangle keeps what you ask for in a `TODO.md` at the root of the project, in
+  your own words, and ticks a line only with the run that proves it. A request
+  you made early in a long conversation is no longer lost when the conversation
+  gets summarized.
+- Tangle keeps your program's decisions in the graph. It no longer hides them in
+  a long SQL query, a database function or your site's server code.
+- Tangle knows what weft learned lately: `_retry`, keeping a big output whole
+  with `File`, sending an event to your own trigger now or at a date, one
+  connection for the whole project, `weft resync --check` and `--setup after`,
+  private addresses, and your own words when a run fails on your site.
+- Tangle starts the runtime itself with `weft daemon start` when it is not
+  running. Stopping and restarting it stay yours.
+- Tangle's specialists are no longer stopped on harmless commands such as `ls`,
+  `2>&1` or `| tail`. On Codex, a `weft` command that talks to the runtime still
+  runs alone, because Codex closes the network to a piped one.
 
 ## 2026-12-30 (0.2.301)
 

@@ -93,7 +93,8 @@ may write a TIGHTER one: on any input, and on an output the node marks
 `narrowable` in its metadata (a query's `rows`, a model's JSON `response`, a
 request's `body`, a socket's `inbound` items), where only the program knows
 what shape comes out; the last three take any JSON-made type, `Json`
-included. Every other output takes no type but its own. The compiler checks
+included. Any output that can hold a big value also takes `File` (A value too
+big for a wire, below). Every other output takes no type but its own. The compiler checks
 yours and refuses
 one that does not fit, naming the port (`node 'ask': output port 'query' is
 declared Dict[String, Number], but Route always gives it Dict[String,
@@ -209,6 +210,27 @@ belongs in the graph, where each node is visible and journaled: a Boolean
 on `_should_flow` for the branch, a `Loop` for the repetition, one node per
 call.
 
+SQL follows the same rule. A query reads rows, adds them up, or writes them:
+
+````weft
+due = PostgresExecuteQuery -> (rows: List[{ id: Number, email: String, plan: String }]) {
+  account: db.access
+  query: "select id, email, plan from customers where renews_on = current_date"
+}
+````
+
+Which of those customers gets which message is not the query's to say. A `case
+when plan = 'pro' then 'mail' else 'skip' end` in it, a stored function that
+walks the rows, or a database trigger that writes the next table all move the
+program to where nobody sees it run. Loop over `due.rows` and let `_should_flow`
+and `Switch` decide.
+
+What stays in the query: picking rows with `where`, joins, sums, a `case` that
+only words or groups a value (`'adult'` or `'minor'` in a report), writing many
+rows at once, the script that creates the tables, and anything that must happen
+all at once. The test: does the query hand back data, or does it hand back what
+to do next?
+
 Building an object out of values you already hold (a reply body, a payload)
 is the case you will meet most, and it has its own node: wire a value onto
 each key you want and the object comes out keyed by those names. An object
@@ -309,7 +331,7 @@ the closing fence on its own line.
 
 ## Reserved keys
 
-Exactly four, all starting with `_` (any other `_` key is an error):
+Exactly five, all starting with `_` (any other `_` key is an error):
 
 | Key | Effect |
 |---|---|
@@ -317,6 +339,7 @@ Exactly four, all starting with `_` (any other `_` key is an error):
 | `_tags: ["a", "b"]` | tags, used by signal scoping |
 | `_should_flow: <wire or false>` | decides whether this node runs at all |
 | `_should_not_flow: <wire>` | the same decision read backwards: runs when what is wired here did NOT arrive |
+| `_retry: 3` | tries the node again, up to that many times, after a failure that may pass by itself (Trying a node again, below) |
 
 `_should_flow`: leave it out and the node runs. Wire it and the node runs
 only when what arrives is not `false`; a `false` or a [closed] pulse
@@ -465,7 +488,7 @@ into the trigger. That is the whole mechanism, and it is worth understanding
 rather than memorising.
 
 Everything UPSTREAM of a trigger is the trigger's setup program, and weft
-runs that program once, at activation. On a fire the trigger reads none of
+runs that program when the trigger is turned on. On a fire the trigger reads none of
 it: a fired trigger's inputs come from its bake, so nothing upstream runs
 again. Edit any node in that setup and `weft status` shows the trigger as
 behind until `weft resync` runs the setup again on the new build.
@@ -478,9 +501,11 @@ make = PostgresExecuteQuery { account: db.access, query: @file("assets/sql/schem
 live._should_flow = make.count
 ````
 
-Whatever that setup does, it does again on every activation, so it has to be
+Whatever that setup does, it does again on every activation, and twice on a
+resync (once before anything goes down, to find out that it works, and once as
+the triggers come back), so it has to be
 safe to do twice: doing it a second time must not undo, duplicate or refuse
-what the first time did. How you write that is the node's business, and the
+what the first time did, and a paid call in it is paid each time. How you write that is the node's business, and the
 node's own description says how; the language's part is only that it will
 happen more than once.
 
@@ -821,21 +846,62 @@ only a port declared `Image` reads a picture out of one. A value the declared
 type refuses fails the node by name, with whatever it already sent still
 sent.
 
-A value on a wire weighs at most 100 KB as JSON, and the check is on the
-port that EMITS it: `port 'results' of 'search' carries 107 KB, and a wire carries at most 100 KB. Return less: one page of it with where the next one starts, or a part that says it was cut. Or store the data and send the stored file instead, whose value weighs a few hundred bytes whatever the file holds`. A node one hop later cannot trim
-what already failed, so the bound is set on the emitting node, by a page at
-a time (`GoogleSheetsRead` takes `offset` and `maxRows` and answers
-`nextOffset` and `hasMore`) or by a cap that says it cut (`FetchPage`'s
-`maxChars` with `truncated`, a query's `LIMIT`), and anything that is bytes rather
-than a value (a file, an audio clip, a long document) travels as a stored
-file: the node puts it in storage and emits the file value, a few hundred
-bytes whatever the file weighs. A program that would carry a big value on a
-good day and fail on a long one is not done until the bound is written.
+**A value too big for a wire.** A wire carries at most 100 KB, counted as JSON.
+When a node sends more, a text or a list is cut to its first part and the run
+goes on: the run's log says so, and `weft status` lists the output, along with
+the ones that come close. An object, a list whose first item alone is too big,
+an item of a stream, and an output its node
+marks `"trim": "never"` fail the node instead, naming the port. So for every
+output that can grow, you decide before it runs which you want:
 
-If the big value is text (a long document), keep it in a stored file.
-`TextToFile` turns text into a stored file and `FileToText` reads one back as
-text (both in the `storage` package; `FileToText` only works while the text
-fits on a wire).
+- **The start is enough**, or the value never gets near 100 KB: write nothing.
+  This is most outputs. Read the node's `truncated` output when it has one and
+  the reader has to know.
+- **A page at a time**: the node's own paging (an offset in, where the next
+  page starts out), or a query's `LIMIT`.
+- **All of it**, because losing the end would be wrong: declare the output
+  `File`, and weft stores the whole value and sends the file on the wire,
+  whatever its size. What reads it then takes a file, never a `String`.
+
+  ````weft
+  page = FetchPage -> (markdown: File) {
+    account: firecrawl.access
+    url: "https://example.com/long"
+    maxChars: 10000000
+  }
+  ````
+
+  `File` lifts the wire's limit, never the node's own: a size setting like this
+  `maxChars` (50,000 by default) still cuts, so raise it too.
+
+  It works on any output that holds a text, a list, an object or a record, and
+  on one you add (`ExecPython() -> (rows: File)`). An output that can be null is
+  declared `File | Null`. Numbers, booleans, buses, streams and secrets cannot.
+
+To read a stored text back, `FileToText` gives its first 100 KB on `text`;
+`hasMore` says there is more and `nextByte` is where the next part starts, so a
+loop goes through a file of any size:
+
+````weft
+parts = Loop(file: File, at: Number) -> (at: Number, sizes: List[Number | Null]) {
+  carry: ["at"]
+  part = FileToText { file: self.file, startByte: self.at }
+  count = ExecPython(text: String) -> (size: Number) {
+    code: "return {'size': len(text)}"
+    text: part.text
+  }
+  last = Not { value: part.hasMore }
+  self.sizes = count.size
+  self.at = part.nextByte
+  self.done = last.value
+}
+parts.file = page.markdown
+parts.at = 0
+````
+
+Your own node goes where `count` is. A part can end in the middle of a word.
+`keep: "end"` gives the end of the file (the newest lines of a log), with no
+loop. `TextToFile` turns a text into a stored file.
 
 A value that grows with use (a conversation, a log) passes 100 KB one day, so
 it never rides a wire at all: it lives in a stored file that each node edits
@@ -1011,9 +1077,42 @@ chat id, a WhatsApp address (`49151@s.whatsapp.net`), a phone number with a
 `_`, a short fingerprint of the original is appended, so two different
 values never share one), so you wire the raw value and never clean it up
 yourself. Inside your own node the same two moves are `ctx.tag_run`
-and `ctx.stop_tagged`, which take a tag already clean (letters, digits, `_`,
-`-`, at most 64) and refuse anything else, naming the character; for those,
+and `ctx.stop_tagged`, which clean a tag the same way; for those,
 go and read `weft-node-authoring`.
+
+### Starting another part of the program, now or at a date
+
+When one part of the program should start another (a reminder tomorrow, a
+follow-up in three days, a report run now), give the second part a
+`ProgramEvent` and send to it. The ports on its arrow are the event's fields:
+
+````weft
+followUp = ProgramEvent -> (chatId: String)
+
+remind = SendToTrigger(chatId: String) {
+  trigger: "followUp"
+  chatId: inbox.chatId
+  at: "2026-09-03T09:00:00Z"
+  key: inbox.chatId
+}
+````
+
+Without `at` and `key` it goes now. With both it waits, holding no run and no
+worker, and sending again with the same `key` replaces it, so here each chat has
+one reminder at most. `CancelSend` with the same `trigger` and `key` takes it
+back. The event starts a run of its own, and the run that sent it does not wait.
+A `Cron` can be sent to as well, which runs it now; a `Route` or a `Socket`
+cannot, since its caller waits for an answer.
+
+If you catch yourself building this with a table of due dates and a `Cron` that
+looks through it, stop and write: "Wait. Send an event." A wait in the middle of
+one job, which then carries on with the same values, is still a timer node.
+
+A file the event carries goes through `KeepFile` first, because a
+run's files go with the run. A program that sends itself events is stopped after
+100 in a row; one meant to go on longer sets `sends_in_a_row` under `[triggers]`
+in `weft.toml`, and an event dated a minute ahead or more starts the count again.
+`weft status` shows how many events wait and why any was dropped.
 
 ### Asking which runs are going
 
@@ -1292,8 +1391,37 @@ and write the carry on both branches.
 
 ### Trying a node again
 
-If a node can fail for a passing reason (a model whose JSON does not fit the
-shape you asked for, a service that times out now and then), the retry is a
+When a node fails because its service is busy, or will hit a rate limit, write
+`_retry` in its braces:
+
+````weft
+prices = HttpRequest { url: "https://example.com/prices", method: "GET", _retry: 3 }
+````
+
+That is up to three more tries (10 at most), each after a wait weft picks or the
+one the service asked for. It covers a connection that was never made, a rate
+limit (429, 529) and a 503. After a lost answer, a 408, a 502 or a 504 it tries
+again only where doing it twice is safe, such as a `GET`. A wrong request, a
+value of the wrong type and an account with no credit left fail at once.
+`_error` speaks only after the last try, so the two go together: a few tries,
+then the other path. A node that hands out any answer as a success is the
+exception: when the tries of an `HttpRequest` run out, the 429 or 503 comes out
+on `status` with `ok` false. Its `_error` speaks when nobody answered, or when
+the service asked for a longer wait than the node allows (5 minutes, unless you
+write `_retry: { "times": 3, "longestWaitSecs": 3600 }`). So its other path
+needs both: `ok` false (`busy = Not { value: prices.ok }`) and `_error`. On a node that sends, charges or creates something, `_retry`
+means accepting that it may, rarely, happen twice.
+
+The compiler refuses it on a group, a loop, an included file, a trigger, an infra
+node, a node that answers the caller, a node that calls nothing, and as a wire:
+write it on the node that makes the call. It also refuses a node whose library
+reaches outside where weft cannot see it, such as the Postgres nodes and
+`SendEmail`: leave it off those. A run that keeps no record
+(`recorded: false`) does not retry.
+
+When the call worked and the ANSWER is wrong (a model whose JSON does not fit the
+shape you asked for), trying the same thing again proves little: the next try has
+to know what was wrong. That is a
 sequential loop, and `maxIters` is its cap. The node's `_error` goes into a
 carried value, which the next try reads and which comes out holding the last
 failure; `self.done` is written once the node's answer arrived, so a try

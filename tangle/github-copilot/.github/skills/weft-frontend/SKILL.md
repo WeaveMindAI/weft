@@ -555,6 +555,23 @@ The shape, unless the user asks for another:
   for them. Without it, the links go through weft's tunnel when it is open,
   else to the install's own address, which only this machine opens. On a cloud
   install, file links go straight to the cloud store either way.
+  When a route's run fails before it answered, the page gets `{"error":
+  "Something went wrong", "runId": "..."}`, never the reason. Give the
+  pass-through a `failureMessage` and the visitor reads the site's own words,
+  with the run id to quote (`request` is passed too, for a site in several
+  languages):
+
+  ```ts
+  const pass = weftPassThrough({
+    dispatcher: () => env.WEFT_DISPATCHER_URL,
+    failureMessage: ({ runId }) => `Sorry, that did not work. Quote ${runId} if you write to us.`,
+  });
+  ```
+
+  An answer that was already streaming, and a socket, never pass through it.
+  There the page asks `failedRunIn(line)` (from the connect library) about each
+  line it reads, or about the `reason` in `openLiveSocket`'s `onDrop`: it answers
+  the run id when that is weft's failure, `null` when not.
   If you catch yourself putting the dispatcher's
   address in a page, stop and write: "Wait. The browser talks to its own
   site." Then call `/weft/...`. If the site sends everyone not signed in to

@@ -99,6 +99,10 @@
           "action": "allow"
         },
         {
+          "pattern": "weft daemon start",
+          "action": "allow"
+        },
+        {
           "pattern": "weft daemon logs",
           "action": "allow"
         },
