@@ -1,0 +1,4 @@
+[package]
+name = "e2e_sent_events"
+id = "00000000-0000-0000-0000-000000005e47"
+version = "0.1.0"

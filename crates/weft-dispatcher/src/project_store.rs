@@ -1216,7 +1216,13 @@ impl ProjectStoreOps for PostgresProjectStore {
             // could not be reached or kept answering busy are tried again.
             crate::delivery::retry_stopped(&tx, id).await?;
         }
+        if definition_hash.is_some() {
+            // A dated event waiting for its trigger to be back waits no
+            // more once the program lost that trigger.
+            crate::sent_events::look_again_in(&tx, id, None).await?;
+        }
         tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(Some(StoredProjectSummary { id, name, description, removing: false }))
     }
 
@@ -1630,14 +1636,20 @@ impl ProjectStoreOps for PostgresProjectStore {
     }
 
     async fn end_resync(&self, id: uuid::Uuid, driver: uuid::Uuid) -> anyhow::Result<bool> {
-        let ended = self
-            .pool
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        let ended = tx
             .execute(
                 "UPDATE project SET transition = 'none', transition_heartbeat_unix = 0 \
                  WHERE id = $1 AND transition = 'resyncing' AND resync_driver = $2",
                 &[&id, &driver],
             )
             .await?;
+        if ended > 0 {
+            crate::sent_events::look_again_in(&tx, id, None).await?;
+        }
+        tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(ended > 0)
     }
 
@@ -1648,7 +1660,9 @@ impl ProjectStoreOps for PostgresProjectStore {
         crate::activation_store::put_doors_back_in(&tx, id, &held.shut).await?;
         let sql = format!("UPDATE project SET transition = 'none', transition_heartbeat_unix = 0, {} WHERE id = $1", ResyncPlan::ROW);
         ResyncPlan { shut: held.shut, ..plan.clone() }.row_write(&tx, id, &sql, &[]).await?;
+        crate::sent_events::look_again_in(&tx, id, None).await?;
         tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(true)
     }
 
@@ -1675,7 +1689,9 @@ impl ProjectStoreOps for PostgresProjectStore {
         // version, on whichever dispatcher, stops waiting
         // (`crate::task_kinds::resync::given_up`).
         tx.execute("SELECT pg_notify($1, $2)", &[&crate::task_kinds::resync::RESYNC_GIVEN_UP_CHANNEL, &id.to_string()]).await?;
+        crate::sent_events::look_again_in(&tx, id, None).await?;
         tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(Some(plan))
     }
 
@@ -1711,7 +1727,9 @@ impl ProjectStoreOps for PostgresProjectStore {
         // Told with the write, as a person's give-up is: a drive of the
         // plan waiting for the runs on the old version stops waiting.
         tx.execute("SELECT pg_notify($1, $2)", &[&crate::task_kinds::resync::RESYNC_GIVEN_UP_CHANNEL, &id.to_string()]).await?;
+        crate::sent_events::look_again_in(&tx, id, None).await?;
         tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(true)
     }
 

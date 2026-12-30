@@ -6,6 +6,8 @@
 
 import type {
 	ActionAvailability,
+	DatedDropped,
+	DatedEvents,
 	Dropped,
 	Missed,
 	HeldWork,
@@ -62,6 +64,34 @@ export function describeMissed(missed: Missed): string {
 	return `may have missed events since ${at.slice(0, 10)} ${at.slice(11, 16)} UTC, and went on from there: ${missed.why}`;
 }
 
+function utcMinute(unix: number): string {
+	const at = new Date(unix * 1000).toISOString();
+	return `${at.slice(0, 10)} ${at.slice(11, 16)} UTC`;
+}
+
+/// "2 dated events waiting, the next for 2026-09-03 09:00 UTC", and, for
+/// the ones past their date, "1 dated event waiting for the trigger to be
+/// back".
+// SYNC: describeDated <-> crates/weft-core/src/projects.rs DatedEvents::describe
+export function describeDated(dated: DatedEvents): string {
+	const parts: string[] = [];
+	if (dated.nextUnix !== undefined) {
+		const next = utcMinute(dated.nextUnix);
+		parts.push(dated.count === 1 ? `1 dated event waiting, for ${next}` : `${dated.count} dated events waiting, the next for ${next}`);
+	}
+	if (dated.due > 0) parts.push(`${dated.due} dated event${dated.due === 1 ? '' : 's'} waiting for the trigger to be back`);
+	return parts.join('; ');
+}
+
+/// "2 dated events dropped, the last on 2026-09-03 09:00 UTC, because: ...".
+// SYNC: describeDatedDropped <-> crates/weft-core/src/projects.rs DatedDropped::describe
+export function describeDatedDropped(dropped: DatedDropped): string {
+	const at = utcMinute(dropped.lastUnix);
+	return dropped.count === 1
+		? `1 dated event dropped, on ${at}, because: ${dropped.why}`
+		: `${dropped.count} dated events dropped, the last on ${at}, because: ${dropped.why}`;
+}
+
 function heldCount(copy: TriggerCopy): number {
 	return (copy.held?.arrivals ?? 0) + (copy.held?.paused ?? 0);
 }
@@ -104,6 +134,8 @@ function copyDetail(copy: TriggerCopy): string {
 	if (copy.heldBack) lines.push(`Held back: ${copy.heldBack}`);
 	if (copy.held && heldCount(copy) > 0) lines.push(`Holding ${describeHeld(copy.held)} for when it is back.`);
 	if (copy.waiting) lines.push(`${copy.waiting.fires} fire(s) waiting: ${copy.waiting.reason}`);
+	if (copy.dated) lines.push(describeDated(copy.dated));
+	if (copy.datedDropped) lines.push(describeDatedDropped(copy.datedDropped));
 	if (copy.dropped) lines.push(describeDropped(copy.dropped));
 	if (copy.missed) lines.push(`It ${describeMissed(copy.missed)}`);
 	if (copy.version) lines.push(`Fires run version ${copy.version.slice(0, 8)}.`);

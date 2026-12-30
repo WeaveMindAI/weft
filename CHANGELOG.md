@@ -4,7 +4,7 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
-## Unreleased
+## 2026-12-30 (0.2.301)
 
 **What you need to do:**
 
@@ -23,10 +23,10 @@ resync`, decide which of the two it needs. For more, go and read
 **If a deploy resyncs after you deleted a trigger, look at what that trigger
 still holds.** `weft resync` now takes down the triggers your program no longer
 has, once every file compiles, with the same `--door`, `--held` and `--running`
-as the others. If one still holds arrivals or paused runs, the resync refuses
-before taking anything down and names it. Run `weft resync --held drop` if you
-want that work gone, or put the trigger back in the program if you want it to
-run.
+as the others. If one still holds arrivals, paused runs or events your program
+sent it for a later date, the resync refuses before taking anything down and
+names it. Run `weft resync --held drop` if you want that work gone, or put the
+trigger back in the program if you want it to run.
 
 **If a project deploys with the workflow `weft ci add` wrote, run `weft ci add`
 again in it.** The workflow now runs `weft resync --check` before `weft infra
@@ -86,6 +86,48 @@ button used to appear only once the triggers were coming back on.
 **`weft status` tells you what to do about a trigger you deleted.** It used to
 name `weft deactivate --trigger` even when the trigger was already off. It now
 says whether anything is left to take down, and which command does it.
+
+**A program can send an event to one of its own triggers, now or at a date.**
+Give the part you want to start a `ProgramEvent`, whose ports are the event's
+fields, and send to it:
+
+```weft
+followUp = ProgramEvent -> (chatId: String)
+
+remind = SendToTrigger(chatId: String) {
+  trigger: "followUp"
+  chatId: inbox.chatId
+  at: "2026-09-03T09:00:00Z"
+  key: inbox.chatId
+}
+```
+
+Leave out `at` and `key` to send it now. Sending again with the same `key`
+replaces the event that waits, and `CancelSend` takes it back. A `Cron` can be
+sent to as well, which runs it now. For all of it, go and read [sending an event
+to your own trigger](docs/src/language/triggers-and-routes.md#sending-an-event-to-your-own-trigger).
+
+**In a node of your own**, it is `ctx.trigger("followUp").send(payload)`,
+`.send_at(date, key, payload)` and `.cancel(key)`. Go and read [sending an event
+to a trigger](docs/src/nodes/ctx.md#sending-an-event-to-a-trigger).
+
+**A program that keeps sending itself events is stopped after 100 in a row**, so
+a loop by mistake ends. If yours is meant to go on for longer, set
+`sends_in_a_row` under `[triggers]` in `weft.toml` (`0` is no limit). An event
+dated a minute ahead or more starts the count again. One trigger has 100,000
+dated events waiting at most, which `dated_events_waiting` in the same place
+changes.
+
+**`weft status` shows the dated events waiting for each trigger**, when the
+next one goes, and how many were dropped and why. One that comes due during an
+update waits for its trigger to be back.
+
+**`WipeInstance` also deletes the events an instance's runs sent** that have not
+started a run yet, whichever trigger they are for. It now cancels the instance's
+runs right after its triggers, so none of them sends another meanwhile.
+
+**An LLM provider that starts a streamed answer with a byte order mark no longer
+crashes the call.** The mark is dropped and the answer reads as it should.
 
 ## 2026-12-30 (0.2.300)
 

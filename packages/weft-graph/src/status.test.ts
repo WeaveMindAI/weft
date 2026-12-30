@@ -52,7 +52,7 @@ describe('parseStatusPayload', () => {
           copies: [{ instance: 'ada', state: 'off', on: false, mode: 'take', held: { arrivals: 3, paused: 1 } }],
         },
       ],
-      instances: [{ instance: 'ada', values: 2, connections: 1, tokens: 0, copies: [], triggers: [], lastRunUnix: 99 }],
+      instances: [{ instance: 'ada', values: 2, connections: 1, tokens: 0, copies: [], triggers: [], datedEvents: 0, lastRunUnix: 99 }],
     });
     expect(snap.infraNodes[0]).toEqual({
       node: 'db',

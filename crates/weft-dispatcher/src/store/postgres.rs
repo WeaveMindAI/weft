@@ -2508,10 +2508,40 @@ pub async fn drop_held_arrivals(
 ) -> anyhow::Result<DroppedArrivals> {
     let (triggers, instances) = crate::activation_store::key_arrays(keys);
     db.execute(HELD_ARRIVALS_SIGNALS_LOCK, &[&project_id, &triggers, &instances]).await.context("lock the signals whose held arrivals are dropped")?;
-    let queues: Vec<(String, i64, bool, bool, i64)> = db
+    let queues = db
         .all(&HELD_ARRIVALS_DELETE, &[&project_id, &triggers, &instances])
         .await
         .context("drop the arrivals held on the activations")?;
+    Ok(dropped_arrivals(queues))
+}
+
+/// Which events a program sent its own triggers [`drop_sent_arrivals`]
+/// takes off their queues.
+#[derive(Debug, Clone, Copy)]
+pub enum SentArrivals<'a> {
+    /// The ones this instance's runs sent.
+    By(&'a weft_core::instance::InstanceId),
+    /// This one, by its id.
+    Event(uuid::Uuid),
+}
+
+/// Delete the events `which` of project `project_id`'s own runs from the
+/// queues they wait in, whosever trigger they are for: the same locks in
+/// the same order as [`drop_held_arrivals`], and the same room to have the
+/// sources asked about. One being handed to its worker at this moment may
+/// still start its run.
+pub async fn drop_sent_arrivals(db: &impl Client, project_id: uuid::Uuid, which: SentArrivals<'_>) -> anyhow::Result<DroppedArrivals> {
+    let (instance, event) = match which {
+        SentArrivals::By(instance) => (Some(instance.as_str()), None),
+        SentArrivals::Event(event) => (None, Some(event)),
+    };
+    db.execute(SENT_ARRIVALS_SIGNALS_LOCK, &[&project_id, &instance, &event]).await.context("lock the signals whose sent events are dropped")?;
+    let queues = db.all(&SENT_ARRIVALS_DELETE, &[&project_id, &instance, &event]).await.context("drop the events a run sent from their queues")?;
+    Ok(dropped_arrivals(queues))
+}
+
+/// The rows [`arrivals_delete`] answers, as what was dropped.
+fn dropped_arrivals(queues: Vec<(String, i64, bool, bool, i64)>) -> DroppedArrivals {
     let events = queues.iter().map(|(_, events, ..)| events.unsigned_abs()).sum();
     let room = queues
         .iter()
@@ -2519,10 +2549,10 @@ pub async fn drop_held_arrivals(
             crate::parked_drain::Room::made(token, crate::parked_drain::AskedBy::of(*holds, *wakes_for_room), *kept_back)
         })
         .collect();
-    Ok(DroppedArrivals { events, room })
+    DroppedArrivals { events, room }
 }
 
-/// What [`drop_held_arrivals`] took away.
+/// What [`drop_held_arrivals`] or [`drop_sent_arrivals`] took away.
 #[derive(Debug)]
 #[must_use = "the room made is the caller's to have the sources asked about, once committed"]
 pub struct DroppedArrivals {
@@ -2865,24 +2895,45 @@ const SIGNAL_DELETE_ENTRIES_BY_ACTIVATIONS_RETURNING: &str = signal_delete_retur
 const HELD_ARRIVALS_SIGNALS_LOCK: &str =
     concat!("SELECT 1 FROM signal WHERE NOT is_resume AND ", governed_by_activations!(), " ORDER BY token FOR UPDATE");
 
-/// The rows are locked in the queues' one order before any is deleted
-/// (`weft_task_store::parked_fires::release` says why). Per queue it
-/// emptied: its token, how many events went, and of its signal's row,
-/// which the caller locked before (`HELD_ARRIVALS_SIGNALS_LOCK`): who
-/// asks its source again and what the source is owed.
+static HELD_ARRIVALS_DELETE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| arrivals_delete(concat!("p.token IN (SELECT token FROM signal WHERE NOT is_resume AND ", governed_by_activations!(), ")")));
+
+/// Whether the queued event `p` is one [`drop_sent_arrivals`] names.
+macro_rules! sent_arrival {
+    () => {
+        "(p.sender_instance_id = $2::text OR p.fire_id = $3::uuid)"
+    };
+}
+
+/// The rows [`SENT_ARRIVALS_DELETE`] works on, locked before it.
+const SENT_ARRIVALS_SIGNALS_LOCK: &str = concat!(
+    "SELECT 1 FROM signal WHERE NOT is_resume AND project_id = $1 AND token IN (SELECT p.token FROM parked_fire p WHERE ",
+    sent_arrival!(),
+    ") ORDER BY token FOR UPDATE"
+);
+
+static SENT_ARRIVALS_DELETE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    arrivals_delete(concat!("p.token IN (SELECT token FROM signal WHERE NOT is_resume AND project_id = $1) AND ", sent_arrival!()))
+});
+
+/// Delete the queued events `which` (SQL over the row `p`) names. The rows
+/// are locked in the queues' one order before any is deleted
+/// (`weft_task_store::parked_fires::release` says why). Per queue it took
+/// from: its token, how many events went, and of its signal's row, which
+/// the caller locked before: who asks its source again and what the source
+/// is owed.
 // SYNC: the lock order <-> weft_task_store::parked_fires::QUEUE_ORDER
-static HELD_ARRIVALS_DELETE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+fn arrivals_delete(which: &str) -> String {
     format!(
         "WITH locked AS (SELECT p.token, p.seq FROM parked_fire p \
-            WHERE p.token IN (SELECT token FROM signal WHERE NOT is_resume AND {governed}) \
+            WHERE {which} \
             ORDER BY p.token, p.seq FOR UPDATE), \
          gone AS (DELETE FROM parked_fire d USING locked l WHERE d.token = l.token AND d.seq = l.seq RETURNING d.token) \
          SELECT s.token, (SELECT count(*) FROM gone g WHERE g.token = s.token), s.holds, s.wakes_for_room, {owed} \
          FROM signal s WHERE s.token IN (SELECT token FROM gone)",
-        governed = governed_by_activations!(),
         owed = weft_task_store::parked_fires::OWED_SQL,
     )
-});
+}
 
 const HELD_ON_ACTIVATIONS: &str = concat!(
     "SELECT (SELECT COUNT(*) FROM parked_fire pf WHERE pf.token IN (SELECT token FROM signal WHERE NOT is_resume AND ",

@@ -33,6 +33,7 @@ mod outside_door;
 mod postgres;
 mod resume;
 mod runtime_restart;
+mod sent_events;
 mod standard_worker;
 mod steer_by_tag;
 mod storage_multipart;

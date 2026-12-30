@@ -743,6 +743,7 @@ copy instead of the shared one; `values()`, `connections()` and
 | `infra("bridge").logs(tail)`, `.show()`, `.press(kind, payload)`, `.rebake(&mut state)` | `weft infra logs`, `show`, `press` and `rebake` for that node |
 | `all_infra().cancel(instance)`, `.look()`, `.doors()`, `.logs(tail)`, `.command(id)` | What reaches every copy at once: `weft infra cancel`, `look`, `list-doors` and `logs`, and where an upgrade's command stands |
 | `trigger("receive").activate(held).await` | Turns one trigger on if it is off. While it was down it may have held work that arrived: `ReleaseHeld::Run` runs that work, at half the trigger's own limits so new arrivals still get through, and `ReleaseHeld::Drop` deletes it and cancels the runs paused on it |
+| `trigger("followUp").send(payload)`, `.send_at(date, key, payload)`, `.cancel(key)` | Sends an event to one of this program's own triggers, now or at a date, and takes a dated one back. Go and read [sending an event to a trigger](#sending-an-event-to-a-trigger) |
 | `triggers().deactivate(take_down, stop_self).await` | Turns off every shared trigger of the program, or an instance's triggers with `.instance(id)` (chain it again for each further instance), or every instance's with `.all_instances()`, which you cannot combine with `.instance(..)`. If you want only some triggers, name them with `.only([..])`. It returns once they are down, without waiting for the runs they started, even with `Running::Wait` |
 | `triggers().bake()`, `.resync(take_down, &mut state)`, `.cancel_activate()` | `weft bake`, `weft resync` and `weft cancel-activate`. A resync returns once it has ended, and the run can pause between looks. If the setup can only work once the old version is down, chain `.setup(SetupOrder::After)` |
 | `status()`, `cancel_build()`, `remove(&mut state)` | `weft status`, `weft cancel-build` and `weft rm` |
@@ -750,7 +751,8 @@ copy instead of the shared one; `values()`, `connections()` and
 | `values().instance(id).set(node, field, value).clear(node, field).apply().await` | Sets and clears values in one change, all or none, each checked against its field and its node's rules first. Any live trigger of the instance that reads one is set up again, and `apply` returns those triggers' names |
 | `values().instance(id).forget().await` | Forgets every value the instance was given |
 | `connections().instance(id).list() / forget()` | Lists an instance's connections, or forgets all of them (the values naming them go too) |
-| `instances().list().await` | Every instance weft holds anything for, one entry each: how many values, connections and live tokens, its infra copies, and its triggers, each with the events waiting on a field not yet filled and why |
+| `triggers().instance(id).forget_sends().await` | Deletes the events an instance has a part in: the ones its runs sent that wait for a date or in a trigger's queue, a shared trigger's too, and the dated ones sent to its own copies. If you write your own wipe, cancel the instance's runs first, so none of them sends another |
+| `instances().list().await` | Every instance weft holds anything for, one entry each: how many values, connections, live tokens and dated events, its infra copies, and its triggers, each with the events waiting on a field not yet filled and why |
 | `costs().instance(id).service(s).since(t).list(limit).await` | One page of the cost records (1 to 200, oldest run first; `.after(mark)` with the page's `next` reads the one after it), each saying whose credential paid, narrowed by instance, node, service, run, `paid_by` or `since` (unix seconds). The first page also carries `totals` (`count`, `usd`, `unpriced`), which cover every matching record and not only the page, so if you want a sum you read it there. It is `None` on a page read with `.after(mark)`. A run's costs are deleted whenever the run is, whether its keep time ran out or something cleaned it (for how long runs are kept, go and read [how long a run is kept](../running/the-journal.md#how-long-a-run-is-kept)) |
 | `runs().instance(id).status(s)?.older_than(d).clean(running, stop_self).await` | Deletes the matching runs and answers how many it deleted, cancelled and left running. If a run is still going, `StillGoing::Leave` leaves it alone and `StillGoing::Cancel` cancels it (its rows go at the next clean). This run is never deleted. If you pass `StopSelf::Include` and this run matches the filters, it is stopped once the rest is cleaned, and the call does not return |
 | `runs()...list(limit).await` / `.count().await` | The newest `limit` matching runs (1 to 200) with how many match in all, or just the count; same filters as `clean` |
@@ -767,6 +769,120 @@ If you want `status()`, `cancel_build()`, `get()`, `tree()`,
 `running_source()`, `prune()`, `working_copies()`, `forget_working_copy()` or `set_run_example()` on
 this run's own project, go through `ctx.own_project()` (for example
 `ctx.own_project().status()`), because `ctx` has no short form for them.
+
+### Sending an event to a trigger
+
+If a run should start another one, now or later, send an event to a trigger of
+the same program:
+
+```rust
+use chrono::{Duration, Utc};
+use serde_json::json;
+
+let sent = ctx.trigger("followUp").send(json!({ "chatId": chat })).await?;
+let run = sent.run_id; // the run it starts
+
+let tomorrow = Utc::now() + Duration::days(1);
+ctx.trigger("followUp").send_at(tomorrow, format!("chat-{chat}"), json!({ "chatId": chat })).await?;
+
+let was_waiting: bool = ctx.trigger("followUp").cancel(format!("chat-{chat}")).await?;
+```
+
+The event goes in the way one from outside does: it waits in the trigger's
+queue when there is no room to run it, the trigger's limits count it, and a
+trigger that is down with a door that holds keeps it for when it is back.
+
+- **What it carries.** The payload is what the trigger
+  [fires with](triggers.md#fireswith), and one that does not fit is refused with
+  the field that is wrong. For a trigger that has an event of its own, like a
+  `Cron`, send `None`: it runs now, and with `send_at` its `scheduledTime` is
+  the date you gave.
+- **Which triggers.** Any trigger of this program except a route or a socket,
+  whose caller waits for an answer. A trigger that is off, or whose queue is
+  full, refuses the event and the call fails.
+- **Instances.** A run of an instance reaches its own copy of a per-instance
+  trigger, or a shared trigger. A run that is no instance's names the copy it
+  wants with `ctx.trigger("followUp").instance(id)`.
+- **Once.** weft writes down what each call did and keeps it for 7 days, so if
+  the worker dies while sending, the call made again gets the same answer and
+  sends nothing more. One case is left, on a trigger that is not `durable`: the
+  dispatcher dies in the moment between a worker taking the event and that being
+  written down, and the first run has ended, or another copy of the worker is
+  asked, when it tries again. Then the event starts a second run. If that must never happen, make the
+  trigger [`durable`](../running/architecture.md).
+- **In a body that waits.** If your node sends an event and then waits (for a
+  person, a timer, a program), put the send in
+  [`state.once`](durable-execution.md). The body runs again from its start when
+  the wait is over, and a send outside `state.once` is a new call each time: the
+  event goes out twice, and a `send_at` you cancelled meanwhile is back.
+
+With `send_at`, the event waits under its `key`. Sending again to the same
+trigger with the same key replaces it, and `cancel` answers `false` when none
+was waiting (it already went to its trigger, or it was never sent). The keys an
+instance's runs use are its own, so two instances can both use `reminder` on a
+shared trigger. A date already past sends the event now, and once the trigger
+took it, whatever waited under the key goes. Nothing runs while an event waits,
+and `weft status` shows how many wait and when the next one goes.
+
+The event waits through a build, a resync and a deactivate. When its date comes,
+what happens depends on the trigger:
+
+- **It is on**, or down with a door that holds: the event joins its queue.
+- **It is down for maintenance, for its infra or for a resync**: the event waits
+  until the trigger is back, then goes. `weft status` says it is `waiting for
+  the trigger to be back`. If the trigger is not coming back any more (you turned
+  it off yourself meanwhile, or gave the resync up), its door decides, as below.
+  If you registered a build without that trigger, the event is dropped.
+- **It is off with a door that refuses**, or its fields changed and the event no
+  longer fits: the event is dropped.
+- **It cannot be handed over** (the queue is full, or something fails): weft
+  tries again for a day, then drops it.
+
+`weft status` says how many were dropped, when the last one was, and why, until
+you run `weft activate` or `weft deactivate` on that trigger yourself. A trigger
+that comes back on its own (an update ending, its infra running again) keeps the
+line, so you still get to read it. If you want the dated events that wait gone
+too, use `weft deactivate --held drop`.
+
+A file in an event is a reference, and the file goes when the run that stored it
+is deleted. If a dated event carries one, keep the file with `KeepFile` first.
+
+#### Too many in a row
+
+A run that sends an event starts a run, which can send one too, and nothing
+would ever end it. So weft counts: when a run started by a send sends an event
+itself, that is two in a row, and past 100 the send fails. If your program needs
+more (one page of a long import per run, say), raise the limit in `weft.toml`,
+where `0` means no limit, and run `weft resync`:
+
+```toml
+[triggers]
+sends_in_a_row = 1000
+```
+
+An event dated a minute ahead or more starts the count again, so a program can
+wake itself every hour for as long as you like.
+
+A slow loop is counted like a fast one: if each run waits an hour, or for a
+person, before it sends the next event, the program still stops after 100. That
+is on purpose, because a slow loop can be the one that costs you the most. If
+yours is meant to go on, raise the limit, or send each event at a date. (A run
+that goes on for more than 7 days counts from 0 again.)
+
+If a run sends several events now, the count still ends the chain, and each
+trigger's queue holds 1000 events at most, so the ones past that are refused. If
+it sends several at a date, the count starts again each time, so there is a
+second limit: 100,000 dated events waiting for one trigger (for one instance's
+copy, when it has copies). That leaves room for a reminder per customer in a
+large program, and a send that replaces an event is always taken. A limit above
+1,000 is held from a sample, so that a send costs the same however many wait: no
+event is refused under the limit, and a trigger can end up about a third over
+it. If you need more, raise it the same way:
+
+```toml
+[triggers]
+dated_events_waiting = 500000
+```
 
 ### One run, by its id
 

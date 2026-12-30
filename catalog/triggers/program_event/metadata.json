@@ -1,0 +1,22 @@
+{
+  "type": "ProgramEvent",
+  "label": "Program event",
+  "description": "Fires when this program sends it an event (SendToTrigger, or `ctx.trigger(..).send(..)` in a node), now or at a date. The ports on its arrow are the event's fields (`-> (chatId: String, note: String | Null)`): an event missing one, or carrying another, is refused before it is sent, and one typed `| Null` may be left out. With no port, the event carries nothing.",
+  "tags": [
+    "trigger",
+    "event",
+    "program",
+    "follow-up",
+    "schedule",
+    "queue"
+  ],
+  "icon": "Inbox",
+  "color": "#f59e0b",
+  "inputs": [],
+  "outputs": [],
+  "features": {
+    "isTrigger": true,
+    "canAddOutputPorts": true,
+    "firesWithAddedOutputs": true
+  }
+}

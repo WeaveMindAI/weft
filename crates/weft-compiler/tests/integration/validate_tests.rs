@@ -3983,6 +3983,87 @@ fn a_decision_input_holding_a_file_inside_a_value_is_refused() {
     );
 }
 
+/// `custom_inputs_fit_event`: the inputs a program adds to a
+/// `SendToTrigger` are the event's fields, held at build to what the
+/// trigger it names fires with, which for a `ProgramEvent` is the ports
+/// the program declares on it. Each thing wrong is named by its field.
+#[test]
+fn an_event_a_program_sends_itself_is_held_to_its_trigger_at_build() {
+    let sending = |sender: &str| {
+        let source = format!("followUp = ProgramEvent -> (chatId: String, note: String | Null)\nd = Debug {{ data: followUp.chatId }}\n{sender}\n");
+        messages(&source).into_iter().filter(|m| m.contains("SendToTrigger 's'")).collect::<Vec<_>>()
+    };
+    let none: Vec<String> = Vec::new();
+    assert_eq!(sending("s = SendToTrigger(chatId: String) { trigger: \"followUp\", chatId: \"c1\" }"), none);
+    assert_eq!(sending("s = SendToTrigger(chatId: String, note: String) { trigger: \"followUp\", chatId: \"c1\", note: \"n\" }"), none);
+    let one = |sender: &str| {
+        let said = sending(sender);
+        assert_eq!(said.len(), 1, "{said:?}");
+        said[0].clone()
+    };
+    let missing = one("s = SendToTrigger(note: String) { trigger: \"followUp\", note: \"n\" }");
+    assert!(missing.contains("'chatId' (String) is missing"), "{missing}");
+    let wrong = one("s = SendToTrigger(chatId: Number) { trigger: \"followUp\", chatId: 3 }");
+    assert!(wrong.contains("'chatId' is Number, and it takes String"), "{wrong}");
+    let unknown = one("s = SendToTrigger(chatId: String, chat: String) { trigger: \"followUp\", chatId: \"c1\", chat: \"x\" }");
+    assert!(unknown.contains("'chat' is no field of it") && !unknown.contains("'chatId'"), "{unknown}");
+    let bare = one("s = SendToTrigger { trigger: \"followUp\" }");
+    assert!(bare.contains("'chatId' (String) is missing"), "{bare}");
+    // Nothing to send is fine for a trigger that needs nothing, and for
+    // one with an event of its own; every other one needs a field.
+    let to = |trigger: &str| {
+        messages(&format!("{trigger}\ns = SendToTrigger {{ trigger: \"t\" }}\n")).into_iter().filter(|m| m.contains("SendToTrigger 's'")).collect::<Vec<_>>()
+    };
+    assert_eq!(to("t = ProgramEvent"), none);
+    assert_eq!(to("t = Cron { cron: \"0 0 9 * * *\" }"), none);
+    let human = to("t = HumanTrigger");
+    assert!(human.iter().any(|m| m.contains("has no event of its own to run on")), "{human:?}");
+}
+
+/// The end-to-end test's program, and the nodes that send, date and take
+/// back an event, compile with nothing said against them.
+#[test]
+fn a_program_that_sends_dates_and_cancels_its_own_events_compiles() {
+    let e2e = include_str!("../../../weft-e2e/fixtures/sent_events/src/main.weft").replace("__E2E_PATH__", "sent");
+    assert_eq!(messages(&e2e), Vec::<String>::new());
+    let reminder = "\
+        followUp = ProgramEvent -> (chatId: String)\n\
+        seen = Debug { data: followUp.chatId }\n\
+        remind = SendToTrigger(chatId: String) { trigger: \"followUp\", chatId: \"c1\", at: \"2026-09-03T09:00:00Z\", key: \"chat-1\" }\n\
+        drop = CancelSend { trigger: \"followUp\", key: \"chat-1\" }\n\
+        was = Debug { data: drop.wasWaiting }\n";
+    assert_eq!(messages(reminder), Vec::<String>::new());
+    assert!(messages("c = CancelSend { trigger: \"nobody\", key: \"k\" }\n").iter().any(|m| m.contains("no trigger of this program")));
+}
+
+/// A `SendToTrigger` names a trigger of the program that has no caller
+/// waiting on it, and one that waits for a date has a key.
+#[test]
+fn a_send_to_what_takes_no_event_is_refused_at_build() {
+    let said = |source: &str| messages(source).into_iter().filter(|m| m.contains("SendToTrigger 's'")).collect::<Vec<_>>();
+    let nobody = said("s = SendToTrigger { trigger: \"nobody\" }\n");
+    assert!(nobody.iter().any(|m| m.contains("no trigger of this program")), "{nobody:?}");
+    let route = said("hook = Route { path: \"hook\", auth: \"none\" }\nr = Reply { body: \"x\" }\nr._should_flow = hook.method\ns = SendToTrigger { trigger: \"hook\" }\n");
+    assert!(route.iter().any(|m| m.contains("whose caller waits")), "{route:?}");
+    let tick = "tick = Cron { cron: \"0 9 * * *\" }\nd = Debug { data: tick.scheduledTime }\n";
+    assert_eq!(said(&format!("{tick}s = SendToTrigger {{ trigger: \"tick\" }}\n")), Vec::<String>::new(), "run now");
+    let keyless = said(&format!("{tick}s = SendToTrigger {{ trigger: \"tick\", at: \"2026-09-03T09:00:00Z\" }}\n"));
+    assert!(keyless.iter().any(|m| m.contains("with no `key`")), "{keyless:?}");
+    let dateless = said(&format!("{tick}s = SendToTrigger {{ trigger: \"tick\", key: \"k\" }}\n"));
+    assert!(dateless.iter().any(|m| m.contains("a `key` and no `at`")), "{dateless:?}");
+}
+
+/// A `ProgramEvent` output that only means something inside its run (a
+/// bus) is refused: no event can carry one.
+#[test]
+fn a_program_event_with_an_output_no_event_carries_is_refused() {
+    use weft_compiler::weft_compiler::IncludeMode;
+    let source = "followUp = ProgramEvent -> (talk: Bus)\nd = Debug { data: followUp.talk }\n";
+    let mut project = crate::rig::compile_with_mode(source, uuid::Uuid::new_v4(), CompileFs::none(), IncludeMode::Full, COMPONENT).expect("compile ok");
+    let said = format!("{:?}", enrich(&mut project, stdlib()).expect_err("no event carries a bus"));
+    assert!(said.contains("output 'talk' is a") && said.contains("an event cannot carry one"), "{said}");
+}
+
 /// `per_instance`: a route that reads an instance's value would need
 /// one public address per instance, so it is refused naming the node
 /// that made it per instance and the way that works. A shared route is

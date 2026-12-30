@@ -69,6 +69,8 @@ pub mod provider_events;
 pub mod live_connection;
 #[cfg(feature = "runtime")]
 pub mod folder_watch;
+#[cfg(feature = "runtime")]
+pub mod program_event;
 
 #[cfg(feature = "runtime")]
 pub use auth::PublicEntryAuth;
@@ -80,6 +82,8 @@ pub use timer::{Timer, TimerSpec};
 pub use form::{Answer, Answers, ChoiceOption, ConfigForm, Form, FormField, FormSchema};
 #[cfg(feature = "runtime")]
 pub use sse_subscribe::SseSubscribe;
+#[cfg(feature = "runtime")]
+pub use program_event::ProgramEvent;
 #[cfg(feature = "runtime")]
 pub use folder_watch::{FolderChange, FolderEvent, FolderWatch, NamePattern};
 #[cfg(feature = "runtime")]
@@ -463,6 +467,7 @@ mod tests {
                 "folder_watch",
                 "form",
                 "poll_endpoint",
+                "program_event",
                 "provider_events",
                 "route",
                 "socket",

@@ -641,6 +641,7 @@ fn about_the_program(cond: &Condition, node: &NodeDefinition, cx: &RuleContext, 
             .find(|output| output.name == *port)
             .is_some_and(|output| crate::weft_type::WeftType::fits_within(&output.port_type, within)),
         Condition::CustomInputsFit { one_of } => unfit_inputs(node, custom, one_of).is_empty(),
+        Condition::CustomInputsFitEvent { trigger } => event_misfits(node, custom, trigger, cx).is_empty(),
         other => unreachable!("{other:?} is a question about a value, answered by `answer`"),
     }
 }
@@ -1079,6 +1080,73 @@ fn unfit_inputs<'a>(node: &NodeDefinition, custom: &'a CustomPorts, one_of: &[cr
         .collect()
 }
 
+/// What is wrong with the inputs the source added to `node` as an event
+/// for the trigger its input `trigger` names (`custom_inputs_fit_event`),
+/// one phrase each: a field the trigger does not fire with, one of the
+/// wrong type, one it needs that is missing or may arrive empty, or no
+/// field at all for a trigger with no event of its own. Nothing when the
+/// name is a wire's or an instance's, when it names no trigger an event
+/// can go to, or when the trigger declares nothing it fires with.
+fn event_misfits(node: &NodeDefinition, custom: &CustomPorts, trigger: &str, cx: &RuleContext) -> Vec<String> {
+    use crate::weft_type::WeftType;
+    let at = Reading::Program { cx, custom };
+    let Written::Known(Some(Value::String(name))) = written(node, trigger, &at) else { return Vec::new() };
+    let Ok(crate::project::places::Named::Node(place)) = crate::project::places::named(&cx.graph, name) else { return Vec::new() };
+    let Some(target) = cx.graph.node(&place.id).filter(|n| n.features.takes_sent_events()) else { return Vec::new() };
+    if custom.inputs.is_empty() && target.features.has_own_event {
+        return Vec::new();
+    }
+    let nothing_to_run_on = || match custom.inputs.is_empty() {
+        true => vec!["it carries no field, and the trigger has no event of its own to run on".to_string()],
+        false => Vec::new(),
+    };
+    let fields = match crate::node::fire_payload_type(&target.fires_with) {
+        Ok(Some(WeftType::Record { fields, .. })) => fields,
+        // Its outputs are its event's fields, and it has none.
+        _ if target.features.fires_with_added_outputs => Vec::new(),
+        _ => return nothing_to_run_on(),
+    };
+    let mut wrong = Vec::new();
+    for name in &custom.inputs {
+        let Some(input) = node.inputs.iter().find(|input| input.name == *name) else { continue };
+        let Some(field) = fields.iter().find(|field| field.name == *name) else {
+            wrong.push(format!("'{name}' is no field of it"));
+            continue;
+        };
+        // A field that may be left out takes nothing at all, so a value
+        // that may be null fits it.
+        let sent = if field.optional { input.port_type.without_null() } else { input.port_type.clone() };
+        if !WeftType::is_compatible(&sent, &field.ty) {
+            wrong.push(format!("'{name}' is {}, and it takes {}", input.port_type, field.ty));
+        } else if !field.optional && !input.required && !always_filled(node, name, cx) {
+            wrong.push(format!("'{name}' may arrive empty, and it always needs one"));
+        }
+    }
+    for field in fields.iter().filter(|field| !field.optional && !custom.inputs.contains(&field.name)) {
+        // A field named like one of the node's own settings can never be
+        // added, whatever the program writes.
+        wrong.push(match node.inputs.iter().any(|input| input.name == field.name) {
+            true => format!("'{}' ({}) is missing, and '{0}' here is this node's own setting: rename the trigger's field", field.name, field.ty),
+            false => format!("'{}' ({}) is missing", field.name, field.ty),
+        });
+    }
+    // Every field may be left out, and still something has to be sent. A
+    // trigger whose fields the program declares takes an empty event.
+    if wrong.is_empty() && !target.features.fires_with_added_outputs {
+        return nothing_to_run_on();
+    }
+    wrong
+}
+
+/// Whether the node only fires with something on the added input `port`:
+/// a wire it does not run without, or a written value.
+fn always_filled(node: &NodeDefinition, port: &str, cx: &RuleContext) -> bool {
+    match has_incoming_edge(node, &cx.graph, port) {
+        true => !wired_may_arrive_empty(node, port),
+        false => literal_fills(node, port) && !crate::instance::may_stay_empty(node, port),
+    }
+}
+
 /// The names in `value` (a String, each String of a list, or each key
 /// of an object) that are not what `named` asks for (`input_names`).
 fn misnamed(value: Option<&Value>, project: &ProjectDefinition, named: Named) -> Vec<String> {
@@ -1093,14 +1161,16 @@ fn misnamed(value: Option<&Value>, project: &ProjectDefinition, named: Named) ->
         _ => None,
     };
     let fits = |spelled: &str| match named {
-        Named::Node { role, per_instance } => {
+        Named::Node { role, per_instance, takes_events } => {
             let Some((found, place)) = node_at(spelled) else { return false };
             let role_fits = match role {
                 None => true,
                 Some(NodeRole::Infra) => crate::project::infra_place_spellings(project).contains_key(spelled),
                 Some(NodeRole::Trigger) => found.features.is_trigger,
             };
-            role_fits && per_instance.is_none_or(|wanted| found.per_instance_at(&place.path).is_some() == wanted)
+            role_fits
+                && takes_events.is_none_or(|wanted| found.features.takes_sent_events() == wanted)
+                && per_instance.is_none_or(|wanted| found.per_instance_at(&place.path).is_some() == wanted)
         }
         // `node.field` split at its last dot, the way the runtime reads it:
         // the node may be spelled through its call sites (`one.send.model`).
@@ -1150,7 +1220,8 @@ fn refused_name(name: &str, cx: &RuleContext, named: Named) -> String {
 
 /// Every name `cond`'s `input_names` conditions refuse on `node`, read
 /// through `at`, and every added input its `custom_inputs_fit` conditions
-/// refuse (`{names}`), walked through the combinators.
+/// refuse, and what its `custom_inputs_fit_event` conditions find wrong
+/// (`{names}`), walked through the combinators.
 fn collect_names(cond: &Condition, node: &NodeDefinition, at: &Reading, cx: &RuleContext, names: &mut Vec<String>) {
     match cond {
         Condition::InputNames { port, names: named } => {
@@ -1161,6 +1232,11 @@ fn collect_names(cond: &Condition, node: &NodeDefinition, at: &Reading, cx: &Rul
         Condition::CustomInputsFit { one_of } => {
             if let Reading::Program { custom, .. } = at {
                 names.extend(unfit_inputs(node, custom, one_of).into_iter().map(|name| format!("'{name}'")));
+            }
+        }
+        Condition::CustomInputsFitEvent { trigger } => {
+            if let Reading::Program { custom, .. } = at {
+                names.extend(event_misfits(node, custom, trigger, cx));
             }
         }
         Condition::All { of } | Condition::Any { of } => {

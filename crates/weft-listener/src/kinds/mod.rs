@@ -40,6 +40,7 @@ pub mod event_source;
 pub mod folder_watch;
 pub mod sse_subscribe;
 pub mod poll_endpoint;
+pub mod program_event;
 pub mod provider_events;
 pub mod socket_listen;
 pub mod stream_listen;
@@ -51,6 +52,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use weft_core::live::{LiveFeed, LiveItem};
@@ -344,21 +346,26 @@ pub trait KindHandler: Send + Sync {
         Ok(None)
     }
 
-    /// What this signal wakes with when a PERSON wakes it by hand
-    /// (`weft wake`), instead of waiting for whatever it waits for.
+    /// What this signal wakes with when it is woken by hand, instead of
+    /// waiting for whatever it waits for: by a person (`weft wake`), or
+    /// by the program sending its trigger an event with no payload
+    /// (`ctx.trigger(..).send(None)`). `aimed_at` is the moment the wake
+    /// was meant for: now, or the date of a dated send.
     ///
     /// `None`, the default, means this kind cannot be woken that way,
     /// and it is the honest answer for almost every kind: a form is
     /// waiting for an answer, a provider subscription for an event, and
     /// there is nothing truthful to invent in their place. A timer is
-    /// the exception, because what it is waiting for IS the passage of
-    /// time and "now" is a real value for it.
+    /// an exception, because what it is waiting for IS the passage of
+    /// time and "now" is a real value for it; a program's own event is
+    /// the other, because one may carry nothing.
     ///
     /// The payload has to be this kind's own, which is the whole reason
     /// this is a method here rather than a branch in whoever handles the
     /// request: a tier that does not own a kind's wake shape cannot mint
     /// one without owning it by accident.
-    fn wake_by_hand(&self) -> Option<Value> {
+    // SYNC: wake_by_hand <-> crates/weft-core/src/node.rs has_own_event (`features.hasOwnEvent`, for the triggers of a kind that answers here)
+    fn wake_by_hand(&self, _aimed_at: DateTime<Utc>) -> Option<Value> {
         None
     }
 
@@ -1547,21 +1554,22 @@ pub async fn room_made(state: &crate::ListenerState, token: &str) -> Result<()> 
     state.alarm.set(signal_wake(&row.token, row.generation, 0, now_ms, serde_json::to_value(body)?)).await
 }
 
-/// What a held signal wakes with when a person wakes it by hand.
+/// What a held signal wakes with when it is woken by hand, at `aimed_at`
+/// ([`KindHandler::wake_by_hand`]).
 ///
 /// `Ok(None)` is a real answer: the kind cannot be woken that way, and
 /// whoever asked should say so rather than invent a payload. An unknown
 /// token is an error: the caller read the signal's row a moment ago.
-pub async fn wake_by_hand(state: &crate::ListenerState, token: &str) -> Result<Option<Value>> {
+pub async fn wake_by_hand(state: &crate::ListenerState, token: &str, aimed_at: DateTime<Utc>) -> Result<Option<Value>> {
     let signal = crate::registry::held(state, token)
         .await?
         .ok_or_else(|| anyhow::anyhow!("unknown token: {token}"))?;
-    hand_wake_payload(&signal)
+    hand_wake_payload(&signal, aimed_at)
 }
 
 /// [`wake_by_hand`] for a signal already in hand.
-fn hand_wake_payload(signal: &RegisteredSignal) -> Result<Option<Value>> {
-    Ok(handler_or_err(&signal.spec.kind)?.wake_by_hand())
+fn hand_wake_payload(signal: &RegisteredSignal, aimed_at: DateTime<Utc>) -> Result<Option<Value>> {
+    Ok(handler_or_err(&signal.spec.kind)?.wake_by_hand(aimed_at))
 }
 
 /// Which of `tokens` this verified provider push feeds, and with what.
@@ -2278,22 +2286,27 @@ mod tests {
         assert!(got.is_empty(), "a timer is not fed by a provider push, whatever its config says");
     }
 
-    /// A timer is the one kind a person can wake by hand, because what
-    /// it waits for is the clock and "now" is true for it. The payload
-    /// is the kind's own, and it is the same two fields a real tick
-    /// carries, so the node cannot tell the two apart and does not have
-    /// to.
+    /// A timer can be woken by hand, because what it waits for is the
+    /// clock and "now" is true for it. The payload is the kind's own, and
+    /// it is the same two fields a real tick carries, so the node cannot
+    /// tell the two apart and does not have to. A wake planned for a date
+    /// that comes late says both.
     #[test]
-    fn a_timer_is_the_kind_that_can_be_woken_by_hand() {
+    fn a_timer_can_be_woken_by_hand() {
         let registry = holding(&[("tok", registered("timer", serde_json::json!({}), vec![]))]);
-        let payload = hand_wake_payload(&registry[0].1)
+        let now = Utc::now();
+        let planned = now - chrono::Duration::hours(1);
+        let late = hand_wake_payload(&registry[0].1, planned).unwrap().unwrap();
+        assert_eq!(late["scheduledTime"], planned.to_rfc3339());
+        assert_ne!(late["actualTime"], late["scheduledTime"]);
+        let payload = hand_wake_payload(&registry[0].1, now + chrono::Duration::seconds(5))
             .expect("the kind is known")
             .expect("a timer can be woken");
         assert!(payload["scheduledTime"].is_string(), "{payload}");
         assert!(payload["actualTime"].is_string(), "{payload}");
         assert_eq!(
             payload["scheduledTime"], payload["actualTime"],
-            "a hand wake was aimed at this moment, so there is no gap to report"
+            "a wake that did not come late has no gap to report"
         );
     }
 
@@ -2303,7 +2316,7 @@ mod tests {
     fn a_kind_with_no_truthful_stand_in_cannot_be_woken() {
         for kind in ["form", "provider_events", "poll_endpoint", "route", "socket"] {
             let registry = holding(&[("tok", registered(kind, serde_json::json!({}), vec![]))]);
-            let answer = hand_wake_payload(&registry[0].1).expect("the kind is known");
+            let answer = hand_wake_payload(&registry[0].1, Utc::now()).expect("the kind is known");
             assert!(answer.is_none(), "{kind} has nothing to wake with");
         }
     }

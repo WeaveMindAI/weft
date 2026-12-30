@@ -127,7 +127,9 @@ impl ProgramCall {
     pub fn names_its_result(&self) -> bool {
         matches!(
             self,
-            ProgramCall::Runs(runs::RunCall::Start { .. }) | ProgramCall::Project(project::ProjectCall::Declare { .. })
+            ProgramCall::Runs(runs::RunCall::Start { .. })
+                | ProgramCall::Project(project::ProjectCall::Declare { .. })
+                | ProgramCall::Triggers(triggers::TriggerCall::Send { .. } | triggers::TriggerCall::SendAt { .. })
         )
     }
 
@@ -320,6 +322,9 @@ pub struct InstanceHoldings {
     pub copies: Vec<InfraCopy>,
     /// Its activations of per-instance triggers.
     pub triggers: Vec<InstanceTrigger>,
+    /// The events its runs sent a trigger for a date, and the ones sent to
+    /// its own copy of one, still waiting.
+    pub dated_events: u32,
     /// When its latest run started (unix seconds); `None` when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_unix: Option<i64>,
@@ -327,7 +332,7 @@ pub struct InstanceHoldings {
 
 impl InstanceHoldings {
     fn empty(instance: InstanceId) -> Self {
-        Self { instance, values: 0, connections: 0, tokens: 0, copies: Vec::new(), triggers: Vec::new(), last_run_unix: None }
+        Self { instance, values: 0, connections: 0, tokens: 0, copies: Vec::new(), triggers: Vec::new(), dated_events: 0, last_run_unix: None }
     }
 
     /// One entry per instance that appears in any of the sources, sorted by
@@ -339,6 +344,7 @@ impl InstanceHoldings {
         tokens: Vec<(InstanceId, u32)>,
         copies: Vec<InfraCopy>,
         triggers: Vec<(InstanceId, InstanceTrigger)>,
+        dated_events: Vec<(InstanceId, u32)>,
         last_runs: Vec<(InstanceId, i64)>,
     ) -> Vec<InstanceHoldings> {
         let mut by_instance = std::collections::BTreeMap::<InstanceId, InstanceHoldings>::new();
@@ -361,6 +367,9 @@ impl InstanceHoldings {
         }
         for (instance, trigger) in triggers {
             at(&mut by_instance, instance).triggers.push(trigger);
+        }
+        for (instance, n) in dated_events {
+            at(&mut by_instance, instance).dated_events += n;
         }
         for (instance, at_unix) in last_runs {
             let held = at(&mut by_instance, instance);
@@ -1043,12 +1052,14 @@ mod tests {
             // The shared copy belongs to no instance in this listing.
             vec![copy(None, crate::infra::InfraNodeStatus::Running), copy(Some("bob"), crate::infra::InfraNodeStatus::Stopped)],
             vec![(instance("cyd"), waiting.clone())],
+            vec![(instance("dee"), 4)],
             vec![(instance("ada"), 5), (instance("ada"), 9)],
         );
         let instances: Vec<&str> = merged.iter().map(|m| m.instance.as_str()).collect();
         assert_eq!(merged[0].last_run_unix, Some(9), "the latest run counts");
         assert_eq!(merged[1].last_run_unix, None);
-        assert_eq!(instances, ["ada", "bob", "cyd"]);
+        assert_eq!(instances, ["ada", "bob", "cyd", "dee"], "an instance that only has an event waiting is listed");
+        assert_eq!((merged[0].dated_events, merged[3].dated_events), (0, 4));
         assert_eq!((merged[0].values, merged[0].connections, merged[0].tokens), (3, 0, 2));
         assert!(merged[0].copies.is_empty() && merged[0].triggers.is_empty());
         assert_eq!(merged[1].connections, 1);
@@ -1059,7 +1070,7 @@ mod tests {
 
     #[test]
     fn holdings_of_no_instance_merge_to_nothing() {
-        assert!(InstanceHoldings::merge(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()).is_empty());
+        assert!(InstanceHoldings::merge(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()).is_empty());
     }
 
     #[test]

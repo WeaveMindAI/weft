@@ -30,6 +30,9 @@ pub enum InstanceCall {
     /// Forget everything an instance provides (what wiping an instance does),
     /// re-arming its live triggers that read any of it.
     ValuesForget { instance: InstanceId },
+    /// Drop the dated events the instance's runs sent and the ones sent to
+    /// its copies of a trigger (what wiping an instance does).
+    SendsForget { instance: InstanceId },
     /// Every instance weft holds anything for in the project, with what it
     /// holds ([`super::InstanceHoldings`]).
     List,
@@ -44,6 +47,7 @@ impl InstanceCall {
         "weft.values.get",
         "weft.values.change",
         "weft.values.forget",
+        "weft.sends.forget",
         "weft.instances.list",
         "weft.tokens.revoke",
     ];
@@ -55,6 +59,7 @@ impl InstanceCall {
             InstanceCall::ValuesGet { .. } => "weft.values.get",
             InstanceCall::ValuesChange { .. } => "weft.values.change",
             InstanceCall::ValuesForget { .. } => "weft.values.forget",
+            InstanceCall::SendsForget { .. } => "weft.sends.forget",
             InstanceCall::List => "weft.instances.list",
             InstanceCall::TokensRevoke { .. } => "weft.tokens.revoke",
         }

@@ -384,10 +384,15 @@ pub struct RoomMadeRequest {
     pub token: String,
 }
 
-/// Body for `/wake_by_hand`: which signal a person is waking.
+/// Body for `/wake_by_hand`: which signal a person, or the program
+/// itself, is waking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WakeByHandRequest {
     pub token: String,
+    /// The moment the wake was meant for, when it was planned (a dated
+    /// send). `None`: now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aimed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// What that signal wakes with, or `None` when its kind cannot be woken

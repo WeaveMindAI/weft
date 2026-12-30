@@ -307,14 +307,40 @@ pub struct GoneHolding {
     pub trigger: String,
     pub owner: Owner,
     pub held: crate::projects::HeldWork,
+    /// The dated events the program sent it that wait for their date: once
+    /// it is down for good, each is dropped as its date comes.
+    #[serde(default, skip_serializing_if = "crate::activation::none_wait")]
+    pub dated: u64,
+}
+
+fn none_wait(dated: &u64) -> bool {
+    *dated == 0
 }
 
 impl GoneHolding {
+    /// Trigger `key`, with what it holds. `None` when that is nothing.
+    pub fn of(key: &ActivationKey, held: crate::projects::HeldWork, dated: u64) -> Option<Self> {
+        (!held.is_empty() || dated > 0).then(|| Self { trigger: key.trigger.clone(), owner: key.owner.clone(), held, dated })
+    }
+
+    /// What it holds, as a person reads it.
+    fn describe(&self) -> String {
+        let dated = match self.dated {
+            0 => return self.held.describe(),
+            1 => "1 dated event".to_string(),
+            n => format!("{n} dated events"),
+        };
+        match self.held.is_empty() {
+            true => dated,
+            false => format!("{} and {dated}", self.held.describe()),
+        }
+    }
+
     /// Each with what it holds, as a person reads them: `'old' (2 arrivals);
     /// 'inbox' of instance 'ada' (1 paused run)`.
     pub fn list_words(gone: &[GoneHolding]) -> String {
         gone.iter()
-            .map(|g| format!("{} ({})", ActivationKey::new(g.trigger.clone(), g.owner.clone()), g.held.describe()))
+            .map(|g| format!("{} ({})", ActivationKey::new(g.trigger.clone(), g.owner.clone()), g.describe()))
             .collect::<Vec<_>>()
             .join("; ")
     }

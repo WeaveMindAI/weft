@@ -178,6 +178,15 @@ off, `weft maintenance on`) it catches up from where it left off. A caller waiti
 whatever the door, it is answered `503` with a `Retry-After` at once, and a
 client that retries gets through once the trigger is back.
 
+An event the program sent one of its triggers [for a later
+date](../nodes/ctx.md#sending-an-event-to-a-trigger) is not held work while it
+waits for that date, so it is not counted in what the command prints. It stays
+through a take-down, and if its date comes while weft has the trigger down
+(maintenance, its infra, a resync) it waits for the trigger to be back. If you
+turned the trigger off, before that date or while the event waits, the door
+decides like for any other event. `--held drop`
+deletes it, on `weft activate` as well.
+
 weft never asks you these: the command does what the flags say, then prints
 what it did. Each event or call the door held counts as an arrival, and an
 answer held for a waiting run is counted with that run:
@@ -313,8 +322,9 @@ each try if it does not.
 **If you deleted a trigger from the source**, the resync takes it down for
 good, with the same three answers. It does this only when every file compiles,
 since a file that does not could be the one the trigger is in. If that trigger
-still holds arrivals or paused runs, there is nothing left to run them, so the
-resync refuses before it takes anything down:
+still holds arrivals, paused runs or events the program sent it for a later
+date, there is nothing left to run them, so the resync refuses before it takes
+anything down:
 
 ```text
 the program no longer has these triggers, and they still hold work: 'old' (2 arrivals and 1 paused run). That work can only go through the trigger it came in on.

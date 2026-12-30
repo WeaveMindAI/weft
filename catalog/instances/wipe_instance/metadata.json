@@ -1,7 +1,7 @@
 {
   "type": "WipeInstance",
   "label": "Wipe instance",
-  "description": "Remove everything one instance has: its triggers (wiped, runs cancelled), its copies of the infra nodes in `infra` (every disk, `keepOnTerminate` ones too), its `@instance_filled` values, connections, tokens, files and runs. Run it again to finish a wipe that stopped part way.",
+  "description": "Remove everything one instance has: its triggers (wiped, runs cancelled), its copies of the infra nodes in `infra` (every disk, `keepOnTerminate` ones too), its `@instance_filled` values, connections, tokens, files, the events its runs sent that have not started a run yet, and its runs. Run it again to finish a wipe that stopped part way.",
   "tags": [
     "instances",
     "wipe",

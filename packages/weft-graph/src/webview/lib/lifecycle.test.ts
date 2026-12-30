@@ -181,6 +181,15 @@ describe('the badges', () => {
 			shared: { state: 'on', on: true, mode: 'active', dropped: { count: 3, lastReason: "package 'relay' didn't compile" } },
 		});
 		expect(dropping).toMatchObject({ label: 'dropping', tone: 'warn' });
+		const dated = triggerBadge({
+			node: 'followUp',
+			perInstance: false,
+			shared: { state: 'off', on: false, mode: 'refuse', dated: { count: 1, nextUnix: 1_767_000_000, due: 2 }, datedDropped: { count: 2, lastUnix: 1_767_000_000, why: 'it was off' } },
+			copies: [],
+			dependsOn: [],
+		});
+		expect(dated.detail).toContain('1 dated event waiting, for 2025-12-29 09:20 UTC; 2 dated events waiting for the trigger to be back');
+		expect(dated.detail).toContain('2 dated events dropped, the last on 2025-12-29 09:20 UTC, because: it was off');
 		expect(dropping.detail).toContain("3 fires or calls dropped in the last minute or two (refused before any run started), the last because: package 'relay' didn't compile");
 		const perInstance = triggerBadge({
 			node: 'inbox',

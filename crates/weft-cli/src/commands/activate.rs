@@ -243,6 +243,7 @@ mod tests {
             trigger: "old".into(),
             owner: Owner::Instance(InstanceId::new("ada").unwrap()),
             held: HeldWork { arrivals: 2, paused: 0 },
+            dated: 0,
         }];
         let said = super::gone_holding_note(&gone, Some("prod")).unwrap();
         assert!(said.contains("which is kept: 'old' of instance 'ada' (2 arrivals)"), "{said}");

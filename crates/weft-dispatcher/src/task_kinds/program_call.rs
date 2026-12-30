@@ -21,7 +21,8 @@
 //! anything. A run a call starts is named after the call
 //! (`weft_core::program::program_call_id`, of the task's dedup key), so
 //! the call issued again answers the run it started instead of starting
-//! another.
+//! another; an event a program sends one of its triggers is named the
+//! same way, and so is the run it starts.
 //!
 //! That is also why a call the database did not take goes back instead
 //! of failing ([`not_done`]): an action answers the install's own `503`

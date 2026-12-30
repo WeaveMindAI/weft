@@ -547,10 +547,10 @@ default.
 | `weft clean --project <id>` | That project's entire history |
 | `weft clean --build-cache` | The worker compile caches and the crates your machine compiles workers from, the node-test cache and Docker's build cache |
 | `weft files rm <space>/` | A whole space, **including files you marked to keep** |
-| `weft deactivate --held drop` (or `resync`, or an infra verb) | Everything the triggers held from an earlier time down, and the runs they started that are paused on a wait are cancelled |
+| `weft deactivate --held drop` (or `resync`, or an infra verb) | Everything the triggers held from an earlier time down, the events the program sent them for a date, and the runs they started that are paused on a wait are cancelled |
 | `weft deactivate --running cancel` (or `resync`, or an infra verb) | The runs going now, cancelled |
 | `weft maintenance on --running cancel` | Every run going now on the install, cancelled |
-| `weft activate --held drop` | Everything the triggers held while they were down, answers people sent to waiting runs included, and the runs paused on them are cancelled |
+| `weft activate --held drop` | Everything the triggers held while they were down, answers people sent to waiting runs included, the events the program sent them for a date, and the runs paused on them are cancelled |
 | `weft catalog update` | Anything you edited under `nodes/base_catalog/` |
 | `weft tangle update` | Your edits to the Tangle files the template owns |
 | `weft freeze <name>` | The previous `examples/<name>.json`, replaced whole |

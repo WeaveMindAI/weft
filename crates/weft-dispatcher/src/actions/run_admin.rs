@@ -194,7 +194,7 @@ pub async fn wake(state: &DispatcherState, actor: &Actor, run_id: RunId, node: &
     // so the listener is asked. A kind that cannot be woken by hand
     // answers with nothing, and the refusal below names the kind without
     // this tier ever knowing one.
-    let payload = state.listener.wake_by_hand(&wait.token).await.map_err(failed("ask what it wakes with"))?;
+    let payload = state.listener.wake_by_hand(&wait.token, None).await.map_err(failed("ask what it wakes with"))?;
     let payload = woken_with(&wait, payload)?;
     crate::api::signal::fire_registered_signal(state, &wait.token, payload, uuid::Uuid::new_v4()).await
 }

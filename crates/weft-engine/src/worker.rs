@@ -1843,7 +1843,7 @@ impl Worker {
         on: weft_core::door_fire::WaitsOn,
     ) -> Result<weft_core::door_fire::Fired, Response> {
         use weft_core::door_fire::Fired;
-        let parked = weft_task_wire::parked_fires::waiting(fire.fire_id, fire.payload.clone(), fire.caller.clone(), fire.attempts, on, &reason);
+        let parked = weft_task_wire::parked_fires::waiting(fire.fire_id, fire.payload.clone(), fire.caller.clone(), fire.sender_instance.clone(), fire.attempts, on, &reason);
         let parked = self.door.broker().park_fire(&fire.token, &parked, fire.held_by.as_deref()).await.map_err(|e| {
             tracing::error!(target: "weft_engine::door", token = %fire.token, error = %format!("{e:#}"), "a fire could not be put in its trigger's queue");
             (StatusCode::SERVICE_UNAVAILABLE, "the fire could not be queued; try again in a moment").into_response()
@@ -2047,6 +2047,7 @@ mod tests {
             fire_id: uuid::Uuid::from_u128(7),
             payload: serde_json::json!({ "tick": 1 }),
             caller: None,
+            sender_instance: Some(weft_core::instance::InstanceId::new("ada").unwrap()),
             held_by: None,
             attempts: 0,
             released: false,
@@ -2078,6 +2079,7 @@ mod tests {
         assert_eq!(parked.len(), 1);
         assert_eq!(parked[0].0, "t1");
         assert_eq!(parked[0].1.fire_id, uuid::Uuid::from_u128(7), "the fire keeps its id: it starts the same run later");
+        assert_eq!(parked[0].1.sender_instance, a_fire("t1").sender_instance, "and whose run sent it, for a wipe of that instance");
     }
 
     #[tokio::test]

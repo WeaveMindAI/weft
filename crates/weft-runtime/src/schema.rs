@@ -51,8 +51,8 @@ pub fn groups() -> Vec<&'static SchemaGroup> {
 /// - Columns that are no one type: `signal.kind_state` (each listener
 ///   kind keeps its own keys there), `alarm.body` (the body of whichever
 ///   route the wake calls), `infra_event.payload` (a type chosen by the
-///   row's `kind`), `signal.auth_config`, `parked_fire.payload` (a
-///   trigger's event as it came). Registering one means one document per
+///   row's `kind`), `signal.auth_config`, `parked_fire.payload` and
+///   `dated_send.payload` (a trigger's event as it came). Registering one means one document per
 ///   kind, the day one of those shapes changes.
 /// - Plain maps and lists of strings (`access_grant.value_names`,
 ///   `granted_scopes`, `project_definition.infra_places`), and values a

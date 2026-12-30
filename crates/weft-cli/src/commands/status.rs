@@ -455,9 +455,15 @@ fn trigger_lines(entry: &weft_core::projects::TriggerEntry) -> Vec<String> {
         let held = if copy.held.is_empty() { String::new() } else { format!(", holding {}", copy.held.describe()) };
         let version = copy.version.as_deref().map(|v| format!(", version {}", super::versions::short(v))).unwrap_or_default();
         let waiting = copy.waiting.as_ref().map(waiting_words).unwrap_or_default();
+        let dated = copy.dated.as_ref().map(|dated| format!("; {}", dated.describe())).unwrap_or_default();
+        let dated_dropped = copy
+            .dated_dropped
+            .as_ref()
+            .map(|dropped| format!("; {} (shown until you run `weft activate` or `weft deactivate` on this trigger)", dropped.describe()))
+            .unwrap_or_default();
         let dropped = copy.dropped.as_ref().map(|dropped| format!("; {}", dropped.describe())).unwrap_or_default();
         let missed = copy.missed.as_ref().map(|missed| format!("; {}", missed.describe())).unwrap_or_default();
-        format!("{state}{held_back}{held}{version}{waiting}{dropped}{missed}")
+        format!("{state}{held_back}{held}{version}{waiting}{dated}{dated_dropped}{dropped}{missed}")
     };
     let mut lines = Vec::new();
     match &entry.shared {
@@ -552,7 +558,7 @@ mod tests {
     use weft_core::projects::{HeldWork, TriggerCopy, TriggerEntry, TriggerState};
 
     fn copy(instance: Option<&str>, state: TriggerState, mode: ActivationMode) -> TriggerCopy {
-        TriggerCopy { instance: instance.map(|i| InstanceId::new(i).unwrap()), state, mode, down_with: None, held_back: None, held: HeldWork::default(), waiting: None, version: None, progress: None, dropped: None, missed: None }
+        TriggerCopy { instance: instance.map(|i| InstanceId::new(i).unwrap()), state, mode, down_with: None, held_back: None, held: HeldWork::default(), waiting: None, dated: None, dated_dropped: None, version: None, progress: None, dropped: None, missed: None }
     }
 
     /// An infra copy's line says whether it is behind the source, or an
@@ -661,6 +667,50 @@ mod tests {
             super::trigger_lines(&inbox),
             ["inbox: on; may have missed events since 2025-12-29 09:20 UTC, and went on from there: the service numbers its items afresh"]
         );
+    }
+
+    /// Events the program sent for a later date are said with the next
+    /// one's date, and the ones whose date came while it was down apart.
+    #[test]
+    fn a_trigger_with_dated_events_waiting_says_how_many_and_the_next_date() {
+        let follow_up = |count, due| TriggerEntry {
+            node: "followUp".into(),
+            per_instance: false,
+            gone: false,
+            shared: Some(TriggerCopy {
+                dated: Some(weft_core::projects::DatedEvents { count, next_unix: (count > 0).then_some(1_767_000_000), due }),
+                ..copy(None, TriggerState::On, ActivationMode::Active)
+            }),
+            copies: Vec::new(),
+            depends_on: Vec::new(),
+        };
+        assert_eq!(super::trigger_lines(&follow_up(1, 0)), ["followUp: on; 1 dated event waiting, for 2025-12-29 09:20 UTC"]);
+        assert_eq!(super::trigger_lines(&follow_up(3, 0)), ["followUp: on; 3 dated events waiting, the next for 2025-12-29 09:20 UTC"]);
+        assert_eq!(super::trigger_lines(&follow_up(0, 1)), ["followUp: on; 1 dated event waiting for the trigger to be back"]);
+        assert_eq!(
+            super::trigger_lines(&follow_up(1, 2)),
+            ["followUp: on; 1 dated event waiting, for 2025-12-29 09:20 UTC; 2 dated events waiting for the trigger to be back"]
+        );
+    }
+
+    /// Dated events dropped while nobody looked are said with how many,
+    /// when, why, and what clears the line.
+    #[test]
+    fn a_trigger_whose_dated_events_were_dropped_says_so_until_it_is_cleared() {
+        let follow_up = TriggerEntry {
+            node: "followUp".into(),
+            per_instance: false,
+            gone: false,
+            shared: Some(TriggerCopy {
+                dated_dropped: Some(weft_core::projects::DatedDropped { count: 2, last_unix: 1_767_000_000, why: "trigger 'followUp' was off".into() }),
+                ..copy(None, TriggerState::Off, ActivationMode::Registered)
+            }),
+            copies: Vec::new(),
+            depends_on: Vec::new(),
+        };
+        let lines = super::trigger_lines(&follow_up);
+        assert!(lines[0].starts_with("followUp: off; 2 dated events dropped, the last on 2025-12-29 09:20 UTC, because: trigger 'followUp' was off"), "{lines:?}");
+        assert!(lines[0].contains("until you run `weft activate` or `weft deactivate` on this trigger"), "{lines:?}");
     }
 
     /// A trigger whose door dropped fires says how many, and why the last

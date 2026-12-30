@@ -388,6 +388,15 @@ impl ResyncPlan {
         self.removed.iter().flat_map(of).collect()
     }
 
+    /// Whether `key` is down for this resync alone and may be on again: it
+    /// took it down and has yet to bring it back, or it shut its door to
+    /// look at what it holds, which opens again if the resync ends there.
+    pub fn brings_back(&self, key: &ActivationKey) -> bool {
+        self.given_up.is_none()
+            && (self.remaining().iter().any(|owner| owner.owner == key.owner && owner.down.contains(&key.trigger))
+                || self.shut.iter().any(|door| door.key() == *key))
+    }
+
     /// What its task answers once every owner is back.
     fn answer(self) -> weft_core::deactivation::ResyncResponse {
         let keys: Vec<ActivationKey> = self.owners.iter().flat_map(|owner| owner.keys(&owner.down)).collect();
@@ -1773,6 +1782,32 @@ mod db_tests {
         let old = state.activations.list(id).await.unwrap().remove(0);
         let held = state.pg_pool.scalar("SELECT COUNT(*) FROM parked_fire WHERE token = $1", &[&TOKEN]).await.unwrap();
         (old.lifecycle.status, old.lifecycle.accepting_fires, held)
+    }
+
+    /// A dated event waiting for a removed trigger is work it holds: the
+    /// resync refuses to take it down, and one whose date came while the
+    /// door was shut is delivered once the door is open again.
+    #[weft_db_macros::test]
+    async fn a_dated_event_of_a_removed_trigger_is_work_it_holds(pool: Pool) {
+        use weft_core::take_down::Held;
+        let (state, id, mut plan, progress) = resyncing_without_old(&pool, Held::Keep).await;
+        pool.execute(
+            "INSERT INTO dated_send (project_id, trigger, instance_id, sender_instance_id, key, at_ms, sent_ms, look_unix, payload, fire_id) \
+             VALUES ($1, 'old', '', '', 'k', 0, 0, 0, '{}', $2)",
+            &[&id, &uuid::Uuid::new_v4()],
+        )
+        .await
+        .unwrap();
+        let old = ActivationKey::new("old", Owner::Shared);
+        assert!(crate::api::project::resync_shut_removed(&state, id, &mut plan).await.is_ok());
+        crate::sent_events::queue_due(&state).await.unwrap();
+        let waiting = || async { crate::sent_events::waiting_by_activation(&pool, id).await.unwrap().remove(&old) };
+        assert_eq!(waiting().await.expect("not dropped").due, 1, "it waits for the door");
+
+        let Err(Halt::Aborted(why)) = settle_removed(&state, id, &mut plan, &progress).await else { panic!("it holds an event, so the resync ends") };
+        assert!(why.contains("'old' (1 dated event)"), "{why}");
+        assert_eq!(old_stands(&state, id).await.0, ProjectStatus::Active);
+        assert_eq!(waiting().await.expect("still there").count, 1, "looked at again now that the door is open");
     }
 
     /// Work that reached a removed trigger after the resync's first check

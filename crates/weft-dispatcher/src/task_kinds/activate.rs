@@ -171,7 +171,7 @@ impl TaskExecutor<DispatcherState> for ActivateExecutor {
         let id = task.project_id.ok_or_else(|| anyhow::anyhow!("an activate task names no project"))?;
         let ActivatePayload { request, asker } = serde_json::from_value(task.payload.clone())?;
         let ended = match asker {
-            TaskAsker::Outside => crate::actions::triggers::activate_checked(state, id, request).await,
+            TaskAsker::Outside => crate::actions::triggers::activate_for_a_person(state, id, request).await,
             TaskAsker::InfraBack => crate::api::project::activate_with(state, id, request, ActivateAsker::InfraBack).await.map(|answer| answer.0),
             TaskAsker::Rearm { change } => {
                 let store = change.as_ref().map(|change| crate::activation_store::ValuesStore {
@@ -547,7 +547,7 @@ mod db_tests {
         assert_eq!(answer.turned_on.iter().flat_map(|owned| &owned.triggers).collect::<Vec<_>>(), ["entry"]);
         assert_eq!(answer.gone_on, [weft_core::activation::OwnerTriggers { owner: Owner::Shared, triggers: vec!["old".into()] }]);
         let held = weft_core::projects::HeldWork { arrivals: 1, paused: 0 };
-        assert_eq!(answer.gone_holding, [weft_core::activation::GoneHolding { trigger: "old".into(), owner: Owner::Shared, held }]);
+        assert_eq!(answer.gone_holding, [weft_core::activation::GoneHolding { trigger: "old".into(), owner: Owner::Shared, held, dated: 0 }]);
         assert!(state.registrations.signal_get("old-tok").await.unwrap().is_some());
         let left: i64 = pool.scalar("SELECT COUNT(*) FROM parked_fire WHERE token = 'old-tok'", &[]).await.unwrap();
         assert_eq!(left, 1, "the work is still there");

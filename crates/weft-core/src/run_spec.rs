@@ -1133,7 +1133,7 @@ pub fn resolve_seeded(spec: &RunSpec, project: &ProjectDefinition, saved: &crate
         // this is the same check, early, where the author is still
         // looking at the command they typed.
         if let Some(node) = g.node(&fire.id) {
-            if let Err(why) = crate::node::check_fire_payload(&node.fires_with, Some(payload)) {
+            if let Err(why) = crate::node::check_event(node, payload) {
                 refusal.errors.push(format!("--fire {}: {why}", crate::project::address_of(project, &fire.id, &fire.path)));
             }
         }

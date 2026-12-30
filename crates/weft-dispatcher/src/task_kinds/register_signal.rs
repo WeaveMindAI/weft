@@ -1580,7 +1580,8 @@ pub(crate) mod db_tests {
         dispatcher_beside(pool, FakeListener::on(SignalSurface::Internal)).await
     }
 
-    /// A dispatcher on `pool`, beside `fake`.
+    /// A dispatcher on `pool`, beside `fake`, whose signals have an event of
+    /// their own for a planned moment alone (`{ "scheduledTime": <moment> }`).
     pub(crate) async fn dispatcher_beside(pool: &Pool, fake: Arc<FakeListener>) -> DispatcherState {
         use weft_platform_traits as p;
         weft_task_store::db::testing::with_groups(pool, crate::app::DISPATCHER_GROUPS).await;
@@ -1611,6 +1612,14 @@ pub(crate) mod db_tests {
                         true => Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "it is down")),
                         false => Ok(axum::Json(json!({}))),
                     }
+                }),
+            )
+            .route(
+                "/wake_by_hand",
+                axum::routing::post(|axum::Json(asked): axum::Json<weft_core::signal::listener_protocol::WakeByHandRequest>| async move {
+                    axum::Json(weft_core::signal::listener_protocol::WakeByHandResponse {
+                        payload: asked.aimed_at.map(|at| json!({ "scheduledTime": at })),
+                    })
                 }),
             );
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

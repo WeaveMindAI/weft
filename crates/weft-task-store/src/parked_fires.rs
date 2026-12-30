@@ -9,9 +9,10 @@
 
 use serde_json::Value;
 use weft_core::door_fire::UnclockedWait;
+use weft_core::instance::InstanceId;
 use weft_task_wire::parked_fires::{answer_row, stored_answer, Turn, Waiting, WaitsFor};
 
-use crate::db::{Client, FromRow, JsonText, Pool, Row};
+use crate::db::{Client, FromRow, JsonText, Pool, Row, Transaction};
 
 /// The events waiting for their trigger, one row each, first in first out
 /// per trigger (`seq`): the events a parked trigger keeps, the ones that
@@ -38,6 +39,9 @@ pub static GROUP: crate::SchemaGroup = crate::SchemaGroup {
             payload TEXT NOT NULL,
             -- Who sent it, for a trigger somebody outside calls.
             caller TEXT,
+            -- The instance whose run sent it, for an event a program sent
+            -- one of its triggers: wiping that instance deletes it.
+            sender_instance_id TEXT,
             -- How many times it waited for room to run, and the moment
             -- it may be tried again (`park_backoff_secs`).
             attempts INTEGER NOT NULL DEFAULT 0,
@@ -162,6 +166,16 @@ pub async fn park(pool: &Pool, token: &str, waiting: &Waiting, held_by: Option<&
     })
 }
 
+/// [`park`] an entry's event in the caller's transaction, beside what else
+/// has to happen with it. The caller commits, then flushes the
+/// announcement (`crate::announce::committed`); on a refusal it rolls back.
+pub async fn park_in(tx: &Transaction<'_>, token: &str, waiting: &Waiting) -> anyhow::Result<ParkAppend> {
+    Ok(match append_in(tx, token, waiting, None, false).await? {
+        Ok(_) => ParkAppend::Parked,
+        Err(refusal) => ParkAppend::Refused(refusal),
+    })
+}
+
 /// [`park`] an entry's event that the caller is handing to its worker
 /// right now, already held by the caller ([`head_hold_secs`] from the
 /// database's now), as if a drain had taken it: nobody else hands it over
@@ -181,18 +195,27 @@ pub async fn park_held(pool: &Pool, token: &str, waiting: &Waiting) -> anyhow::R
     }))
 }
 
-/// The append behind [`park`] and [`park_held`]: the new row's `seq`,
-/// whether it answers a waiting run, and its hold when `held`.
-async fn append(
-    pool: &Pool,
-    token: &str,
-    waiting: &Waiting,
-    held_by: Option<&str>,
-    held: bool,
-) -> anyhow::Result<Result<(i64, bool, Option<i64>), ParkRefusal>> {
-    use ParkRefusal::*;
+/// A new row's `seq`, whether it answers a waiting run, and its hold when
+/// it was asked for.
+type Appended = (i64, bool, Option<i64>);
+
+/// The append behind [`park`] and [`park_held`], in a transaction of its
+/// own.
+async fn append(pool: &Pool, token: &str, waiting: &Waiting, held_by: Option<&str>, held: bool) -> anyhow::Result<Result<Appended, ParkRefusal>> {
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
+    let appended = append_in(&tx, token, waiting, held_by, held).await?;
+    // A refusal commits too: a full queue counts what it kept back.
+    tx.commit().await?;
+    if appended.is_ok() {
+        crate::announce::committed(pool);
+    }
+    Ok(appended)
+}
+
+/// [`append`] in the caller's transaction.
+async fn append_in(tx: &Transaction<'_>, token: &str, waiting: &Waiting, held_by: Option<&str>, held: bool) -> anyhow::Result<Result<Appended, ParkRefusal>> {
+    use ParkRefusal::*;
     let signal: Option<(bool, bool, bool)> = tx
         .opt(
             "SELECT is_resume, ($2::text IS NULL OR (holds AND held_by = $2)), holds OR wakes_for_room \
@@ -225,15 +248,14 @@ async fn append(
         // holder has it and its kind wakes for no room) counts nothing.
         if source_is_asked {
             tx.execute("UPDATE signal SET kept_back = kept_back + 1 WHERE token = $1", &[&token]).await?;
-            tx.commit().await?;
         }
         return Ok(Err(QueueFull));
     }
     let inserted: Option<(i64, Option<i64>)> = tx
         .opt(
             &format!(
-                "INSERT INTO parked_fire (token, fire_id, payload, caller, attempts, not_before, waits_for, failures, is_resume, skipped, held_until) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11 THEN {DB_NOW} + $12 END) \
+                "INSERT INTO parked_fire (token, fire_id, payload, caller, attempts, not_before, waits_for, failures, is_resume, skipped, held_until, sender_instance_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $11 THEN {DB_NOW} + $12 END, $13) \
                  ON CONFLICT (fire_id) DO NOTHING RETURNING seq, held_until"
             ),
             &[
@@ -250,11 +272,10 @@ async fn append(
                 &waiting.skipped,
                 &held,
                 &head_hold_secs(),
+                &waiting.sender_instance.as_ref().map(InstanceId::as_str),
             ],
         )
         .await?;
-    tx.commit().await?;
-    crate::announce::committed(pool);
     // The id is unique across tokens: an event parked under another token
     // already (it cannot be) would read as queued.
     Ok(inserted.map(|(seq, held_until)| (seq, is_resume, held_until)).ok_or(AlreadyQueued))
@@ -327,7 +348,7 @@ fn count(n: u32) -> i32 {
 }
 
 /// The columns a head is read with.
-const HEAD_COLUMNS: &str = "p.token, p.seq, p.fire_id, p.payload, p.caller, p.attempts, p.not_before, p.waits_for, p.failures, p.is_resume, p.skipped, p.held_until, p.released";
+const HEAD_COLUMNS: &str = "p.token, p.seq, p.fire_id, p.payload, p.caller, p.sender_instance_id, p.attempts, p.not_before, p.waits_for, p.failures, p.is_resume, p.skipped, p.held_until, p.released";
 
 /// The database's clock, in unix seconds: what every hold is stamped with
 /// and held against, in the statement that takes, renews or reads it, so
@@ -710,6 +731,7 @@ struct HeadRow {
     fire_id: uuid::Uuid,
     payload: Value,
     caller: Option<String>,
+    sender_instance_id: Option<String>,
     attempts: i32,
     not_before: i64,
     waits_for: Option<String>,
@@ -728,6 +750,7 @@ impl FromRow for HeadRow {
             fire_id: row.try_get("fire_id")?,
             payload: row.try_get::<_, JsonText<Value>>("payload")?.0,
             caller: row.try_get("caller")?,
+            sender_instance_id: row.try_get("sender_instance_id")?,
             attempts: row.try_get("attempts")?,
             not_before: row.try_get("not_before")?,
             waits_for: row.try_get("waits_for")?,
@@ -749,6 +772,7 @@ impl HeadRow {
                 fire_id: self.fire_id,
                 payload: self.payload,
                 caller: self.caller,
+                sender_instance: self.sender_instance_id.map(InstanceId::new).transpose().map_err(anyhow::Error::msg)?,
                 attempts: self.attempts.max(0).unsigned_abs(),
                 not_before: self.not_before,
                 waits_for: self.waits_for.as_deref().map(WaitsFor::parse).transpose()?,
