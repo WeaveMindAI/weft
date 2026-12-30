@@ -1,7 +1,7 @@
 # PgBouncer, the one door every client goes through to reach the
 # database. Its settings come from the node that declares this
 # container, written out by the entrypoint; nothing is baked here.
-FROM alpine:3.24
+FROM alpine:3.25
 
 # The release the node's settings were written and checked against.
 # Alpine's package decides the version, so a base that brought an older
