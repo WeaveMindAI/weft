@@ -2,9 +2,9 @@
 //! (`Route`, `Socket`). A PASSIVE PublicEntry kind: the listener only
 //! registers the in-RAM entry and returns the routing shape (the route
 //! pattern + methods, and the auth gate: open, or a connection the caller
-//! is verified against). It needs nothing between fires and is NOT driven
-//! through `process_entry` (held connections are not the
-//! read-body-return model).
+//! is verified against). It needs nothing between fires, and no event of
+//! it is ever handed over as a fire: the install's doors refuse one,
+//! naming its `/connect` address.
 //!
 //! The connection itself is held by the worker, reached at its door (the
 //! dispatcher only passes `/connect/...` calls on); the listener's role is
@@ -19,7 +19,6 @@ use weft_core::signal::{LiveConnectionConfig, Route, Signal, Socket};
 
 use async_trait::async_trait;
 
-use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget};
 use crate::registry::RegisteredSignal;
 
 use super::{BetweenFires, KindHandler};
@@ -49,26 +48,6 @@ impl KindHandler for LiveCallerHandler {
         Ok(SignalRouting::public_entry(surface, &parsed.auth))
     }
 
-
-    fn process_entry(
-        &self,
-        _sig: &RegisteredSignal,
-        payload: Value,
-    ) -> ProcessOutcome {
-        // A live connection is never fired through the stateless
-        // read-body-return path; the worker's door serves it. Drop loud
-        // rather than silently spawning a caller-less run.
-        ProcessOutcome {
-            value: payload,
-            target: ProcessTarget::Drop {
-                reason: Some(
-                    "live-caller kinds are served at the worker's door \
-                     (/connect/...), not the stateless fire path"
-                        .into(),
-                ),
-            },
-        }
-    }
 
     fn render(&self, _token: &str, _sig: &RegisteredSignal) -> Result<Option<Value>> {
         Ok(None)
@@ -144,28 +123,5 @@ mod tests {
             r.auth_config,
             serde_json::json!({ "access_id": "acc-1", "service": "api_key_auth", "verify": { "kind": "api_keys" } })
         );
-    }
-
-    #[test]
-    fn fire_path_drops_loud() {
-        let sig = RegisteredSignal {
-            generation: 1,
-            spec: spec("chat", &[], PublicEntryAuth::None),
-            node_id: "n".into(),
-            tenant_id: "t".into(),
-            is_resume: false,
-            run_id: None,
-            task: None,
-            kind_state: None,
-            routing: SignalRouting {
-                surface: SignalSurface::PublicEntry { path: "chat".into(), methods: Vec::new() },
-                auth: SignalAuth::None,
-                auth_config: Value::Null,
-            },
-            serving: Default::default(),
-            gave_up: None,
-        };
-        let out = handler().process_entry(&sig, Value::Null);
-        assert!(matches!(out.target, ProcessTarget::Drop { .. }));
     }
 }

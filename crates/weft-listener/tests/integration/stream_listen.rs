@@ -179,6 +179,7 @@ async fn spawn_broker_for(values: Value, auth: Value, connected_by: Option<&'sta
     // (`FakeDoors`).
     .route(
             "/v1/signal/fire_target",
+            // This project's door may wait two minutes for a free slot.
             post(|| async { axum::Json(json!({ "project_id": uuid::Uuid::nil(), "is_resume": false, "address": "http://worker.test" })) }),
         );
     tokio::spawn(async move { axum::serve(listener, weft_broker_client::line::server::with_line(app)).await.unwrap() });
@@ -245,6 +246,10 @@ fn listener_state(run_id: &str, broker_base: String, doors: Arc<FakeDoors>) -> L
 /// connection, brought up from its row the way a restarted listener
 /// does.
 async fn bring_up_mailbox(state: &ListenerState, sig_token: &str, peer_address: &str) {
+    bring_up_stream(state, sig_token, mailbox_stream(peer_address)).await;
+}
+
+fn mailbox_stream(peer_address: &str) -> StreamListen {
     let access = Access::new(uuid::Uuid::new_v4().to_string(), "email", None);
     let mut kind = StreamListen::new(
         peer_address,
@@ -259,9 +264,15 @@ async fn bring_up_mailbox(state: &ListenerState, sig_token: &str, peer_address: 
     .step(SocketFrame::Text { body: "a2 IDLE\r\n".into() }, r"^\+");
     // The peer is plaintext: an in-process pipe has no certificate.
     kind.tls = false;
+    kind
+}
 
+/// `kind` brought up from its row the way a restarted listener does.
+async fn bring_up_stream(state: &ListenerState, sig_token: &str, kind: StreamListen) {
+    // A registration with a number, as every stored signal has: what this
+    // listener fetched for it is kept between connects.
     let row = json!({
-        "token": sig_token, "tenant_id": "tenant-a", "for_instance": null, "node_id": "node-1",
+        "token": sig_token, "tenant_id": "tenant-a", "for_instance": null, "node_id": "node-1", "generation": 1,
         "spec_json": serde_json::to_string(&to_spec(kind)).unwrap(), "is_resume": false, "run_id": null,
         "surface_kind": "internal", "mount_path": null, "mount_methods": [], "auth_kind": "none",
         "auth_config": null, "kind_state": {}, "kind_state_seq": 1, "holds": true, "serving": null
@@ -269,6 +280,145 @@ async fn bring_up_mailbox(state: &ListenerState, sig_token: &str, peer_address: 
     bring_up(state, serde_json::from_value(row).unwrap(), weft_core::signal::listener_protocol::StartMode::Restore)
         .await
         .expect("registration succeeds");
+}
+
+/// What the node's display says of the signal right now.
+fn status_of(state: &ListenerState, token: &str) -> String {
+    state.registry.get(token).map(|s| s.serving.lock().status.clone()).unwrap_or_default()
+}
+
+/// A pipe is up once its connect dialogue completed: while the service
+/// has not answered the sign-in, the node never says "connected".
+#[tokio::test]
+async fn a_pipe_says_connected_only_once_its_dialogue_completed() {
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let token = format!("sig-{run_id}");
+    let (sign_in, signed_in) = tokio::sync::watch::channel(false);
+    let peer = spawn_peer_gated(signed_in).await;
+    let state = listener_state(&run_id, spawn_broker().await, Arc::new(FakeDoors::default()));
+    bring_up_mailbox(&state, &token, &peer.address).await;
+
+    wait_until(|| !peer.received.lock().unwrap().is_empty(), "the sign-in").await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(status_of(&state, &token), "connecting", "dialed and signing in is not connected");
+
+    sign_in.send(true).unwrap();
+    wait_until(|| status_of(&state, &token) == "connected", "connected once signed in").await;
+}
+
+/// A mail-like server answering each connection's sign-in with the next
+/// of `answers` (the last one for every later connection). After an `OK`
+/// it answers the IDLE and hangs up; after anything else it hangs up at
+/// once, as a server refusing a sign-in does.
+async fn spawn_answering_peer(answers: &'static [&'static str]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let sign_ins = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = sign_ins.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (reading, mut writing) = stream.into_split();
+            let mut lines = BufReader::new(reading).lines();
+            if writing.write_all(b"* OK ready\r\n").await.is_err() {
+                continue;
+            }
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.starts_with("a1 LOGIN") {
+                    let nth = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let answer = answers[nth.min(answers.len() - 1)];
+                    let _ = writing.write_all(format!("{answer}\r\n").as_bytes()).await;
+                    if !answer.starts_with("a1 OK") {
+                        break;
+                    }
+                } else if line.ends_with(" IDLE") {
+                    let _ = writing.write_all(b"+ idling\r\n").await;
+                    break;
+                }
+            }
+        }
+    });
+    (address, sign_ins)
+}
+
+/// A broker that answers the mailbox connection's values, counting each
+/// time it is asked, and records each give-up's reason.
+async fn spawn_counting_broker(broker: Arc<RefusingBroker>) -> String {
+    use axum::routing::post;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let resolving = broker.clone();
+    let app = axum::Router::new()
+        .route(
+            "/v1/access/listener-resolve",
+            post(move || {
+                let broker = resolving.clone();
+                async move {
+                    broker.resolves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(json!({ "values": { "user": "q@acme.com", "password": "s3cret" }, "auth": [], "events": {}, "recipe_values": {} }))
+                }
+            }),
+        )
+        .route(
+            "/v1/signal/give_up",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let broker = broker.clone();
+                async move {
+                    broker.gave_up.lock().unwrap().push(req["reason"].as_str().unwrap().to_string());
+                    axum::Json(json!({}))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, weft_broker_client::line::server::with_line(app)).await.unwrap() });
+    format!("http://{addr}")
+}
+
+const STEP_REFUSED: &str = r"^a\d+ (NO|BAD)";
+const PASSWORD_REFUSED: &str = r"(?i)^a1 NO.*authenticat";
+
+/// A step of the connect dialogue the service refuses is the reason the
+/// node shows (its own words), where a server that hangs up after
+/// refusing used to show "connected", then "pipe closed". It is tried
+/// again on the ladder: no room now is no reason to stop.
+#[tokio::test]
+async fn a_refused_step_of_the_dialogue_is_the_reason_shown() {
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let token = format!("sig-{run_id}");
+    let (address, sign_ins) = spawn_answering_peer(&["a1 NO [UNAVAILABLE] no room, try later"]).await;
+    let broker = Arc::new(RefusingBroker::default());
+    let state = listener_state(&run_id, spawn_counting_broker(broker.clone()).await, Arc::new(FakeDoors::default()));
+    bring_up_stream(&state, &token, mailbox_stream(&address).refused_by(STEP_REFUSED, Some(PASSWORD_REFUSED))).await;
+
+    wait_until(|| status_of(&state, &token).starts_with("reconnecting"), "the refusal shown").await;
+    let shown = status_of(&state, &token);
+    assert!(shown.contains("refused step 1 of the connect dialogue") && shown.contains("no room, try later"), "{shown}");
+    wait_until(|| sign_ins.load(std::sync::atomic::Ordering::SeqCst) >= 2, "another try").await;
+    assert!(broker.gave_up.lock().unwrap().is_empty(), "a refused step does not stop the trigger");
+}
+
+/// Credentials the service refuses are never sent twice. The ones kept
+/// from an earlier connect are fetched again and tried once; refused
+/// again, the trigger stops with the service's words, instead of signing
+/// in with the same refused password every minute for ever.
+#[tokio::test]
+async fn refused_credentials_are_fetched_again_once_then_stop_the_trigger() {
+    const NO: &str = "a1 NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)";
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let token = format!("sig-{run_id}");
+    // The first connection signs in and drops, so the second one sends
+    // the credentials this listener kept.
+    let (address, sign_ins) = spawn_answering_peer(&["a1 OK signed in", NO]).await;
+    let broker = Arc::new(RefusingBroker::default());
+    let state = listener_state(&run_id, spawn_counting_broker(broker.clone()).await, Arc::new(FakeDoors::default()));
+    bring_up_stream(&state, &token, mailbox_stream(&address).refused_by(STEP_REFUSED, Some(PASSWORD_REFUSED))).await;
+
+    wait_until(|| !broker.gave_up.lock().unwrap().is_empty(), "the give-up").await;
+    let reason = broker.gave_up.lock().unwrap()[0].clone();
+    assert!(reason.contains("refused the credentials") && reason.contains("Invalid credentials"), "{reason}");
+    assert_eq!(broker.resolves.load(std::sync::atomic::Ordering::SeqCst), 2, "the kept ones, then fetched again once");
+    assert_eq!(sign_ins.load(std::sync::atomic::Ordering::SeqCst), 3, "signed in, refused with the kept ones, refused with fresh ones");
+    // Past the ladder's next step, a loop still trying would sign in again.
+    tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
+    assert_eq!(sign_ins.load(std::sync::atomic::Ordering::SeqCst), 3, "never signed in again");
 }
 
 async fn run_scenario() {
@@ -303,7 +453,6 @@ async fn run_scenario() {
         assert_eq!(fires[0].payload, Value::String("* 4 EXISTS".into()));
         assert_eq!(fires[0].token, Value::String(sig_token.clone()));
     }
-
     // A steady-state line that does not match stays quiet.
     peer.downlink.send("* OK still here".into()).await.unwrap();
     peer.downlink.send("* 5 RECENT".into()).await.unwrap();
@@ -315,8 +464,9 @@ async fn run_scenario() {
     );
 }
 
-/// The mail trigger's own dialogue, as `ReceiveEmail` declares it
-/// (`catalog/email/receive_email/mod.rs`), against an in-process IMAP
+/// A mail trigger's connect dialogue, the one `ReceiveEmail` declares
+/// (`catalog/email/receive_email/mod.rs`; the place it also keeps is
+/// `stream_place.rs`'s), against an in-process IMAP
 /// server: the address comes from the connection's `imapHost` and
 /// `imapPort`, the sign-in sends the user and password as IMAP quoted
 /// strings, each line waits for the server's answer to the one before

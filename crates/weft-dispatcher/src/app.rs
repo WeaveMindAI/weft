@@ -143,6 +143,7 @@ pub const DISPATCHER_CHANNELS: &[&str] = &[
     crate::display_feeds::LOOK_NOW_CHANNEL,
     crate::holders::HELD_SIGNALS_CHANNEL,
     crate::holders::ACCESS_REMADE_CHANNEL,
+    crate::holders::ROOM_MADE_CHANNEL,
     crate::domains::DOMAINS_CHANNEL,
     crate::held::ROUTES_CHANNEL,
     crate::held::WORKER_SETTINGS_CHANNEL,

@@ -1733,7 +1733,7 @@ impl FakeRig {
             }
         };
         let run_id = ctx.run_id;
-        let result = node.run(ctx).await;
+        let result = crate::shared::pool::whole(node.run(ctx)).await;
         RigOutcome { run_id: Some(run_id), ..handle.into_outcome(result) }
     }
 
@@ -1775,7 +1775,7 @@ impl FakeRig {
             }
         };
         let run_id = ctx.run_id;
-        let result = node.setup_trigger(ctx).await;
+        let result = crate::shared::pool::whole(node.setup_trigger(ctx)).await;
         RigOutcome { run_id: Some(run_id), ..handle.into_outcome(result) }
     }
 
@@ -3925,7 +3925,7 @@ impl LiveRig {
         });
         let ctx = test_context(manifest, bag, None, crate::RunId::new_v4(), crate::primitive::Phase::Fire, handle.clone());
         let run_id = ctx.run_id;
-        let result = node.run(ctx).await;
+        let result = crate::shared::pool::whole(node.run(ctx)).await;
         RigOutcome { run_id: Some(run_id), ..CaptureBox::Live(handle).into_outcome(result) }
     }
 }

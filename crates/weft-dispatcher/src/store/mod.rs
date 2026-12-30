@@ -652,6 +652,10 @@ pub struct SignalRegistration {
     /// Whether the signal keeps a connection open between fires, as the
     /// listener's `/prepare` decided: a holder holds it.
     pub holds: bool,
+    /// Whether, while no holder has it, the listener wakes it when its
+    /// queue that had been full gets room, as its `/prepare` said: who
+    /// the dispatcher has ask the source again (`crate::parked_drain`).
+    pub wakes_for_room: bool,
     /// Which registration the row is (the `signal.generation` column),
     /// read back: every write of a registration moves it to a number never
     /// used before, so the value a registration carries into a write is
@@ -1541,6 +1545,7 @@ mod cancel_call_tests {
             kind_state: serde_json::json!({}),
             kind_state_seq: 0,
             holds: false,
+            wakes_for_room: false,
             generation: 0,
         };
         let call = wait.cancel_call().unwrap().expect("the wait carries a last call");

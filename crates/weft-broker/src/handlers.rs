@@ -2144,7 +2144,7 @@ pub async fn signal_list_held(
 
 /// Where an event of a signal goes (`SignalFireTarget`): its project, and
 /// the address of the project's front, which the listener hands an
-/// entry's event to.
+/// entry's event to (`crate::held_signals::serving_address`).
 pub async fn signal_fire_target(
     State(state): State<Arc<BrokerState>>,
     AuthedCaller(caller): AuthedCaller,
@@ -2153,25 +2153,13 @@ pub async fn signal_fire_target(
     if caller.role != Role::Listener {
         return Err((StatusCode::FORBIDDEN, "listener only".into()));
     }
-    let row: Option<(uuid::Uuid, bool, Option<String>)> = state
-        .pool
-        .opt(
-            "SELECT s.project_id, s.is_resume, p.api_address FROM signal s LEFT JOIN project p ON p.id = s.project_id WHERE s.token = $1",
-            &[&req.token],
-        )
+    let row = crate::held_signals::fire_target(&state.pool, &req.token)
         .await
-        .map_err(|e| unavailable_or_internal(anyhow::Error::from(e).context("read a signal's project")))?;
-    let Some((project_id, is_resume, address)) = row else { return Ok(Json(None)) };
-    // Only an address that serves: one the project's front could not open
-    // says why instead.
-    let address = match address.as_deref().map(serde_json::from_str::<weft_core::projects::ProjectAddress>).transpose() {
-        Ok(Some(weft_core::projects::ProjectAddress::Serving { url })) => Some(url),
-        Ok(Some(weft_core::projects::ProjectAddress::Unavailable { .. }) | None) => None,
-        Err(e) => {
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("project {project_id}'s stored address does not read back: {e}")));
-        }
-    };
-    Ok(Json(Some(weft_broker_client::protocol::SignalFireTarget { project_id, is_resume, address })))
+        .map_err(|e| unavailable_or_internal(e.context("read a signal's project")))?;
+    let Some((project_id, is_resume, run_id, address)) = row else { return Ok(Json(None)) };
+    let address = crate::held_signals::serving_address(project_id, address.as_deref())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(Some(weft_broker_client::protocol::SignalFireTarget { project_id, is_resume, run_id, address })))
 }
 
 /// One held signal by token: what the listener loads a signal it has not
@@ -2222,6 +2210,34 @@ pub async fn signal_hold(
         .await
         .map_err(unavailable_or_internal)?;
     Ok(Json(out))
+}
+
+/// A trigger may have missed something (see `SignalMissedRequest`).
+pub async fn signal_missed(
+    State(state): State<Arc<BrokerState>>,
+    AuthedCaller(caller): AuthedCaller,
+    Json(req): Json<SignalMissedRequest>,
+) -> Resp<serde_json::Value> {
+    if caller.role != Role::Listener {
+        return Err((StatusCode::FORBIDDEN, "listener only".into()));
+    }
+    crate::held_signals::missed(&state.pool, &req.token, req.generation, &req.why).await.map_err(unavailable_or_internal)?;
+    Ok(Json(serde_json::json!({})))
+}
+
+/// Which of a holder's waiting connections have room in their queue (see
+/// `SignalRoomRequest`).
+pub async fn signal_room(
+    State(state): State<Arc<BrokerState>>,
+    AuthedCaller(caller): AuthedCaller,
+    Json(req): Json<SignalRoomRequest>,
+) -> Resp<SignalRoomResponse> {
+    if caller.role != Role::Listener {
+        return Err((StatusCode::FORBIDDEN, "listener only".into()));
+    }
+    require_replica_matches(&caller, &req.replica)?;
+    let tokens = weft_task_store::parked_fires::with_room(&state.pool, &req.tokens, &req.replica).await.map_err(unavailable_or_internal)?;
+    Ok(Json(SignalRoomResponse { tokens }))
 }
 
 /// The listener or a holder gave up on a signal for good (see

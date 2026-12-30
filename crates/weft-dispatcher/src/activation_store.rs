@@ -103,6 +103,11 @@ pub enum LifecycleWrite {
         held: weft_core::projects::HeldWork,
         /// The commands it issued ([`DownCause::Infra`]), first issued first.
         commands: Vec<i64>,
+        /// The queues it emptied whose source is owed an ask
+        /// ([`SignalsGoing::HeldArrivals`]): the caller has them asked,
+        /// now that the write is committed
+        /// (`crate::parked_drain::Sources::ask_again`).
+        room: Vec<crate::parked_drain::Room>,
     },
     Rejected { blocker: String },
     NotFound,
@@ -1341,6 +1346,7 @@ impl ActivationStoreOps for PostgresActivationStore {
             ],
         )
         .await?;
+        let mut room = Vec::new();
         let unlisten = match signals {
             SignalsGoing::Kept => Vec::new(),
             SignalsGoing::Places(places) => {
@@ -1351,7 +1357,7 @@ impl ActivationStoreOps for PostgresActivationStore {
                 Vec::new()
             }
             SignalsGoing::HeldArrivals => {
-                crate::store::postgres::drop_held_arrivals(&tx, project_id, keys).await?;
+                room = crate::store::postgres::drop_held_arrivals(&tx, project_id, keys).await?.room;
                 Vec::new()
             }
             SignalsGoing::Project { except } => {
@@ -1360,7 +1366,7 @@ impl ActivationStoreOps for PostgresActivationStore {
             SignalsGoing::Activations => crate::store::postgres::remove_entry_signals(&tx, project_id, keys).await?,
         };
         tx.commit().await?;
-        Ok(LifecycleWrite::Applied { keys: keys.to_vec(), tokens, unlisten, held, commands })
+        Ok(LifecycleWrite::Applied { keys: keys.to_vec(), tokens, unlisten, held, commands, room })
     }
 
     async fn set_step(&self, project_id: uuid::Uuid, run_id: uuid::Uuid, step: ActivationStep) -> anyhow::Result<bool> {
@@ -1637,7 +1643,14 @@ impl ActivationStoreOps for FakeActivationStore {
         }
         // The signals live in the `SignalStore`'s tables, which this fake does
         // not hold (the same as `end_activating`'s), so nothing is held.
-        Ok(LifecycleWrite::Applied { keys, tokens: Vec::new(), unlisten: Vec::new(), held: Default::default(), commands: Vec::new() })
+        Ok(LifecycleWrite::Applied {
+            keys,
+            tokens: Vec::new(),
+            unlisten: Vec::new(),
+            held: Default::default(),
+            commands: Vec::new(),
+            room: Vec::new(),
+        })
     }
 
     async fn list_orphaned(&self) -> anyhow::Result<Vec<OrphanedActivation>> {

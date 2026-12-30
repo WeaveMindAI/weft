@@ -1707,6 +1707,18 @@ export interface TriggerCopy {
   progress?: ChangeProgress;
   /// The fires and calls dropped in the last minute or two.
   dropped?: Dropped;
+  /// What it may have missed, and when.
+  missed?: Missed;
+}
+
+/// What a trigger may have missed, and when: the place it kept in its
+/// source stopped meaning anything, so it went on from what the source
+/// held then and handed on nothing older. The trigger kept running.
+// SYNC: Missed <-> crates/weft-core/src/projects.rs Missed
+export interface Missed {
+  atUnix: number;
+  /// Why, as the listener said it.
+  why: string;
 }
 
 /// The fires and calls of a trigger dropped in the last minute or two:

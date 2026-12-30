@@ -20,7 +20,7 @@ use crate::role_client::RoleClient;
 
 /// How long a call that only reads what the listener holds may take: a
 /// signal looked up (in the listener's memory, or one row through the
-/// broker) and a kind's pure code run on it (`/live`, `/process`,
+/// broker) and a kind's pure code run on it (`/live`,
 /// `/match_push`, `/wake_by_hand`, `/fresh_places`). Well under a second
 /// on a warm listener, a few seconds on one starting from zero, and the
 /// broker's own wait for a database connection when the database is busy.
@@ -110,11 +110,6 @@ impl ListenerClient {
         Ok(Some(Self::ok(resp, "/live").await?.json().await?))
     }
 
-    pub async fn process(&self, token: &str, payload: &Value) -> Result<weft_core::signal::listener_protocol::ProcessOutcome> {
-        let resp = self.post("/process", Some(LISTENER_LOOKUP_TIMEOUT), &serde_json::json!({ "token": token, "payload": payload })).await?;
-        Ok(Self::ok(resp, "/process").await?.json().await?)
-    }
-
     /// Which of `tokens` a verified provider push feeds, and with what
     /// payload. The dispatcher knows a push arrived, that the broker called
     /// it genuine, and which connections it names; which SIGNALS that comes
@@ -170,6 +165,15 @@ impl ListenerClient {
         };
         let req = weft_core::signal::listener_protocol::StartRequest { token: token.to_string(), mode, replaced };
         Self::ok(self.post("/start", None, &req).await?, "/start").await?;
+        Ok(())
+    }
+
+    /// A trigger's queue that had been full has room again: have its kind
+    /// ask its source for what it kept, if it is one that can (a polled
+    /// feed polls now). Answers once the listener took it.
+    pub async fn room_made(&self, token: &str) -> Result<()> {
+        let req = weft_core::signal::listener_protocol::RoomMadeRequest { token: token.to_string() };
+        Self::ok(self.post("/room", Some(LISTENER_LOOKUP_TIMEOUT), &req).await?, "/room").await?;
         Ok(())
     }
 
@@ -402,16 +406,19 @@ pub async fn let_go_of_stopped(
 /// `signal.let_go_failed`: one it kept, and whose trigger still takes no
 /// work, is marked, to be asked again
 /// (`crate::store::postgres::signals_kept_after_let_go` reads them back);
-/// the rest are cleared.
+/// the rest are cleared. The rows are locked in token order first, the
+/// order everything that locks several signals takes them in.
 pub async fn note_let_go(pool: &Pool, signals: &[crate::store::SignalRegistration], kept: &[(String, String)]) -> Result<()> {
     let tokens: Vec<&str> = signals.iter().map(|s| s.token.as_str()).collect();
     let why: Vec<Option<&str>> =
         signals.iter().map(|s| kept.iter().find(|(token, _)| token == &s.token).map(|(_, why)| why.as_str())).collect();
     pool.execute(
         &format!(
-            "UPDATE signal SET let_go_failed = t.why \
+            "WITH locked AS MATERIALIZED (SELECT token FROM signal WHERE token = ANY($1) ORDER BY token FOR UPDATE) \
+             UPDATE signal SET let_go_failed = t.why \
              FROM (SELECT s.token, CASE WHEN {listens} THEN NULL ELSE k.why END AS why \
-                   FROM unnest($1::text[], $2::text[]) AS k(token, why) JOIN signal s ON s.token = k.token {join}) t \
+                   FROM unnest($1::text[], $2::text[]) AS k(token, why) JOIN locked l ON l.token = k.token \
+                   JOIN signal s ON s.token = k.token {join}) t \
              WHERE signal.token = t.token AND signal.let_go_failed IS DISTINCT FROM t.why",
             listens = weft_broker_client::protocol::ACTIVATION_LISTENS,
             join = weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,

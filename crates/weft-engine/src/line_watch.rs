@@ -26,7 +26,7 @@ const CANCEL_SHARDS: usize = 16;
 /// up the run and fires its flag. Registered and removed inline, by the
 /// run's own drive ([`Registered`]).
 pub(crate) struct Cancels {
-    shards: [std::sync::Mutex<HashMap<RunId, Arc<CancellationFlag>>>; CANCEL_SHARDS],
+    shards: [std::sync::Mutex<HashMap<RunId, Driven>>; CANCEL_SHARDS],
     /// Poked whenever a run comes or goes, so the line watch holds the
     /// line open exactly while there are some.
     changed: tokio::sync::Notify,
@@ -39,6 +39,24 @@ pub(crate) struct Cancels {
     came: Box<dyn Fn() + Send + Sync>,
 }
 
+/// One run's place in [`Cancels`].
+pub(crate) struct Driven {
+    pub(crate) flag: Arc<CancellationFlag>,
+    /// Whether a run stands behind the place. An event's place is taken
+    /// before its run is born ([`Cancels::claim_arriving`]) and it may
+    /// still leave with no run.
+    born: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Why a run's place could not be taken: somebody has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Claimed {
+    /// A run is driven under it.
+    Born,
+    /// An arrival holds it and no run is born of it yet.
+    Arriving,
+}
+
 impl Cancels {
     pub(crate) fn new(came: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
@@ -49,7 +67,7 @@ impl Cancels {
         })
     }
 
-    fn shard(&self, run_id: RunId) -> &std::sync::Mutex<HashMap<RunId, Arc<CancellationFlag>>> {
+    fn shard(&self, run_id: RunId) -> &std::sync::Mutex<HashMap<RunId, Driven>> {
         let tail = u64::from_be_bytes(run_id.as_bytes()[8..16].try_into().expect("eight bytes"));
         &self.shards[(tail % CANCEL_SHARDS as u64) as usize]
     }
@@ -61,17 +79,34 @@ impl Cancels {
     /// run delivered twice at once is driven once, and a cancel announced
     /// from here on finds it.
     pub(crate) fn claim(self: &Arc<Self>, run_id: RunId) -> Option<Registered> {
+        self.take(run_id, true).ok()
+    }
+
+    /// [`Self::claim`] for an event at the door, whose run is not born
+    /// yet: the place says so until [`Registered::born`], so the same
+    /// event handed over again meanwhile is told which of the two it
+    /// met ([`Claimed`]), and "born already" is only ever said of a run.
+    pub(crate) fn claim_arriving(self: &Arc<Self>, run_id: RunId) -> Result<Registered, Claimed> {
+        self.take(run_id, false)
+    }
+
+    fn take(self: &Arc<Self>, run_id: RunId, born: bool) -> Result<Registered, Claimed> {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let flag = CancellationFlag::new_arc();
+        let born = Arc::new(AtomicBool::new(born));
         {
             let mut shard = self.shard(run_id).lock().expect("cancel registry");
-            if shard.contains_key(&run_id) {
-                return None;
+            if let Some(there) = shard.get(&run_id) {
+                return Err(match there.born.load(Ordering::Acquire) {
+                    true => Claimed::Born,
+                    false => Claimed::Arriving,
+                });
             }
-            shard.insert(run_id, flag.clone());
+            shard.insert(run_id, Driven { flag: flag.clone(), born: born.clone() });
         }
         self.changed.notify_one();
         (self.came)();
-        Some(Registered { cancels: self.clone(), run_id, flag })
+        Ok(Registered { cancels: self.clone(), run_id, flag, born })
     }
 
     /// [`Self::claim`] a queued run, once a drive of it on this worker has
@@ -100,7 +135,7 @@ impl Cancels {
     /// on its own before the cancel landed (or another process drives it):
     /// nothing to do.
     pub(crate) fn cancel(&self, run_id: RunId, cause: weft_core::run::CancelCause) {
-        let flag = self.shard(run_id).lock().expect("cancel registry").get(&run_id).cloned();
+        let flag = self.shard(run_id).lock().expect("cancel registry").get(&run_id).map(|driven| driven.flag.clone());
         if let Some(flag) = flag {
             tracing::info!(target: "weft_engine::line_watch", %run_id, %cause, "firing the run's cancel");
             flag.cancel_because(cause);
@@ -109,7 +144,7 @@ impl Cancels {
 
     /// Every run driven here with its flag, held still: no run comes or
     /// goes until the guards go.
-    pub(crate) fn held_still(&self) -> Vec<std::sync::MutexGuard<'_, HashMap<RunId, Arc<CancellationFlag>>>> {
+    pub(crate) fn held_still(&self) -> Vec<std::sync::MutexGuard<'_, HashMap<RunId, Driven>>> {
         self.shards.iter().map(|shard| shard.lock().expect("cancel registry")).collect()
     }
 
@@ -126,13 +161,31 @@ pub(crate) struct Registered {
     cancels: Arc<Cancels>,
     pub(crate) run_id: RunId,
     pub(crate) flag: Arc<CancellationFlag>,
+    born: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Registered {
+    /// The mark an arrival sets once its run is born
+    /// ([`Cancels::claim_arriving`]): one store, no lock.
+    pub(crate) fn born_mark(&self) -> BornMark {
+        BornMark(self.born.clone())
+    }
+}
+
+/// See [`Registered::born_mark`].
+pub(crate) struct BornMark(Arc<std::sync::atomic::AtomicBool>);
+
+impl BornMark {
+    pub(crate) fn born(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
         // Never panics, even on a poisoned lock: this runs during unwinds.
         if let Ok(mut shard) = self.cancels.shard(self.run_id).lock() {
-            if shard.get(&self.run_id).is_some_and(|flag| Arc::ptr_eq(flag, &self.flag)) {
+            if shard.get(&self.run_id).is_some_and(|driven| Arc::ptr_eq(&driven.flag, &self.flag)) {
                 shard.remove(&self.run_id);
             }
         }
@@ -284,5 +337,25 @@ mod tests {
         assert!(cancels.contains(run_id));
         drop(claimed);
         assert!(!cancels.contains(run_id));
+    }
+
+    /// An event's place taken before its run is born says so, so the
+    /// same event handed over again is never told a run exists while
+    /// none does; once born, and for every other claim, it says born.
+    #[test]
+    fn a_place_says_whether_a_run_stands_behind_it() {
+        let cancels = Cancels::new(Box::new(|| {}));
+        let run_id = weft_core::new_run_id();
+        let arriving = cancels.claim_arriving(run_id).expect("a fresh run");
+        assert_eq!(cancels.claim_arriving(run_id).err(), Some(Claimed::Arriving), "no run yet");
+        arriving.born_mark().born();
+        assert_eq!(cancels.claim_arriving(run_id).err(), Some(Claimed::Born));
+        drop(arriving);
+        // It left with no run: the event is taken afresh.
+        let again = cancels.claim_arriving(run_id).expect("left, so free");
+        drop(again);
+        let driven = cancels.claim(run_id).expect("free");
+        assert_eq!(cancels.claim_arriving(run_id).err(), Some(Claimed::Born), "a run claimed whole is born");
+        drop(driven);
     }
 }

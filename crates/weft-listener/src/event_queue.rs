@@ -60,12 +60,20 @@ struct Open {
     left: Arc<AtomicUsize>,
 }
 
+/// One event on its way, under a name made as it was taken off its source:
+/// every try to hand it on is the same event, so it starts one run
+/// whichever of them the worker took.
+struct Named {
+    name: String,
+    event: Value,
+}
+
 /// One signal's queue, as the kind that reads its events holds it. The
 /// queue's task ends once every copy of this is dropped and what was
 /// queued is handed on.
 #[derive(Clone)]
 pub struct EventQueue {
-    events: mpsc::Sender<Value>,
+    events: mpsc::Sender<Named>,
     fire: FireContext,
     target: &'static str,
     left: Arc<AtomicUsize>,
@@ -78,7 +86,7 @@ impl EventQueues {
     /// is closed (every copy of the answer dropped) and empty. `target` is
     /// the kind's tag, for the log.
     pub fn open(self: &Arc<Self>, fire: FireContext, target: &'static str) -> EventQueue {
-        let (events, mut queued) = mpsc::channel::<Value>(QUEUED_AT_MOST);
+        let (events, mut queued) = mpsc::channel::<Named>(QUEUED_AT_MOST);
         let (letting_go, hurried) = watch::channel(false);
         let left = Arc::new(AtomicUsize::new(0));
         let id = self.made.fetch_add(1, Ordering::Relaxed);
@@ -154,6 +162,7 @@ impl EventQueue {
         // Counted from here, so a holder letting the claim go waits for
         // this one too, wherever it ends up.
         self.left.fetch_add(1, Ordering::AcqRel);
+        let event = Named { name: uuid::Uuid::new_v4().to_string(), event };
         let event = match self.events.try_send(event) {
             // The queue's task counts it out once it is handed on.
             Ok(()) => return,
@@ -166,14 +175,18 @@ impl EventQueue {
             target: "weft_listener::event_queue", kind = self.target, %token,
             "a signal's events come faster than its worker takes them; this one goes to its trigger's queue"
         );
-        if self.fire.queue(event.clone(), self.target, TOO_FAST).await == FireOutcome::EnqueueFailed {
-            tracing::error!(
-                target: "weft_listener::event_queue", kind = self.target, %token,
-                "an event could not be put in its trigger's queue; its source is read no further until this signal has room"
-            );
-            if self.events.send(event).await.is_ok() {
-                return;
+        match self.fire.queue(event.event.clone(), self.target, &event.name, TOO_FAST).await {
+            FireOutcome::EnqueueFailed => {
+                tracing::error!(
+                    target: "weft_listener::event_queue", kind = self.target, %token,
+                    "an event could not be put in its trigger's queue; its source is read no further until this signal has room"
+                );
+                if self.events.send(event).await.is_ok() {
+                    return;
+                }
             }
+            FireOutcome::NoRoom => lost(&self.fire, self.target),
+            FireOutcome::Fired | FireOutcome::Filtered | FireOutcome::NotHeld | FireOutcome::UnknownSignal => {}
         }
         self.queues.gone(&self.left);
     }
@@ -188,19 +201,23 @@ impl EventQueue {
 /// about to be let go, the worker is not waited on any more: the event
 /// goes straight to the database's queue. One handed to the worker at
 /// that moment is parked under the same id, so it starts one run.
-async fn hand_on(fire: &FireContext, event: Value, target: &'static str, letting_go: &mut watch::Receiver<bool>) {
+///
+/// One its trigger's queue had no room for is lost ([`lost`]).
+async fn hand_on(fire: &FireContext, Named { name, event }: Named, target: &'static str, letting_go: &mut watch::Receiver<bool>) {
     let mut backoff = crate::kinds::event_source::Backoff::new();
     loop {
         let outcome = if *letting_go.borrow() {
-            fire.queue(event.clone(), target, HOLDER_LETS_GO).await
+            fire.queue(event.clone(), target, &name, HOLDER_LETS_GO).await
         } else {
             tokio::select! {
-                outcome = fire.fire(event.clone(), target) => outcome,
+                outcome = fire.fire_as(event.clone(), target, &name) => outcome,
                 () = let_go(letting_go) => continue,
             }
         };
-        if outcome != FireOutcome::EnqueueFailed {
-            return;
+        match outcome {
+            FireOutcome::EnqueueFailed => {}
+            FireOutcome::NoRoom => return lost(fire, target),
+            FireOutcome::Fired | FireOutcome::Filtered | FireOutcome::NotHeld | FireOutcome::UnknownSignal => return,
         }
         tracing::warn!(
             target: "weft_listener::event_queue", kind = target, token = %fire.token(),
@@ -215,6 +232,16 @@ async fn hand_on(fire: &FireContext, event: Value, target: &'static str, letting
             }
         }
     }
+}
+
+/// An event had to wait and its trigger's queue of waiting events is full.
+/// Its source was already told it arrived, so it cannot be asked again:
+/// the event is lost, and only this says so.
+fn lost(fire: &FireContext, target: &'static str) {
+    tracing::error!(
+        target: "weft_listener::event_queue", kind = target, token = %fire.token(),
+        "an event found no room in its trigger's queue, and its source cannot be asked for it again; the event is lost"
+    );
 }
 
 /// Resolves once the queue's claim is about to be let go.

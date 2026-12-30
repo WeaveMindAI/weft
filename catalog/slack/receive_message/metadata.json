@@ -30,7 +30,7 @@
       "requiresScopes": [
         "channels:history"
       ],
-      "description": "Needs channels:history, and the app must be in the channel."
+      "description": "Needs channels:history (groups:history for private channels), and the app must be in the channel. Under Event Subscriptions, the Slack app subscribes to message.channels, and to message.groups for private channels: without it Slack sends nothing and says nothing."
     },
     {
       "name": "channel",

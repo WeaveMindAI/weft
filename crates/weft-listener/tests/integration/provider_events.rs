@@ -121,6 +121,8 @@ struct FakeBroker {
     parked: Arc<Mutex<Vec<Value>>>,
     /// While set, the trigger's queue takes nothing: the call fails.
     park_down: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, the trigger's queue of waiting events is full.
+    park_full: Arc<std::sync::atomic::AtomicBool>,
     /// How many times an event was offered to the trigger's queue.
     park_asked: Arc<std::sync::atomic::AtomicUsize>,
     /// The signal rows the broker answers with (`/v1/signal/get_held`):
@@ -146,7 +148,8 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
     let parked_srv = parked.clone();
     let park_down: Arc<std::sync::atomic::AtomicBool> = Arc::default();
     let park_asked: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
-    let (park_down_srv, park_asked_srv) = (park_down.clone(), park_asked.clone());
+    let park_full: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let (park_down_srv, park_full_srv, park_asked_srv) = (park_down.clone(), park_full.clone(), park_asked.clone());
     let rows: Arc<Mutex<std::collections::HashMap<String, Value>>> = Arc::default();
     let rows_srv = rows.clone();
     let instances: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -180,10 +183,13 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
                 use std::sync::atomic::Ordering::SeqCst;
                 let parked = parked_srv.clone();
                 park_asked_srv.fetch_add(1, SeqCst);
-                let down = park_down_srv.load(SeqCst);
+                let (down, full) = (park_down_srv.load(SeqCst), park_full_srv.load(SeqCst));
                 async move {
                     if down {
                         return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "the queue's database is out of reach").into_response();
+                    }
+                    if full {
+                        return axum::Json(json!("queue_full")).into_response();
                     }
                     parked.lock().unwrap().push(req);
                     axum::Json(json!("parked")).into_response()
@@ -261,7 +267,7 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
         )
         .with_state(state);
     tokio::spawn(async move { axum::serve(listener, weft_broker_client::line::server::with_line(app)).await.unwrap() });
-    (base, FakeBroker { mint_auth_seen, mint_open: open_tx, parked, park_down, park_asked, rows, instances })
+    (base, FakeBroker { mint_auth_seen, mint_open: open_tx, parked, park_down, park_full, park_asked, rows, instances })
 }
 
 async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
@@ -699,7 +705,7 @@ async fn run_slow_subscription_scenario() {
         .unwrap();
     wait_until(|| fired_for(&messages_token).len() == 1, "the message behind a click nobody takes").await;
     wait_until(|| gateway.received.lock().unwrap().iter().any(|ack| ack.contains("message-1")), "its acknowledgement").await;
-    wait_until(|| rig.doors.asked.load(std::sync::atomic::Ordering::SeqCst) == 2, "the click reaching its worker").await;
+    wait_until(|| rig.doors.asked.lock().unwrap().len() == 2, "the click reaching its worker").await;
     assert!(fired_for(&clicks_token).is_empty(), "the click is still on its way to its worker");
 
     // One click is being handed over; the queue here keeps the next
@@ -770,7 +776,6 @@ weft_core::stress_test!(
     runs: 3,
     worker_threads: 4,
     async fn body() {
-        use std::sync::atomic::Ordering::SeqCst;
         let clicks = Clicks::joined().await;
         // The worker takes no click, so the first stays on its way to it
         // and the next three wait in the queue here.
@@ -783,11 +788,13 @@ weft_core::stress_test!(
         let after = json!({ "envelope_id": "message-1", "payload": { "event": { "type": "message", "channel": "C1", "text": "after the clicks" } } });
         clicks.gateway.downlink.send(after.to_string()).await.unwrap();
         wait_until(|| clicks.gateway.received.lock().unwrap().iter().any(|ack| ack.contains("message-1")), "the frame after the clicks acknowledged").await;
-        wait_until(|| clicks.rig.doors.asked.load(SeqCst) == 1, "the first click reaching its worker").await;
+        wait_until(|| clicks.rig.doors.asked.lock().unwrap().len() == 1, "the first click reaching its worker").await;
         assert!(clicks.parked().is_empty(), "nothing is in the trigger's queue yet");
 
         weft_listener::hold::stop_and_hand_on(&clicks.rig.state, std::slice::from_ref(&clicks.token)).await;
         assert_eq!(clicks.parked(), [json!("a0"), json!("a1"), json!("a2"), json!("a3")], "all four, in order, before the claim goes");
+        let first = clicks.broker.parked.lock().unwrap()[0]["fire"]["fire_id"].clone();
+        assert_eq!(first, json!(clicks.rig.doors.asked.lock().unwrap()[0]), "the one on its way to the worker is parked under the id it went there with, so it starts one run");
         assert!(clicks.rig.doors.fired.lock().unwrap().is_empty(), "none was taken by the worker");
         assert!(clicks.rig.state.registry.get(&clicks.token).is_none(), "and the signal runs here no more");
     }
@@ -802,7 +809,6 @@ weft_core::stress_test!(
     runs: 3,
     worker_threads: 4,
     async fn body() {
-        use std::sync::atomic::Ordering::SeqCst;
         let clicks = Clicks::joined().await;
         let holder = weft_listener::hold::StopsLast::new();
         tokio::spawn(holder.hold(clicks.rig.state.clone()));
@@ -813,7 +819,7 @@ weft_core::stress_test!(
         let after = json!({ "envelope_id": "message-1", "payload": { "event": { "type": "message", "channel": "C1", "text": "after the clicks" } } });
         clicks.gateway.downlink.send(after.to_string()).await.unwrap();
         wait_until(|| clicks.gateway.received.lock().unwrap().iter().any(|ack| ack.contains("message-1")), "the frame after the clicks acknowledged").await;
-        wait_until(|| clicks.rig.doors.asked.load(SeqCst) == 1, "the first click reaching its worker").await;
+        wait_until(|| clicks.rig.doors.asked.lock().unwrap().len() == 1, "the first click reaching its worker").await;
 
         // The process's stop, as the runtime builds it: told, then the
         // holder lets go, and only then does the stop begin.
@@ -859,6 +865,27 @@ weft_core::stress_test!(
     }
 );
 
+// An event that finds its trigger's queue full is not taken, and its
+// source was already told it arrived: it is given up on at once, and the
+// events behind it go on their way.
+weft_core::stress_test!(
+    name: an_event_its_full_queue_refuses_holds_up_none_behind_it,
+    runs: 2,
+    worker_threads: 4,
+    async fn body() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let clicks = Clicks::joined().await;
+        clicks.rig.doors.failing.store(true, SeqCst);
+        clicks.broker.park_full.store(true, SeqCst);
+        clicks.click(0).await;
+        wait_until(|| clicks.broker.park_asked.load(SeqCst) == 1, "the first click refused by its trigger's full queue").await;
+        clicks.broker.park_full.store(false, SeqCst);
+        clicks.click(1).await;
+        wait_until(|| !clicks.parked().is_empty(), "the click behind it in the trigger's queue").await;
+        assert_eq!(clicks.parked(), [json!("a1")], "the refused one is not offered again");
+    }
+);
+
 /// The project's worker, as the listener hands it events: records each
 /// one, and, while `failing`, cannot be reached. It takes no event of
 /// the signal `held_back` names until that is cleared.
@@ -867,8 +894,8 @@ struct FakeDoors {
     fired: Mutex<Vec<weft_core::door_fire::DoorFire>>,
     failing: std::sync::atomic::AtomicBool,
     held_back: Mutex<Option<String>>,
-    /// How many events it was handed, taken or not.
-    asked: std::sync::atomic::AtomicUsize,
+    /// The id of each event it was handed, taken or not.
+    asked: Mutex<Vec<uuid::Uuid>>,
 }
 
 #[async_trait::async_trait]
@@ -877,7 +904,7 @@ impl weft_listener::fire_sink::WorkerDoors for FakeDoors {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
             anyhow::bail!("no worker answers at {address}");
         }
-        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.asked.lock().unwrap().push(fire.fire_id);
         while self.held_back.lock().unwrap().as_deref() == Some(fire.token.as_str()) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }

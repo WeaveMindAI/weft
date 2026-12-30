@@ -7,6 +7,7 @@
 import type {
 	ActionAvailability,
 	Dropped,
+	Missed,
 	HeldWork,
 	InfraCopyRead,
 	InfraPlacementStatus,
@@ -53,6 +54,14 @@ export function describeDropped(dropped: Dropped): string {
 	return `${what} dropped in the last minute or two (refused before any run started), the last because: ${dropped.lastReason}`;
 }
 
+/// "may have missed events since 2026-12-29 14:05 UTC, and went on from
+/// there: ...".
+// SYNC: describeMissed <-> crates/weft-core/src/projects.rs Missed::describe
+export function describeMissed(missed: Missed): string {
+	const at = new Date(missed.atUnix * 1000).toISOString();
+	return `may have missed events since ${at.slice(0, 10)} ${at.slice(11, 16)} UTC, and went on from there: ${missed.why}`;
+}
+
 function heldCount(copy: TriggerCopy): number {
 	return (copy.held?.arrivals ?? 0) + (copy.held?.paused ?? 0);
 }
@@ -96,6 +105,7 @@ function copyDetail(copy: TriggerCopy): string {
 	if (copy.held && heldCount(copy) > 0) lines.push(`Holding ${describeHeld(copy.held)} for when it is back.`);
 	if (copy.waiting) lines.push(`${copy.waiting.fires} fire(s) waiting: ${copy.waiting.reason}`);
 	if (copy.dropped) lines.push(describeDropped(copy.dropped));
+	if (copy.missed) lines.push(`It ${describeMissed(copy.missed)}`);
 	if (copy.version) lines.push(`Fires run version ${copy.version.slice(0, 8)}.`);
 	return lines.join('\n');
 }

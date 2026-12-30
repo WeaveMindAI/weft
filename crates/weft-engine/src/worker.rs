@@ -300,9 +300,9 @@ impl Worker {
         }
         self.stopping.cancel();
         let left = (cut.opened + cut.max_age).saturating_duration_since(tokio::time::Instant::now());
-        for (run_id, flag) in runs() {
+        for (run_id, driven) in runs() {
             if quiet.get(run_id).is_some_and(|how| !how.can_pause) {
-                Limit::LineCut { cut: cut.max_age, left }.end(flag, *run_id);
+                Limit::LineCut { cut: cut.max_age, left }.end(&driven.flag, *run_id);
             }
         }
         CutLook::Stopped
@@ -1763,10 +1763,14 @@ impl Worker {
         }
         let run_id = weft_core::door_fire::run_of_fire(fire.fire_id);
         // Taken now, in one step with the check: the same fire delivered
-        // twice at once starts one run.
-        let Some(registered) = self.cancels.claim(run_id) else {
-            return Ok((Fired::AlreadyBorn, None));
+        // twice at once starts one run. The second is told a run exists
+        // only when one does: the first may still park or fail.
+        let registered = match self.cancels.claim_arriving(run_id) {
+            Ok(registered) => registered,
+            Err(crate::line_watch::Claimed::Born) => return Ok((Fired::AlreadyBorn, None)),
+            Err(crate::line_watch::Claimed::Arriving) => return Ok((Fired::BeingTaken, None)),
         };
+        let born_mark = registered.born_mark();
         // An event waits for a run permit like a caller does; one that
         // waited as long as a caller may waits in its trigger's queue.
         let Ok(permit) = self.door.take_permit().await else {
@@ -1820,6 +1824,7 @@ impl Worker {
                 };
             }
         };
+        born_mark.born();
         // The run goes on its own, counted toward its entry until it ends.
         Ok((Fired::Started { run_id }, Some(self.drive_born(born, Some(slot)))))
     }
@@ -1843,8 +1848,8 @@ impl Worker {
         Ok(match parked {
             weft_broker_client::protocol::DoorParked::Parked => Fired::Parked { reason, on },
             weft_broker_client::protocol::DoorParked::QueueFull => {
-                tracing::warn!(target: "weft_engine::door", token = %fire.token, %reason, "a trigger's queue is full; a fire is dropped");
-                Fired::Dropped { reason: format!("{reason}, and the trigger's queue of waiting events is full") }
+                tracing::warn!(target: "weft_engine::door", token = %fire.token, %reason, "a fire had to wait and its trigger's queue is full; it is not taken");
+                Fired::QueueFull { reason }
             }
             weft_broker_client::protocol::DoorParked::Gone => Fired::Dropped { reason: "the trigger is gone".into() },
             weft_broker_client::protocol::DoorParked::TakesNoWork => Fired::Dropped { reason: "the trigger takes no work".into() },
@@ -2099,6 +2104,36 @@ mod tests {
         assert_eq!(dropped.len(), 1, "{counts:?}");
         assert_eq!((dropped[0].hits, dropped[0].reason.as_deref()), (1, Some(reason.as_str())));
         assert!(counts.iter().filter(|count| count.key != "dropped:t1").all(|count| count.reason.is_none()), "{counts:?}");
+    }
+
+    /// A fire that has to wait while its trigger's queue is full is not
+    /// taken, and the worker says so: it is neither acknowledged as dealt
+    /// with nor counted as dropped, since whoever handed it over keeps it.
+    #[tokio::test]
+    async fn a_fire_that_must_wait_with_a_full_queue_is_answered_as_not_taken() {
+        let (worker, broker) = worker_firing(|broker, trigger| {
+            entry(trigger).standing.status = weft_core::projects::ProjectStatus::Inactive;
+            broker.queue_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let answer = fired(&worker, a_fire("t1")).await;
+        assert!(matches!(answer, weft_core::door_fire::Fired::QueueFull { .. }), "{answer:?}");
+        worker.door.tick(None, false).await.unwrap();
+        let ticks = broker.ticks.lock().unwrap();
+        let counts = &ticks.last().expect("a tick").counts;
+        assert!(counts.iter().all(|count| !count.key.starts_with("dropped:")), "{counts:?}");
+    }
+
+    /// The same event handed over while its first hand-over is still at
+    /// the door, with no run born yet, is told exactly that; once a run
+    /// stands behind it, that it is born.
+    #[tokio::test]
+    async fn an_event_handed_over_twice_is_called_born_only_once_a_run_is() {
+        let (worker, _) = worker_firing(|_, _| {});
+        let fire = a_fire("t1");
+        let first = worker.cancels.claim_arriving(weft_core::door_fire::run_of_fire(fire.fire_id)).expect("a fresh event");
+        assert_eq!(fired(&worker, fire.clone()).await, weft_core::door_fire::Fired::BeingTaken);
+        first.born_mark().born();
+        assert_eq!(fired(&worker, fire).await, weft_core::door_fire::Fired::AlreadyBorn);
     }
 
     /// A fire for a trigger armed on another version of the program waits

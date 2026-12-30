@@ -1,15 +1,17 @@
 import { readFileSync, writeFileSync, renameSync, existsSync } from 'fs';
 import { join } from 'path';
 
-// The store's files in its directory, named here and nowhere else: the
-// message history, the ids it has seen, and the temporary each flush
-// writes before renaming it into place.
+// The bridge's own files in its directory, named here and nowhere else:
+// the message history, the ids it has seen, the recent events it sent
+// (`events.js`), and the temporary each rewrite of one of them writes
+// before renaming it into place.
 const MESSAGES_FILE = 'messages.json';
 const SEEN_FILE = `${MESSAGES_FILE}.seen`;
+export const EVENTS_FILE = 'events.jsonl';
 
-/** Whether a file in the store's directory is one the store writes. */
+/** Whether a file in the store's directory is one the bridge writes. */
 export function ownsFile(name) {
-  return [MESSAGES_FILE, SEEN_FILE].some((file) => name === file || name === `${file}.tmp`);
+  return [MESSAGES_FILE, SEEN_FILE, EVENTS_FILE].some((file) => name === file || name === `${file}.tmp`);
 }
 
 
@@ -400,7 +402,7 @@ export function contentDisposition(name) {
 
 /** Write a whole file or nothing: a crash mid-write leaves the old file,
  *  never half of the new one. */
-function writeAtomic(path, text) {
+export function writeAtomic(path, text) {
   const tmp = `${path}.tmp`;
   writeFileSync(tmp, text);
   renameSync(tmp, path);

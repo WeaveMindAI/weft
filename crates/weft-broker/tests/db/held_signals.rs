@@ -8,7 +8,7 @@
 use weft_task_store::db::{Client as _, Pool, Session};
 
 use weft_broker::held_signals::{
-    give_up, hold, judge_held_fire, release, report_load, set_holds, signal_held, signals_held, still_held_by, HandTo, Reported,
+    fire_target, give_up, hold, judge_held_fire, missed, release, report_load, set_holds, signal_held, signals_held, still_held_by, HandTo, Reported,
     write_kind_state, HeldFire,
 };
 use weft_broker_client::protocol::{HeldNow, HeldServing, ProjectStatus};
@@ -124,6 +124,11 @@ async fn a_held_wait_names_its_run(pool: Pool) {
     assert!(held.is_resume);
     assert_eq!(held.run_id, Some(run));
     assert_eq!(signals_held(&pool, Some(ACTIVE)).await.expect("query")[0].run_id, Some(run));
+    // And an event for it is told the same run, which is where its answer
+    // goes.
+    let (project, is_resume, answers, address) = fire_target(&pool, "wait").await.expect("query").expect("the wait's row");
+    assert_eq!((project, is_resume, answers, address), (ACTIVE, true, Some(run), None));
+    assert!(fire_target(&pool, "gone").await.expect("query").is_none());
 }
 
 #[weft_db_macros::test]
@@ -332,6 +337,24 @@ async fn a_rewrite_under_a_holder_is_taken_back_in_the_same_look(pool: Pool) {
     let look = hold(&pool, "h1", &holding(&["sse"]), None, &[]).await.unwrap();
     assert!(look.kept.is_empty(), "the old registration is not kept: {look:?}");
     assert_eq!(tokens(&look.taken), vec!["sse"], "and the new one is taken in the same look");
+}
+
+/// What a trigger may have missed is written on the registration it
+/// names, with the moment, and stops nothing: its holder keeps it.
+#[weft_db_macros::test]
+async fn what_a_trigger_may_have_missed_is_written_on_its_registration(pool: Pool) {
+    schema(&pool).await;
+    project(&pool, ACTIVE).await;
+    held_signal(&pool, "sse", ACTIVE, ProjectStatus::Active).await;
+    let row = hold(&pool, "h1", &[], None, &[]).await.unwrap().taken.remove(0);
+    let said = || async { pool.one::<(Option<i64>, Option<String>)>("SELECT missed_at_unix, missed_why FROM signal WHERE token = 'sse'", &[]).await.unwrap() };
+    assert!(!missed(&pool, "sse", row.generation - 1, "why").await.unwrap(), "an older registration is not this one");
+    assert_eq!(said().await, (None, None));
+    assert!(missed(&pool, "sse", row.generation, "why").await.unwrap());
+    let (at, why) = said().await;
+    assert!(at.is_some_and(|at| at > 1_700_000_000), "the moment it was said: {at:?}");
+    assert_eq!(why.as_deref(), Some("why"));
+    assert!(still_held_by(&pool, "sse", "h1").await.unwrap(), "the trigger keeps running");
 }
 
 /// A signal given up on is shown with why, never taken, only for the
@@ -598,4 +621,68 @@ async fn a_full_release_forgets_the_load_said(pool: Pool) {
         .unwrap()
         .expect("the session is open");
     assert_eq!(load_of(&pool, "h1").await, None);
+}
+
+/// A holder asks which of its own waiting connections have room in their
+/// queue, in its own name only: a call that names another holder is
+/// refused, as every call made in a holder's name is.
+#[weft_db_macros::test]
+async fn a_holder_asks_about_room_only_in_its_own_name(pool: Pool) {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    schema(&pool).await;
+    let state = crate::old_shapes::broker_state_on(pool, std::sync::Arc::new(weft_platform_traits::object_store::fake::FakeObjectStore::new())).await;
+    let router = weft_broker::router(state);
+    let ask = |named: &str| {
+        Request::post("/v1/signal/room")
+            .header("authorization", format!("Bearer {}", crate::old_shapes::CORE_TOKEN))
+            .header(weft_process::identity::REPLICA_HEADER, "holder-a")
+            .header(weft_process::identity::ROLE_HEADER, weft_process::CoreRole::Listener.as_str())
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({ "replica": named, "tokens": ["tok"] }).to_string()))
+            .unwrap()
+    };
+    let (status, body) = crate::old_shapes::answer(&router, ask("holder-a")).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, r#"{"tokens":[]}"#));
+    let (status, body) = crate::old_shapes::answer(&router, ask("holder-b")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("claimed replica is not the calling replica"), "{body}");
+}
+
+/// A look says when a source of one of the holder's signals is owed an
+/// ask its queue has room for, off the rows it reads anyway, and goes on
+/// saying it until that holder asked about room: a holder that missed
+/// the note, or whose question never got through, learns it from any
+/// look. One it takes in the look is said too.
+#[weft_db_macros::test]
+async fn a_look_says_when_a_source_of_the_holders_is_owed_an_ask(pool: Pool) {
+    use weft_task_store::parked_fires::{with_room, MAX_PARKED_ENTRY_FIRES};
+    schema(&pool).await;
+    project(&pool, ACTIVE).await;
+    for t in ["a", "b"] {
+        held_signal(&pool, t, ACTIVE, ProjectStatus::Active).await;
+    }
+    let look = |holding: &'static [&'static str]| {
+        let pool = pool.clone();
+        async move { hold(&pool, "h1", &crate::held_signals::holding(holding), None, &[]).await.unwrap().room_owed }
+    };
+    assert!(!look(&[]).await, "taken, and owed nothing");
+    assert!(!look(&["a", "b"]).await);
+
+    // An event found a's queue full.
+    pool.execute("UPDATE signal SET kept_back = 1 WHERE token = 'a'", &[]).await.unwrap();
+    pool.execute(
+        "INSERT INTO parked_fire (token, fire_id, payload, attempts, not_before, is_resume) \
+         SELECT 'a', gen_random_uuid(), '{}', 0, 0, FALSE FROM generate_series(1, $1::bigint)",
+        &[&MAX_PARKED_ENTRY_FIRES],
+    )
+    .await
+    .unwrap();
+    assert!(!look(&["a", "b"]).await, "owed, but its queue is still full: nothing to ask for yet");
+    pool.execute("DELETE FROM parked_fire WHERE token = 'a'", &[]).await.unwrap();
+    assert!(look(&["a", "b"]).await, "room, and nothing says its source was asked");
+    assert!(look(&["a", "b"]).await, "said by every look until the holder asked");
+    assert!(look(&["b"]).await, "one it takes back in the look is said too");
+    with_room(&pool, &[], "h1").await.unwrap();
+    assert!(!look(&["a", "b"]).await, "its question about room settled it");
 }

@@ -33,10 +33,14 @@
 //! (`super::prepare_signal`), so what changed behind a door that refused
 //! never fires.
 //!
-//! The snapshot is written after a look that changed what is known, once
-//! that look's fires are out, and at no other time, so a folder nobody
-//! touches writes nothing. A stop between a fire and the write fires it
-//! again at the next start: at least once, as every fire is. A fire that
+//! The snapshot is written once after a pass (the looks one quiet moment
+//! brings) that changed what is known, once that pass's fires are out,
+//! and at no other time, so a folder nobody touches writes nothing. A
+//! stop between a fire and the write offers the
+//! change again at the next start, under the name it had the first time
+//! ([`Keep::name_of`]), so the run it started is recognized (a change that
+//! had been refused before that stop may get a new name, `Keep::not_handed`
+//! says when). A fire that
 //! could not be handed over leaves its file as it was last seen before
 //! the change, so the next look of it offers the change again; one that
 //! finds the signal held elsewhere, or gone, stops the watch.
@@ -46,7 +50,7 @@
 //! exists, so it fires a creation for each file it holds again the moment
 //! it is back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -60,7 +64,6 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 use weft_core::live::{LiveFeed, LiveItem};
 use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
-use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget};
 use weft_core::signal::{FolderChange, FolderEvent, FolderWatch, NamePattern, Signal};
 
 use crate::config::Holders;
@@ -100,9 +103,11 @@ impl KindHandler for FolderWatchHandler {
     }
 
     /// What it last saw, so what changed since fires.
+    /// One that cannot be read is not carried: the watch remembers what
+    /// is there then and fires for what changes after
+    /// ([`super::carried_or_fresh`]).
     fn carry(&self, _spec: &SignalSpec, prior: &Value) -> Result<Value> {
-        Snapshot::read(prior)?;
-        Ok(prior.clone())
+        Ok(carried(prior))
     }
 
     fn compute_routing(&self, _spec: &SignalSpec) -> Result<SignalRouting> {
@@ -135,12 +140,17 @@ impl KindHandler for FolderWatchHandler {
     async fn spawn_task(&self, spec: &SignalSpec, stored: RowState, ctx: SpawnCtx) -> Result<Option<JoinHandle<()>>> {
         let cfg = parse(spec)?;
         let pattern = cfg.name_pattern().map_err(anyhow::Error::msg)?;
-        let seen = Snapshot::read(&stored.state)?;
+        // A snapshot that cannot be read never stops the watch: it
+        // remembers what is in the folder now, firing for none of it, and
+        // says what it may have missed.
+        let seen = match Snapshot::read(&stored.state) {
+            Ok(seen) => seen,
+            Err(e) => {
+                ctx.fire.may_have_missed(&super::lost_place("its folder", &e)).await;
+                None
+            }
+        };
         Ok(Some(tokio::spawn(hold(cfg, pattern, seen, stored.seq, ctx, QUIET))))
-    }
-
-    fn process_entry(&self, _sig: &RegisteredSignal, payload: Value) -> ProcessOutcome {
-        ProcessOutcome { value: payload, target: ProcessTarget::Entry }
     }
 
     /// Nothing calls in, so there is no address to show: the display is
@@ -205,7 +215,7 @@ async fn hold(cfg: FolderWatch, pattern: Option<NamePattern>, seen: Option<Snaps
     if let Some(seen) = seen {
         folder.remember(seen);
     }
-    let mut keep = Keep { fence: Fence::At(seq), owed };
+    let mut keep = Keep { fence: Fence::At(seq), owed, unwritten_looks: 0, fired: false, not_handed: HashMap::new() };
     let mut backoff = Backoff::new();
     loop {
         let started = std::time::Instant::now();
@@ -259,7 +269,7 @@ async fn watch(cfg: &FolderWatch, folder: Folder, ctx: &SpawnCtx, keep: &mut Kee
     let (tx, rx) = unbounded_channel();
     let mut watching = Watching { cfg, ctx, keep, disk: Some(Disk { folder, ears: Ears::new(tx) }), due: Due::new(quiet) };
     let root = watching.root().to_path_buf();
-    let e = match watching.look(&root, true).await {
+    let e = match watching.pass(vec![root], true).await {
         Ok(there) => {
             say.aimed(there.expect("aimed"));
             watching.run(say, rx).await
@@ -363,17 +373,32 @@ impl Watching<'_> {
 
     async fn run(&mut self, say: &mut Say, mut rx: UnboundedReceiver<Heard>) -> Halt {
         loop {
-            let heard = match self.due.next() {
-                Some(at) => tokio::select! {
-                    heard = rx.recv() => heard,
-                    () = tokio::time::sleep_until(at) => {
-                        if let Err(e) = self.quiet_ended(say).await {
-                            return e;
-                        }
-                        continue;
+            let due = self.due.next();
+            let room = self.ctx.room.clone();
+            let quiet = async {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let heard = tokio::select! {
+                heard = rx.recv() => heard,
+                () = quiet => {
+                    if let Err(e) = self.quiet_ended(say).await {
+                        return e;
                     }
-                },
-                None => rx.recv().await,
+                    continue;
+                }
+                // The trigger's queue, which had been full, has room
+                // again: offer the changes that found none, without
+                // waiting for the folder's next change.
+                () = room.made() => {
+                    let again: Vec<PathBuf> = self.keep.not_handed.keys().cloned().collect();
+                    if let Err(e) = self.pass(outermost(again), false).await {
+                        return e;
+                    }
+                    continue;
+                }
             };
             let now = Instant::now();
             // Everything heard so far goes in one batch: what each path
@@ -404,27 +429,64 @@ impl Watching<'_> {
         if ready.contains(&root) {
             // Everything under the folder is looked at anyway.
             self.due.forget_under(&root);
-            let there = self.look(&root, true).await?;
+            let there = self.pass(vec![root], true).await?;
             say.aimed(there.expect("aimed"));
             return Ok(());
         }
-        for scope in outermost(ready) {
-            self.look(&scope, false).await?;
-        }
-        Ok(())
+        // With them, the files whose change was not handed over: no
+        // timer brings those back, this look of the folder does.
+        let again = self.keep.not_handed.keys().cloned();
+        self.pass(outermost(ready.into_iter().chain(again).collect()), false).await.map(|_| ())
     }
 
-    /// Read `scope` again, fire for what changed there, then write what is
-    /// known now to the row when it moved (or an earlier write is still
-    /// owed). Until the folder is [`Folder::known`], a look only remembers
-    /// and writes nothing: the row is given a snapshot only once one look
-    /// has read the whole folder. With `aim` (a look of the whole folder,
-    /// which may have gone or come back), the watch is set up again first,
-    /// and whether the folder is there is answered ([`Disk::aim`]). A part
-    /// of the folder that cannot be read is logged and left as it was last
-    /// seen, so it never reads as its files having gone; its next change
-    /// looks again.
-    async fn look(&mut self, scope: &Path, aim: bool) -> Result<Option<bool>, Halt> {
+    /// One pass: look at each of `scopes` ([`Self::look`]), then write
+    /// what is known now to the row, once, when it moved (or an earlier
+    /// write is still owed). Until the folder is [`Folder::known`], a pass
+    /// only remembers and writes nothing: the row is given a snapshot only
+    /// once one look has read the whole folder. The first change that
+    /// finds no room in the trigger's queue ends the offers of the pass:
+    /// the changes after it are kept for the next one without being
+    /// offered, so a queue that stays full costs one refused offer a pass
+    /// however many files wait. With `aim`, answers whether the folder is
+    /// there.
+    async fn pass(&mut self, scopes: Vec<PathBuf>, aim: bool) -> Result<Option<bool>, Halt> {
+        let mut pass = Pass { compared: self.keep.compared(self.ctx.fire.generation()), no_room: false, moved: false };
+        // Said before the offers: room made while the pass is under way
+        // is then heard once the pass ended refused (`Self::run`).
+        self.ctx.room.offering();
+        let mut aimed = None;
+        for scope in scopes {
+            aimed = self.look(&scope, aim, &mut pass).await?;
+        }
+        // A pass that found room for everything waits for none.
+        if !pass.no_room {
+            self.ctx.room.asked();
+        }
+        let known = self.disk.as_ref().expect("no look is running").folder.known;
+        if !known || (!pass.moved && !self.keep.owed) {
+            return Ok(aimed);
+        }
+        // Written after the fires: a stop in between offers them again at
+        // the next start, from the snapshot before them, under the same
+        // names.
+        // Made off the async threads: a large folder makes a large one.
+        let disk = self.disk.take().expect("no look is running");
+        let (disk, snapshot) = off_async_threads(move || {
+            let snapshot = serde_json::to_value(disk.folder.snapshot()).expect("a snapshot serializes");
+            (disk, snapshot)
+        })
+        .await;
+        self.disk = Some(disk);
+        self.keep.save(&self.ctx.fire, snapshot).await.map(|()| aimed)
+    }
+
+    /// Read `scope` again and fire for what changed there. With `aim` (a
+    /// look of the whole folder, which may have gone or come back), the
+    /// watch is set up again first, and whether the folder is there is
+    /// answered ([`Disk::aim`]). A part of the folder that cannot be read
+    /// is logged and left as it was last seen, so it never reads as its
+    /// files having gone; its next change looks again.
+    async fn look(&mut self, scope: &Path, aim: bool, pass: &mut Pass) -> Result<Option<bool>, Halt> {
         let disk = self.disk.take().expect("one look at a time");
         let owned = scope.to_path_buf();
         let (mut disk, aimed, looked) = off_async_threads(move || {
@@ -450,41 +512,64 @@ impl Watching<'_> {
             }
         };
         let folder = &mut disk.folder;
-        let mut moved = false;
-        for Change { change, at, before } in changes {
+        let mut changed = std::collections::HashSet::new();
+        for Change { change, at, before, after } in changes {
+            changed.insert(at.clone());
             if !self.cfg.fires_on(change.event) {
-                moved = true;
+                pass.moved = true;
+                continue;
+            }
+            let what = change_of(&change, after);
+            let name = self.keep.name_of(&pass.compared, &at, &what);
+            // Behind a change that found no room in this pass: kept for
+            // the next one, under its name, without being offered.
+            if pass.no_room {
+                folder.undo(at.clone(), before);
+                self.keep.not_handed.insert(at, (what, name));
                 continue;
             }
             info!(target: "weft_listener::folder_watch", token = %self.ctx.fire.token(), path = %change.path, event = change.event.as_str(), "a watched file changed");
             let payload = serde_json::to_value(&change).expect("a folder change serializes");
-            match self.ctx.fire.fire(payload, FolderWatch::TAG).await {
-                FireOutcome::Fired | FireOutcome::Filtered => moved = true,
-                // Not handed over (logged by the fire path): the file stays
-                // as it was last seen before the change, so the next look
-                // of it, or the next start, offers the change again.
-                FireOutcome::EnqueueFailed => folder.undo(at, before),
+            self.keep.fired = true;
+            match self.ctx.fire.fire_as(payload, FolderWatch::TAG, &name).await {
+                FireOutcome::Fired | FireOutcome::Filtered => {
+                    pass.moved = true;
+                    self.keep.not_handed.remove(&at);
+                }
+                // Not handed over (logged by the fire path), or no room
+                // in the trigger's queue: the file stays as it was last
+                // seen before the change, and the change is offered again
+                // when the folder is next looked at (`Self::quiet_ended`),
+                // under the same name, or at the next start, under the
+                // name `Keep::not_handed` says it then gets.
+                outcome @ (FireOutcome::EnqueueFailed | FireOutcome::NoRoom) => {
+                    pass.no_room = outcome == FireOutcome::NoRoom;
+                    folder.undo(at.clone(), before);
+                    self.keep.not_handed.insert(at, (what, name));
+                }
                 FireOutcome::NotHeld | FireOutcome::UnknownSignal => {
                     self.disk = Some(disk);
                     return Err(Halt::Lost);
                 }
             }
         }
-        if !disk.folder.known || (!moved && !self.keep.owed) {
-            self.disk = Some(disk);
-            return Ok(aimed);
-        }
-        // Written after the fires: a stop in between fires them again at
-        // the next start, from the snapshot before them (at least once).
-        // Made off the async threads: a large folder makes a large one.
-        let (disk, snapshot) = off_async_threads(move || {
-            let snapshot = serde_json::to_value(disk.folder.snapshot()).expect("a snapshot serializes");
-            (disk, snapshot)
-        })
-        .await;
+        self.keep.settle(scope, &changed);
         self.disk = Some(disk);
-        self.keep.save(&self.ctx.fire, snapshot).await.map(|()| aimed)
+        Ok(aimed)
     }
+}
+
+/// What the looks of one pass share ([`Watching::pass`]).
+struct Pass {
+    /// What the pass compares the disk against, for naming its events
+    /// ([`Keep::compared`]): one row for the whole pass, which is written
+    /// once, after it.
+    compared: String,
+    /// A change of this pass found no room in the trigger's queue: the
+    /// ones after it are not offered.
+    no_room: bool,
+    /// What is known moved, so the row is written.
+    moved: bool,
 }
 
 /// Run `work` off the async threads. A panic in it is a bug, and stops the
@@ -726,9 +811,71 @@ struct Keep {
     /// it, whatever that look finds. No timer tries again, so nothing
     /// wakes the database while the folder is quiet.
     owed: bool,
+    /// The passes that fired since the row was last written, and whether
+    /// the one under way did: what tells apart two passes made against the
+    /// same row ([`Keep::compared`]).
+    unwritten_looks: u32,
+    fired: bool,
+    /// The changes offered and not handed over (the hand-over failed, or
+    /// the trigger's queue had no room), by file: which change it was
+    /// ([`change_of`]) and the name it was offered under. A failed
+    /// hand-over does not prove the event was not taken, so the same
+    /// change is offered again under that name, whichever look finds it,
+    /// for as long as this task lives. This is kept in memory only:
+    /// writing it would cost a write of the row for each change refused,
+    /// which a folder with a full queue would pay at every look. A task
+    /// that starts again names the change from the row it starts from
+    /// ([`Keep::compared`]), which is the same name only when the row was
+    /// not written since the change was first offered and no earlier look
+    /// since that write had fired. Otherwise the change comes back under
+    /// a new name, and if its first hand-over had in fact been taken, a
+    /// second run starts.
+    not_handed: HashMap<PathBuf, (String, String)>,
 }
 
 impl Keep {
+    /// What the pass under way compares the disk against, for naming its
+    /// events ([`Keep::name_of`]): the registration, the row's version, and
+    /// how many passes fired since that version was written. A task that
+    /// starts again from the same row says the same of its first pass, so
+    /// a change it offers again keeps its name. Passes whose write could
+    /// not be made are counted apart: a file that comes back exactly as it
+    /// was (moved out and in) is a new event, never a repeat.
+    fn compared(&mut self, generation: i64) -> String {
+        if std::mem::take(&mut self.fired) {
+            self.unwritten_looks += 1;
+        }
+        let seq = match &self.fence {
+            Fence::At(seq) => *seq,
+            Fence::Unsure { from, .. } => *from,
+        };
+        format!("{generation}:{seq}:{}", self.unwritten_looks)
+    }
+
+    /// A look of `scope` is over, and `changed` are the files it found a
+    /// change for: an offer for any other file under `scope` is over (the
+    /// file went back to what it was, such as one created, refused, then
+    /// deleted), so it is not looked for again.
+    fn settle(&mut self, scope: &Path, changed: &std::collections::HashSet<PathBuf>) {
+        self.not_handed.retain(|at, _| !at.starts_with(scope) || changed.contains(at));
+    }
+
+    /// The name of the event of the change `what` to the file `at`, found
+    /// by a look that compares against `compared`
+    /// ([`FireContext::fire_as`]): the name it was already offered under
+    /// when it was not handed over then, else one made of what the look
+    /// compared against and the change.
+    fn name_of(&mut self, compared: &str, at: &Path, what: &str) -> String {
+        match self.not_handed.get(at) {
+            Some((offered, name)) if offered == what => name.clone(),
+            // The file changed again since: that offer is over.
+            _ => {
+                self.not_handed.remove(at);
+                format!("{compared}:{what}")
+            }
+        }
+    }
+
     /// Write `snapshot` one version past where the fence stands. A write
     /// that cannot be made is logged and owed. A row that moved under it,
     /// or is gone, is [`Halt::Lost`]: never written again from here.
@@ -750,6 +897,7 @@ impl Keep {
             Ok(true) => {
                 self.fence = Fence::At(from + 1);
                 self.owed = false;
+                (self.unwritten_looks, self.fired) = (0, false);
                 Ok(())
             }
             Ok(false) => Err(Halt::Lost),
@@ -764,13 +912,26 @@ impl Keep {
 }
 
 /// One change a look found: what a fire of it carries, the file's path,
-/// and how the file was seen before it (`None`: it was not), for taking
-/// the change back when its fire is not handed over ([`Folder::undo`]).
+/// how the file was seen before it (`None`: it was not), for taking
+/// the change back when its fire is not handed over ([`Folder::undo`]),
+/// and how it is seen now (`None`: it is gone).
 #[derive(Debug)]
 struct Change {
     change: FolderChange,
     at: PathBuf,
     before: Option<Seen>,
+    after: Option<Seen>,
+}
+
+/// One change, as its event's name says it ([`Keep::name_of`]): what
+/// happened, the file, and the version of it that was found (its size and
+/// modification time).
+fn change_of(change: &FolderChange, after: Option<Seen>) -> String {
+    let version = match after {
+        Some(Seen { len, modified }) => format!("{len}:{}", modified.map(|at| at.to_string()).unwrap_or_default()),
+        None => String::new(),
+    };
+    format!("{}:{}:{version}", change.event.as_str(), change.path)
 }
 
 /// The watched folder and what was last seen of every file in it that
@@ -921,7 +1082,7 @@ impl Folder {
             .filter(|(p, _)| !kept(p))
             .map(|(p, _)| p.clone())
             .collect();
-        let mut changes: Vec<(PathBuf, FolderEvent, Option<u64>, Option<Seen>)> = Vec::new();
+        let mut changes: Vec<(PathBuf, FolderEvent, Option<Seen>, Option<Seen>)> = Vec::new();
         for path in &before {
             if !now.contains_key(path) {
                 changes.push((path.clone(), FolderEvent::Removed, None, self.files.get(path).copied()));
@@ -929,8 +1090,8 @@ impl Folder {
         }
         for (path, seen) in &now {
             match self.files.get(path) {
-                None => changes.push((path.clone(), FolderEvent::Created, Some(seen.len), None)),
-                Some(old) if old != seen => changes.push((path.clone(), FolderEvent::Changed, Some(seen.len), Some(*old))),
+                None => changes.push((path.clone(), FolderEvent::Created, Some(*seen), None)),
+                Some(old) if old != seen => changes.push((path.clone(), FolderEvent::Changed, Some(*seen), Some(*old))),
                 Some(_) => {}
             }
         }
@@ -947,8 +1108,8 @@ impl Folder {
         changes.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(changes
             .into_iter()
-            .filter_map(|(at, event, size_bytes, before)| match at.to_str() {
-                Some(p) => Some(Change { change: FolderChange { path: p.to_string(), event, size_bytes }, at, before }),
+            .filter_map(|(at, event, after, before)| match at.to_str() {
+                Some(p) => Some(Change { change: FolderChange { path: p.to_string(), event, size_bytes: after.map(|seen| seen.len) }, at, before, after }),
                 None => {
                     warn!(target: "weft_listener::folder_watch", path = %at.display(), "a watched file's name is not UTF-8, so no run can be handed its path; it fires nothing");
                     None
@@ -1074,15 +1235,47 @@ impl Say {
 
 inventory::submit!(&FolderWatchHandler as &dyn KindHandler);
 
+/// What a registration again starts from (`KindHandler::carry`).
+fn carried(prior: &Value) -> Value {
+    let kept = Snapshot::read(prior).map(|_| prior.clone());
+    super::carried_or_fresh(FolderWatch::TAG, kept, Value::Object(serde_json::Map::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A registration again works when the snapshot cannot be read: it is
+    /// left behind, and the watch remembers what is there then.
+    #[test]
+    fn a_snapshot_that_cannot_be_read_never_refuses_the_registration_again() {
+        let unreadable = serde_json::json!({ "files": "not a list of files" });
+        Snapshot::read(&unreadable).expect_err("it does not read");
+        assert_eq!(carried(&unreadable), serde_json::json!({}));
+        assert_eq!(carried(&serde_json::json!({})), serde_json::json!({}), "nothing kept stays nothing kept");
+    }
 
     /// A fresh folder of its own under the system's temporary folder.
     fn temp() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("weft-folder-watch-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// An offer not handed over is forgotten once a look of its file
+    /// finds no change for it; one whose file was not looked at stays.
+    #[test]
+    fn an_offer_whose_file_went_back_is_forgotten() {
+        let offer = || ("created:/w/a:1:2".to_string(), "name".to_string());
+        let not_handed = HashMap::from([(PathBuf::from("/w/a"), offer()), (PathBuf::from("/w/sub/b"), offer()), (PathBuf::from("/w/c"), offer())]);
+        let mut keep = Keep { fence: Fence::At(0), owed: false, unwritten_looks: 0, fired: false, not_handed };
+        // A look of `/w/sub` that found nothing, then one of `/w/a` that
+        // found its change again.
+        keep.settle(Path::new("/w/sub"), &Default::default());
+        keep.settle(Path::new("/w/a"), &[PathBuf::from("/w/a")].into());
+        let mut left: Vec<_> = keep.not_handed.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, [PathBuf::from("/w/a"), PathBuf::from("/w/c")]);
     }
 
     fn folder(root: &Path, recursive: bool, pattern: Option<&str>) -> Folder {

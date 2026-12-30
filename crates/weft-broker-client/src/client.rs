@@ -516,6 +516,20 @@ impl BrokerSignalClient {
         Ok(())
     }
 
+    /// Write down that a trigger may have missed something (see
+    /// [`SignalMissedRequest`]).
+    pub async fn missed(&self, req: &SignalMissedRequest) -> Result<()> {
+        let _: Value = self.http.post(SIGNAL_MISSED, req).await?;
+        Ok(())
+    }
+
+    /// Which of a holder's connections whose source waits for room have
+    /// some in their trigger's queue now (see [`SignalRoomRequest`]).
+    pub async fn with_room(&self, req: &SignalRoomRequest) -> Result<Vec<String>> {
+        let answer: SignalRoomResponse = self.http.post(SIGNAL_ROOM, req).await?;
+        Ok(answer.tokens)
+    }
+
     /// Give up the claims on held signals (see [`SignalLetGoRequest`]).
     pub async fn let_go(&self, req: &SignalLetGoRequest) -> Result<()> {
         let _: Value = self.http.post(SIGNAL_LET_GO, req).await?;

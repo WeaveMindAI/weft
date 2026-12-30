@@ -51,7 +51,7 @@ use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, Sig
 use weft_core::signal::{EventScope, ProviderEvents, Signal};
 
 use crate::config::Holders;
-use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget, PushEvent};
+use weft_core::signal::listener_protocol::PushEvent;
 use crate::registry::{RegisteredSignal, Registrations, TaskGuard, Transport};
 use crate::socket_engine::{self, CyclePlan, PrepareError};
 
@@ -222,10 +222,6 @@ impl KindHandler for ProviderEventsHandler {
             SettledTransport::Webhook => Transport::Webhook,
         });
         Ok(Some(serve_subscription(cfg, access, settled, ctx)))
-    }
-
-    fn process_entry(&self, _sig: &RegisteredSignal, payload: Value) -> ProcessOutcome {
-        ProcessOutcome { value: payload, target: ProcessTarget::Entry }
     }
 
     /// No register-time snapshot: the trigger's state is LIVE (which

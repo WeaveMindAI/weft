@@ -6,5 +6,7 @@
 mod carry;
 mod folder_watch;
 mod provider_events;
+mod sse_subscribe;
 mod stream_listen;
+mod stream_place;
 mod wakes;

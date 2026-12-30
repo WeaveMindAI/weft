@@ -39,6 +39,37 @@ pub async fn signal_held(pool: &Pool, token: &str) -> anyhow::Result<Option<Sign
     row.map(decode).transpose().map_err(|e| anyhow::anyhow!("signal row decode: {e}"))
 }
 
+/// What [`fire_target`] reads of a signal: its project, `is_resume`,
+/// `run_id`, and its project's `api_address` as stored.
+pub type FireTargetRow = (uuid::Uuid, bool, Option<weft_core::RunId>, Option<String>);
+
+/// Where an event of signal `token` goes: its project, whether it answers
+/// a waiting run and which one, and the project's stored address (as
+/// `project.api_address` keeps it), read off the one row the statement
+/// already joins. `None` when the signal is gone.
+pub async fn fire_target(pool: &Pool, token: &str) -> anyhow::Result<Option<FireTargetRow>> {
+    Ok(pool
+        .opt(
+            "SELECT s.project_id, s.is_resume, s.run_id, p.api_address \
+             FROM signal s LEFT JOIN project p ON p.id = s.project_id WHERE s.token = $1",
+            &[&token],
+        )
+        .await?)
+}
+
+/// The address of `project`'s front, from what its row stores: only one
+/// that serves (one the front could not open says why instead). `None`
+/// while nothing of the project takes work at an address. A stored value
+/// that does not read back is said, never guessed around.
+pub fn serving_address(project: uuid::Uuid, address: Option<&str>) -> Result<Option<String>, String> {
+    use weft_core::projects::ProjectAddress;
+    match address.map(serde_json::from_str::<ProjectAddress>).transpose() {
+        Ok(Some(ProjectAddress::Serving { url })) => Ok(Some(url)),
+        Ok(Some(ProjectAddress::Unavailable { .. }) | None) => Ok(None),
+        Err(e) => Err(format!("project {project}'s stored address does not read back: {e}")),
+    }
+}
+
 /// Claim a signal kind's moment: write its durable state at version
 /// `from_seq + 1`, only while the row is still at `from_seq`. Of two
 /// listeners woken for the same moment exactly one wins, and only the
@@ -73,7 +104,10 @@ pub async fn write_kind_state(pool: &Pool, token: &str, kind_state: &serde_json:
 /// report was lost on its way back. The answer names the load weft then
 /// keeps for it, when that is measured on what it holds, and the most
 /// room a spare up has ([`spares_sql`]), which a holder over the target
-/// hands work to ([`report_load`]). Its own claims it did not say it keeps
+/// hands work to ([`report_load`]), and whether a source of one of its
+/// signals is owed an ask its queue has room for
+/// (`parked_fires::owed_with_room_sql`, read off the rows the look reads
+/// anyway): the holder then asks about room. Its own claims it did not say it keeps
 /// are always taken back, whatever its room: each is its responsibility
 /// (one it stopped for a hand-over the broker refused, one handed to it as
 /// a spare while it took free ones, a row registered again under it), and
@@ -96,20 +130,22 @@ pub async fn hold(
     // order a release takes them in too: what it says it holds and still
     // claims (kept), and what it claims without saying so (its own, taken
     // back below whatever its room, but never one given up on).
-    let claimed: Vec<(String, bool, bool)> = tx
+    let claimed: Vec<(String, bool, bool, bool)> = tx
         .all(
             &format!(
-                "SELECT r.token, r.token = ANY($1), r.held_failed IS NULL FROM signal r \
+                "SELECT r.token, r.token = ANY($1), r.held_failed IS NULL, {owed} FROM signal r \
                  WHERE r.holds AND r.held_by = $2 AND {held} \
                  ORDER BY r.token \
                  FOR UPDATE OF r",
                 held = activation_held("r"),
+                owed = weft_task_store::parked_fires::owed_with_room_sql("r"),
             ),
             &[&tokens, &replica],
         )
         .await?;
-    let kept: Vec<String> = claimed.iter().filter(|(_, listed, _)| *listed).map(|(token, ..)| token.clone()).collect();
-    let own: Vec<String> = claimed.iter().filter(|(_, listed, open)| !listed && *open).map(|(token, ..)| token.clone()).collect();
+    let kept: Vec<String> = claimed.iter().filter(|(_, listed, ..)| *listed).map(|(token, ..)| token.clone()).collect();
+    let own: Vec<String> = claimed.iter().filter(|(_, listed, open, _)| !listed && *open).map(|(token, ..)| token.clone()).collect();
+    let claimed_owed = claimed.iter().any(|(.., owed)| *owed);
     let said: Vec<&HeldNow> = holding.iter().filter(|h| h.serving.is_some() && kept.contains(&h.token)).collect();
     if !said.is_empty() {
         let said_tokens: Vec<&str> = said.iter().map(|h| h.token.as_str()).collect();
@@ -130,7 +166,7 @@ pub async fn hold(
     // whether a spare is up, in one statement: the rows read are the ones
     // from before the statement, the load row left behind here when the
     // take took something, and the looker never its own spare.
-    let (taken, load, spare): (Vec<String>, Option<i32>, Option<i64>) = tx
+    let (taken, load, spare, taken_owed): (Vec<String>, Option<i32>, Option<i64>, bool) = tx
         .one(
             &format!(
                 "WITH own AS (SELECT unnest($1::text[]) AS token), free AS ( \
@@ -142,7 +178,7 @@ pub async fn hold(
                  ), took AS ( \
                      UPDATE signal s SET held_by = $4, serving = NULL \
                      FROM (SELECT token FROM own UNION ALL SELECT token FROM free) t WHERE s.token = t.token \
-                     RETURNING s.token \
+                     RETURNING s.token, s.kept_back > s.asked_upto AS owed \
                  ), noted AS ( \
                      UPDATE holder_load \
                      SET settled = settled AND NOT EXISTS (SELECT 1 FROM took), \
@@ -152,7 +188,8 @@ pub async fn hold(
                  ) \
                  SELECT ARRAY(SELECT token FROM took), \
                         (SELECT cpu_percent FROM holder_load WHERE replica = $4 AND settled AND NOT EXISTS (SELECT 1 FROM took)), \
-                        (SELECT max(l.room) FROM {spares})",
+                        (SELECT max(l.room) FROM {spares}), \
+                        COALESCE((SELECT bool_or(owed) FROM took), FALSE)",
                 held = activation_held("r"),
                 spares = spares_sql("$4", "1"),
             ),
@@ -164,7 +201,9 @@ pub async fn hold(
     let taken = rows.into_iter().map(decode).collect::<anyhow::Result<Vec<_>>>().map_err(|e| anyhow::anyhow!("signal row decode: {e}"))?;
     let load = load.map(|percent| u16::try_from(percent).map_err(|_| anyhow::anyhow!("holder_load.cpu_percent {percent} is out of range"))).transpose()?;
     let spare = spare.map(|room| u32::try_from(room).map_err(|_| anyhow::anyhow!("holder_load.room {room} is out of range"))).transpose()?;
-    Ok(SignalHoldResponse { kept, ended, taken, load, spare })
+    // One it took just now is asked about whatever room its queue has:
+    // the question the holder then asks settles it.
+    Ok(SignalHoldResponse { kept, ended, taken, load, spare, room_owed: claimed_owed || taken_owed })
 }
 
 /// SQL: the spares a holder named `looker` could hand `handing` signals
@@ -380,6 +419,20 @@ pub async fn give_up(pool: &Pool, token: &str, generation: i64, reason: &str, ca
     Ok(written > 0)
 }
 
+/// Write down that `token`'s registration `generation` may have missed
+/// something, now, and why (`weft status` shows both on the trigger's
+/// line). A registration made since is left as it is. Whether it was
+/// written.
+pub async fn missed(pool: &Pool, token: &str, generation: i64, why: &str) -> anyhow::Result<bool> {
+    let written = pool
+        .execute(
+            "UPDATE signal SET missed_at_unix = extract(epoch FROM now())::bigint, missed_why = $3 WHERE token = $1 AND generation = $2",
+            &[&token, &generation, &why],
+        )
+        .await?;
+    Ok(written > 0)
+}
+
 /// Whether the token `row.token` names a signal row that a listener holds
 /// ([`ACTIVATION_LISTENS`]): false when the row is gone or its activation
 /// no longer listens. A condition an UPDATE can carry, read through the
@@ -442,4 +495,20 @@ fn decode(r: Row) -> anyhow::Result<SignalRowWire> {
         generation: r.try_get("generation")?,
         held_failed: r.try_get("held_failed")?,
     })
+}
+
+#[cfg(test)]
+mod serving_address_tests {
+    use super::serving_address;
+
+    /// Only an address that serves is one to call, and one that does not
+    /// read back is said.
+    #[test]
+    fn only_an_address_that_serves_is_one_to_call() {
+        let project = uuid::Uuid::nil();
+        assert_eq!(serving_address(project, Some(r#"{"state":"serving","url":"http://127.0.0.1:9100"}"#)), Ok(Some("http://127.0.0.1:9100".into())));
+        assert_eq!(serving_address(project, None), Ok(None));
+        assert_eq!(serving_address(project, Some(r#"{"state":"unavailable","why":"its port is taken"}"#)), Ok(None));
+        assert!(serving_address(project, Some("not json")).unwrap_err().contains("stored address does not read back"));
+    }
 }

@@ -309,6 +309,7 @@ fn copy_refreshed(row: &mut SignalRegistration, from: &SignalRegistration) {
     row.auth_config = from.auth_config.clone();
     row.kind_state = from.kind_state.clone();
     row.holds = from.holds;
+    row.wakes_for_room = from.wakes_for_room;
     row.kind_state_seq = from.kind_state_seq + 1;
     row.generation = next_generation();
 }
@@ -953,6 +954,7 @@ pub(crate) mod tests {
             kind_state: serde_json::Value::Object(Default::default()),
             kind_state_seq: 0,
             holds: false,
+            wakes_for_room: false,
             generation: 0,
         }
     }

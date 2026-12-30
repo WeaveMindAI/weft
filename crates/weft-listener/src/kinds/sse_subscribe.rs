@@ -3,6 +3,31 @@
 //! message blocks per https://html.spec.whatwg.org/multipage/server-sent-events.html,
 //! and hands every matching event to the fire sink
 //! (`crate::fire_sink`). Reconnects with exponential backoff up to 60s on failures.
+//!
+//! A stream that numbers its events (`id:`) is picked up where it was
+//! left: the task remembers the id of the last event it handed on
+//! ([`LastEventId`]) and sends it back as `Last-Event-ID` when it
+//! connects again, so a source that keeps its recent events sends what
+//! came meanwhile. The id is kept in memory only (no write per event): a
+//! task that starts again (weft restarted, another holder took the signal)
+//! asks from now, and what the source sent in between is missed. An event
+//! with an id of its own fires under that id's name ([`event_name`]), so
+//! one the source sends again starts no second durable run.
+//!
+//! An event that finds no room in its trigger's queue is asked for again
+//! when it has an id of its own and an id came before it: the stream is
+//! opened again from that earlier id at the source's next new event. An
+//! event with no id, or the first event of a stream that gave no id yet,
+//! cannot be asked for again: it is lost, and the log says so. Asking is
+//! worth one try per source ([`Asking`]): a source that does not send the
+//! asked event again keeps none, so from then on the stream stays open
+//! and says each event it could not hand on as lost.
+//!
+//! A source whose ids start over (a counter back at 1 after it restarts)
+//! and that then says the same thing under the same id sends, as far as
+//! anything here can tell, the same event: a durable trigger starts no
+//! second run for it, and the listener's log says an event was taken for
+//! one already handed over (`crate::fire_sink`).
 
 
 use anyhow::Result;
@@ -14,7 +39,6 @@ use tracing::{info, warn};
 use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::{Signal, SseSubscribe};
 
-use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget};
 use crate::registry::RegisteredSignal;
 
 use super::event_source::Backoff;
@@ -52,19 +76,6 @@ impl KindHandler for SseSubscribeHandler {
         let sse: SseSubscribe = serde_json::from_value(spec.config.clone())
             .map_err(|e| anyhow::anyhow!("malformed sse_subscribe spec: {e}"))?;
         Ok(Some(spawn_loop(sse.url, sse.event_name, spec.clone(), ctx)))
-    }
-
-    fn process_entry(
-        &self,
-        _sig: &RegisteredSignal,
-        payload: Value,
-    ) -> ProcessOutcome {
-        // An SSE event (raised internally by spawn_loop via
-        // `sink.fire`) routes to the entry trigger.
-        ProcessOutcome {
-            value: payload,
-            target: ProcessTarget::Entry,
-        }
     }
 
     /// Nothing calls in, so there is no address to show: the display
@@ -205,6 +216,173 @@ fn parse_message(block: &str) -> Option<SseMessage> {
     }
 }
 
+/// The value of a block's own `id:` line, as the event-stream spec reads
+/// it: the last one when there are several, and none when the value holds
+/// a NUL (the spec ignores that line). `Some("")` is an id set to
+/// nothing, which is how a source says "forget the last id".
+fn block_id(block: &str) -> Option<&str> {
+    block
+        .lines()
+        .filter_map(|line| match line.split_once(':') {
+            Some(("id", value)) => Some(value.strip_prefix(' ').unwrap_or(value)),
+            None if line == "id" => Some(""),
+            _ => None,
+        })
+        .rfind(|id| !id.contains('\0'))
+}
+
+/// The id of the last event handed on, as the spec's "last event ID"
+/// goes: every block that carries an `id:` sets it, whether or not it
+/// fired (a comment-only keep-alive with an id, an event of another
+/// name), and an empty `id:` clears it. Kept for the life of the task,
+/// across its connections.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct LastEventId(String);
+
+impl LastEventId {
+    fn passed(&mut self, block: &str) {
+        if let Some(id) = block_id(block) {
+            self.0 = id.to_string();
+        }
+    }
+
+    /// What to send as `Last-Event-ID` when connecting: nothing while no
+    /// id is kept, or when the id cannot travel in a header.
+    fn header(&self) -> Option<reqwest::header::HeaderValue> {
+        if self.0.is_empty() {
+            return None;
+        }
+        reqwest::header::HeaderValue::from_bytes(self.0.as_bytes()).ok()
+    }
+}
+
+/// The name an event with an id of its own fires under
+/// ([`crate::event_context::FireContext::fire_as`]): the stream, the id,
+/// and a hash of what the event says (its name and data). The same event
+/// sent again (after a reconnect that asked from an earlier id) says the
+/// same and is the same event; an id a source gives twice to two events
+/// (a counter that starts over when the source restarts) names two. An
+/// event without an `id:` line has no name: the id of an earlier event is
+/// not its own.
+fn event_name(url: &str, block: &str, msg: &SseMessage) -> Option<String> {
+    let says = weft_core::project::hash::sha256_hex(format!("{}\n{}", msg.event, msg.data).as_bytes());
+    block_id(block).filter(|id| !id.is_empty()).map(|id| format!("{url}\n{id}\n{says}"))
+}
+
+/// What a stream knows of the event it asked its source for again, kept
+/// across its connections: one name and two counts, whatever the source
+/// sends and however long its trigger's queue stays full.
+///
+/// An event that was not handed on (its trigger's queue had no room, or
+/// the hand-over failed) is asked for again by opening the stream from
+/// the last event that was handed on (`Last-Event-ID`). That is worth one
+/// try per source: a source that keeps its events sends the asked one
+/// first, and one that keeps none goes on with whatever is new. So if
+/// the first event of a connection that asked is another one, the asked
+/// event is lost, the stream says so, and from then on it stays connected
+/// and says each event it could not hand on as lost, rather than closing
+/// a stream that loses everything sent while it is closed.
+///
+/// Behind an event that found no room, a source that keeps its events
+/// sends the same ones again on every connection, in the same order, so
+/// they are counted, not remembered: the first `behind` of them were sent
+/// before, and the one after them is news, worth opening the stream for.
+#[derive(Debug, Default)]
+struct Asking {
+    /// The event not handed on that the source is asked for again.
+    event: Option<String>,
+    /// How many events with an id the source has sent behind it so far.
+    behind: usize,
+    /// The source did not send an asked event again: it keeps none.
+    keeps_none: bool,
+    /// This connection has not shown yet whether the asked event comes
+    /// back.
+    unanswered: bool,
+    /// An event of this connection found no room: nothing behind it is
+    /// handed on until the stream is opened again.
+    refused: bool,
+    /// How many events with an id this connection sent behind it.
+    seen: usize,
+}
+
+/// What to do with an event a connection read.
+#[derive(Debug, PartialEq)]
+enum Read {
+    /// Hand it on.
+    Offer,
+    /// The asked event did not come back first (named here): it is lost,
+    /// the source keeps none, and this event is handed on.
+    NotSentAgain(String),
+    /// Behind one that found no room, and sent before: nothing to do.
+    SentAgain,
+    /// Behind one that found no room, and new: open the stream again.
+    New,
+    /// Behind one that found no room, with no id: it cannot be told from
+    /// any other, so it is lost.
+    Unnamed,
+}
+
+impl Asking {
+    /// A connection opened.
+    fn opened(&mut self) {
+        self.unanswered = self.event.is_some();
+        self.refused = false;
+        self.seen = 0;
+    }
+
+    /// An event with the name `name` (none without an id) was read.
+    fn read(&mut self, name: Option<&str>) -> Read {
+        if self.unanswered {
+            // An event without an id says nothing of what the source keeps.
+            let Some(name) = name else { return Read::Offer };
+            self.unanswered = false;
+            if self.event.as_deref() != Some(name) {
+                self.keeps_none = true;
+                self.behind = 0;
+                return Read::NotSentAgain(self.event.take().expect("a connection that asked"));
+            }
+            return Read::Offer;
+        }
+        if !self.refused {
+            return Read::Offer;
+        }
+        if name.is_none() {
+            return Read::Unnamed;
+        }
+        self.seen += 1;
+        if self.seen <= self.behind {
+            return Read::SentAgain;
+        }
+        self.behind = self.seen;
+        Read::New
+    }
+
+    /// The event `name` was not handed on and the source can be told
+    /// where to start again. `false`: the source keeps none, so asking is
+    /// no use and the event is lost. With `no_room`, the events behind it
+    /// on this connection are not handed on either.
+    fn not_handed(&mut self, name: &str, no_room: bool) -> bool {
+        if self.keeps_none {
+            return false;
+        }
+        if self.event.as_deref() != Some(name) {
+            self.event = Some(name.to_string());
+            self.behind = 0;
+        }
+        self.refused = no_room;
+        self.seen = 0;
+        true
+    }
+
+    /// The event `name` is dealt with.
+    fn handed_on(&mut self, name: &str) {
+        if self.event.as_deref() == Some(name) {
+            self.event = None;
+            self.behind = 0;
+        }
+    }
+}
+
 fn spawn_loop(
     url: String,
     event_filter: String,
@@ -216,6 +394,10 @@ fn spawn_loop(
         // What it is doing, where the node's display reads it
         // (`serving_item`), said when that changes.
         let mut said = super::event_source::Said::new(super::serving_sink(&ctx));
+        let mut last_id = LastEventId::default();
+        let mut asking = Asking::default();
+        // Why the stream is opened again, when weft closed it itself.
+        let mut closed_by_weft: Option<&'static str> = None;
         loop {
             // The connection and the address are kept between connects
             // (`crate::reach`); a refusal fetches the credential again, a
@@ -230,12 +412,11 @@ fn spawn_loop(
                     continue;
                 }
             };
-            let resp = match client
-                .get(&url)
-                .header("Accept", "text/event-stream")
-                .send()
-                .await
-            {
+            let mut request = client.get(&url).header("Accept", "text/event-stream");
+            if let Some(id) = last_id.header() {
+                request = request.header("Last-Event-ID", id);
+            }
+            let resp = match request.send().await {
                 Ok(r) if r.status().is_success() => {
                     info!(target: "weft_listener::sse_subscribe", %url, token = %ctx.fire.token(), "SSE connected");
                     said.up("connected");
@@ -271,8 +452,23 @@ fn spawn_loop(
             let connected_at = std::time::Instant::now();
             let mut stream = resp.bytes_stream();
             let mut received = Received::default();
-            loop {
-                let chunk = match stream.next().await {
+            asking.opened();
+            // A new connection asks from the last event handed on.
+            ctx.room.asked();
+            'connection: loop {
+                let next = tokio::select! {
+                    next = stream.next() => next,
+                    // The trigger's queue, which had been full, has room
+                    // again: open the stream again from the last event
+                    // handed on, which brings back the one that found
+                    // none, without waiting for the source's next event.
+                    () = ctx.room.made(), if asking.refused => {
+                        info!(target: "weft_listener::sse_subscribe", %url, token = %ctx.fire.token(), "its trigger's queue has room again; connecting again to ask for the event that found none");
+                        closed_by_weft = Some("opened again to ask for an event its trigger's queue had no room for");
+                        break 'connection;
+                    }
+                };
+                let chunk = match next {
                     Some(Ok(bytes)) => bytes,
                     Some(Err(e)) => {
                         warn!(target: "weft_listener::sse_subscribe", %url, error = %e, "stream error");
@@ -308,19 +504,103 @@ fn spawn_loop(
                             continue;
                         }
                     };
-                    let Some(msg) = parse_message(block) else {
-                        continue;
-                    };
                     // event_filter empty => "match every event" (today's
                     // sentinel). Otherwise filter on the actual SSE
                     // event name from the `event:` line.
-                    if !event_filter.is_empty() && msg.event != event_filter {
+                    let msg = parse_message(block).filter(|msg| event_filter.is_empty() || msg.event == event_filter);
+                    let Some(msg) = msg else {
+                        // Behind an event that found no room, the id stays
+                        // at the event before that one.
+                        if !asking.refused {
+                            last_id.passed(block);
+                        }
                         continue;
+                    };
+                    let name = event_name(&url, block, &msg);
+                    // Behind an event that found no room, an event the
+                    // source had not sent before is this stream's next
+                    // look: it is opened again from the last event handed
+                    // on, which brings back the one that found no room,
+                    // and this one after it. An event it sends again is
+                    // no news, so nothing is opened for it and a full
+                    // queue costs one connection per new event. No timer
+                    // opens one either.
+                    match asking.read(name.as_deref()) {
+                        Read::Offer => {}
+                        // Said once a connection, in the log and on the
+                        // trigger's line in `weft status`: the place
+                        // asked from was of no use to this source.
+                        Read::NotSentAgain(lost) => {
+                            ctx.fire
+                                .may_have_missed(&format!(
+                                    "the stream was opened again to ask for an event that had not been handed on ({lost}), and its source did \
+                                     not send it again: that event is lost, and so is whatever the source sent while the stream was closed. \
+                                     This source keeps no events, so from now on the stream stays open and an event that cannot be handed \
+                                     on is lost"
+                                ))
+                                .await;
+                        }
+                        Read::New => {
+                            info!(target: "weft_listener::sse_subscribe", %url, token = %ctx.fire.token(), "connecting again to ask for the event that found no room in its trigger's queue");
+                            closed_by_weft = Some("opened again to ask for an event its trigger's queue had no room for");
+                            break 'connection;
+                        }
+                        Read::SentAgain => continue,
+                        Read::Unnamed => {
+                            warn!(
+                                target: "weft_listener::sse_subscribe", %url, token = %ctx.fire.token(),
+                                "an event with no id arrived behind one that found no room in its trigger's queue; the source cannot be asked for it again, so it is lost"
+                            );
+                            continue;
+                        }
                     }
                     let payload = super::event_source::coerce_text_payload(&msg.data);
-                    // An SSE event has no replay cursor; the delivery
-                    // outcome is already logged by the fire path.
-                    let _ = ctx.fire.fire(payload, "sse_subscribe").await;
+                    // Said before the offer: room made while it is under
+                    // way is then heard once it comes back refused.
+                    ctx.room.offering();
+                    // The delivery outcome is already logged by the fire path.
+                    let outcome = match &name {
+                        Some(name) => ctx.fire.fire_as(payload, "sse_subscribe", name).await,
+                        None => ctx.fire.fire(payload, "sse_subscribe").await,
+                    };
+                    // An event not handed on is asked for again only when
+                    // the source can be told where to start (an id came
+                    // before it), the event can be told from the others
+                    // when it comes back (it has an id of its own), and
+                    // the source is not known to keep no events.
+                    let no_room = outcome == crate::event_context::FireOutcome::NoRoom;
+                    if no_room || outcome == crate::event_context::FireOutcome::EnqueueFailed {
+                        match (&name, last_id.header()) {
+                            (Some(name), Some(_)) if asking.not_handed(name, no_room) => {
+                                if no_room {
+                                    continue;
+                                }
+                                // The id stays at the event before it, and the
+                                // stream is opened again from there.
+                                warn!(target: "weft_listener::sse_subscribe", %url, token = %ctx.fire.token(), "an event could not be handed on; connecting again to ask for it from the last one that was");
+                                closed_by_weft = Some("opened again to ask for an event that could not be handed on");
+                                break 'connection;
+                            }
+                            (Some(_), Some(_)) => warn!(
+                                target: "weft_listener::sse_subscribe", %url, token = %ctx.fire.token(),
+                                "an event was not handed on, and its source does not send events again when asked; the event is lost"
+                            ),
+                            (None, _) => warn!(
+                                target: "weft_listener::sse_subscribe", %url, token = %ctx.fire.token(),
+                                "an event was not handed on and it has no id of its own, so the source cannot be asked for it again; the event is lost"
+                            ),
+                            (Some(_), None) => warn!(
+                                target: "weft_listener::sse_subscribe", %url, token = %ctx.fire.token(),
+                                "an event was not handed on and the stream gave no id before it to ask again from; the event is lost"
+                            ),
+                        }
+                    }
+                    // Only the event kept back above waits for room.
+                    ctx.room.asked();
+                    if let Some(name) = &name {
+                        asking.handed_on(name);
+                    }
+                    last_id.passed(block);
                 }
             }
 
@@ -329,7 +609,7 @@ fn spawn_loop(
             // endpoint (accepts then immediately resets) doesn't get
             // hammered at a fixed 1/s. A connection that stayed up long
             // enough to be healthy resets the ladder.
-            said.down("the stream dropped");
+            said.down(closed_by_weft.take().unwrap_or("the stream dropped"));
             backoff.reset_if_healthy(connected_at.elapsed());
             backoff.wait_then_climb().await;
         }
@@ -387,6 +667,105 @@ mod tests {
         // No complete boundary yet: keep buffering.
         assert_eq!(find_block_boundary(b"data: a\n"), None);
         assert_eq!(find_block_boundary(b"data: a\r\n"), None);
+    }
+
+    /// A block's id is its own `id:` line, the last of them, and none
+    /// when the line holds a NUL; `data:` that merely contains "id:" is
+    /// not one.
+    #[test]
+    fn a_blocks_id_is_its_own_id_line() {
+        assert_eq!(block_id("id: 7\ndata: a"), Some("7"));
+        assert_eq!(block_id("id:7\ndata: a"), Some("7"));
+        assert_eq!(block_id("id: 7\nid: 8\ndata: a"), Some("8"));
+        assert_eq!(block_id("data: id: 7"), None);
+        assert_eq!(block_id("data: a"), None);
+        assert_eq!(block_id("id\ndata: a"), Some(""));
+        assert_eq!(block_id("id:\ndata: a"), Some(""));
+        assert_eq!(block_id("id: 7\nid: bad\0\ndata: a"), Some("7"), "an id holding a NUL is ignored");
+    }
+
+    /// The last id follows every block that carries one, is kept past
+    /// blocks that carry none, and an empty `id:` clears it: nothing is
+    /// sent as `Last-Event-ID` then.
+    #[test]
+    fn the_last_event_id_follows_the_spec() {
+        let mut last = LastEventId::default();
+        assert_eq!(last.header(), None, "nothing to ask from before the first id");
+        last.passed("id: 41\ndata: a");
+        last.passed("data: b");
+        assert_eq!(last.header().unwrap(), "41", "an event without an id keeps the last one");
+        last.passed(": keep-alive\nid: 42");
+        assert_eq!(last.header().unwrap(), "42", "a block that fires nothing still moves it");
+        last.passed("id:\ndata: c");
+        assert_eq!(last.header(), None, "an empty id clears it");
+        last.passed("id: caf\u{e9}\ndata: d");
+        assert_eq!(last.header().unwrap().as_bytes(), "caf\u{e9}".as_bytes());
+    }
+
+    /// Behind an event that found no room, on a source that sends its
+    /// events again, only an event it had not sent before opens the
+    /// stream again, however often the others come back.
+    #[test]
+    fn only_an_event_not_sent_before_is_news() {
+        let mut asking = Asking::default();
+        asking.opened();
+        assert_eq!(asking.read(Some("e1")), Read::Offer);
+        assert!(asking.not_handed("e1", true), "e1 found no room");
+        assert_eq!(asking.read(None), Read::Unnamed);
+        assert_eq!(asking.read(Some("e2")), Read::New, "the stream is opened again for it");
+
+        asking.opened();
+        assert_eq!(asking.read(Some("e1")), Read::Offer, "the asked event came back first");
+        assert!(asking.not_handed("e1", true), "and found no room again");
+        assert_eq!(asking.read(Some("e2")), Read::SentAgain, "sent again on this connection");
+        assert_eq!(asking.read(Some("e3")), Read::New);
+
+        asking.opened();
+        assert_eq!(asking.read(Some("e1")), Read::Offer);
+        asking.handed_on("e1");
+        assert_eq!(asking.read(Some("e2")), Read::Offer, "nothing waits behind one handed on");
+        assert_eq!((asking.event.as_deref(), asking.behind), (None, 0), "and nothing is kept of it");
+    }
+
+    /// Asking is worth one try: a source that answers with another event
+    /// keeps none. The asked event is lost, said once, and from then on
+    /// nothing is asked for again and nothing is held back.
+    #[test]
+    fn a_source_that_does_not_send_the_asked_event_again_is_not_asked_twice() {
+        let mut asking = Asking::default();
+        asking.opened();
+        assert!(asking.not_handed("e6", true));
+        assert_eq!(asking.read(Some("e7")), Read::New);
+
+        asking.opened();
+        assert_eq!(asking.read(None), Read::Offer, "an event without an id says nothing of what the source keeps");
+        assert_eq!(asking.read(Some("e8")), Read::NotSentAgain("e6".into()));
+        assert_eq!(asking.read(Some("e9")), Read::Offer);
+        assert!(!asking.not_handed("e9", true), "no use asking: it is lost");
+        assert_eq!(asking.read(Some("e10")), Read::Offer, "and the events behind it are handed on");
+        assert_eq!((asking.event.as_deref(), asking.behind), (None, 0), "nothing is kept");
+
+        // A connection that drops for its own reasons asks for nothing.
+        asking.opened();
+        assert_eq!(asking.read(Some("e11")), Read::Offer);
+    }
+
+    /// An event is named by its own id on its stream, and has no name
+    /// without one.
+    #[test]
+    fn an_event_is_named_by_its_own_id_and_what_it_says() {
+        let named = |url: &str, block: &str| event_name(url, block, &parse_message(block).expect("an event"));
+        let name = named("https://a.test/events", "id: 7\ndata: a").unwrap();
+        // Sent again after a reconnect, however its lines are ordered.
+        assert_eq!(Some(&name), named("https://a.test/events", "data: a\nid: 7").as_ref());
+        // A source that gives an id twice (its counter started over)
+        // sends two events, and so does one that names it otherwise.
+        assert_ne!(Some(&name), named("https://a.test/events", "id: 7\ndata: b").as_ref());
+        assert_ne!(Some(&name), named("https://a.test/events", "id: 7\nevent: other\ndata: a").as_ref());
+        assert_ne!(Some(&name), named("https://a.test/events", "id: 8\ndata: a").as_ref());
+        assert_ne!(Some(&name), named("https://b.test/events", "id: 7\ndata: a").as_ref());
+        assert_eq!(named("https://a.test/events", "data: a"), None);
+        assert_eq!(named("https://a.test/events", "id:\ndata: a"), None);
     }
 
     /// Events come out whole, one per blank line, however the chunks

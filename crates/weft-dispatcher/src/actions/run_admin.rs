@@ -196,7 +196,7 @@ pub async fn wake(state: &DispatcherState, actor: &Actor, run_id: RunId, node: &
     // this tier ever knowing one.
     let payload = state.listener.wake_by_hand(&wait.token).await.map_err(failed("ask what it wakes with"))?;
     let payload = woken_with(&wait, payload)?;
-    crate::api::signal::fire_registered_signal(state, &wait.token, payload).await
+    crate::api::signal::fire_registered_signal(state, &wait.token, payload, uuid::Uuid::new_v4()).await
 }
 
 /// What `wait` is woken with: the payload its kind's listener answered
@@ -1200,6 +1200,7 @@ mod waits_tests {
             kind_state: serde_json::Value::Object(Default::default()),
             kind_state_seq: 0,
             holds: false,
+            wakes_for_room: false,
             generation: 0,
         }
     }
