@@ -174,6 +174,189 @@ Write the message as an instruction to whoever is building the program, because
 that is who reads it. "pick a destination: a channel or a user" beats "invalid
 configuration".
 
+## Failures that may pass
+
+A program can write `_retry: 3` on your node, and weft then runs it again after
+a failure that may pass by itself. For what the program sees, go and read
+[trying a node again](../language/retries.md). Your node never loops or sleeps
+for this. Two things are yours to get right: a second run of your whole body must
+not do anything twice, and the error must say which kind of failure it was.
+
+### Your whole body runs again
+
+A new try starts your body from its top, with the state it last saved
+(`ctx.keep`). weft keeps track of what a try did through `ctx`, and when
+something in it would happen twice, it does not try again. The error then names
+what the try had done.
+
+| What your body did | Can it be tried again? |
+|---|---|
+| Read something: a `GET`, `HEAD` or `OPTIONS`, a stored file, a secret, a connection | Yes |
+| Made a request that never connected, or that the service refused: any 4xx but a 408, a 501, 503, 505 or 529, or a rate limit or `overloaded` named in its JSON error | Yes |
+| The same, when a redirect was followed first | No, the refusal is the second address's |
+| Made a request whose JSON error says the service failed, is not there or ran out of time (`server_error`, `UNAVAILABLE`, `request_timeout`), with any status but a 503 | No, it may have been carried out |
+| Made any other request on a client from `ctx`, or a `POST` to an infra endpoint, a 408, a 502, a 504 and a lost answer included | No |
+| Made a call that costs money, unless the provider refused it or was never reached | No, even for a read or a request marked `SafeToRepeat`: it would be paid twice |
+| Opened a session with a connection's `socket` | No |
+| Took a shared thing (`ctx.shared`), an item of a pool (`ctx.pool`), or a connection from `weft::net::tls_connect` | No, unless your metadata sets `declaresOutsideWork` ([what your own library does](#what-your-own-library-does)) |
+| Stored a file that goes with the run, or any file under an identity (`.identified(...)`) | Yes |
+| Stored any other new file (the project's, or one you `keep`), or changed a stored file | No |
+| Did something inside a `once`, or waited with `wait` | Yes, the state has the answer |
+| Started a run or declared a project, through [your project or another one](ctx.md#your-project-and-the-owners-other-projects), outside a `once` | Yes, when the new try makes the same call: the run or the project is named after the call, so it finds the one already there. If it asks something else in its place, the node fails without making that call. Once your node saved after the call, no |
+| Made any other call to a project that changes something (stopped a run, set a value, started infra), minted an instance token, or stopped runs by tag (`ctx.stop_tagged`) | No, a new try would do it again |
+| Took up the run's caller | No |
+| Sent on an output, used a bus, took an item off a stream | No, and nothing below changes that, so emit after the call that can fail |
+
+A call counts from before it is sent, so one dropped half way counts too.
+When weft cannot tell whether something was done, it does not try again, and the
+error says what it does not know. A 503 is the exception: the service may have
+carried the request out before it went down, and weft sends it again anyway,
+because whoever writes `_retry` accepts that. If that would do harm in your node,
+send the service an idempotency key, so it drops the repeat.
+
+If your body starts a task (`tokio::spawn`), wait for it before the body
+returns. While another try could follow, a task still going after the body ended
+can read, but anything in this table that answers "No" is refused with an error
+saying the body had already returned. Without that, it could act while weft is
+running the node again.
+
+Two things are not refused, because weft cannot tell which node a task using
+them belongs to: a connection from `weft::net::tls_connect`, and the client of a
+connection you took with `ctx.shared(&access, ..)` or `ctx.pool(&access, ..)`. A
+task still using one after the body ended can do something twice, so waiting for
+it matters most there.
+
+A client from `ctx` that you keep in a thing shared by name
+(`ctx.shared("name", ..)`) works in every later body. If the thing calls the
+client from a task of its own, though, that call belongs to the node that built
+it, and is refused once that node's body ended. Share by the connection instead
+(`ctx.shared(&access, ..)`) when the thing runs tasks.
+
+A node that makes one call through `ctx` needs nothing: when that call is
+refused, nothing was done. If your node does more than that, there are two ways
+to have it tried again:
+
+- If running it twice changes nothing, set `features.safeToRepeat` in its
+  `metadata.json`.
+- If it does change something, put each step that must happen once in a `once`.
+  The next try finds its result in the state and carries on after it:
+
+```rust
+let mut state = ctx.keep(Order::default()).await?;
+let charge = state.once(|s| &mut s.charge, async |_| charge(&ctx).await).await?;
+// Refused here, the node is tried again, and the charge is not made again.
+let receipt = post_json(&client, RECEIPTS, &json!({ "charge": charge }), "file the receipt").await?;
+```
+
+A `once` accounts for the work inside it and nothing else, so a call your body
+makes before it, or beside it in a `join!`, still counts. If you keep a result
+in the state by hand, call `state.save().await?` after it: that tells weft
+everything your body did so far is in the state.
+
+If only one of your requests is safe to send twice (it carries an idempotency
+key, or it only reads through a `POST`), mark that one:
+`.with_extension(weft::retry::SafeToRepeat)` on the request builder.
+
+### What your own library does
+
+weft only sees what goes through `ctx`. If your node has a crate of its own that
+can reach outside (an HTTP client, a database driver, a mail client), in its
+`deps.toml` or its package's `[dependencies]`, the compiler refuses `_retry` on
+it until its `metadata.json` says you took care of that. Say it with one line in
+`features`:
+
+- `"declaresOutsideWork": true` when the library does nothing outside by itself
+  (you hand it a client from `ctx`, say), or when your body says what it does,
+  right before doing it:
+
+  ```rust
+  ctx.done_outside("sent the mail")?;
+  ```
+
+  The words finish the sentence "this try had already ...".
+- `"safeToRepeat": true` when doing the node's work twice changes nothing.
+
+The compiler reads your dependencies, not your code. If your body reaches
+outside with what it always has (the standard library's network and process
+types, or a client built from `weft::reqwest`), nothing reminds you, so call
+`ctx.done_outside` there too. The same goes for `tokio::net` and
+`tokio::process`. If you turn on tokio's `net`, `process`, `fs` or `full`
+feature yourself, the compiler asks for the line above. But a plain
+`tokio = "1"` can reach them as well, because another crate in the build turned
+them on, and then nothing asks.
+
+A failure of a client your node built itself is final unless your node sets
+`safeToRepeat`, because weft did not see whether the request went out. Use a client from `ctx`, or if you know
+the call did nothing, say so with
+[`weft::error::temporary`](#saying-a-failure-may-pass).
+
+If you open a connection with `weft::net::tls_connect`, open it in the node's
+body and hand it to a task, not inside the task. weft cannot tell which node a
+task belongs to, so it counts one opened there against every node on that worker
+that could still be tried again at that moment, even when the node that started
+the task has no `_retry`. One opened in a body only ever counts for its own node.
+
+### Saying a failure may pass
+
+If your node calls its service through weft's HTTP helpers (`json_call`,
+`get_json`, `post_json`, `checked_send`, `send`), the error already says it. They
+mark a connection that was never made, a 408, 429, 502, 503, 504 or 529, a code
+in the JSON error that says the service is busy, down or failing, and a lost
+answer. They read `Retry-After`, and they know which of those let a write be sent
+again. Use
+`flagged_call` for a service that answers 200 and says inside the body that it
+refused (`{"ok": false, "error": "ratelimited"}`). If your node hands the status
+out as its answer, the way `HttpRequest` does, call
+`weft::retry::of_busy_answer(&resp)` first and fail with the fact it gives. It
+goes by the status and `Retry-After`, never by a code in the body. It gives none when no other try would follow: none is left, or the request may have
+been carried out (a `POST` answered by a 504). The mark survives `?` and
+`.node_err("...")`. If you want to add words to a failure you got from
+a call, use `err.reworded(|why| format!("{why}. Try a smaller page"))`, which
+keeps the mark. Building a new error from the old one's text loses it.
+
+If your node works out by itself that a failure may pass (a database saying it
+has too many connections, a queue that is full), say so:
+
+```rust
+return Err(weft::error::temporary("the database has no free connection"));
+```
+
+That says nothing was done, so return it only when you know that.
+
+If you also know how long to stay away, or that the request may have been
+carried out, say that too:
+
+```rust
+use weft::retry::Temporary;
+
+let wait = std::time::Duration::from_secs(30);
+return Err(Temporary::nothing_done().after(wait).failure("the queue is full"));
+```
+
+If the request went out and you never saw the answer, use
+`Temporary::maybe_done()` in place of `nothing_done()`. A failure like that is
+tried again only on a node that sets `features.safeToRepeat`.
+
+If you hand a `ctx` client to a provider's own library, its error usually gives
+you the status and the body. `weft::retry::of_answer(status, body)` reads them
+the way weft reads its own, and answers `None` when the failure would not pass.
+It knows the call because your client saw it go out; for a call made on any
+other client, its fact says that it may have been carried out:
+
+```rust
+match weft::retry::of_answer(err.status, &err.body) {
+    Some(fact) => fact.failure(message),
+    None => weft::node_error(message),
+}
+```
+
+If your node matches on its errors, know that a failure from a helper is
+`WeftError::NodeFailed`, and is `WeftError::Temporary` only while the program has
+`_retry` on the node and a try is left.
+
+Never mark a failure temporary because of the words in its message. Read a
+status or a code.
+
 ## Which failures a program can handle
 
 Every node has an `_error` output, which weft adds when it loads the node. If

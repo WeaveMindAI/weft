@@ -4,13 +4,13 @@
 //! authenticated client and returns the parsed body; `get` covers the
 //! read shape (GET with query params) and `paged` the cursor-paged
 //! reads. Every one checks Slack's `ok` envelope through the core
-//! `require_ok_flag`, so a refusal fails loudly with Slack's own
-//! `error` token (`channel_not_found`). The transport (send, refuse a
-//! non-success status, parse) is the core `json_call`.
+//! (`flagged_call`, `require_ok_flag`), so a refusal fails loudly with
+//! Slack's own `error` token (`channel_not_found`), and one that says
+//! "not now" (`ratelimited`) is tried again on a node with `_retry`.
 
 use serde_json::Value;
 
-use weft::access::client::{cursor_paged, json_call, require_ok_flag, url, CursorPaging};
+use weft::access::client::{cursor_paged, flagged_call, require_ok_flag, url, CursorPaging};
 use weft::reqwest_middleware::ClientWithMiddleware;
 use weft::WeftResult;
 
@@ -24,8 +24,15 @@ fn method_url(method: &str) -> WeftResult<String> {
 /// once per run (`ctx.client`) and passes it to every call it makes.
 pub async fn call(client: &ClientWithMiddleware, method: &str, payload: Value) -> WeftResult<Value> {
     let req = client.post(method_url(method)?).json(&payload);
-    let what = format!("call {method}");
-    require_ok_flag(json_call(req, &what).await?, "ok", "error", &what)
+    flagged_call(req, "ok", "error", &format!("call {method}")).await
+}
+
+/// [`call`] for a method that lands in the same place when it is made
+/// twice (opening a conversation, setting a message's content), so a node
+/// tried again may make it again.
+pub async fn call_repeatable(client: &ClientWithMiddleware, method: &str, payload: Value) -> WeftResult<Value> {
+    let req = client.post(method_url(method)?).json(&payload).with_extension(weft::retry::SafeToRepeat);
+    flagged_call(req, "ok", "error", &format!("call {method}")).await
 }
 
 /// GET a Web API method with query parameters (the read methods).
@@ -35,8 +42,7 @@ pub async fn get(
     query: &[(&str, String)],
 ) -> WeftResult<Value> {
     let req = client.get(method_url(method)?).query(query);
-    let what = format!("call {method}");
-    require_ok_flag(json_call(req, &what).await?, "ok", "error", &what)
+    flagged_call(req, "ok", "error", &format!("call {method}")).await
 }
 
 /// Page a cursor-paged read method (`conversations.list`,

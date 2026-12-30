@@ -1555,7 +1555,7 @@ async fn main() -> anyhow::Result<()> {{
     )
     .expect("first registry install in this process");
 
-    let replica = weft_engine::mint_replica_id("worker");
+    let replica = weft_engine::worker_name();
     let token = TokenSource::worker(weft_engine::identity_from_env()?, replica.clone());
     // The engine composes its own client bundle from the broker address and
     // the worker's identity, so this generated binary never names the

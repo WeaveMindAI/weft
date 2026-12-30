@@ -5773,3 +5773,137 @@ pages.instance = who.value
     let errors: Vec<_> = d.iter().filter(|x| x.severity == Severity::Error).collect();
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+// ── _retry ───────────────────────────────────────────────────────────────────
+
+const CALL: &str = "call = HttpRequest { url: \"https://example.com\", method: \"GET\"";
+
+/// `_retry` is the number of extra tries, or a record that also says the
+/// longest wait. Anything else is refused where it is written, with what
+/// it takes; `0` says to leave it out.
+#[test]
+fn retry_is_a_number_of_extra_tries_or_a_record() {
+    for (written, times, longest) in [("3", 3, 300), ("{ \"times\": 2, \"longestWaitSecs\": 600 }", 2, 600)] {
+        let project = parse_enrich(&format!("{CALL}, _retry: {written} }}\n"));
+        let policy = project.nodes[0].retry().expect("it reads").expect("it is set");
+        assert_eq!((policy.times, policy.longest_wait_secs), (times, longest), "{written}");
+        let d = validate(&project, stdlib());
+        assert!(!codes(&d).iter().any(|code| code.starts_with("retry-")), "{written}: {d:?}");
+    }
+    for (written, says) in [
+        ("0", "leave `_retry` out"),
+        ("11", "from 1 to 10"),
+        ("\"often\"", "the number of extra tries"),
+        ("{ \"tries\": 2 }", "'tries' is not a field"),
+        ("{ \"times\": 2, \"longestWaitSecs\": 0 }", "`longestWaitSecs` must be"),
+        ("@instance_filled", "one value for every instance and cannot be `@instance_filled`"),
+    ] {
+        let (_, errs) = parse_enrich_lenient(&format!("{CALL}, _retry: {written} }}\n"));
+        assert!(errs.iter().any(|e| e.message.contains(says)), "`_retry: {written}` is refused saying '{says}': {errs:?}");
+    }
+}
+
+/// `_retry` goes on a node. A group or a loop is told to put it on the
+/// node inside, whether it is written in the braces or on the name.
+#[test]
+fn retry_on_a_group_or_a_loop_says_where_it_goes() {
+    for source in [
+        "g = Group(x: String) -> (y: String) {\n  _retry: 3\n  self.y = self.x\n}\n",
+        "g = Group(x: String) -> (y: String) {\n  self.y = self.x\n}\ng._retry = 3\n",
+        "my = Loop(items: List[String]) -> (results: List[String | Null]) {\n  over: [\"items\"]\n  _retry: 3\n  self.results = self.items\n}\n",
+    ] {
+        let (_, errs) = parse_enrich_lenient(source);
+        assert!(
+            errs.iter().any(|e| {
+                e.message.ends_with(
+                    "is a group, a loop or an included file, and `_retry` goes on a node: trying a whole group again would \
+                     run again every node in it that already worked. Write `_retry` on the node inside it whose service can \
+                     be busy (`_retry: 3` in that node's braces)",
+                )
+            }),
+            "{source}: {errs:?}"
+        );
+    }
+}
+
+/// `_retry` is refused, with what to do instead, on a node a second run
+/// is never right for: a trigger, an infra node, a node that answers its
+/// run's caller, and a node whose metadata says it calls no service.
+#[test]
+fn retry_is_refused_where_a_second_run_is_never_right() {
+    for (source, why) in [
+        ("t = Text { value: \"x\", _retry: 3 }\n", "its metadata.json says it calls no service (`features.pure`)"),
+        ("r = Route { path: \"/x\", _retry: 3 }\n", "it is a trigger"),
+        ("db = PostgresDatabase { _retry: 3 }\n", "it is an infra node"),
+        ("r = Reply { _retry: 3 }\n", "it answers its run's caller"),
+    ] {
+        let (project, _) = parse_enrich_lenient(source);
+        let d = validate(&project, stdlib());
+        let refused: Vec<&Diagnostic> = d.iter().filter(|x| x.code.as_deref() == Some("retry-refused")).collect();
+        assert_eq!(refused.len(), 1, "{source}: {d:?}");
+        assert!(refused[0].message.contains(why) && refused[0].severity == Severity::Error, "{}", refused[0].message);
+    }
+}
+
+/// The stdlib with every node's own libraries replaced by one that reaches
+/// outside.
+struct AllReachOutside;
+
+impl weft_core::node::MetadataCatalog for AllReachOutside {
+    fn lookup(&self, node_type: &str) -> Option<&weft_core::node::NodeMetadata> {
+        weft_core::node::MetadataCatalog::lookup(stdlib(), node_type)
+    }
+    fn all(&self) -> Vec<&weft_core::node::NodeMetadata> {
+        weft_core::node::MetadataCatalog::all(stdlib())
+    }
+    fn own_ways_outside(&self, _node_type: &str) -> Vec<String> {
+        vec!["smtp-thing".into()]
+    }
+}
+
+/// A node with a library weft does not see through takes `_retry` once
+/// its metadata says what it does there is declared, or safe twice; until
+/// then the refusal names the library and the lines to add.
+#[test]
+fn retry_waits_for_a_node_with_its_own_library_to_say_what_it_does() {
+    let refusals = |features: fn(&mut weft_core::node::NodeFeatures)| -> Vec<String> {
+        let mut project = parse_enrich(&format!("{CALL}, _retry: 3 }}\n"));
+        project.nodes[0].features.declares_outside_work = false;
+        features(&mut project.nodes[0].features);
+        validate(&project, &AllReachOutside)
+            .into_iter()
+            .filter(|d| d.code.as_deref() == Some("retry-refused"))
+            .map(|d| d.message)
+            .collect()
+    };
+    let refused = refusals(|_| {});
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    for says in ["`smtp-thing`", "`\"declaresOutsideWork\": true`", "ctx.done_outside", "`\"safeToRepeat\": true`"] {
+        assert!(refused[0].contains(says), "{says}: {}", refused[0]);
+    }
+    assert!(refusals(|features| features.declares_outside_work = true).is_empty());
+    assert!(refusals(|features| features.safe_to_repeat = true).is_empty());
+}
+
+/// The nodes people reach for with `_retry` take it.
+#[test]
+fn the_common_calling_nodes_take_retry() {
+    for ty in ["HttpRequest", "LlmInference", "LlmInferenceJson", "LlmStream", "LlmEmbed", "SlackSendMessage", "TelegramSendMessage"] {
+        assert!(weft_core::node::MetadataCatalog::lookup(stdlib(), ty).is_some(), "{ty} is in the stdlib");
+        let (project, _) = parse_enrich_lenient(&format!("n = {ty} {{ _retry: 3 }}\n"));
+        let d = validate(&project, stdlib());
+        assert!(!codes(&d).contains(&"retry-refused"), "{ty}: {d:?}");
+    }
+}
+
+/// `_retry` is written, never wired: a wire into it is refused with one
+/// message of its own, on the line that wires it, saying where to write it.
+#[test]
+fn a_wired_retry_is_refused() {
+    let (project, _) = parse_enrich_lenient(&format!("{CALL} }}\nn = Text {{ value: \"3\" }}\ncall._retry = n.value\n"));
+    let d = validate(&project, stdlib());
+    let found: Vec<&str> = codes(&d).into_iter().filter(|code| *code == "retry-wired" || *code == "unknown-target-port").collect();
+    assert_eq!(found, vec!["retry-wired"], "{d:?}");
+    let refused = d.iter().find(|x| x.code.as_deref() == Some("retry-wired")).unwrap();
+    assert_eq!(refused.line, 3, "on `call._retry = n.value`: {refused:?}");
+}

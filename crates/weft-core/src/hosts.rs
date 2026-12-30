@@ -6,6 +6,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use serde::{Deserialize, Serialize};
+
 /// Why `ip` is not an address a program reaches by default, in plain
 /// words that finish "it is ...", or `None` for a public address.
 ///
@@ -89,10 +91,12 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 const METADATA_V6: [Ipv6Addr; 2] =
     [Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254), Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)];
 
-/// The names a cloud gives its metadata service, refused as written,
-/// whatever they resolve to.
-const METADATA_NAMES: [&str; 5] =
-    ["metadata", "metadata.google.internal", "metadata.goog", "instance-data", "instance-data.ec2.internal"];
+/// The names a cloud gives its metadata service, refused as written:
+/// where a call goes through a proxy, the name is the proxy's to resolve.
+/// A name of one word (`metadata`) may be anybody's machine, so it is
+/// judged by what it resolves to.
+// SYNC: the hosts weft never calls <-> deploy/terraform/gcp/variables.tf (the second validation of private_hosts)
+const METADATA_NAMES: [&str; 3] = ["metadata.google.internal", "metadata.goog", "instance-data.ec2.internal"];
 
 /// Whether `ip` is one no list, program or connection opens: a
 /// link-local address or a cloud's metadata service. A call there
@@ -119,7 +123,8 @@ pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
 /// address, with one port or all of them. Written `localhost:11434`,
 /// `nas.local`, `192.168.1.20:9000`, `[::1]:8080`. Made by [`Self::at`]
 /// alone, so every one reads back from its own text.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct HostEntry {
     /// Lowercase; an address in its one spelling, without brackets.
     host: String,
@@ -144,10 +149,12 @@ impl HostEntry {
         named.then_some(Self { host, port })
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn host(&self) -> &str {
         &self.host
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn port(&self) -> Option<u16> {
         self.port
     }
@@ -246,6 +253,7 @@ impl HostEntry {
     }
 
     /// The entry of `url` when it opens exactly one host and port.
+    #[cfg(feature = "runtime")]
     pub(crate) fn exactly(url: &str) -> Option<Self> {
         url::Url::parse(url).ok().as_ref().and_then(Self::of_url).filter(|entry| entry.port.is_some())
     }
@@ -270,6 +278,20 @@ impl HostEntry {
     /// Whether listing this one opens `other` too.
     pub fn covers(&self, other: &HostEntry) -> bool {
         self.opens(&other.host, other.port)
+    }
+}
+
+impl TryFrom<String> for HostEntry {
+    type Error = String;
+
+    fn try_from(written: String) -> Result<Self, String> {
+        Self::parse(&written)
+    }
+}
+
+impl From<HostEntry> for String {
+    fn from(entry: HostEntry) -> Self {
+        entry.to_string()
     }
 }
 

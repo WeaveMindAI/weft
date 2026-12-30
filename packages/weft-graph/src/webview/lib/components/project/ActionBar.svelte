@@ -9,6 +9,7 @@
 		SourceLocation,
 	} from '../../../../protocol';
 	import ActionDetailsModal from './ActionDetailsModal.svelte';
+	import { shortRunId } from '../../../../run-id';
 	import { resyncStopped, type VerbInputs } from '../../verb-gates';
 
 	// The bottom bar: what is going on right now (the run you follow with
@@ -344,7 +345,7 @@
 				<span class={labelCss}>Stop</span>
 			</button>
 			<span class="px-1 text-[11px] text-zinc-600 whitespace-nowrap">
-				run <span class="font-mono">{slot.runId.slice(0, 4)}...</span>
+				run <span class="font-mono">{shortRunId(slot.runId)}</span>
 				{#if runProgress}
 					{runProgress.total !== null ? `${runProgress.done}/${runProgress.total}` : runProgress.done} nodes
 				{/if}

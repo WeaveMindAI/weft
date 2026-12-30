@@ -12,7 +12,6 @@ use serde_json::Value;
 use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::{Signal, Timer, TimerSpec};
 
-use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget};
 use crate::registry::RegisteredSignal;
 
 use async_trait::async_trait;
@@ -164,6 +163,13 @@ impl KindHandler for TimerHandler {
         use crate::event_context::FireOutcome;
         match ctx.fire.fire_as(payload, "timer", &format!("tick:{due}")).await {
             FireOutcome::Fired | FireOutcome::Filtered => {}
+            // A thousand ticks already wait in the trigger's queue: this
+            // one is skipped and the timer moves to its next moment, since
+            // offering it again would only keep the alarm firing while
+            // nothing can take it.
+            FireOutcome::NoRoom => {
+                tracing::warn!(target: "weft_listener::timer", token = %ctx.fire.token(), %scheduled, "the trigger's queue of waiting events is full; this tick is skipped");
+            }
             // The row was read a moment ago, so the broker not knowing the
             // token means the signal went in between: nothing to fire.
             FireOutcome::UnknownSignal | FireOutcome::NotHeld => return Ok(Some(unchanged)),
@@ -176,18 +182,6 @@ impl KindHandler for TimerHandler {
         // tick and ours share one key, and it set the next wake.
         let claimed = ctx.fire.claim_kind_state(after.clone(), woken.stored.seq).await?;
         Ok(claimed.then_some(Woke { state: after, seq: Some(woken.stored.seq + 1) }))
-    }
-
-    fn process_entry(
-        &self,
-        _sig: &RegisteredSignal,
-        payload: Value,
-    ) -> ProcessOutcome {
-        // A timer tick (raised by a wake) routes to the entry trigger.
-        ProcessOutcome {
-            value: payload,
-            target: ProcessTarget::Entry,
-        }
     }
 
     /// A timer has no address to show, so it shows its schedule:

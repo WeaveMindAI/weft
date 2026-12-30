@@ -28,7 +28,7 @@ use weft_core::instance_door::{FilledField, ProgramConnectDirect, ProgramConnect
 use weft_core::picks::{PickInput, Picks};
 use weft_core::project::{NodeDefinition, ProjectDefinition};
 
-use super::instance_door::{field_entry, store_direct, token_program, ConnectionOwner};
+use super::instance_door::{asked_recipe, field_entry, store_direct, token_program, ConnectionOwner};
 use crate::state::DispatcherState;
 
 type ApiError = (StatusCode, String);
@@ -101,19 +101,29 @@ fn picked_field<'a>(program: &'a ProjectDefinition, place: &str, field: &str) ->
     }
 }
 
+/// [`asked_recipe`] among the connections `program` picks on the install.
+fn program_recipe(program: &ProjectDefinition, service: &str) -> Result<weft_core::AccessSpec, ApiError> {
+    let asked = weft_core::picks::picked_places(program)
+        .into_iter()
+        .flat_map(|(_, node)| weft_core::picks::picked_fields(node).map(move |field| (node, field)));
+    asked_recipe(asked, service)
+}
+
 /// Why a connect page at the program door offers no browser sign-in.
 const NO_CONSENT_HERE: &str = "Signing in through the provider's own page is done from the weft editor's Connect button \
      or with `weft connect`; here, paste a key.";
 
 /// `POST /program/doors`: which doors a connect page offers for a service,
 /// as `/access/doors` answers the editor, with every browser sign-in
-/// blocked: this door stores pasted keys alone.
+/// blocked: this door stores pasted keys alone. It answers from the
+/// program's own recipe ([`asked_recipe`]).
 pub async fn doors(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
-    Json(req): Json<DoorsRequest>,
+    Json(mut req): Json<DoorsRequest>,
 ) -> Result<Json<DoorsStatus>, ApiError> {
-    program_caller(&state, &headers).await?;
+    let caller = program_caller(&state, &headers).await?;
+    req.spec = program_recipe(&*token_program(&state, caller.project).await?, &req.spec.service)?;
     let status = crate::api::access::doors_status(&state, &req).await?;
     Ok(Json(DoorsStatus { redirect_uri: None, consent_blocked: Some(NO_CONSENT_HERE.into()), ..status }))
 }
@@ -201,7 +211,7 @@ pub async fn clear(
 
 #[cfg(test)]
 mod tests {
-    use super::{paste_recipe, picked_field, program_fields};
+    use super::{paste_recipe, picked_field, program_fields, program_recipe};
     use axum::http::StatusCode;
     use weft_core::project::{NodeDefinition, ProjectDefinition};
 
@@ -269,6 +279,18 @@ mod tests {
         assert_eq!(picked_field(&program, "slack", "account").unwrap_err().0, StatusCode::NOT_FOUND);
         assert_eq!(picked_field(&program, "vapi", "other").unwrap_err().0, StatusCode::NOT_FOUND);
         assert_eq!(picked_field(&program, "nope", "account").unwrap_err().0, StatusCode::NOT_FOUND);
+    }
+
+    /// A connect page here is told the ways of the program's own recipe,
+    /// for a service its owner picks and no other.
+    #[test]
+    fn a_connect_page_reads_the_programs_recipe() {
+        let program = program(false);
+        let own: weft_core::AccessSpec = serde_json::from_value(spec("vapi")).unwrap();
+        assert_eq!(program_recipe(&program, "vapi").unwrap(), own);
+        for service in ["slack", "openai"] {
+            assert_eq!(program_recipe(&program, service).unwrap_err().0, StatusCode::BAD_REQUEST, "{service}");
+        }
     }
 
     /// A pasted connect runs on the program's recipe, for the field's

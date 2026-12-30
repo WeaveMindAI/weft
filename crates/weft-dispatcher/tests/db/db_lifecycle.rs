@@ -21,10 +21,10 @@ use weft_core::ProjectDefinition;
 use weft_dispatcher::activation_store::{
     ActivationLifecycle, ActivationStoreOps, Claimant, DownCause, Forget, LifecycleWrite, PostgresActivationStore, ProjectStatus, SignalsGoing,
 };
-use weft_dispatcher::api::signal::{instance_waiting_tokens, signals_visible_to, waiting_fires};
-use weft_core::door_fire::WaitsOn;
-use weft_task_wire::parked_fires::WaitsFor;
-use weft_dispatcher::parked_drain::{due_tokens, next_due};
+use weft_dispatcher::api::signal::{signals_visible_to, waiting_fires};
+use weft_core::door_fire::{UnclockedWait, WaitsOn};
+use weft_task_wire::parked_fires::{Turn, WaitsFor};
+use weft_dispatcher::parked_drain::{due_tokens, next_look};
 use weft_journal_store::record::{Queued, Then};
 use weft_journal::RunEvent;
 use weft_task_store::parked_fires::{park, ParkAppend, ParkRefusal};
@@ -153,6 +153,7 @@ fn entry_signal(token: &str, project_id: Uuid) -> SignalRegistration {
         access_id: None,
         port_snapshot: None,
         holds: false,
+        wakes_for_room: false,
         generation: 0,
     }
 }
@@ -857,6 +858,23 @@ async fn a_triggers_cut_is_recorded_kept_while_down_and_restored(pool: Pool) {
     assert_eq!(cut_of(&activations.list(id).await.unwrap(), &feed_key()), Some(cut), "a failed activation puts the cut back");
 }
 
+/// What a trigger said it may have missed is read by its activation, for
+/// the project's status.
+#[weft_db_macros::test]
+async fn what_a_trigger_may_have_missed_shows_on_its_activation(pool: Pool) {
+    use weft_dispatcher::store::postgres::missed_by_activation;
+    let (store, projects) = setup(&pool).await;
+    let id = Uuid::new_v4();
+    seed_project(&projects, id, "bin-A").await;
+    seed_parked_signal(&store, "feed-tok", id).await;
+    let feed = ActivationKey::new("trigger-feed-tok", Owner::Shared);
+    assert!(missed_by_activation(&pool, id).await.unwrap().is_empty(), "a trigger that missed nothing says nothing");
+    pool.execute("UPDATE signal SET missed_at_unix = 1767000000, missed_why = 'numbered afresh' WHERE token = 'feed-tok'", &[]).await.unwrap();
+    let missed = missed_by_activation(&pool, id).await.unwrap();
+    assert_eq!(missed.get(&feed), Some(&weft_core::projects::Missed { at_unix: 1_767_000_000, why: "numbered afresh".into() }));
+    assert!(missed_by_activation(&pool, Uuid::new_v4()).await.unwrap().is_empty(), "another project's is not this one's");
+}
+
 /// The work held on a trigger is the events queued on its signals and
 /// the runs it fired that are paused: counted for it alone, its paused
 /// runs moved onto a new build when a resync keeps them, and its queued
@@ -888,9 +906,62 @@ async fn the_work_held_on_a_trigger_is_counted_moved_and_dropped(pool: Pool) {
     let ended = queued_run(&store, id).await;
     assert_eq!(move_paused_runs(&pool, &[ended], &program, "bin-B", "v2").await.unwrap(), 0, "only a paused run moves");
 
-    assert_eq!(drop_held_arrivals(&pool, id, std::slice::from_ref(&feed)).await.unwrap(), 1);
+    let dropped = drop_held_arrivals(&pool, id, std::slice::from_ref(&feed)).await.unwrap();
+    assert_eq!(dropped.events, 1);
+    assert!(dropped.room.is_empty(), "nothing had found the queue full: nobody to ask");
     assert_eq!(held_on(&pool, id, std::slice::from_ref(&feed)).await.unwrap().arrivals, 0);
     assert!(store.signal_get("feed-tok").await.unwrap().is_some(), "the signal stays");
+}
+
+/// Dropping what a trigger holds empties its queue while its door may go
+/// on taking, so it is room like any other: the drop answers the queues
+/// whose source is owed an ask, read by the statement that deletes, and
+/// the lifecycle write that drops hands them to its caller. Once the
+/// source was asked, a second drop answers none.
+#[weft_db_macros::test]
+async fn dropping_what_a_trigger_holds_answers_the_room_it_made(pool: Pool) {
+    use weft_dispatcher::parked_drain::{AskedBy, Room, Sources};
+    use weft_dispatcher::store::postgres::drop_held_arrivals;
+    let (store, projects) = setup(&pool).await;
+    let id = Uuid::new_v4();
+    seed_project(&projects, id, "bin-A").await;
+    for token in ["feed-tok", "calm-tok"] {
+        seed_parked_signal(&store, token, id).await;
+    }
+    pool.execute("UPDATE signal SET wakes_for_room = TRUE WHERE token = 'feed-tok'", &[]).await.unwrap();
+    let keys = [ActivationKey::new("trigger-feed-tok", Owner::Shared), ActivationKey::new("trigger-calm-tok", Owner::Shared)];
+    let cap = weft_task_store::parked_fires::MAX_PARKED_ENTRY_FIRES;
+    let owed = |kept_back: i64| vec![Room { token: "feed-tok".into(), asked_by: AskedBy::Listener, kept_back }];
+    let full_and_refused = || async {
+        fill_queue(&pool, "feed-tok").await;
+        assert_eq!(park(&pool, "feed-tok", &parked(0, 0), None).await.unwrap(), ParkAppend::Refused(ParkRefusal::QueueFull));
+    };
+    park(&pool, "calm-tok", &parked(0, 0), None).await.unwrap();
+
+    full_and_refused().await;
+    let dropped = drop_held_arrivals(&pool, id, &keys).await.unwrap();
+    assert_eq!(dropped.events, cap.unsigned_abs() + 1, "both queues are emptied");
+    assert_eq!(dropped.room, owed(1), "and only the one an event had found full is room to ask about");
+
+    // The same through the lifecycle write a take-down makes. Nobody
+    // asked meanwhile, so the source is owed both refusals.
+    full_and_refused().await;
+    let activations = PostgresActivationStore::new(pool.clone());
+    let written = activations
+        .set_lifecycle_guarded(id, &keys, &ActivationLifecycle::refused(), SignalsGoing::HeldArrivals, Forget::Nothing, DownCause::Person, None)
+        .await
+        .unwrap();
+    let LifecycleWrite::Applied { room, .. } = written else { panic!("applied: {written:?}") };
+    assert_eq!(room, owed(2), "the write hands its caller the room it made");
+
+    // Its caller has the source asked, and nothing is owed after that.
+    let listener = NotingListener::new(&pool);
+    let news = weft_platform_traits::holders::fake::FakeHolderNews::default();
+    let sweep = NotingSweep::default();
+    Sources { pool: &pool, holders: &news, listener: &listener, sweep: &sweep }.ask_again(room).await;
+    assert_eq!(listener.called(), [("feed-tok".to_string(), 0)]);
+    park(&pool, "feed-tok", &parked(0, 0), None).await.unwrap();
+    assert!(drop_held_arrivals(&pool, id, &keys).await.unwrap().room.is_empty(), "asked already: a second drop answers no room");
 }
 
 /// A move that moves no run keeps no cut: the cut is kept only once a
@@ -1760,6 +1831,25 @@ async fn referenced_images_cover_projects_runs_workers_maps_and_unit_refs(
         }
     }
 
+    // A trigger that is on fires the build it was switched on with, while
+    // hand runs since registered newer ones and its idle front holds no
+    // lease; one switched off names no program any more.
+    let fired_by = |binary: &str| {
+        weft_task_store::db::Json(weft_core::project::hash::ProgramIdentity {
+            definition_hash: "graph".into(),
+            binary_hash: binary.into(),
+            implementations: Default::default(),
+        })
+    };
+    pool.execute(
+        "INSERT INTO trigger_activation (project_id, trigger, status, accepting_fires, fires_visible_to_consumers, updated_at, \
+         activation_program, activation_program_version) VALUES ($1, 'on', 'active', TRUE, TRUE, 0, $2, 1), \
+         ($1, 'off', 'inactive', FALSE, FALSE, 0, NULL, 1)",
+        &[&plain, &fired_by("hash-triggers-on")],
+    )
+    .await
+    .expect("seed trigger activations");
+
     let referenced = weft_dispatcher::api::project::referenced_images_query(&pool.get().await.expect("a connection"), weft_dispatcher::build::prune::ImageScope::All)
         .await
         .expect("referenced set");
@@ -1771,11 +1861,19 @@ async fn referenced_images_cover_projects_runs_workers_maps_and_unit_refs(
             "hash-current".to_string(),
             "hash-infra-project".to_string(),
             "hash-live-worker".to_string(),
+            "hash-triggers-on".to_string(),
             "hash-waiting-run".to_string(),
         ],
-        "project hashes + live workers' images + the images of runs that have not ended; \
-         a lapsed worker's image and finished runs' images out"
+        "project hashes + the build triggers that are on fire + live workers' images + the images of runs \
+         that have not ended; a lapsed worker's image and finished runs' images out"
     );
+    let one = weft_dispatcher::api::project::referenced_images_query(
+        &pool.get().await.expect("a connection"),
+        weft_dispatcher::build::prune::ImageScope::Worker("hash-triggers-on"),
+    )
+    .await
+    .expect("one image's re-check");
+    assert_eq!(one.worker_hashes, vec!["hash-triggers-on".to_string()], "the re-check under the image's lock sees it too");
     assert_eq!(
         referenced.infra_refs,
         vec![
@@ -2074,6 +2172,486 @@ async fn a_park_names_its_refusal(pool: Pool) {
     );
 }
 
+/// A park that finds its queue full counts itself on the signal's row,
+/// and only that park writes there, and only for a signal whose source
+/// somebody can ask. The count only grows. Whoever takes an event off the
+/// queue reads, in the removal itself, what the source is owed: the count
+/// when it is past the one the source was last asked at, so an event
+/// refused while that one was being handed over is seen. Saying a source
+/// was asked moves that mark forward and never back, so an asker slower
+/// than another takes nothing away from an event refused in between. A
+/// holder asking which of its own have room is answered only for the ones
+/// it holds whose queue is under the cap, and that question is what
+/// writes their sources as asked, the ones it names and the ones it does
+/// not.
+#[weft_db_macros::test]
+async fn a_refused_park_is_owed_until_its_source_was_asked(pool: Pool) {
+    use weft_task_store::parked_fires::{asked_again, remove_in, take_head_now, with_room};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    for token in ["tok-full", "tok-free", "tok-other", "tok-mute"] {
+        seed_parked_signal(&store, token, project).await;
+    }
+    pool.execute("UPDATE signal SET holds = TRUE, held_by = 'holder-a' WHERE token IN ('tok-full', 'tok-free')", &[]).await.unwrap();
+    pool.execute("UPDATE signal SET holds = TRUE, held_by = 'holder-b' WHERE token = 'tok-other'", &[]).await.unwrap();
+    let counts = |token: &'static str| {
+        let pool = pool.clone();
+        async move { pool.one::<(i64, i64)>("SELECT kept_back, asked_upto FROM signal WHERE token = $1", &[&token]).await.unwrap() }
+    };
+    let refused = |token: &'static str| {
+        let pool = pool.clone();
+        async move { assert_eq!(park(&pool, token, &parked(0, 0), None).await.unwrap(), ParkAppend::Refused(ParkRefusal::QueueFull)) }
+    };
+
+    assert_eq!(park(&pool, "tok-full", &parked(0, 0), None).await.unwrap(), ParkAppend::Parked);
+    assert_eq!(counts("tok-full").await, (0, 0), "a park that found room writes nothing there");
+    let head = take_head_now(&pool, "tok-full").await.unwrap().expect("the queued event");
+    assert_eq!(remove_in(&pool, &head).await.unwrap(), Some(0), "and its removal has nobody to ask");
+
+    fill_queue(&pool, "tok-full").await;
+    // The head is taken, and while it is handed over an event finds the
+    // queue full: the removal that follows reads it.
+    let head = take_head_now(&pool, "tok-full").await.unwrap().expect("the head");
+    refused("tok-full").await;
+    assert_eq!(counts("tok-free").await, (0, 0), "counted on its own signal only");
+    let all = ["tok-full".to_string(), "tok-free".to_string(), "tok-other".to_string()];
+    assert_eq!(with_room(&pool, &all, "holder-a").await.unwrap(), ["tok-free"], "its own, and only the one under the cap");
+    assert_eq!(counts("tok-full").await, (1, 0), "a question its full queue was no answer to leaves the source owed");
+    assert_eq!(remove_in(&pool, &head).await.unwrap(), Some(1), "the removal reads the event refused while it was handing over");
+    assert_eq!(with_room(&pool, &all, "holder-b").await.unwrap(), ["tok-other"]);
+    assert_eq!(counts("tok-full").await, (1, 0), "another holder's question says nothing of it");
+    let mut with = with_room(&pool, &all, "holder-a").await.unwrap();
+    with.sort();
+    assert_eq!(with, ["tok-free", "tok-full"], "one event off a full queue is room");
+    assert_eq!(counts("tok-full").await, (1, 1), "and its holder's question is what writes the source as asked");
+    assert_eq!(counts("tok-free").await, (0, 0), "one that was owed nothing is not written");
+    let mut again = with_room(&pool, &all, "holder-a").await.unwrap();
+    again.sort();
+    assert_eq!(again, with, "a holder whose answer was lost asks again and is answered the same");
+
+    // The source is told, asks at once, and its event is refused again
+    // (the queue filled up meanwhile) before the asking is written down:
+    // that refusal stays owed.
+    fill_queue(&pool, "tok-full").await;
+    refused("tok-full").await;
+    assert_eq!(counts("tok-full").await, (2, 1), "the count never goes back, and the event refused after the asking is past the mark");
+    let head = take_head_now(&pool, "tok-full").await.unwrap().expect("the head");
+    assert_eq!(remove_in(&pool, &head).await.unwrap(), Some(2), "so the next removal has the source asked for it");
+    // Two askers, the slower one saying the older count last.
+    asked_again(&pool, "tok-full", 2).await.unwrap();
+    asked_again(&pool, "tok-full", 1).await.unwrap();
+    assert_eq!(counts("tok-full").await, (2, 2), "the mark never moves back");
+    let head = take_head_now(&pool, "tok-full").await.unwrap().expect("the head");
+    assert_eq!(remove_in(&pool, &head).await.unwrap(), Some(0), "asked for all that was refused: nothing is owed");
+    // A refusal on a connection with nothing waiting any more, so its
+    // holder does not name it: its question settles it all the same.
+    fill_queue(&pool, "tok-full").await;
+    refused("tok-full").await;
+    let head = take_head_now(&pool, "tok-full").await.unwrap().expect("the head");
+    assert_eq!(remove_in(&pool, &head).await.unwrap(), Some(3));
+    assert_eq!(
+        with_room(&pool, &[], "holder-a").await.unwrap(),
+        ["tok-full"],
+        "written as asked, so answered: the holder saw it idle, it was refused since, and the holder must ask its source"
+    );
+    assert_eq!(counts("tok-full").await, (3, 3), "every signal of its own that was owed and has room is written as asked");
+    assert!(with_room(&pool, &[], "holder-a").await.unwrap().is_empty(), "and one neither named nor owed is not answered");
+
+    // No holder has it and its kind wakes for no room: nobody could ask
+    // its source, so a refusal counts nothing.
+    fill_queue(&pool, "tok-mute").await;
+    refused("tok-mute").await;
+    assert_eq!(counts("tok-mute").await, (0, 0));
+}
+
+/// Fill `token`'s queue to the cap.
+async fn fill_queue(pool: &Pool, token: &str) {
+    pool.execute(
+        "INSERT INTO parked_fire (token, fire_id, payload, attempts, not_before, is_resume) \
+         SELECT $1, gen_random_uuid(), '{}', 0, 0, FALSE \
+         FROM generate_series((SELECT count(*) FROM parked_fire WHERE token = $1) + 1, $2::bigint)",
+        &[&token, &weft_task_store::parked_fires::MAX_PARKED_ENTRY_FIRES],
+    )
+    .await
+    .expect("fill the queue to the cap");
+}
+
+/// A worker's door, for a drain: each event handed over lands as the next
+/// of `lands`, and waits for room once they ran out.
+#[derive(Default)]
+struct ScriptedHands {
+    lands: std::sync::Mutex<std::collections::VecDeque<weft_dispatcher::api::signal::Landed>>,
+    handed: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedHands {
+    fn next(&self, lands: impl IntoIterator<Item = weft_dispatcher::api::signal::Landed>) {
+        self.lands.lock().unwrap().extend(lands);
+    }
+    fn handed(&self) -> usize {
+        self.handed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl weft_dispatcher::parked_drain::Hands for ScriptedHands {
+    async fn entry(
+        &self,
+        _routing: &weft_dispatcher::api::signal::FireGateInfo,
+        _fire: weft_core::door_fire::DoorFire,
+    ) -> anyhow::Result<weft_dispatcher::api::signal::Landed> {
+        self.handed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let waits = weft_dispatcher::api::signal::Landed::Waits { reason: "no room at its worker".into(), on: WaitsOn::Room };
+        Ok(self.lands.lock().unwrap().pop_front().unwrap_or(waits))
+    }
+
+    async fn answer(&self, _head: &weft_task_store::parked_fires::Head, _routing: &weft_dispatcher::api::signal::FireGateInfo) -> anyhow::Result<bool> {
+        anyhow::bail!("no answer is queued in these tests")
+    }
+}
+
+/// The listener, as a drain calls it about room: it notes each token it
+/// is called for with what the signal's row said its source had been
+/// asked up to at that moment, and fails while told to.
+struct NotingListener {
+    pool: Pool,
+    called: std::sync::Mutex<Vec<(String, i64)>>,
+    fails: std::sync::atomic::AtomicBool,
+}
+
+impl NotingListener {
+    fn new(pool: &Pool) -> Self {
+        Self { pool: pool.clone(), called: Default::default(), fails: Default::default() }
+    }
+    fn called(&self) -> Vec<(String, i64)> {
+        self.called.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl weft_dispatcher::parked_drain::RoomListener for NotingListener {
+    async fn room_made(&self, token: &str) -> anyhow::Result<()> {
+        let upto: i64 = self.pool.scalar("SELECT asked_upto FROM signal WHERE token = $1", &[&token]).await?;
+        self.called.lock().unwrap().push((token.to_string(), upto));
+        anyhow::ensure!(!self.fails.load(std::sync::atomic::Ordering::SeqCst), "the listener is restarting");
+        Ok(())
+    }
+}
+
+/// The sweep, as an ask that failed has it look: it counts the times.
+#[derive(Default)]
+struct NotingSweep {
+    looks: std::sync::atomic::AtomicUsize,
+}
+
+impl NotingSweep {
+    fn looks(&self) -> usize {
+        self.looks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl weft_dispatcher::parked_drain::Sweep for NotingSweep {
+    async fn look_now(&self) -> anyhow::Result<()> {
+        self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A drain that takes events off a queue that had been full has the
+/// source asked for what it kept: once, after its last event, however
+/// many it took. The source is told first and written as asked only
+/// then, so a telling that fails leaves it owed, and has the sweep look.
+/// A drain of a queue whose source is owed nothing calls nobody. A
+/// source a holder keeps connected is told through the holders' news,
+/// and stays owed until its holder asked about room.
+#[weft_db_macros::test]
+async fn a_drain_that_makes_room_has_the_source_asked_and_only_then_says_so(pool: Pool) {
+    use std::sync::atomic::Ordering;
+    use weft_dispatcher::api::signal::Landed;
+    use weft_dispatcher::parked_drain::{drain_queue, Due, Sources};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    for token in ["tok-polled", "tok-held"] {
+        seed_parked_signal(&store, token, project).await;
+    }
+    pool.execute("UPDATE signal SET wakes_for_room = TRUE WHERE token = 'tok-polled'", &[]).await.unwrap();
+    pool.execute("UPDATE signal SET holds = TRUE, held_by = 'holder-a' WHERE token = 'tok-held'", &[]).await.unwrap();
+    let asked_upto = |token: &'static str| {
+        let pool = pool.clone();
+        async move { pool.scalar::<i64>("SELECT asked_upto FROM signal WHERE token = $1", &[&token]).await.unwrap() }
+    };
+    let queued = |token: &'static str| {
+        let pool = pool.clone();
+        async move { pool.scalar::<i64>("SELECT count(*) FROM parked_fire WHERE token = $1", &[&token]).await.unwrap() }
+    };
+    let cap = weft_task_store::parked_fires::MAX_PARKED_ENTRY_FIRES;
+    let hands = ScriptedHands::default();
+    let listener = NotingListener::new(&pool);
+    let news = weft_platform_traits::holders::fake::FakeHolderNews::default();
+    let sweep = NotingSweep::default();
+    let sources = Sources { pool: &pool, holders: &news, listener: &listener, sweep: &sweep };
+
+    // A full queue, and an event that found it full.
+    fill_queue(&pool, "tok-polled").await;
+    assert_eq!(park(&pool, "tok-polled", &parked(0, 0), None).await.unwrap(), ParkAppend::Refused(ParkRefusal::QueueFull));
+
+    // The listener cannot be reached: the source stays owed.
+    listener.fails.store(true, Ordering::SeqCst);
+    hands.next([Landed::Done]);
+    drain_queue(&pool, &hands, &sources, "tok-polled", Due::Now, None).await.unwrap();
+    assert_eq!(queued("tok-polled").await, cap - 1, "one event left the queue, the next one waits");
+    assert_eq!(listener.called(), [("tok-polled".to_string(), 0)], "the listener was called");
+    assert_eq!(asked_upto("tok-polled").await, 0, "a telling that failed is not written as asked");
+    assert_eq!(sweep.looks(), 1, "and the sweep is had to look, which asks again");
+
+    // The next drain takes two events off, and asks once: told before it
+    // is written as asked.
+    listener.fails.store(false, Ordering::SeqCst);
+    hands.next([Landed::Done, Landed::Done]);
+    drain_queue(&pool, &hands, &sources, "tok-polled", Due::Now, None).await.unwrap();
+    assert_eq!(queued("tok-polled").await, cap - 3);
+    assert_eq!(
+        listener.called()[1..],
+        [("tok-polled".to_string(), 0)],
+        "asked once for the whole drain, and when the listener was called nothing said the source was asked yet"
+    );
+    assert_eq!(asked_upto("tok-polled").await, 1, "written as asked once the listener took it");
+    assert_eq!(sweep.looks(), 1, "an ask that went through books nothing");
+
+    // Nothing is owed any more: a drain calls nobody.
+    hands.next([Landed::Done]);
+    drain_queue(&pool, &hands, &sources, "tok-polled", Due::Now, None).await.unwrap();
+    assert_eq!(listener.called().len(), 2);
+    assert!(news.told.lock().is_empty(), "and the holders were never told of a signal that is not theirs");
+
+    // A source a holder keeps connected: the holders are told.
+    fill_queue(&pool, "tok-held").await;
+    assert_eq!(park(&pool, "tok-held", &parked(0, 0), None).await.unwrap(), ParkAppend::Refused(ParkRefusal::QueueFull));
+    hands.next([Landed::Done]);
+    drain_queue(&pool, &hands, &sources, "tok-held", Due::Now, None).await.unwrap();
+    assert_eq!(*news.told.lock(), [weft_platform_traits::HolderNote::RoomMade]);
+    assert_eq!(asked_upto("tok-held").await, 0, "the note is not the ask: its holder may never hear it, or fail to ask");
+    assert_eq!(listener.called().len(), 2, "the listener is not called for a held one");
+    assert_eq!(weft_task_store::parked_fires::with_room(&pool, &["tok-held".to_string()], "holder-a").await.unwrap(), ["tok-held"]);
+    assert_eq!(asked_upto("tok-held").await, 1, "its holder's question about room is what says it was asked");
+}
+
+/// An ask that never reached its source is made by the sweep's next
+/// look. The removal that emptied the queue is committed and nothing
+/// was told (the dispatcher died there, or the telling failed): the
+/// signal's row still says its source is owed, the statement the sweep
+/// ends every pass with reads that, and the sweep asks. Not while the
+/// queue is full again, and not a held signal no holder has: its next
+/// holder is told by its look.
+#[weft_db_macros::test]
+async fn an_ask_that_never_reached_its_source_is_made_by_the_sweeps_next_look(pool: Pool) {
+    use std::sync::atomic::Ordering;
+    use weft_dispatcher::parked_drain::{ask_owed, owed_with_room, AskedBy, Room, Sources};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    for token in ["tok-polled", "tok-held", "tok-calm"] {
+        seed_parked_signal(&store, token, project).await;
+    }
+    pool.execute("UPDATE signal SET wakes_for_room = TRUE WHERE token = 'tok-polled'", &[]).await.unwrap();
+    pool.execute("UPDATE signal SET holds = TRUE WHERE token = 'tok-held'", &[]).await.unwrap();
+    let listener = NotingListener::new(&pool);
+    let news = weft_platform_traits::holders::fake::FakeHolderNews::default();
+    let sweep = NotingSweep::default();
+    let sources = Sources { pool: &pool, holders: &news, listener: &listener, sweep: &sweep };
+    let now = weft_dispatcher::lease::now_unix();
+    let owed = || async { next_look(&pool, now).await.unwrap().1 };
+    let room = |token: &str, asked_by| Room { token: token.to_string(), asked_by, kept_back: 1 };
+    park(&pool, "tok-calm", &parked(0, 0), None).await.unwrap();
+    pool.execute("DELETE FROM parked_fire WHERE token = 'tok-calm'", &[]).await.unwrap();
+    assert!(!owed().await, "queues that were never full owe nothing");
+
+    // Both queues full, an event refused on each.
+    for token in ["tok-polled", "tok-held"] {
+        fill_queue(&pool, token).await;
+        assert_eq!(park(&pool, token, &parked(0, 0), None).await.unwrap(), ParkAppend::Refused(ParkRefusal::QueueFull));
+    }
+    assert!(!owed().await, "owed, with no room yet: the removal that makes room asks");
+    assert!(owed_with_room(&pool).await.unwrap().is_empty());
+
+    // The queues are emptied, and nobody was told.
+    pool.execute("DELETE FROM parked_fire WHERE token IN ('tok-polled', 'tok-held')", &[]).await.unwrap();
+    assert_eq!(next_look(&pool, now).await.unwrap(), (None, true), "no head is left to read it off: the signal's row says it");
+    assert_eq!(owed_with_room(&pool).await.unwrap(), [room("tok-polled", AskedBy::Listener)], "a held signal no holder has is its next holder's");
+
+    // The listener still cannot be reached: the pass fails, for the
+    // loop's own tries, and the source stays owed.
+    listener.fails.store(true, Ordering::SeqCst);
+    let failed = ask_owed(&pool, &sources).await.expect_err("an ask that failed fails the look");
+    assert!(format!("{failed:#}").contains("tok-polled"), "{failed:#}");
+    assert!(owed().await);
+    assert_eq!(sweep.looks(), 0, "the sweep's own ask books nothing: its loop tries again");
+    listener.fails.store(false, Ordering::SeqCst);
+    ask_owed(&pool, &sources).await.unwrap();
+    assert_eq!(listener.called().len(), 2);
+    assert!(!owed().await, "asked, and written so");
+
+    // A holder has the held one: its holders are told, and it stays owed
+    // until that holder asked about room.
+    pool.execute("UPDATE signal SET held_by = 'holder-a' WHERE token = 'tok-held'", &[]).await.unwrap();
+    assert_eq!(owed_with_room(&pool).await.unwrap(), [room("tok-held", AskedBy::Holder)]);
+    ask_owed(&pool, &sources).await.unwrap();
+    assert_eq!(*news.told.lock(), [weft_platform_traits::HolderNote::RoomMade]);
+    assert!(owed().await, "told is not asked");
+    weft_task_store::parked_fires::with_room(&pool, &[], "holder-a").await.unwrap();
+    assert!(!owed().await);
+}
+
+/// An event refused in the instant a take-down drops what its trigger
+/// holds is not missed: the drop locks the signal's row first, as the
+/// park does to count its refusal, so the refusal is committed and read
+/// by the drop. Without that the drop reads the count from before, the
+/// queue is then empty, and no later removal reads it.
+#[weft_db_macros::test]
+async fn an_event_refused_while_a_queue_is_dropped_is_read_by_the_drop(pool: Pool) {
+    use weft_dispatcher::parked_drain::{AskedBy, Room};
+    use weft_dispatcher::store::postgres::drop_held_arrivals;
+    let (store, projects) = setup(&pool).await;
+    let id = Uuid::new_v4();
+    seed_project(&projects, id, "bin-A").await;
+    seed_parked_signal(&store, "feed-tok", id).await;
+    pool.execute("UPDATE signal SET wakes_for_room = TRUE WHERE token = 'feed-tok'", &[]).await.unwrap();
+    let keys = [ActivationKey::new("trigger-feed-tok", Owner::Shared)];
+    fill_queue(&pool, "feed-tok").await;
+
+    // A park that found the queue full, as `parked_fires::park` writes
+    // it, stopped just before its commit.
+    let mut parking = pool.get().await.unwrap();
+    let refusal = parking.transaction().await.unwrap();
+    refusal.execute("SELECT 1 FROM signal WHERE token = 'feed-tok' FOR UPDATE", &[]).await.unwrap();
+    refusal.execute("UPDATE signal SET kept_back = kept_back + 1 WHERE token = 'feed-tok'", &[]).await.unwrap();
+
+    let dropping = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.get().await.unwrap();
+            let tx = conn.transaction().await.unwrap();
+            let dropped = drop_held_arrivals(&tx, id, &keys).await.unwrap();
+            tx.commit().await.unwrap();
+            dropped
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!dropping.is_finished(), "the drop waits for the park that is counting its refusal");
+    refusal.commit().await.unwrap();
+    let dropped = dropping.await.unwrap();
+    assert_eq!(dropped.room, [Room { token: "feed-tok".into(), asked_by: AskedBy::Listener, kept_back: 1 }], "and reads it");
+}
+
+/// What is left once an offer ended. An offer that held its event until
+/// it left the queue hands over what queued up behind it, since a drain
+/// that met the held event stopped there, and the room its own event
+/// made is asked about after that: the source of a queue that had been
+/// full is asked even when nothing behind could be handed over. Every
+/// other ending drains nothing and calls nobody, and one that left the
+/// event waiting on a clock says when.
+#[weft_db_macros::test]
+async fn an_offer_that_held_its_event_hands_over_what_stood_behind_it_and_has_the_source_asked(pool: Pool) {
+    use weft_dispatcher::api::signal::Landed;
+    use weft_dispatcher::parked_drain::{after_offer, AskedBy, Offered, Settled, Sources};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    seed_parked_signal(&store, "tok", project).await;
+    pool.execute("UPDATE signal SET wakes_for_room = TRUE WHERE token = 'tok'", &[]).await.unwrap();
+    let hands = ScriptedHands::default();
+    let listener = NotingListener::new(&pool);
+    let news = weft_platform_traits::holders::fake::FakeHolderNews::default();
+    let sweep = NotingSweep::default();
+    let sources = Sources { pool: &pool, holders: &news, listener: &listener, sweep: &sweep };
+    let by = Some(AskedBy::Listener);
+    let after = |offered: Offered| after_offer(&pool, &hands, &sources, "tok", by, offered);
+    park(&pool, "tok", &parked(0, 0), None).await.unwrap();
+    park(&pool, "tok", &parked(0, 0), None).await.unwrap();
+
+    assert_eq!(after(Offered::Held(Settled::Waits(Some(42)))).await.unwrap(), Some(42), "still the held event's turn to wait");
+    assert_eq!(after(Offered::Held(Settled::Waits(None))).await.unwrap(), None);
+    assert_eq!(after(Offered::Held(Settled::LostHold)).await.unwrap(), None, "the drain that took it over goes on");
+    assert_eq!(after(Offered::NotHeld).await.unwrap(), None, "a push settled in time costs nothing more");
+    assert_eq!((hands.handed(), listener.called().len()), (0, 0), "none of those drains or calls anybody");
+
+    // Its event left the queue, and nothing had found the queue full: the
+    // rest is drained, and nobody is called.
+    hands.next([Landed::Done]);
+    let due = after(Offered::Held(Settled::Gone { kept_back: 0 })).await.unwrap();
+    assert_eq!(hands.handed(), 2, "the first one behind became a run, the second was offered and waits");
+    assert!(due.is_some(), "and its next turn is the sweep's to book");
+    assert!(listener.called().is_empty());
+
+    // Its event left a queue an event had found full: the source is asked,
+    // though the event behind still waits.
+    pool.execute("UPDATE signal SET kept_back = 3 WHERE token = 'tok'", &[]).await.unwrap();
+    pool.execute("UPDATE parked_fire SET not_before = 0, held_until = NULL WHERE token = 'tok'", &[]).await.unwrap();
+    after(Offered::Held(Settled::Gone { kept_back: 3 })).await.unwrap();
+    assert_eq!(hands.handed(), 3, "the events behind are offered first");
+    assert_eq!(listener.called(), [("tok".to_string(), 0)]);
+    assert_eq!(pool.scalar::<i64>("SELECT asked_upto FROM signal WHERE token = 'tok'", &[]).await.unwrap(), 3);
+}
+
+/// A connection made again while a take-down drops what its triggers
+/// hold: both lock several signal rows, and both take them in token
+/// order, so neither holds a row the other waits for. The drop holds
+/// 'a' and waits on 'b'; the reconnect writes 'a' and 'c', which sit in
+/// the table 'c' first. Taken in the table's order, the reconnect would
+/// hold 'c' and wait on 'a' while the drop, once past 'b', waits on 'c'.
+#[weft_db_macros::test]
+async fn a_reconnect_and_a_queue_drop_take_their_signals_in_one_order(pool: Pool) {
+    use weft_dispatcher::store::postgres::drop_held_arrivals;
+    setup(&pool).await;
+    let (project, grant) = (Uuid::new_v4(), Uuid::new_v4());
+    pool.execute(
+        "INSERT INTO access_grant (id, tenant_id, service, spec, values_sealed, spec_version, exclusive) VALUES ($1, $2, 'svc', '{}', 'sealed', $3, FALSE)",
+        &[&grant, &TENANT, &weft_core::AccessSpec::STORED.version()],
+    )
+    .await
+    .expect("a connection");
+    for (token, access) in [("c", Some(grant)), ("b", None), ("a", Some(grant))] {
+        pool.execute(
+            "INSERT INTO signal (token, tenant_id, project_id, node_id, is_resume, spec_json, created_at, access_id, activation_trigger, \
+             spec_json_version, program_json_version) \
+             VALUES ($1, $2, $3, $1, FALSE, '{}', 1, $4, $1, $5, 1)",
+            &[&token, &TENANT, &project, &access.map(|a| a.to_string()), &weft_core::primitive::SignalSpec::STORED.version()],
+        )
+        .await
+        .expect("signal");
+    }
+    let keys = ["a", "b", "c"].map(|trigger| ActivationKey::new(trigger, Owner::Shared));
+
+    let mut conn = pool.get().await.unwrap();
+    let holding_b = conn.transaction().await.unwrap();
+    holding_b.execute("SELECT 1 FROM signal WHERE token = 'b' FOR UPDATE", &[]).await.unwrap();
+    let dropping = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.get().await?;
+            let tx = conn.transaction().await?;
+            let dropped = drop_held_arrivals(&tx, project, &keys).await?;
+            tx.commit().await?;
+            anyhow::Ok(dropped.events)
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let reconnecting = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.execute("UPDATE access_grant SET reconnects = reconnects + 1 WHERE id = $1", &[&grant]).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!dropping.is_finished() && !reconnecting.is_finished(), "the drop waits on 'b', the reconnect on 'a'");
+    holding_b.commit().await.unwrap();
+    dropping.await.unwrap().expect("the drop goes through");
+    reconnecting.await.unwrap().expect("and so does the reconnect: no deadlock");
+    let stale: i64 = pool.scalar("SELECT count(*) FROM signal WHERE access_stale", &[]).await.unwrap();
+    assert_eq!(stale, 2, "both signals of the connection are marked");
+}
+
 /// The sweep's selection, against the real statement: only triggers that
 /// are live, only tokens whose HEAD is due. A backing-off head blocks its
 /// whole token (FIFO: a later event may not overtake it).
@@ -2108,15 +2686,38 @@ async fn the_sweep_selects_only_due_heads_on_active_triggers(pool: Pool) {
 
     assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-due"],
         "due heads on live triggers only; a backing-off head holds its queue, and a parked trigger's queue is left alone");
-    assert_eq!(next_due(&pool).await.unwrap(), Some(now - 10));
+    assert_eq!(next_due(&pool, now).await.unwrap(), Some(now - 10));
+}
+
+/// When the earliest head comes due, as a moment on the clock `now` was
+/// read on.
+async fn next_due(pool: &Pool, now: i64) -> anyhow::Result<Option<i64>> {
+    Ok(next_look(pool, now).await?.0.map(|secs| now + secs))
+}
+
+/// A drain that died leaves its hold on `token`'s head to run out: the
+/// row as it stands once it has, on the database's clock.
+async fn hold_ran_out(pool: &Pool, token: &str) {
+    let past = weft_task_store::parked_fires::head_hold_secs() + 1;
+    let moved = pool.execute("UPDATE parked_fire SET held_until = held_until - $2 WHERE token = $1 AND held_until IS NOT NULL", &[&token, &past]).await.unwrap();
+    assert_eq!(moved, 1, "a held head");
+}
+
+/// Whether `stamp` is the database's `secs` from `now`, give or take the
+/// second the two clocks may read apart.
+fn about(stamp: i64, now: i64, secs: i64) -> bool {
+    (stamp - now - secs).abs() <= 2
 }
 
 /// One trigger's events are handed over in the order they came, and two
-/// drains never take one head: the second finds the head locked and takes
-/// nothing (not the event behind it, which would overtake it).
+/// drains never hold one head: the first holds it by a write on its row,
+/// with no transaction open, and the second takes nothing (not the event
+/// behind it, which would overtake it). A drain that died leaves its hold
+/// to run out: the sweep is due then, and the same event, under the same
+/// fire id, is taken again.
 #[weft_db_macros::test]
 async fn two_drains_never_take_one_head_and_events_leave_in_order(pool: Pool) {
-    use weft_task_store::parked_fires::{remove_in, restamp_in, take_head};
+    use weft_task_store::parked_fires::{head_hold_secs, let_go, remove_in, restamp_in, take_head, take_head_now};
     let (store, projects) = setup(&pool).await;
     let project = Uuid::new_v4();
     seed_project(&projects, project, "bin-A").await;
@@ -2126,37 +2727,100 @@ async fn two_drains_never_take_one_head_and_events_leave_in_order(pool: Pool) {
     park(&pool, "tok", &second, None).await.unwrap();
     let now = weft_dispatcher::lease::now_unix();
 
-    let mut one_conn = pool.get().await.unwrap();
-    let one = one_conn.transaction().await.unwrap();
-    let head = take_head(&one, "tok", now).await.unwrap().expect("the head");
+    let head = take_head(&pool, "tok", now).await.unwrap().expect("the head");
     assert_eq!(head.waiting.fire_id, first.fire_id, "first in, first out");
-    let mut other_conn = pool.get().await.unwrap();
-    let other = other_conn.transaction().await.unwrap();
-    assert!(take_head(&other, "tok", now).await.unwrap().is_none(), "a held head is skipped, and nothing overtakes it");
-    other.rollback().await.unwrap();
+    assert!(about(head.held_until, now, head_hold_secs()), "held on the database's clock: {} at {now}", head.held_until);
+    // A dispatcher whose own clock runs an hour ahead takes nothing: the
+    // hold is held against the database's clock, never the caller's.
+    assert!(take_head(&pool, "tok", now + 3600).await.unwrap().is_none(), "a held head is skipped, and nothing overtakes it");
+    assert!(take_head_now(&pool, "tok").await.unwrap().is_none(), "whatever would hand it over");
+    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "nothing for the sweep while it is held");
+    let due = next_due(&pool, now).await.unwrap().expect("a look is due");
+    assert!(about(due, now, head_hold_secs()), "the sweep looks again when the hold runs out: {due} at {now}");
+
+    // The drain died handing it over: its hold runs out.
+    hold_ran_out(&pool, "tok").await;
+    // The stamp it remembers moves back with the row's: time passing
+    // leaves it older than the one the next drain writes.
+    let head = weft_task_store::parked_fires::Head { held_until: head.held_until - (head_hold_secs() + 1), ..head };
+    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok"]);
+    let again = take_head(&pool, "tok", now).await.unwrap().expect("handed over again");
+    assert_eq!(again.waiting.fire_id, first.fire_id, "the same event, under the same fire id");
+
+    // The drain that lost its hold says nothing of the head's turn any more.
+    let turn = Turn { attempts: 1, not_before: now + 60, waits_for: None, failures: 0 };
+    use weft_task_store::parked_fires::Restamped;
+    assert_eq!(restamp_in(&pool, &head, &turn).await.unwrap(), Restamped::LostHold);
+    let unclocked = Turn { waits_for: WaitsFor::new(WaitsOn::Infra, "infra 'db' is not running"), ..turn.clone() };
+    assert_eq!(restamp_in(&pool, &head, &unclocked).await.unwrap(), Restamped::LostHold, "whatever it would have waited on");
+    assert!(take_head(&pool, "tok", now).await.unwrap().is_none(), "still held by the drain that took it over");
 
     // A head that could not be handed over stays the head, backing off.
-    let turn = weft_task_wire::parked_fires::Turn { attempts: 1, not_before: now + 60, waits_for: None, failures: 0 };
-    restamp_in(&one, &head, &turn).await.unwrap();
-    one.commit().await.unwrap();
-    let again = one_conn.transaction().await.unwrap();
-    assert!(take_head(&again, "tok", now).await.unwrap().is_none(), "backing off, it holds its queue");
-    let head = take_head(&again, "tok", now + 60).await.unwrap().expect("due again");
+    assert_eq!(restamp_in(&pool, &again, &turn).await.unwrap(), Restamped::AsGiven);
+    assert!(take_head(&pool, "tok", now).await.unwrap().is_none(), "backing off, it holds its queue");
+    assert_eq!(next_due(&pool, now).await.unwrap(), Some(now + 60), "let go of, it is due at its own clock");
+    let head = take_head(&pool, "tok", now + 60).await.unwrap().expect("due again");
     assert_eq!((head.waiting.fire_id, head.waiting.attempts), (first.fire_id, 1));
-    remove_in(&again, &head).await.unwrap();
-    again.commit().await.unwrap();
+    let_go(&pool, &head).await.unwrap();
+    let head = take_head(&pool, "tok", now + 60).await.unwrap().expect("let go of, it is there to take");
+    remove_in(&pool, &head).await.unwrap();
 
-    let last = one_conn.transaction().await.unwrap();
-    assert_eq!(take_head(&last, "tok", now).await.unwrap().expect("the next").waiting.fire_id, second.fire_id);
+    assert_eq!(take_head(&pool, "tok", now + 60).await.unwrap().expect("the next").waiting.fire_id, second.fire_id);
 }
 
-/// An event parked because its instance has not filled a value never comes
-/// due on a timer: the sweep and its next-due read pass its head by,
-/// whatever its stamp says. The instance's rows are what a change of their
-/// values routes again, and `weft status` counts them per trigger with
-/// the latest reason.
+/// A hand-over that lasts longer than one hold keeps its head: the drain
+/// holds it again while the hand-over runs, so no other drain takes it in
+/// the middle. A drain whose hold was lost all the same (it stalled past
+/// it, and another took the head) has its hand-over stopped at its next
+/// renewal, and removes nothing: the head is the other drain's.
+#[weft_db_macros::test]
+async fn a_hold_is_kept_while_a_hand_over_runs_and_only_its_owner_removes_the_head(pool: Pool) {
+    use std::time::Duration;
+    use weft_task_store::parked_fires::{hold_while, remove_in, renew, take_head};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    seed_parked_signal(&store, "tok", project).await;
+    let (first, second) = (parked(0, 0), parked(0, 0));
+    park(&pool, "tok", &first, None).await.unwrap();
+    park(&pool, "tok", &second, None).await.unwrap();
+    let now = weft_dispatcher::lease::now_unix();
+
+    let mut head = take_head(&pool, "tok", now).await.unwrap().expect("the head");
+    let first_hold = head.held_until;
+    // A hand-over that lasts past a second of the database's clock, held
+    // again every 20 milliseconds: each renewal stamps the hold afresh.
+    let ended = hold_while(&pool, &mut head, Duration::from_millis(20), tokio::time::sleep(Duration::from_millis(1200))).await.unwrap();
+    assert_eq!(ended, Some(()), "the hand-over ran to its end");
+    assert!(head.held_until > first_hold, "held again while it ran: {} then {}", first_hold, head.held_until);
+    assert!(take_head(&pool, "tok", now + 3600).await.unwrap().is_none(), "whatever the asker's clock says, the head is still this drain's");
+
+    // This drain stalls past its hold, and another takes the head.
+    hold_ran_out(&pool, "tok").await;
+    head.held_until -= weft_task_store::parked_fires::head_hold_secs() + 1;
+    let theirs = take_head(&pool, "tok", now).await.unwrap().expect("taken over");
+    let stopped = hold_while(&pool, &mut head, Duration::from_millis(20), std::future::pending::<()>()).await.unwrap();
+    assert_eq!(stopped, None, "the hand-over is stopped once the hold is found lost");
+    assert!(!renew(&pool, &mut head).await.unwrap());
+    assert!(remove_in(&pool, &head).await.unwrap().is_none(), "a drain that lost its hold removes nothing");
+    assert!(take_head(&pool, "tok", now).await.unwrap().is_none(), "the head is still there, held by the drain that took it over");
+    assert!(remove_in(&pool, &theirs).await.unwrap().is_some(), "which removes it once it handed it over");
+    assert_eq!(take_head(&pool, "tok", now).await.unwrap().expect("the next").waiting.fire_id, second.fire_id);
+}
+
+/// An event whose hand-over found its instance had not filled a value
+/// never comes due on a timer: the sweep and its next-due read pass its
+/// head by, whatever its stamp says, and `weft status` counts it and the
+/// events held up behind it, with what the head waits on. A change of the
+/// instance's values releases it, and only that instance's, and it reaches
+/// the event a drain is handing over at that very moment: the wait that
+/// hand-over brings back, which the worker decided on the old values, is
+/// not written, where a change that only listed the waiting queues missed
+/// it and left the event waiting on values already given.
 #[weft_db_macros::test]
 async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
+    use weft_dispatcher::parked_drain::release_waiting_on;
+    use weft_task_store::parked_fires::{restamp_in, take_head, Restamped};
     let (store, projects) = setup(&pool).await;
     let project = Uuid::new_v4();
     seed_project(&projects, project, "bin-A").await;
@@ -2165,25 +2829,118 @@ async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
     pool.execute("UPDATE signal SET instance_id = 'ada' WHERE token = 'tok-ada'", &[])
         .await
         .expect("make tok-ada ada's");
-    let gap = |reason: &str| Waiting { waits_for: WaitsFor::new(WaitsOn::Instance, reason), ..parked(1, 0) };
-    park(&pool, "tok-ada", &gap("instance 'ada' at 'answer': 'key' is not filled"), None).await.unwrap();
-    park(&pool, "tok-ada", &gap("instance 'ada' at 'answer': 'model' is not filled"), None).await.unwrap();
-    park(&pool, "tok-timer", &parked(1, 0), None).await.unwrap();
-
     let now = weft_dispatcher::lease::now_unix();
+    let gap = "instance 'ada' at 'answer': 'key' is not filled";
+    let waits_on_values = |head: &weft_task_store::parked_fires::Head| Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Instance, gap, now);
+    park(&pool, "tok-ada", &parked(1, 0), None).await.unwrap();
+    park(&pool, "tok-ada", &parked(1, 0), None).await.unwrap();
+    park(&pool, "tok-timer", &parked(1, 0), None).await.unwrap();
+    // The sweep hands the head over, and its worker says what it lacks.
+    let head = take_head(&pool, "tok-ada", now).await.unwrap().expect("the head");
+    assert_eq!(restamp_in(&pool, &head, &waits_on_values(&head)).await.unwrap(), Restamped::AsGiven);
+
     assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-timer"], "only the timer-retried head is due");
-    assert_eq!(next_due(&pool).await.unwrap(), Some(0), "the next-due read sees the timer head alone");
+    assert_eq!(next_due(&pool, now).await.unwrap(), Some(0), "the next-due read sees the timer head alone");
 
     let ada = InstanceId::new("ada").unwrap();
-    assert_eq!(instance_waiting_tokens(&pool, project, &ada).await.unwrap(), ["tok-ada"]);
-    assert!(instance_waiting_tokens(&pool, project, &InstanceId::new("bob").unwrap()).await.unwrap().is_empty());
-
     let waits = waiting_fires(&pool, project).await.unwrap();
-    let key = ActivationKey::new("trigger-tok-ada", Owner::from_instance(Some(ada)));
+    let key = ActivationKey::new("trigger-tok-ada", Owner::from_instance(Some(ada.clone())));
     let waiting = waits.get(&key).expect("ada's trigger waits");
-    assert_eq!((waiting.fires, waiting.on), (2, weft_core::door_fire::UnclockedWait::Instance));
-    assert_eq!(waiting.reason, "instance 'ada' at 'answer': 'model' is not filled", "the event parked last");
+    assert_eq!((waiting.fires, waiting.on), (2, UnclockedWait::Instance), "the head, and the event held up behind it");
+    assert_eq!(waiting.reason, gap, "what the head waits on");
     assert_eq!(waits.len(), 1, "an event retried on its timer is not waiting on an instance");
+
+    // Another instance's values, or another project's, are not ada's.
+    let bob = InstanceId::new("bob").unwrap();
+    assert!(release_waiting_on(&pool, UnclockedWait::Instance, Some(project), Some(&bob)).await.unwrap().is_empty());
+    assert!(release_waiting_on(&pool, UnclockedWait::Instance, Some(Uuid::new_v4()), Some(&ada)).await.unwrap().is_empty());
+    assert!(!due_tokens(&pool, now).await.unwrap().contains(&"tok-ada".to_string()), "so it waits on");
+    // Ada's values change: her event waits no more.
+    assert_eq!(release_waiting_on(&pool, UnclockedWait::Instance, Some(project), Some(&ada)).await.unwrap(), ["tok-ada"]);
+    // A drain hands it over, and her values change again while its
+    // worker, which read the old ones, has not answered.
+    let head = take_head(&pool, "tok-ada", now).await.unwrap().expect("due again");
+    assert_eq!(release_waiting_on(&pool, UnclockedWait::Instance, Some(project), Some(&ada)).await.unwrap(), ["tok-ada"], "the held event is reached");
+    assert_eq!(restamp_in(&pool, &head, &waits_on_values(&head)).await.unwrap(), Restamped::DueAtOnce, "a wait on values given meanwhile is not written");
+    assert!(take_head(&pool, "tok-ada", now).await.unwrap().is_some(), "it is handed over again, on the new values");
+}
+
+/// The park that puts an event in its queue writes no wait that no clock
+/// brings: the worker decided it before the event had a row, so what it
+/// waits on may have happened since with nothing to reach the event, and
+/// the row would then wait for good (infra read as down, back up, then
+/// parked waiting on it). The event goes in due at once; the hand-over of
+/// it from the queue, which reads the row first, is what writes the wait.
+#[weft_db_macros::test]
+async fn a_first_park_writes_no_wait_that_no_clock_brings(pool: Pool) {
+    use weft_task_store::parked_fires::{restamp_in, take_head, Restamped};
+    use weft_task_wire::parked_fires::waiting;
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    seed_parked_signal(&store, "tok", project).await;
+    let now = weft_dispatcher::lease::now_unix();
+    let waits_of = |fire_id: Uuid| {
+        let pool = pool.clone();
+        async move { pool.scalar::<Option<String>>("SELECT waits_for FROM parked_fire WHERE fire_id = $1", &[&fire_id]).await.unwrap() }
+    };
+    let down = "infra 'db' is not running";
+
+    let event = waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Infra, down);
+    assert!(event.waits_for.is_some(), "the worker says what it waits on");
+    park(&pool, "tok", &event, None).await.unwrap();
+    assert_eq!(waits_of(event.fire_id).await, None, "and the park does not write it");
+    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok"], "due at once: the sweep hands it over");
+    // Handed over from the queue, with nothing released since: written.
+    let head = take_head(&pool, "tok", now).await.unwrap().expect("the head");
+    let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Infra, down, now);
+    assert_eq!(restamp_in(&pool, &head, &turn).await.unwrap(), Restamped::AsGiven);
+    assert!(waits_of(event.fire_id).await.is_some());
+    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "now no clock brings it");
+    // Only the head costs that hand-over: an event parked behind it is
+    // not taken while the head waits.
+    let behind = waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Infra, down);
+    park(&pool, "tok", &behind, None).await.unwrap();
+    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty() && take_head(&pool, "tok", now + 3600).await.unwrap().is_none());
+}
+
+/// An event queued held by its own late offer had its worker asked before
+/// its row was there. When that worker answers that the event waits on
+/// something no clock brings (infra it read as down), nothing says whether
+/// that came back since, so the wait is not written: the event is due at
+/// once, for a hand-over that reads its row first.
+#[weft_db_macros::test]
+async fn an_event_queued_by_its_late_offer_writes_no_wait_its_worker_decided_before(pool: Pool) {
+    use std::time::Duration;
+    use weft_dispatcher::api::signal::Landed;
+    use weft_dispatcher::parked_drain::{offer_by, Offered, Settled};
+    use weft_task_store::parked_fires::{remove_in, take_head};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    seed_parked_signal(&store, "tok", project).await;
+    let waits_of = |fire_id: Uuid| {
+        let pool = pool.clone();
+        async move { pool.scalar::<Option<String>>("SELECT waits_for FROM parked_fire WHERE fire_id = $1", &[&fire_id]).await.unwrap() }
+    };
+    let down = "infra 'db' is not running";
+    let late = parked(0, 0);
+    let (told, hears) = tokio::sync::oneshot::channel();
+    let (go, gone) = tokio::sync::oneshot::channel::<()>();
+    let handing = async move {
+        let _ = gone.await;
+        Ok(Landed::Waits { reason: down.into(), on: WaitsOn::Infra })
+    };
+    let offering = {
+        let (pool, late) = (pool.clone(), late.clone());
+        tokio::spawn(async move { offer_by(&pool, "tok", late, handing, tokio::time::Instant::now() + Duration::from_millis(50), told).await })
+    };
+    assert!(matches!(hears.await.unwrap().unwrap(), Landed::Waits { .. }), "queued, and its sender answered");
+    go.send(()).unwrap();
+    let Offered::Held(Settled::Waits(Some(due))) = offering.await.unwrap().unwrap() else { panic!("it stays queued, due on a clock") };
+    assert_eq!(waits_of(late.fire_id).await, None, "the wait is not written");
+    let head = take_head(&pool, "tok", due).await.unwrap().expect("due at once, for a hand-over that reads its row first");
+    assert!(remove_in(&pool, &head).await.unwrap().is_some());
 }
 
 /// A queued event whose hand-over keeps failing is tried twice more
@@ -2194,9 +2951,9 @@ async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
 /// over, and nothing else.
 #[weft_db_macros::test]
 async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool: Pool) {
-    use weft_dispatcher::parked_drain::tokens_waiting_on;
+    use weft_dispatcher::parked_drain::release_waiting_on;
     use weft_task_store::parked_fires::{restamp_in, take_head, take_head_now};
-    use weft_task_wire::parked_fires::{waiting, Turn};
+    use weft_task_wire::parked_fires::waiting;
     let (store, projects) = setup(&pool).await;
     let project = Uuid::new_v4();
     seed_project(&projects, project, "bin-A").await;
@@ -2205,37 +2962,325 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     let failed = waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Failure, "the worker could not be reached");
     park(&pool, "tok-fail", &failed, None).await.unwrap();
     park(&pool, "tok-fail", &parked(0, 0), None).await.unwrap();
-    park(&pool, "tok-infra", &waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Infra, "infra 'db' is not running"), None).await.unwrap();
+    park(&pool, "tok-infra", &parked(0, 0), None).await.unwrap();
 
     let now = weft_dispatcher::lease::now_unix();
+    // Handed over from its queue, the event waits on infra.
+    let head = take_head(&pool, "tok-infra", now).await.unwrap().expect("the head");
+    restamp_in(&pool, &head, &Turn::next(0, 0, WaitsOn::Infra, "infra 'db' is not running", now)).await.unwrap();
     assert!(due_tokens(&pool, now).await.unwrap().is_empty(), "the first failure waits a few seconds; infra waits on no clock");
-    assert_eq!(next_due(&pool).await.unwrap(), Some(failed.not_before));
-    // The dispatcher's own clock runs two hours behind the database's here.
-    let behind = now - 7200;
+    assert_eq!(next_due(&pool, now).await.unwrap(), Some(failed.not_before));
     for tried in 2..=3 {
-        let mut conn = pool.get().await.unwrap();
-        let tx = conn.transaction().await.unwrap();
-        let head = take_head(&tx, "tok-fail", failed.not_before + 3600).await.unwrap().expect("due again");
-        let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
+        let head = take_head(&pool, "tok-fail", failed.not_before + 3600).await.unwrap().expect("due again");
+        let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", now);
         assert_eq!(turn.failures, tried);
-        restamp_in(&tx, &head, &turn).await.unwrap();
-        tx.commit().await.unwrap();
+        restamp_in(&pool, &head, &turn).await.unwrap();
     }
     assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "stopped: no clock brings it, and its queue waits behind it");
-    assert_eq!(next_due(&pool).await.unwrap(), None, "nothing to book a look at");
+    assert_eq!(next_due(&pool, now).await.unwrap(), None, "nothing to book a look at");
 
     let waits = waiting_fires(&pool, project).await.unwrap();
     let stopped = waits.get(&ActivationKey::new("trigger-tok-fail", Owner::Shared)).expect("shown");
-    use weft_core::door_fire::UnclockedWait;
-    assert_eq!((stopped.fires, stopped.on, stopped.reason.as_str()), (1, UnclockedWait::Failure, "the worker could not be reached"));
-    assert_eq!(tokens_waiting_on(&pool, UnclockedWait::Failure, Some(project)).await.unwrap(), ["tok-fail"]);
-    assert!(tokens_waiting_on(&pool, UnclockedWait::Failure, Some(Uuid::new_v4())).await.unwrap().is_empty());
-    assert_eq!(tokens_waiting_on(&pool, UnclockedWait::Infra, None).await.unwrap(), ["tok-infra"]);
+    assert_eq!((stopped.fires, stopped.on, stopped.reason.as_str()), (2, UnclockedWait::Failure, "the worker could not be reached"), "the stopped head and the event held up behind it");
+    assert!(release_waiting_on(&pool, UnclockedWait::Failure, Some(Uuid::new_v4()), None).await.unwrap().is_empty(), "another project's fix is not this one's");
+    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "so it stays stopped");
 
-    // A worker of the project that came alive after the stop takes the
-    // stopped queue again; one alive since before it does not, and neither
-    // takes the queue waiting on infra.
+    let head = take_head_now(&pool, "tok-fail").await.unwrap().expect("what may have fixed it takes it");
+    assert_eq!(head.waiting.fire_id, failed.fire_id);
+
+    // The dispatcher handing it over died: once its hold ran out the sweep
+    // hands it over again, though no clock of its own would bring it.
+    let due = next_due(&pool, now).await.unwrap().expect("a look is due");
+    assert!(about(due, now, weft_task_store::parked_fires::head_hold_secs()), "{due} at {now}");
+    hold_ran_out(&pool, "tok-fail").await;
+    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-fail"]);
+    let again = take_head(&pool, "tok-fail", now).await.unwrap().expect("handed over again");
+    assert_eq!(again.waiting.fire_id, failed.fire_id);
+
+    // Infra coming back hands over what waited on it.
+    assert!(due_tokens(&pool, now).await.unwrap().is_empty());
+    assert_eq!(release_waiting_on(&pool, UnclockedWait::Infra, None, None).await.unwrap().iter().filter(|token| *token == "tok-infra").count(), 1);
+    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-infra"]);
+}
+
+/// What a queued event waits on happening reaches the event whoever holds
+/// it. A dispatcher holds the head (dead, or in the middle of handing it
+/// over) when the infra it may wait on comes back: the wait the holder's
+/// own hand-over brings back, decided by the worker before the infra came
+/// back, is not written, and the head is due again at once, where it used
+/// to be stamped with a wait nothing would end. A row that waits on infra
+/// behind a held head waits no more at once too.
+#[weft_db_macros::test]
+async fn a_release_reaches_the_events_behind_a_held_head_and_the_wait_its_hand_over_brings_back(pool: Pool) {
+    use weft_dispatcher::parked_drain::release_waiting_on;
+    use weft_task_store::parked_fires::{remove_in, restamp_in, take_head, Restamped};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    for token in ["tok", "tok-quiet"] {
+        seed_parked_signal(&store, token, project).await;
+    }
+    let (first, behind) = (parked(0, 0), parked(0, 0));
+    park(&pool, "tok", &first, None).await.unwrap();
+    park(&pool, "tok", &behind, None).await.unwrap();
+    // No park writes such a wait on a row behind a head any more; the
+    // release reaches one all the same.
+    pool.execute("UPDATE parked_fire SET waits_for = 'infra: infra ''db'' is not running' WHERE fire_id = $1", &[&behind.fire_id]).await.unwrap();
+    let now = weft_dispatcher::lease::now_unix();
+    let waits_of = |fire_id: Uuid| {
+        let pool = pool.clone();
+        async move { pool.scalar::<Option<String>>("SELECT waits_for FROM parked_fire WHERE fire_id = $1", &[&fire_id]).await.unwrap() }
+    };
+    let infra_wait = |head: &weft_task_store::parked_fires::Head| Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Infra, "infra 'db' is not running", now);
+
+    // With nothing released since the hold was taken, the wait is written.
+    park(&pool, "tok-quiet", &parked(0, 0), None).await.unwrap();
+    let quiet = take_head(&pool, "tok-quiet", now).await.unwrap().expect("the head");
+    assert_eq!(restamp_in(&pool, &quiet, &infra_wait(&quiet)).await.unwrap(), Restamped::AsGiven, "nothing happened meanwhile: it waits on infra");
+    assert_eq!(due_tokens(&pool, now + 3600).await.unwrap(), ["tok"], "and no clock brings it: only the other queue is due");
+
+    let head = take_head(&pool, "tok", now).await.unwrap().expect("the head");
+    assert_eq!(head.waiting.fire_id, first.fire_id);
+    assert!(waits_of(behind.fire_id).await.is_some(), "the event behind waits on infra");
+
+    // Infra comes back while the head is held.
+    let mut released = release_waiting_on(&pool, UnclockedWait::Infra, None, None).await.unwrap();
+    released.sort();
+    assert_eq!(released, ["tok", "tok-quiet"]);
+    assert_eq!(waits_of(behind.fire_id).await, None, "the event behind the held head waits no more");
+
+    // The holder's hand-over comes back saying the event waits on infra,
+    // which the worker decided before infra came back.
+    assert_eq!(restamp_in(&pool, &head, &infra_wait(&head)).await.unwrap(), Restamped::DueAtOnce, "a wait that was answered meanwhile is not written");
+    assert_eq!(waits_of(first.fire_id).await, None);
+    let again = take_head(&pool, "tok", now).await.unwrap().expect("let go of and due at once");
+    assert_eq!(again.waiting.fire_id, first.fire_id);
+    // A wait on a clock is the holder's to write whatever was released.
+    let later = Turn { attempts: 1, not_before: now + 60, waits_for: None, failures: 0 };
+    assert_eq!(restamp_in(&pool, &again, &later).await.unwrap(), Restamped::AsGiven);
+    let head = take_head(&pool, "tok", now + 60).await.unwrap().expect("due on its clock");
+    assert!(remove_in(&pool, &head).await.unwrap().is_some());
+    assert_eq!(take_head(&pool, "tok", now).await.unwrap().expect("its turn, with no wait left").waiting.fire_id, behind.fire_id);
+
+    // The project is one infra coming back may reach while a drain holds
+    // an event of it, and no longer once nothing is held or waits.
+    use weft_dispatcher::parked_drain::projects_waiting_on;
+    assert_eq!(projects_waiting_on(&pool, UnclockedWait::Infra).await.unwrap(), [project], "the held event may still come back waiting on it");
+    hold_ran_out(&pool, "tok").await;
+    let head = take_head(&pool, "tok", now).await.unwrap().expect("taken over");
+    assert!(remove_in(&pool, &head).await.unwrap().is_some());
+    assert!(projects_waiting_on(&pool, UnclockedWait::Infra).await.unwrap().is_empty());
+}
+
+/// A push's offer that its worker settles in time writes nothing. One the
+/// worker has not settled when the sender must be answered puts the event
+/// in its trigger's queue, held, tells the sender it waits, and goes on as
+/// the hand-over of that held event: nobody else hands it over meanwhile,
+/// and when the worker says a run started, the event leaves the queue. So
+/// a slow worker and a queued event make one run.
+#[weft_db_macros::test]
+async fn a_late_offer_is_the_hand_over_of_its_own_queued_event(pool: Pool) {
+    use std::time::Duration;
+    use weft_dispatcher::api::signal::Landed;
+    use weft_dispatcher::parked_drain::{offer_by, Offered, Settled};
+    use weft_task_store::parked_fires::{remove_in, take_head, take_head_now};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    seed_parked_signal(&store, "tok", project).await;
+    let now = weft_dispatcher::lease::now_unix();
+    let queued = || {
+        let pool = pool.clone();
+        async move { pool.scalar::<i64>("SELECT COUNT(*) FROM parked_fire WHERE token = 'tok'", &[]).await.unwrap() }
+    };
+    // An offer whose worker answers `landed` once `go` says so.
+    let offer = |event: Waiting, landed: Landed| {
+        let (go, gone) = tokio::sync::oneshot::channel::<()>();
+        let (told, hears) = tokio::sync::oneshot::channel();
+        let pool = pool.clone();
+        let by = tokio::time::Instant::now() + Duration::from_millis(50);
+        let offering = tokio::spawn(async move {
+            let handing = async move {
+                let _ = gone.await;
+                Ok(landed)
+            };
+            offer_by(&pool, "tok", event, handing, by, told).await
+        });
+        (go, hears, offering)
+    };
+
+    // Settled in time: the sender hears what the worker made of it, and
+    // nothing is written.
+    let (told, hears) = tokio::sync::oneshot::channel();
+    let due = offer_by(&pool, "tok", parked(0, 0), async { Ok(Landed::Done) }, tokio::time::Instant::now() + Duration::from_secs(30), told).await.unwrap();
+    assert_eq!((hears.await.unwrap().unwrap(), due, queued().await), (Landed::Done, Offered::NotHeld, 0), "taken in time, it queues nothing");
+
+    // Not settled in time: queued and held, and the sender is answered.
+    let event = parked(0, 0);
+    let in_queue = |fire_id: Uuid| {
+        let pool = pool.clone();
+        async move { weft_dispatcher::api::signal::named_gate(&pool, "tok", fire_id).await.unwrap().map(|(_, queued)| queued) }
+    };
+    assert_eq!(in_queue(event.fire_id).await, Some(false));
+    let (go, hears, offering) = offer(event.clone(), Landed::Done);
+    assert!(matches!(hears.await.unwrap().unwrap(), Landed::Waits { on: WaitsOn::Room, .. }), "the sender is told it waits in the queue");
+    assert_eq!(queued().await, 1, "it is in the database when the sender is answered");
+    // A push brought again finds its copy in the read every event makes,
+    // and is not offered a second time.
+    assert_eq!(in_queue(event.fire_id).await, Some(true), "the gate read sees the queued copy");
+    assert_eq!(in_queue(Uuid::new_v4()).await, Some(false), "and only that event's");
+    assert!(weft_dispatcher::api::signal::named_gate(&pool, "no-such-token", event.fire_id).await.unwrap().is_none());
+    assert!(take_head(&pool, "tok", now + 3600).await.unwrap().is_none(), "held by its offer: no drain hands it over a second time");
+    assert!(take_head_now(&pool, "tok").await.unwrap().is_none(), "whatever would hand it over");
+    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty());
+    // The same event brought again meanwhile is the queue's already.
+    let (again_go, again_hears, again) = offer(event.clone(), Landed::Done);
+    assert!(matches!(again_hears.await.unwrap().unwrap(), Landed::Waits { .. }), "a copy already queued waits there");
+    again_go.send(()).unwrap();
+    assert_eq!(again.await.unwrap().unwrap(), Offered::NotHeld);
+    assert_eq!(queued().await, 1, "kept once, and still its first offer's to settle");
+    // The worker's late answer: a run started.
+    go.send(()).unwrap();
+    assert_eq!(offering.await.unwrap().unwrap(), Offered::Held(Settled::Gone { kept_back: 0 }));
+    assert_eq!(queued().await, 0, "the late offer and the queued event made one run: the event left the queue");
+
+    // Behind events already queued, the held event neither jumps its turn
+    // nor holds back the head.
+    let ahead = parked(0, 0);
+    park(&pool, "tok", &ahead, None).await.unwrap();
+    let late = parked(0, 0);
+    let (go, hears, offering) = offer(late.clone(), Landed::Waits { reason: "the trigger is switched off".into(), on: WaitsOn::Room });
+    assert!(matches!(hears.await.unwrap().unwrap(), Landed::Waits { .. }));
+    let head = take_head(&pool, "tok", now).await.unwrap().expect("the head is taken as ever");
+    assert_eq!(head.waiting.fire_id, ahead.fire_id, "the event before it goes first");
+    assert!(remove_in(&pool, &head).await.unwrap().is_some());
+    assert!(take_head(&pool, "tok", now + 3600).await.unwrap().is_none(), "now the head, it is still its offer's while that holds it");
+    // Its worker says it must wait (a trigger switched off meanwhile, a
+    // limit): stamped as a drained event is, and due on that clock.
+    go.send(()).unwrap();
+    let Offered::Held(Settled::Waits(Some(due))) = offering.await.unwrap().unwrap() else { panic!("it waits on a clock") };
+    assert!(take_head(&pool, "tok", due - 1).await.unwrap().is_none(), "waiting its turn");
+    let head = take_head(&pool, "tok", due).await.unwrap().expect("due again, let go of by its offer");
+    assert_eq!((head.waiting.fire_id, head.waiting.attempts), (late.fire_id, 1));
+    assert!(remove_in(&pool, &head).await.unwrap().is_some());
+
+    // A full queue takes nothing: the sender is told to send it again.
+    pool.execute(
+        "INSERT INTO parked_fire (token, fire_id, payload, attempts, not_before, is_resume) \
+         SELECT 'tok', gen_random_uuid(), '{}', 0, 0, FALSE FROM generate_series(1, $1::bigint)",
+        &[&weft_task_store::parked_fires::MAX_PARKED_ENTRY_FIRES],
+    )
+    .await
+    .expect("fill the queue to the cap");
+    let (go, hears, offering) = offer(parked(0, 0), Landed::Done);
+    assert!(matches!(hears.await.unwrap().unwrap(), Landed::NoRoom { .. }), "no room: said to the sender");
+    go.send(()).unwrap();
+    assert_eq!(offering.await.unwrap().unwrap(), Offered::NotHeld);
+    assert_eq!(queued().await, weft_task_store::parked_fires::MAX_PARKED_ENTRY_FIRES);
+}
+
+/// A push brought again while the offer of its first delivery is still at
+/// its worker's door is told taken only once the event is seen kept. The
+/// worker's "another hand-over is bringing it" proves nothing: that
+/// hand-over may find the queue full, the database away, or die, and the
+/// sender, told 200 on it, would never send the event again. So the offer
+/// waits until its sender must be answered and looks once: in a queue, or
+/// its run recorded, the event was taken; otherwise the sender is told it
+/// was not.
+#[weft_db_macros::test]
+async fn a_push_brought_again_is_told_taken_only_once_its_event_is_kept(pool: Pool) {
+    use std::time::Duration;
+    use weft_dispatcher::api::signal::Landed;
+    use weft_dispatcher::parked_drain::{offer_by, Offered};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    seed_parked_signal(&store, "tok", project).await;
+    // An offer of `event` whose worker says at once that another
+    // hand-over is bringing it.
+    let offer = |event: Waiting| {
+        let (told, hears) = tokio::sync::oneshot::channel();
+        let pool = pool.clone();
+        let by = tokio::time::Instant::now() + Duration::from_millis(300);
+        let offering = tokio::spawn(async move { offer_by(&pool, "tok", event, async { Ok(Landed::BeingTaken) }, by, told).await });
+        (hears, offering, by)
+    };
+    let queued = || {
+        let pool = pool.clone();
+        async move { pool.scalar::<i64>("SELECT COUNT(*) FROM parked_fire WHERE token = 'tok'", &[]).await.unwrap() }
+    };
+
+    // The other hand-over kept it nowhere: not taken, said no sooner than
+    // the sender had to be answered, and nothing written.
+    let (hears, offering, by) = offer(parked(0, 0));
+    assert_eq!(hears.await.unwrap().unwrap(), Landed::BeingTaken);
+    assert!(tokio::time::Instant::now() >= by, "it waited as long as it could for the event to be kept");
+    assert_eq!((offering.await.unwrap().unwrap(), queued().await), (Offered::NotHeld, 0));
+
+    // The other hand-over queued it meanwhile: it waits there.
+    let event = parked(0, 0);
+    let (hears, offering, _) = offer(event.clone());
+    park(&pool, "tok", &event, None).await.unwrap();
+    assert!(matches!(hears.await.unwrap().unwrap(), Landed::Waits { .. }));
+    assert_eq!((offering.await.unwrap().unwrap(), queued().await), (Offered::NotHeld, 1), "and this offer queued no second copy");
+
+    // The other hand-over made a run of it, and the run is recorded.
+    let event = parked(0, 0);
+    let (hears, offering, _) = offer(event.clone());
+    let run_id = weft_core::door_fire::run_of_fire(event.fire_id);
+    assert!(queue(&store, &[birth(run_id, project, weft_core::context::Phase::Fire, "bin-A")], false).await.unwrap());
+    assert_eq!(hears.await.unwrap().unwrap(), Landed::Done);
+    assert_eq!(offering.await.unwrap().unwrap(), Offered::NotHeld);
+}
+
+/// A head stamped outside the sweep is told to the sweep on a machine,
+/// which sleeps until the earliest head it last read: the wake goes out on
+/// the channel a parked event wakes it on, and names no run, so no
+/// worker's line carries it.
+#[weft_db_macros::test]
+async fn a_turn_stamped_outside_the_sweep_wakes_it(pool: Pool) {
+    let (_store, _projects) = setup(&pool).await;
+    static CHANNELS: &[&str] = &[weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL];
+    let watch = weft_task_store::pg_signal::PgSignalWatch::start(pool.config(), CHANNELS, weft_task_store::pg_signal::Listening::Always).await.unwrap();
+    let mut heard = watch.subscribe();
+    weft_dispatcher::parked_drain::wake_sweep(&pool).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    assert!(
+        heard.woken_before(deadline, |c, p| c == weft_task_wire::parked_fires::PARKED_FIRE_CHANNEL && !p.contains(' ')).await.unwrap(),
+        "the sweep's channel carries the wake"
+    );
+}
+
+/// A queue a failing hand-over stopped is taken again by a worker of the
+/// project that came alive after the stop, a few times in a row at most.
+/// One alive since before the stop does not take it, and none takes a
+/// queue that waits on infra.
+#[weft_db_macros::test]
+async fn a_worker_back_takes_a_stopped_queue_again_a_few_times(pool: Pool) {
     use weft_dispatcher::parked_drain::worker_back_tokens;
+    use weft_task_store::parked_fires::{restamp_in, take_head, take_head_now};
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    seed_parked_signal(&store, "tok-fail", project).await;
+    seed_parked_signal(&store, "tok-infra", project).await;
+    let failed = parked(0, 0);
+    park(&pool, "tok-fail", &failed, None).await.unwrap();
+    park(&pool, "tok-infra", &parked(0, 0), None).await.unwrap();
+    let now = weft_dispatcher::lease::now_unix();
+    // The dispatcher's own clock runs two hours behind the database's here.
+    let behind = now - 7200;
+    let head = take_head(&pool, "tok-infra", now).await.unwrap().expect("the head");
+    restamp_in(&pool, &head, &Turn::next(0, 0, WaitsOn::Infra, "infra 'db' is not running", behind)).await.unwrap();
+    for _ in 1..=3 {
+        let head = take_head_now(&pool, "tok-fail").await.unwrap().expect("the head");
+        let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
+        restamp_in(&pool, &head, &turn).await.unwrap();
+    }
+    let stopped = || async {
+        pool.scalar::<bool>("SELECT COALESCE(waits_for LIKE 'failure: %', FALSE) FROM parked_fire WHERE token = 'tok-fail'", &[]).await.unwrap()
+    };
+    assert!(stopped().await);
     let stopped_at: i64 =
         pool.scalar("SELECT not_before FROM parked_fire WHERE token = 'tok-fail' ORDER BY seq LIMIT 1", &[]).await.unwrap();
     assert!(stopped_at >= now - 5, "the stop is stamped on the database's clock, the one a worker's alive_since is on: {stopped_at} vs {now}");
@@ -2250,16 +3295,17 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     pool.execute("UPDATE worker_lease SET alive_since = $1 WHERE replica = 'w-back'", &[&(stopped_at + 1)]).await.unwrap();
     assert_eq!(worker_back_tokens(&pool).await.unwrap(), ["tok-fail"], "a worker back since the stop takes it again");
 
-    let mut conn = pool.get().await.unwrap();
-    let tx = conn.transaction().await.unwrap();
-    let head = take_head_now(&tx, "tok-fail").await.unwrap().expect("what may have fixed it takes it");
+    let head = take_head_now(&pool, "tok-fail").await.unwrap().expect("the worker back takes it");
     assert_eq!(head.waiting.fire_id, failed.fire_id);
 
-    // The hand-over runs inside the transaction that then stamps the head,
-    // and can start a worker itself. One that came alive between the two
-    // is the one that failed, so it does not start the queue again: the
-    // stop is stamped when it is written, not when its transaction began.
-    // (The second waited here is what tells those two moments apart.)
+    // The hand-over can start a worker itself. One that came alive between
+    // the take and the stamp is the one that failed, so it does not start
+    // the queue again: the stop is stamped when it is written, never when
+    // a transaction around it began. (The second waited here is what tells
+    // those two moments apart.)
+    let mut conn = pool.get().await.unwrap();
+    let tx = conn.transaction().await.unwrap();
+    tx.execute("SELECT 1", &[]).await.unwrap();
     pool.execute("DELETE FROM worker_lease WHERE replica = 'w-back'", &[]).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     pool.execute(
@@ -2272,7 +3318,7 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
     restamp_in(&tx, &head, &turn).await.unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(tokens_waiting_on(&pool, UnclockedWait::Failure, Some(project)).await.unwrap(), ["tok-fail"], "stopped again");
+    assert!(stopped().await, "stopped again");
     assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "the worker the failing hand-over started is not one that came back since");
 
     // A worker that does come alive after the stop starts the queue again,
@@ -2294,20 +3340,19 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     while failures < STOPPED_FOR_GOOD_AT {
         back_after_the_stop().await;
         assert_eq!(worker_back_tokens(&pool).await.unwrap(), ["tok-fail"], "after {failures} failures a worker back takes it again");
-        let mut conn = pool.get().await.unwrap();
-        let tx = conn.transaction().await.unwrap();
-        let head = take_head_now(&tx, "tok-fail").await.unwrap().expect("taken again");
+        let head = take_head_now(&pool, "tok-fail").await.unwrap().expect("taken again");
         let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Failure, "the worker could not be reached", behind);
-        restamp_in(&tx, &head, &turn).await.unwrap();
-        tx.commit().await.unwrap();
+        restamp_in(&pool, &head, &turn).await.unwrap();
         failures = turn.failures;
     }
     back_after_the_stop().await;
     assert!(worker_back_tokens(&pool).await.unwrap().is_empty(), "after {failures} failures in a row a worker coming back starts it no more");
-    assert_eq!(tokens_waiting_on(&pool, UnclockedWait::Failure, Some(project)).await.unwrap(), ["tok-fail"], "an activation or a new build still does");
     let waits = waiting_fires(&pool, project).await.unwrap();
     let stopped = waits.get(&ActivationKey::new("trigger-tok-fail", Owner::Shared)).expect("shown");
     assert_eq!(stopped.reason, format!("the worker could not be reached ({STOPPED_FOR_GOOD})"));
+    let released = weft_dispatcher::parked_drain::release_waiting_on(&pool, UnclockedWait::Failure, Some(project), None).await.unwrap();
+    assert_eq!(released, ["tok-fail"], "an activation or a new build still does");
+    assert!(take_head(&pool, "tok-fail", now).await.unwrap().is_some());
 }
 
 /// Every status reader goes through `infra_node::observe`, which reads
@@ -4780,4 +5825,40 @@ async fn a_removed_projects_last_calls_reach_the_hosts_its_program_reached(pool:
         pool.scalar("SELECT payload FROM task WHERE kind = 'cancel_call' AND run_id = $1", &[&run_id]).await.unwrap();
     let call: weft_core::signal::listener_protocol::CancelCallRequest = serde_json::from_value(payload.0).unwrap();
     assert_eq!(call.private_hosts, ["localhost:8188"]);
+}
+
+/// A reference to a run is a range of ids: every run of the tenant in
+/// it is counted, the newest come back with when they started, and a
+/// run outside it is never named.
+#[weft_db_macros::test]
+async fn a_run_reference_names_the_runs_in_its_range(pool: Pool) {
+    let (store, projects) = setup(&pool).await;
+    let project = Uuid::new_v4();
+    seed_project(&projects, project, "bin-A").await;
+    // Three runs born in the same millisecond, and one a minute later.
+    let born = |tail: u128| weft_core::RunId::from_u128((0x0195_a3b2_7c41_u128 << 80) | tail);
+    let (a, b, c) = (born(0x7001_8000_0000_0000_0001), born(0x7002_8000_0000_0000_0002), born(0x7002_8000_0000_0000_0003));
+    let later = weft_core::RunId::from_u128((0x0195_a3b3_0000_u128 << 80) | 0x7001_8000_0000_0000_0001);
+    for run in [a, b, c, later] {
+        assert!(queue(&store, &[birth(run, project, weft_core::context::Phase::Fire, "bin-A")], false).await.unwrap());
+    }
+    let named = |reference: &str, shown: usize| {
+        let store = &store;
+        let range = weft_core::run_id::RunRef::parse(reference).expect("a run reference");
+        async move { store.runs_named(TENANT, &range, shown).await.expect("runs named") }
+    };
+    // What weft prints for a run names that run alone.
+    let one = named(&weft_core::run_id::short(a), 5).await;
+    assert_eq!((one.total, one.newest.iter().map(|(run, _)| *run).collect::<Vec<_>>()), (1, vec![a]));
+    assert!(one.newest[0].1 > 0, "with when it started");
+    // The old eight characters name every run of that minute: all are
+    // counted, however few are shown.
+    let minute = named("0195a3b2", 2).await;
+    assert_eq!((minute.total, minute.newest.len()), (3, 2));
+    assert!(minute.newest.iter().all(|(run, _)| [a, b, c].contains(run)), "{:?}", minute.newest);
+    assert_eq!(named(&a.to_string(), 5).await.total, 1, "a whole id");
+    assert_eq!(named("0195a3b4", 5).await.total, 0);
+    // Another tenant's run in the same range is never named.
+    let range = weft_core::run_id::RunRef::parse("0195a3b2").unwrap();
+    assert_eq!(store.runs_named("someone-else", &range, 5).await.unwrap().total, 0);
 }

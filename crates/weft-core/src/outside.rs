@@ -46,6 +46,10 @@
 //! that refuses nothing ([`process`] in weft's own services) keeps the
 //! proxy its environment names.
 //!
+//! The calls weft's own services make for a connection (signing it in,
+//! renewing it, subscribing to its events) belong to no program's list:
+//! [`services`] holds them.
+//!
 //! A socket that is not HTTP (a WebSocket, a mail server's pipe) is
 //! dialed through [`PrivateHosts::connect`], which checks it the same
 //! way.
@@ -62,21 +66,23 @@ use hyper_util::client::legacy::connect::{Connection, HttpInfo};
 pub use crate::hosts::{never_reached, private_reason, HostEntry};
 use crate::hosts::{canonical, LINK_LOCAL, THIS_MACHINE};
 
+pub mod services;
+
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The ports of one private address an allowed name resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Ports {
+pub(crate) enum Ports {
     Any,
     Only(BTreeSet<u16>),
 }
 
 impl Ports {
-    fn of(port: Option<u16>) -> Self {
+    pub(crate) fn of(port: Option<u16>) -> Self {
         port.map_or(Ports::Any, |port| Ports::Only(BTreeSet::from([port])))
     }
 
-    fn with(self, other: Ports) -> Self {
+    pub(crate) fn with(self, other: Ports) -> Self {
         match (self, other) {
             (Ports::Only(mut a), Ports::Only(b)) => {
                 a.extend(b);
@@ -86,7 +92,7 @@ impl Ports {
         }
     }
 
-    fn holds(&self, port: u16) -> bool {
+    pub(crate) fn holds(&self, port: u16) -> bool {
         match self {
             Ports::Any => true,
             Ports::Only(ports) => ports.contains(&port),
@@ -658,7 +664,7 @@ fn guarded_by(builder: reqwest::ClientBuilder, hosts: Held) -> reqwest::ClientBu
         .connector_layer(ConnectedCheck(hosts))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             match at_redirect.list().map(|hosts| hosts.check_url(attempt.url())) {
-                Ok(Ok(())) => reqwest::redirect::Policy::limited(MAX_REDIRECTS).redirect(attempt),
+                Ok(Ok(())) => crate::retry::follow(attempt),
                 Ok(Err(refused)) => attempt.error(refused),
                 Err(gone) => attempt.error(gone),
             }
@@ -744,29 +750,41 @@ impl reqwest::dns::Resolve for GuardedResolver {
     }
 }
 
+/// Who judges the address an open connection reached.
+pub(crate) trait JudgesConnections: Clone + Send + 'static {
+    fn judge(&self, reached: SocketAddr) -> Result<(), BoxError>;
+}
+
+impl JudgesConnections for Held {
+    fn judge(&self, reached: SocketAddr) -> Result<(), BoxError> {
+        Ok(self.list()?.check_connected(reached)?)
+    }
+}
+
 /// The connector layer that checks each connection once it is open.
 #[derive(Clone)]
-struct ConnectedCheck(Held);
+pub(crate) struct ConnectedCheck<J>(pub(crate) J);
 
-impl<S> tower::Layer<S> for ConnectedCheck {
-    type Service = CheckedConnector<S>;
+impl<S, J: Clone> tower::Layer<S> for ConnectedCheck<J> {
+    type Service = CheckedConnector<S, J>;
 
     fn layer(&self, inner: S) -> Self::Service {
-        CheckedConnector { inner, hosts: self.0.clone() }
+        CheckedConnector { inner, judge: self.0.clone() }
     }
 }
 
 #[derive(Clone)]
-struct CheckedConnector<S> {
+pub(crate) struct CheckedConnector<S, J> {
     inner: S,
-    hosts: Held,
+    judge: J,
 }
 
-impl<S, Request> tower::Service<Request> for CheckedConnector<S>
+impl<S, J, Request> tower::Service<Request> for CheckedConnector<S, J>
 where
     S: tower::Service<Request, Error = BoxError>,
     S::Response: Connection + Send,
     S::Future: Send + 'static,
+    J: JudgesConnections,
 {
     type Response = S::Response;
     type Error = BoxError;
@@ -778,7 +796,7 @@ where
 
     fn call(&mut self, request: Request) -> Self::Future {
         let connecting = self.inner.call(request);
-        let hosts = self.hosts.clone();
+        let judge = self.judge.clone();
         Box::pin(async move {
             let connection = connecting.await?;
             let mut extras = http::Extensions::new();
@@ -788,7 +806,7 @@ where
             let Some(info) = extras.get::<HttpInfo>() else {
                 return Err("weft could not tell which address this connection reached, so it did not use it".into());
             };
-            hosts.list()?.check_connected(info.remote_addr())?;
+            judge.judge(info.remote_addr())?;
             Ok(connection)
         })
     }
@@ -852,11 +870,12 @@ mod tests {
         let parse = |text: &str| HostEntry::parse(text).unwrap().to_string();
         assert_eq!(parse("LocalHost:11434"), "localhost:11434");
         assert_eq!(parse("nas.local."), "nas.local");
+        assert_eq!(parse("metadata:80"), "metadata:80", "one word may be anybody's machine");
         assert_eq!(parse("192.168.1.20:9000"), "192.168.1.20:9000");
         assert_eq!(parse("::1"), "::1");
         assert_eq!(parse("[::1]:8080"), "[::1]:8080");
         assert_eq!(parse("::ffff:127.0.0.1"), "127.0.0.1");
-        for bad in ["", "http://localhost:11434", "localhost/v1", "localhost:port", "[::1", "a b", "169.254.169.254", "metadata:80"] {
+        for bad in ["", "http://localhost:11434", "localhost/v1", "localhost:port", "[::1", "a b", "169.254.169.254", "metadata.google.internal:80"] {
             let why = HostEntry::parse(bad).unwrap_err();
             assert!(why.contains("localhost:11434"), "the refusal shows the spelling: {why}");
         }
@@ -911,8 +930,8 @@ mod tests {
             "localhost", "nas.local", "192.168.1.20", "::1", "[::1]", "nas.local:",
             // No address at all.
             "16:9", "10:30", "12:30:45", "10.5:80", "a:b:80", "localhost:http", "localhost:70000",
-            "metadata:80", "metadata.google.internal:80", "169.254.169.254:80", "[fe80::1]:80",
-            "http://metadata/", "http://metadata.google.internal/x", "http://metadata.goog/", "http://instance-data/", "http://instance-data.ec2.internal/",
+            "metadata.google.internal:80", "169.254.169.254:80", "[fe80::1]:80",
+            "http://metadata.google.internal/x", "http://metadata.goog/", "http://instance-data.ec2.internal/",
             "http://169.254.169.254/latest", "http://[fd00:ec2::254]/", "http://[fe80::1]/", "custom://localhost/", "",
             // A template, before anything filled it.
             "http://{{host}}:8000/x", "http://{host}/mint", "{{host}}:8000",
@@ -927,7 +946,7 @@ mod tests {
     #[tokio::test]
     async fn a_metadata_address_is_never_reached() {
         let process = Arc::new(PrivateHosts::default());
-        for host in ["169.254.169.254", "metadata.google.internal", "metadata", "[fd00:ec2::254]", "[::ffff:169.254.169.254]"] {
+        for host in ["169.254.169.254", "metadata.google.internal", "[fd00:ec2::254]", "[::ffff:169.254.169.254]"] {
             assert!(process.allow(host).is_err(), "{host} is not listed");
             let url = format!("http://{host}/latest/meta-data");
             for hosts in [process.clone(), process.opening_for_url(&url)] {

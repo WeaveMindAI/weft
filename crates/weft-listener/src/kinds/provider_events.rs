@@ -45,11 +45,12 @@ use weft_broker_client::protocol::{
     SubscriptionDropRequest, SubscriptionEnsureRequest, SubscriptionEnsureResponse,
 };
 use weft_core::access::events::EventsSpec;
+use weft_core::access::client::TypedBy;
 use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::{EventScope, ProviderEvents, Signal};
 
 use crate::config::Holders;
-use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget, PushEvent};
+use weft_core::signal::listener_protocol::PushEvent;
 use crate::registry::{RegisteredSignal, Registrations, TaskGuard, Transport};
 use crate::socket_engine::{self, CyclePlan, PrepareError};
 
@@ -220,10 +221,6 @@ impl KindHandler for ProviderEventsHandler {
             SettledTransport::Webhook => Transport::Webhook,
         });
         Ok(Some(serve_subscription(cfg, access, settled, ctx)))
-    }
-
-    fn process_entry(&self, _sig: &RegisteredSignal, payload: Value) -> ProcessOutcome {
-        ProcessOutcome { value: payload, target: ProcessTarget::Entry }
     }
 
     /// No register-time snapshot: the trigger's state is LIVE (which
@@ -826,13 +823,15 @@ fn spawn_shared_engine(
 /// recipe, their provider account) and finds the ones that no longer
 /// belong here: a connection gone or refused is given up on, alone; one
 /// that signs in with something else now is sent to join again. The
-/// address is then minted as the first subscriber still seated.
+/// address is then minted as the first subscriber still seated, one
+/// signing in through the owner's connection before one through an
+/// instance's: the socket is opened for whoever it is minted as.
 async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Result<CyclePlan, CycleFailed> {
     let mut connections: BTreeMap<String, Vec<Arc<Subscriber>>> = BTreeMap::new();
     for seat in subscribers.iter() {
         connections.entry(seat.resolves_as()).or_default().push(seat.value().clone());
     }
-    let mut mint_as = None;
+    let mut mint_as: Option<(Arc<Subscriber>, _, crate::listener_access::Stored)> = None;
     let mut for_now = None;
     for mut seated in connections.into_values() {
         // The same one asks each cycle, so a credential the service
@@ -870,7 +869,13 @@ async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Resu
                 continue;
             };
             let socket = topic.socket.as_ref().expect("a topic with a socket identity has a socket recipe");
-            mint_as.get_or_insert_with(|| (sub.clone(), socket.minted.clone(), stored.clone()));
+            // One call mints the socket for them all: made through a
+            // connection whoever runs the program made while one is here,
+            // since only that one's private address is called.
+            let visitors = |stored: &crate::listener_access::Stored| stored.typed_by == TypedBy::AVisitor;
+            if mint_as.as_ref().is_none_or(|(_, _, held)| visitors(held) && !visitors(&stored)) {
+                mint_as = Some((sub.clone(), socket.minted.clone(), stored.clone()));
+            }
             if let Some(mut seat) = subscribers.get_mut(sub.token()).filter(|seat| seat.registration() == sub.registration()) {
                 *seat = Arc::new(Subscriber {
                     recipe: Arc::new(topic.clone()),

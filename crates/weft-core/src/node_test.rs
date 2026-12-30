@@ -1271,6 +1271,10 @@ struct FakeState {
     /// [`FakeRig::crash_at_next_save`]: the next save any body makes is
     /// lost, the body ending there as on a worker that died.
     crash_at_save: std::sync::atomic::AtomicBool,
+    /// [`FakeRig::with_retry`]: bodies run as tries another could follow.
+    retried: std::sync::atomic::AtomicBool,
+    /// What the last body run that way did ([`FakeRig::would_repeat`]).
+    effects: Mutex<Option<Arc<crate::retry::Effects>>>,
 }
 
 /// What one node body keeps across `rig.run`s ([`FakeState::kept`]):
@@ -1337,9 +1341,28 @@ impl FakeState {
     /// shared pool keeps the one-base-client rule intact) wrapped in
     /// the answering middleware.
     fn canned_client(self: &Arc<Self>) -> reqwest_middleware::ClientWithMiddleware {
-        reqwest_middleware::ClientBuilder::new(crate::access::client::base_client().clone())
-            .with(CannedAnswerMiddleware { state: self.clone(), hosts: self.private_hosts.clone(), follows: true })
-            .build()
+        self.answering(None, self.private_hosts.clone())
+    }
+
+    /// The base client, signed in by `auth`, over the canned answers, which
+    /// follow the redirects themselves when no sign-in does. They are its
+    /// last layer, so what a try does is watched right before them.
+    fn answering(
+        self: &Arc<Self>,
+        auth: Option<crate::access::client::AuthMiddleware>,
+        hosts: Arc<crate::outside::PrivateHosts>,
+    ) -> reqwest_middleware::ClientWithMiddleware {
+        let follows = auth.is_none();
+        let base = reqwest_middleware::ClientBuilder::new(crate::access::client::base_client().clone());
+        let base = match auth {
+            Some(auth) => base.with(auth).build(),
+            None => base.build(),
+        };
+        let watched = match self.effects.lock().unwrap().clone() {
+            Some(effects) => crate::retry::watch(base, effects, None),
+            None => base,
+        };
+        reqwest_middleware::ClientBuilder::from_client(watched).with(CannedAnswerMiddleware { state: self.clone(), hosts, follows }).build()
     }
 
     /// Who typed the values of `service`'s connection.
@@ -1392,10 +1415,7 @@ impl FakeState {
         // and by nothing else. The sign-in layer follows the redirects,
         // as on a worker, so the canned answers under it follow none.
         let hosts = crate::access::client::connection_hosts(&self.private_hosts, &steps, self.typed_by(service));
-        Ok(reqwest_middleware::ClientBuilder::new(crate::access::client::base_client().clone())
-            .with(crate::access::client::AuthMiddleware::new(steps))
-            .with(CannedAnswerMiddleware { state: self.clone(), hosts, follows: false })
-            .build())
+        Ok(self.answering(Some(crate::access::client::AuthMiddleware::new(steps)), hosts))
     }
 
     /// A publish of `service`'s connection, held to the store's own
@@ -1473,6 +1493,8 @@ impl FakeState {
             cancellation: Arc::new(CancellationFlag::new()),
             stop_after_calls: Mutex::new(None),
             crash_at_save: std::sync::atomic::AtomicBool::new(false),
+            retried: std::sync::atomic::AtomicBool::new(false),
+            effects: Mutex::new(None),
         })
     }
 
@@ -1979,6 +2001,22 @@ impl FakeRig {
         self.state.crash_at_save.store(true, Ordering::SeqCst);
     }
 
+    /// Run every body from here on as a node whose program set `_retry`,
+    /// with a try left: a failure that may pass by itself says so
+    /// (`outcome.result.unwrap_err().temporary()`), and
+    /// [`Self::would_repeat`] answers what the body had already done. The
+    /// rig runs the one try; whether another follows is the engine's.
+    pub fn with_retry(&self) {
+        self.state.retried.store(true, Ordering::SeqCst);
+    }
+
+    /// What the last body run did that running it again would do twice,
+    /// in words, after [`Self::with_retry`]: `None` when nothing stands in
+    /// the way of another try.
+    pub fn would_repeat(&self) -> Option<String> {
+        self.state.effects.lock().unwrap().as_ref().and_then(|effects| effects.first())
+    }
+
     /// Every call the node made to an infra endpoint, its own or a
     /// shared one, in order.
     pub fn endpoint_calls(&self) -> Vec<EndpointCall> {
@@ -2080,7 +2118,10 @@ impl FakeRig {
             }
         };
         let run_id = ctx.run_id;
-        let result = node.run(ctx).await;
+        let declares = node.manifest().features.declares_outside_work;
+        let effects = self.state.retried.load(Ordering::SeqCst).then(|| crate::retry::Effects::of_try(declares));
+        *self.state.effects.lock().unwrap() = effects.clone();
+        let result = crate::retry::watched(effects, crate::shared::pool::whole(node.run(ctx))).await;
         RigOutcome { run_id: Some(run_id), ..handle.into_outcome(result) }
     }
 
@@ -2122,7 +2163,7 @@ impl FakeRig {
             }
         };
         let run_id = ctx.run_id;
-        let result = node.setup_trigger(ctx).await;
+        let result = crate::shared::pool::whole(node.setup_trigger(ctx)).await;
         RigOutcome { run_id: Some(run_id), ..handle.into_outcome(result) }
     }
 
@@ -3020,6 +3061,10 @@ impl ContextHandle for TestHandle {
         self.state.canned_client()
     }
 
+    fn effects(&self) -> Option<Arc<crate::retry::Effects>> {
+        self.state.effects.lock().unwrap().clone()
+    }
+
     async fn keep_state(&self, initial: Value) -> WeftResult<Value> {
         if self.kept_once.swap(true, Ordering::SeqCst) {
             return Err(crate::context::kept_twice());
@@ -3198,8 +3243,13 @@ impl ContextHandle for TestHandle {
             // Worded exactly as production words it, so a node that
             // matches on a refusal is tested against the real text.
             // SYNC: refusal wording <-> crates/weft-engine/src/context.rs endpoint_call
-            Some(CannedAnswer::Refusal { status, body }) => Err(WeftError::Runtime(
-                anyhow::anyhow!("endpoint_call {url}{path} returned {status}: {body}"),
+            Some(CannedAnswer::Refusal { status, body }) => Err(crate::retry::failed_answer(
+                http::StatusCode::from_u16(status).map_err(|e| WeftError::Config(format!("the rig refuses an endpoint call with {status}: {e}")))?,
+                &http::HeaderMap::new(),
+                &body,
+                false,
+                format!("endpoint_call {url}{path} returned {status}: {body}"),
+                |message| WeftError::Runtime(anyhow::anyhow!(message)),
             )),
             None if place == NODE_UNDER_TEST_ID => Err(WeftError::Config(format!(
                 "the node called {method:?} {path} on its '{endpoint}' endpoint but the \
@@ -3915,6 +3965,9 @@ impl reqwest_middleware::Middleware for CannedAnswerMiddleware {
                     crate::access::client::redirected(again, canned.status, to, &[])
                 })
                 .filter(|next| !(body_streamed && next.body().is_some()));
+            if next.is_some() {
+                crate::retry::note_followed();
+            }
             let Some(next) = next else {
                 use reqwest::ResponseBuilderExt as _;
                 let mut response = http::Response::builder()
@@ -4365,7 +4418,7 @@ impl LiveRig {
         });
         let ctx = test_context(manifest, bag, None, crate::RunId::new_v4(), crate::primitive::Phase::Fire, handle.clone());
         let run_id = ctx.run_id;
-        let result = node.run(ctx).await;
+        let result = crate::shared::pool::whole(node.run(ctx)).await;
         RigOutcome { run_id: Some(run_id), ..CaptureBox::Live(handle).into_outcome(result) }
     }
 }

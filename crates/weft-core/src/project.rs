@@ -1299,6 +1299,16 @@ impl NodeDefinition {
         self.port_literal_spans.get(key).or_else(|| self.config_spans.get(key))
     }
 
+    /// What the node's `_retry` asks for (`crate::retry::Policy`), `None`
+    /// for a node that set none. The compiler refuses a bad one, so an
+    /// error here is a program that did not come through it.
+    pub fn retry(&self) -> Result<Option<crate::retry::Policy>, String> {
+        self.config
+            .get(crate::retry::CONFIG_KEY)
+            .map(|written| crate::retry::Policy::parse(written).map_err(|why| format!("`{}`: {why}", crate::retry::CONFIG_KEY)))
+            .transpose()
+    }
+
     /// Tags from `_tags` config. Used for token-scoped enumeration
     /// (a token with `allowed_tags` only sees signals tagged with
     /// at least one of those tags). Validated at parse time:

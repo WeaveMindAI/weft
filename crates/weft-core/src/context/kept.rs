@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use crate::error::{WeftError, WeftResult};
 use crate::primitive::SignalSpec;
+use crate::retry::OnceStep;
 use crate::run::saved::PausedHelper;
 
 use super::ContextHandle;
@@ -89,10 +90,36 @@ impl<S: Serialize + DeserializeOwned + Send> Kept<S> {
 
     /// Write the state now. For right after something the node must not
     /// do twice, when it is not in a `once`: a crash or a pause after
-    /// this save resumes the body with this state.
+    /// this save resumes the body with this state. A node tried again
+    /// (`_retry`) takes it as word that everything the body did so far is
+    /// in the state.
     pub async fn save(&mut self) -> WeftResult<()> {
+        let accounts_for = self.handle.effects().map(|effects| (effects.settled(), effects));
+        self.write().await?;
+        if let Some((settled, effects)) = accounts_for {
+            effects.saved(&settled);
+        }
+        Ok(())
+    }
+
+    async fn write(&mut self) -> WeftResult<()> {
         let state = to_json(&self.value)?;
         self.handle.save_state(state, SaveAt::Here).await
+    }
+
+    /// The end of a `once` or a `wait`, whose work ran as `step`.
+    async fn save_step(&mut self, step: Option<OnceStep>) -> WeftResult<()> {
+        let accounts_for = self.handle.effects().zip(step).map(|(effects, step)| (effects.settled(), effects, step));
+        self.write().await?;
+        if let Some((settled, effects, step)) = accounts_for {
+            effects.step_saved(&settled, &step);
+        }
+        Ok(())
+    }
+
+    /// A step of this body, when another try could follow it.
+    fn step(&self) -> Option<OnceStep> {
+        self.handle.effects().map(|_| OnceStep::new())
     }
 
     /// The value in `field` when it is filled, running nothing. When it
@@ -125,7 +152,11 @@ impl<S: Serialize + DeserializeOwned + Send> Kept<S> {
             return Ok(value.clone());
         }
         let started = self.handle.places().once_started();
-        let value = work(self).await?;
+        let step = self.step();
+        let value = match &step {
+            Some(step) => step.run(work(self)).await?,
+            None => work(self).await?,
+        };
         self.handle.places().once_finished(started);
         if to_json(&value)?.is_null() {
             return Err(WeftError::NodeFailed(
@@ -136,7 +167,7 @@ impl<S: Serialize + DeserializeOwned + Send> Kept<S> {
             ));
         }
         *field(&mut self.value) = Some(value.clone());
-        self.save().await?;
+        self.save_step(step).await?;
         Ok(value)
     }
 
@@ -193,6 +224,7 @@ impl<S: Serialize + DeserializeOwned + Send> Kept<S> {
                 paused.helper
             )));
         }
+        let step = self.step();
         let answer = match self.handle.wait(on.into_spec()).await {
             Ok(answer) => answer,
             Err(error) => return Err(self.paused_by(error, None).await),
@@ -211,7 +243,7 @@ impl<S: Serialize + DeserializeOwned + Send> Kept<S> {
             ))
         })?;
         *field(&mut self.value) = Some(value.clone());
-        self.save().await?;
+        self.save_step(step).await?;
         Ok(value)
     }
 

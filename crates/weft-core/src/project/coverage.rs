@@ -23,6 +23,26 @@ pub fn is_base_catalog(rel: &str) -> bool {
     rel.strip_prefix(NODES_DIR).and_then(|rest| rest.strip_prefix('/')) == Some(BASE_CATALOG_DIR)
 }
 
+/// What a person reads when a version would have to take the link at
+/// `rel`, or a program names a file through it. The standard library's
+/// folder has a command that makes it real files, so that one is named;
+/// any other link is the person's to replace.
+pub fn symlink_refusal(rel: &str) -> String {
+    let why = format!(
+        "'{rel}' is a symlink, and a version is the files themselves: a link can point out of \
+         the project or back at a folder above it, and switching back would write through it."
+    );
+    if is_base_catalog(rel) {
+        format!(
+            "{why} Run `weft catalog update` in this project: it removes the link and copies \
+             the installed weft's standard library there as real files (what the link points \
+             at is left as it is, and is not what gets copied)"
+        )
+    } else {
+        format!("{why} Replace it with the file, or move it out of the project")
+    }
+}
+
 /// Whether a project-relative path (forward slashes) is part of a
 /// version. The one rule; every walk, every sync and every check reads it.
 pub fn covers(rel: &str) -> bool {

@@ -140,6 +140,16 @@ pub async fn usage(
     Ok(Json(crate::storage::tenant_usage(&state, tenant.as_str()).await.map_err(storage_err)?))
 }
 
+/// POST /storage/removals/retry: try once the removals of the caller's
+/// stored files the bucket had refused.
+pub async fn retry_removals(
+    State(state): State<DispatcherState>,
+    caller: CallerTenant,
+) -> Result<Json<weft_core::storage::RemovalsRetried>, ApiError> {
+    let tenant = caller.0;
+    Ok(Json(crate::storage::tenant_retry_removals(&state, tenant.as_str()).await.map_err(storage_err)?))
+}
+
 /// POST /storage/files/download: resolve the acting tenant, prefix the key, and
 /// answer a link to the file straight from the store, for the caller's own
 /// machine (the CLI, the editor), with the file's name and size: a client

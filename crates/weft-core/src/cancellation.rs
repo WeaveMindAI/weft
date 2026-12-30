@@ -249,7 +249,7 @@ fn body_ends_with_run(resp: reqwest::Response, flag: Arc<CancellationFlag>) -> r
 
 /// `client` with [`EndsWithRun`] on it, for the run `flag` belongs to.
 pub(crate) fn ends_with_run(client: reqwest_middleware::ClientWithMiddleware, flag: Arc<CancellationFlag>) -> reqwest_middleware::ClientWithMiddleware {
-    reqwest_middleware::ClientBuilder::from_client(client).with(EndsWithRun(flag)).build()
+    crate::access::client::right_before_the_send(client, Arc::new(EndsWithRun(flag)))
 }
 
 #[cfg(test)]

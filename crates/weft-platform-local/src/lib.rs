@@ -6,6 +6,7 @@
 //!   against a fake.
 //! - `processes`: the machine's processes, behind a trait the same way.
 //! - `runner`: a project's workers, one process per project and program.
+//! - `worker_process`: one of those processes, and what it is doing.
 //! - `registry`: the worker processes each life of the runtime started.
 //! - `infra_host`: infra units, each a group of containers.
 //! - `process_units`: infra units that run one process on the machine,
@@ -51,6 +52,8 @@ pub mod process_units;
 pub mod processes;
 pub mod registry;
 pub mod runner;
+pub mod toolchain_check;
+mod worker_process;
 
 pub use alarm::{Deliver, EarlierDeliveries, HttpDeliver, LocalAlarm, NotTaken};
 pub use docker::{Docker, DockerCli};
@@ -68,4 +71,4 @@ pub use process_units::{ProcessUnits, ProcessUnitsConfig};
 pub use processes::MachineProcesses;
 pub use infra_host::{AgentBroker, AgentIdentity, DiskBacking, GpuAccess, LocalInfraHost, LocalInfraHostConfig, Publish};
 pub use news::DatabaseNews;
-pub use runner::{LocalRunner, LocalRunnerConfig};
+pub use runner::{Leases, LocalRunner, LocalRunnerConfig, StoredLeases};

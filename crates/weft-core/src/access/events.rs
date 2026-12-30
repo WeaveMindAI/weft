@@ -205,6 +205,15 @@ pub struct WebhookRecipe {
     /// (the token to compare against is that subscription's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_path: Option<String>,
+    /// Where a push carries the provider's own id for the event, read
+    /// like any declared path (the outer body, or `header:X-...`), the
+    /// parts joined when it takes several (a channel and its message
+    /// number). It is what tells a push sent again from a new one: the
+    /// fire it makes of a signal is named after it. Empty, or a part
+    /// missing on a push: the push is told by what it says instead
+    /// ([`WebhookRecipe::event_id`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_id: Vec<String>,
     /// Where a push carries the token weft minted; required by (and
     /// only meaningful for) the token-echo verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1361,14 +1370,6 @@ pub const MINTED_VALUE_NAMES: [&str; 3] = [MINTED_ID, MINTED_TOKEN, RECEIVER_URL
 pub struct ResolvedEventSource {
     pub values: BTreeMap<String, String>,
     pub auth: Vec<super::spec::AuthStep>,
-    /// Whose the connection is: an instance's signal may use the
-    /// author's connection as well as its own, and only an address its
-    /// author typed may be a private one (`super::client::TypedBy`).
-    pub owner: super::CredentialOwner,
-    /// The infra node of the program that published the connection, when
-    /// one did: what it holds is that node's, so no visitor typed it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_by: Option<String>,
     /// The service's event topics, off the connection's spec snapshot.
     pub events: BTreeMap<String, EventsSpec>,
     /// The values the recipes' own calls name, on top of `values`.
@@ -1386,6 +1387,12 @@ pub struct ResolvedEventSource {
     /// for a credential that does not expire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<i64>,
+    /// The instance that connected it; `None` when the connection is the
+    /// owner's, or one the program's own infra published. Only an address
+    /// the owner typed may be a private one
+    /// (`super::client::TypedBy::of_connected`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_by: Option<crate::instance::InstanceId>,
 }
 
 impl EventsSpec {
@@ -1515,11 +1522,29 @@ impl EventsSpec {
 }
 
 impl WebhookRecipe {
+    /// The provider's own id for the push whose outer body is `outer`
+    /// (`eventId`). `None` when the recipe declares none, or the push
+    /// lacks a part of it.
+    pub fn event_id(&self, outer: &Value, headers: &[(String, String)]) -> Result<Option<String>, Ambiguous> {
+        let mut parts = Vec::with_capacity(self.event_id.len());
+        for path in &self.event_id {
+            match read_path(outer, headers, path)? {
+                Some(Value::String(part)) if !part.is_empty() => parts.push(part),
+                Some(Value::Null) | Some(Value::String(_)) | None => return Ok(None),
+                Some(other) => parts.push(other.to_string()),
+            }
+        }
+        Ok((!parts.is_empty()).then(|| parts.join("/")))
+    }
+
     fn validate(&self, service: &str, account: &EventAccount) -> Result<(), String> {
         if let Some(decode) = &self.decode {
             if decode.path.trim().is_empty() {
                 return Err(format!("service '{service}' declares a decode with no path"));
             }
+        }
+        if self.event_id.iter().any(|path| path.trim().is_empty()) {
+            return Err(format!("service '{service}' declares an `eventId` with an empty path"));
         }
         // Routing by a minted id only means something when we minted
         // one, which only happens when we subscribe.
@@ -1956,6 +1981,24 @@ mod tests {
     /// A routing header sent twice is read by the same rule the verify
     /// schemes read headers by: the same value twice is one value, two
     /// different values are refused rather than the first one winning.
+    /// A push's own id is read where the recipe says, its parts joined;
+    /// a recipe that declares none, or a push missing a part, has none.
+    #[test]
+    fn a_push_is_told_by_the_id_its_recipe_points_at() {
+        let recipe = |event_id: Value| -> WebhookRecipe {
+            serde_json::from_value(serde_json::json!({ "verify": { "kind": "token_echo" }, "eventId": event_id })).unwrap()
+        };
+        let headers = vec![("X-Channel".to_string(), "ch-1".to_string()), ("X-Number".to_string(), "7".to_string())];
+        let body = serde_json::json!({ "event_id": "Ev1", "n": 3 });
+        assert_eq!(recipe(serde_json::json!(["event_id"])).event_id(&body, &headers).unwrap().as_deref(), Some("Ev1"));
+        assert_eq!(recipe(serde_json::json!(["header:X-Channel", "header:X-Number"])).event_id(&Value::Null, &headers).unwrap().as_deref(), Some("ch-1/7"));
+        assert_eq!(recipe(serde_json::json!(["n"])).event_id(&body, &headers).unwrap().as_deref(), Some("3"));
+        assert_eq!(recipe(serde_json::json!(["header:X-Channel", "missing"])).event_id(&body, &headers).unwrap(), None);
+        assert_eq!(recipe(serde_json::json!([])).event_id(&body, &headers).unwrap(), None);
+        let unset: WebhookRecipe = serde_json::from_value(serde_json::json!({ "verify": { "kind": "token_echo" } })).unwrap();
+        assert!(unset.event_id.is_empty(), "a recipe written before `eventId` still reads");
+    }
+
     #[test]
     fn a_repeated_routing_header_with_two_values_is_ambiguous() {
         let spec = drive_events();

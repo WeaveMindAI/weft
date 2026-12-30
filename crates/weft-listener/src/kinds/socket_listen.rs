@@ -17,11 +17,10 @@ use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use weft_core::access::client::RecipeFrom;
-use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, SignalSurface};
+use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::socket_listen::interpolate_frame;
 use weft_core::signal::{Signal, SocketFrame, SocketListen};
 
-use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget};
 use crate::registry::RegisteredSignal;
 use crate::socket_engine::{self, CyclePlan, PrepareError};
 
@@ -56,15 +55,15 @@ impl KindHandler for SocketListenHandler {
     ) -> Result<Option<JoinHandle<()>>> {
         let cfg: SocketListen = serde_json::from_value(spec.config.clone())
             .map_err(|e| anyhow::anyhow!("malformed socket_listen spec: {e}"))?;
-        let access = spec.access.clone();
+        let spec = spec.clone();
         let fire = ctx.fire.clone();
         let prepare_ctx = ctx.clone();
         let prepare = Box::new(move || {
             let cfg = cfg.clone();
-            let access = access.clone();
+            let spec = spec.clone();
             let ctx = prepare_ctx.clone();
             async move {
-                let plan = prepare_cycle(&cfg, &access, &ctx).await;
+                let plan = prepare_cycle(&cfg, &spec, &ctx).await;
                 if let Err(PrepareError::Fatal(e)) = &plan {
                     ctx.fire.give_up(&format!("{e:#}")).await;
                 }
@@ -82,10 +81,6 @@ impl KindHandler for SocketListenHandler {
             .boxed()
         });
         Ok(Some(socket_engine::spawn(prepare, on_event, "socket_listen", super::serving_sink(&ctx))))
-    }
-
-    fn process_entry(&self, _sig: &RegisteredSignal, payload: Value) -> ProcessOutcome {
-        ProcessOutcome { value: payload, target: ProcessTarget::Entry }
     }
 
     /// Nothing calls in, so there is no address to show: the display
@@ -123,12 +118,12 @@ impl KindHandler for SocketListenHandler {
 /// text frames so a handshake can carry a fresh credential.
 async fn prepare_cycle(
     cfg: &SocketListen,
-    access: &Option<AccessRef>,
+    spec: &SignalSpec,
     ctx: &SpawnCtx,
 ) -> Result<CyclePlan, PrepareError> {
-    let stored = crate::listener_access::stored(access, ctx).await.map_err(PrepareError::of_resolve)?;
+    let stored = crate::listener_access::stored(&spec.access, ctx).await.map_err(PrepareError::of_resolve)?;
 
-    let url = match (&cfg.minted.connect, access) {
+    let url = match (&cfg.minted.connect, &spec.access) {
         (None, _) => cfg.url.clone(),
         (Some(_), Some(_)) => socket_engine::mint_signed_in(&cfg.minted, RecipeFrom::TheSignal, &stored, ctx).await?,
         (Some(_), None) => socket_engine::mint_socket_url(&cfg.minted, RecipeFrom::TheSignal, &stored, &ctx.hosts).await?,

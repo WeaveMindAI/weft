@@ -53,6 +53,7 @@ use weft_core::node::{MetadataCatalog, NodeMetadata};
 
 mod spelling;
 mod verify_examples;
+mod ways_outside;
 
 /// Entry names that are never part of a node's source tree: build
 /// outputs, VCS/dependency caches, local secrets and databases. The
@@ -352,6 +353,12 @@ pub trait SourceTree: Send + Sync {
     /// walk dedupes on it and refuses a symlink cycle by it
     /// (`guard_cycle`); the compiler names an included file by it.
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf>;
+
+    /// Whether `path` itself is a symlink. Only the disk has any: a
+    /// version's files and a map of them hold none.
+    fn is_link(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 /// What `path` is in `tree`, `None` when nothing is there: the one way a
@@ -401,6 +408,10 @@ impl SourceTree for DiskTree {
 
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
         fs::canonicalize(path)
+    }
+
+    fn is_link(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
     }
 }
 
@@ -814,6 +825,16 @@ impl MetadataCatalog for FsCatalog {
     }
     fn all(&self) -> Vec<&NodeMetadata> {
         self.entries.values().map(|e| &e.metadata).collect()
+    }
+    fn own_ways_outside(&self, node_type: &str) -> Vec<String> {
+        // A `deps.toml` that does not read fails the build with its own
+        // error, so it says nothing here.
+        let own = self.deps(node_type).ok().flatten().map(|deps| deps.dependencies);
+        let packages = self.with_used(self.package_of(node_type));
+        let tables = own.iter().chain(packages.iter().filter_map(|package| package.package_deps.as_ref()));
+        let ways: BTreeSet<String> =
+            tables.flatten().filter(|(name, spec)| ways_outside::can_reach_outside(name, spec)).map(|(name, _)| name.clone()).collect();
+        ways.into_iter().collect()
     }
     fn type_registry(&self) -> std::sync::Arc<weft_core::weft_type::TypeRegistry> {
         self.type_registry.clone()

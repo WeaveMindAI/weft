@@ -1,6 +1,6 @@
 //! The install's configuration: one file every role reads at boot.
 //!
-//! `weft daemon start` writes it for a local install; the cloud install
+//! `./setup.sh` writes it for a local install (`weft daemon reconcile`); the cloud install
 //! writes it for a cloud one. It holds every setting that is not a secret
 //! (secrets reach the process through its environment, which the host
 //! injects: see `SECRET_ENV`). Every size and placement in it is a lever:
@@ -12,6 +12,8 @@ use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};
 use weft_core::infra::Install;
+use weft_core::outside::services::Rules;
+use weft_core::outside::HostEntry;
 
 use crate::roles::{Placement, RoleAddresses, RolePlacement, Vantage, INTERNAL_DOOR};
 use weft_process::CoreRole;
@@ -179,7 +181,7 @@ impl InternetAddress {
                 .await
                 .map_err(|e: reqwest::Error| {
                     anyhow::anyhow!(
-                        "weft's quick tunnel does not say its address at {asked} ({e}); `weft daemon start` opens it again"
+                        "weft's quick tunnel does not say its address at {asked} ({e}); `./setup.sh --public-url` opens it again"
                     )
                 })?;
                 anyhow::ensure!(
@@ -224,6 +226,13 @@ pub struct GcpPlatform {
     /// `projects/<p>/regions/<r>/subnetworks/<s>`).
     pub network: String,
     pub subnet: String,
+    /// The private hosts weft's own services call for an instance's
+    /// connection (`idp.corp.example`, `10.0.0.5:8443`): a service the
+    /// owner lets their program's instances connect
+    /// ([`weft_core::outside::services`]). The owner's own connections
+    /// need none listed.
+    #[serde(default, rename = "privateHosts", skip_serializing_if = "Vec::is_empty")]
+    pub private_hosts: Vec<String>,
     /// The Artifact Registry repository images live in
     /// (`us-central1-docker.pkg.dev/<project>/<repo>`).
     #[serde(rename = "artifactRegistry")]
@@ -642,6 +651,7 @@ impl InstallConfig {
                 }
             }
             PlatformConfig::Gcp(gcp) => {
+                self.outside_rules()?;
                 if gcp.wake_attempts == 0 {
                     return Err("platform.wakeAttempts is 0: no wake could be delivered even once; set it to 1 or more".into());
                 }
@@ -653,6 +663,19 @@ impl InstallConfig {
             }
         }
         Ok(())
+    }
+
+    /// Which private addresses this install's own services may call for a
+    /// visitor.
+    pub fn outside_rules(&self) -> Result<Rules, String> {
+        let PlatformConfig::Gcp(gcp) = &self.platform else { return Ok(Rules::Local) };
+        let private_hosts = gcp
+            .private_hosts
+            .iter()
+            .map(|host| HostEntry::parse(host))
+            .collect::<Result<_, _>>()
+            .map_err(|why| format!("platform.privateHosts (`private_hosts` in deploy/terraform/gcp/variables.tf): {why}"))?;
+        Ok(Rules::Cloud { private_hosts })
     }
 
     /// The local install's internal routes as a caller at `from` reaches
@@ -788,6 +811,7 @@ pub(crate) mod tests {
             zone: "z".into(),
             network: "n".into(),
             subnet: "s".into(),
+            private_hosts: Vec::new(),
             artifact_registry: "a".into(),
             build_bucket: "b".into(),
             builder_service_account: "builder@p".into(),
@@ -844,6 +868,33 @@ pub(crate) mod tests {
         let mut c = local();
         c.max_copies.insert(CoreRole::Dispatcher, 1);
         assert!(c.validate().unwrap_err().contains("maxCopies names dispatcher"), "the local process takes the whole database");
+    }
+
+    /// A cloud install's services call the private hosts its config lists
+    /// for a visitor, none when it lists none, and a config written before
+    /// the key existed starts as it is; a spelling weft cannot read is
+    /// refused naming the setting. A local install's follow the local
+    /// rules.
+    #[test]
+    fn a_cloud_install_names_the_private_hosts_its_services_call() {
+        assert_eq!(local().outside_rules(), Ok(Rules::Local));
+        let mut written = serde_json::to_value(gcp()).unwrap();
+        assert!(written["platform"].get("privateHosts").is_none());
+        let listed = |config: &InstallConfig| match config.outside_rules() {
+            Ok(Rules::Cloud { private_hosts }) => private_hosts.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            other => panic!("a cloud install's rules: {other:?}"),
+        };
+        let before: InstallConfig = serde_json::from_value(written.clone()).unwrap();
+        before.validate().unwrap();
+        assert!(listed(&before).is_empty());
+        written["platform"]["privateHosts"] = serde_json::json!(["idp.corp.example", "10.0.0.5:8443"]);
+        let config: InstallConfig = serde_json::from_value(written.clone()).unwrap();
+        config.validate().unwrap();
+        assert_eq!(listed(&config), ["idp.corp.example", "10.0.0.5:8443"]);
+
+        written["platform"]["privateHosts"] = serde_json::json!(["https://idp.corp.example/"]);
+        let config: InstallConfig = serde_json::from_value(written).unwrap();
+        assert!(config.validate().unwrap_err().contains("`private_hosts`"));
     }
 
     #[test]

@@ -129,7 +129,7 @@ fn own() -> &'static SealingKey {
         #[cfg(not(test))]
         Err(_) => panic!(
             "{KEY_ENV} is not set, so nothing can be sealed or opened. Every install has its own key: a local \
-             install's is in its secrets file (`weft daemon which` prints the path; `weft daemon start` makes \
+             install's is in its secrets file (`weft daemon which` prints the path; `./setup.sh` makes \
              one when it is missing), and a test run gets one from scripts/run-db-tests.sh"
         ),
     })

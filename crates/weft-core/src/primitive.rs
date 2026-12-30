@@ -112,12 +112,13 @@ pub enum RegisterSignalResult {
 /// [`SIGNAL_SPEC_V2`] where each sits; version 3 is for a wait's row
 /// alone, the one spec something is sent from as it is stored.
 pub const SIGNAL_SPEC_UPGRADES: &[&[crate::stored::Op]] =
-    &[SIGNAL_SPEC_V2, &[crate::stored::Op::Code { at: "", run: name_private_hosts }]];
+    &[SIGNAL_SPEC_V2, &[crate::stored::Op::Code { at: "", run: name_private_hosts }, crate::stored::Op::DropKey { at: "", key: "writtenHosts" }]];
 
 /// Version 3: a wait says which private addresses it may reach
 /// ([`SignalSpec::private_hosts`]). One an older weft filed reached
 /// whatever it named, so it keeps the private ones it names, each at its
-/// port. (A trigger's row skips this: it is registered again.)
+/// port; the hosts it noted in their stead (`writtenHosts`) go. (A
+/// trigger's row skips this: it is registered again.)
 fn name_private_hosts(spec: &mut Value) -> Result<(), String> {
     let Value::Object(fields) = spec else { return Err(format!("a signal's spec should be an object, and is {spec}")) };
     if fields.contains_key("privateHosts") {

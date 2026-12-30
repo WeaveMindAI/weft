@@ -289,7 +289,10 @@
               }
             }
           ],
-          "eventPath": "event"
+          "eventPath": "event",
+          "eventId": [
+            "event_id"
+          ]
         }
       },
       "reactions": {
@@ -409,7 +412,10 @@
               }
             }
           ],
-          "eventPath": "event"
+          "eventPath": "event",
+          "eventId": [
+            "event_id"
+          ]
         }
       },
       "interactions": {
@@ -649,7 +655,10 @@
               }
             }
           ],
-          "eventPath": "event"
+          "eventPath": "event",
+          "eventId": [
+            "event_id"
+          ]
         }
       }
     }

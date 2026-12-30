@@ -154,11 +154,17 @@ async fn check(ctx: &Ctx, args: &RunArgs) -> anyhow::Result<std::process::ExitCo
 }
 
 /// [`check`]'s preparation: the program and the spec a run started now
-/// would read, both from the folder as it is, compiled here: the check is
-/// offline, uploads nothing, and answers while the person edits.
+/// would read, both from the folder as it is, compiled here: the check
+/// builds and uploads nothing, and answers while the person edits.
 async fn prepare_check(ctx: &Ctx, args: &RunArgs) -> anyhow::Result<(weft_core::ProjectDefinition, Option<RunSpec>)> {
     seed_bounds_need_a_seed(args)?;
     let project = ctx.project()?;
+    // A seed named by id is held to the gate its start holds it to: a
+    // settled run of this project. What it still holds is the install's
+    // to say when the run starts.
+    if let Some(named) = args.seed.as_deref().filter(|run| !run.is_empty()) {
+        ctx.client()?.get_json(&format!("/projects/{}/seed/{named}", project.id())).await.context("the seed")?;
+    }
     let mut spec = spec_for(ctx, args)?;
     // Compiled for the install, so what is broken is what its build finds.
     let install = ctx.install_kind().await?;
@@ -505,7 +511,7 @@ pub fn summary_line(started: &RunStarted, spec: Option<&RunSpec>) -> String {
     let mut parts: Vec<String> = Vec::new();
     match &started.seed {
         Some(seed) => {
-            parts.push(format!("{} nodes inherited from {}", started.inherited.len(), super::versions::short(&seed.to_string())));
+            parts.push(format!("{} nodes inherited from {}", started.inherited.len(), weft_core::run_id::short(*seed)));
             parts.push(format!("{} ran ({})", started.ran.len(), started.ran.join(", ")));
         }
         None => parts.push(format!("{} nodes", started.ran.len())),
@@ -680,7 +686,7 @@ mod tests {
     #[test]
     fn the_summary_line_says_what_was_inherited_and_what_ran() {
         let s = started(Some("3f2a1111"), &["a", "b"], &["classify", "reply"]);
-        assert_eq!(summary_line(&s, None), "2 nodes inherited from 3f2a1111, 2 ran (classify, reply)");
+        assert_eq!(summary_line(&s, None), "2 nodes inherited from 3f2a1111-0000-0000, 2 ran (classify, reply)");
         let s = started(None, &[], &["a", "b", "c"]);
         assert_eq!(summary_line(&s, None), "3 nodes");
         let mut spec = RunSpec::whole("angry-customer");

@@ -671,7 +671,7 @@ pub fn after_session(outcome: WeftResult<()>, closed: WeftResult<Value>, session
         ))),
         (Err(failed), Err(e)) => {
             let why = match failed {
-                weft::WeftError::NodeFailed(why) | weft::WeftError::FileGone(why) => why,
+                weft::WeftError::NodeFailed(why) | weft::WeftError::FileGone(why) | weft::WeftError::Temporary { message: why, .. } => why,
                 other => other.to_string(),
             };
             node_bail!("{why}\n(ending the session '{session}' in the computer failed as well: {e})")

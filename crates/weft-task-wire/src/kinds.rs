@@ -117,9 +117,8 @@ pub fn cancel_call_key(token: &str) -> String {
 }
 
 /// Payload for `TaskKind::FireSignal`: an answer to a waiting run a
-/// listener picked up, already processed by its kind (`/process` ran in
-/// the listener), so the dispatcher hands it to its run without asking
-/// the listener again.
+/// listener picked up. The dispatcher hands it to its run as it is,
+/// without asking the listener anything.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FireSignalPayload {
     pub token: String,

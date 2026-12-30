@@ -69,15 +69,9 @@ pub(crate) async fn to_project(
     };
     let forwarding = crate::proxy::Forwarding::ToWorker { caller, route_prefix: prefix.to_string() };
     let answer = crate::proxy::forward(&state.http, upstream, path_and_query, request, forwarding).await;
-    // A socket the worker opened answers 101 from this door, not the
-    // worker; every other answer the worker gave carries its mark. A
-    // worker that could not be reached comes back as this door's own 502,
-    // which forgets nothing: on Cloud Run a gone service still answers
-    // (its 404), so an unreachable address is not the sign of one.
-    let call = match weft_platform_traits::WorkerCall::answered(answer.status(), answer.headers()) {
-        weft_platform_traits::WorkerCall::Answered { status: 101, .. } => weft_platform_traits::WorkerCall::Answered { status: 101, from_worker: true },
-        call => call,
-    };
+    // The request is never sent a second time from here: once it left,
+    // the worker may have received it.
+    let call = call_of(&answer);
     state.runner.call_ended(&target, call);
     // The platform's own refusal never reached the program, so it is not
     // the program's answer: it is named, as the delivery and the node
@@ -91,4 +85,43 @@ pub(crate) async fn to_project(
             .into_response();
     }
     answer
+}
+
+/// How the relayed call went, as far as the worker's address goes. A
+/// worker that could not be reached comes back as this door's own 502,
+/// marked (`crate::proxy::Unreached`): no answer, said to the runner as
+/// such, like a delivery's or a fire's, so the worker is looked at before
+/// the next call goes to it. A socket the worker opened answers 101 from
+/// this door, not the worker; every other answer the worker gave carries
+/// its mark.
+fn call_of(answer: &Response) -> weft_platform_traits::WorkerCall {
+    use weft_platform_traits::WorkerCall;
+    match (answer.extensions().get::<crate::proxy::Unreached>(), WorkerCall::answered(answer.status(), answer.headers())) {
+        (Some(unreached), _) => WorkerCall::NoAnswer { connect: unreached.connect },
+        (None, WorkerCall::Answered { status: 101, .. }) => WorkerCall::Answered { status: 101, from_worker: true },
+        (None, call) => call,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_platform_traits::WorkerCall;
+
+    /// This door's own 502 for a worker it could not reach is no answer
+    /// of the worker's, so the runner looks at the worker; a 502 the
+    /// worker's program gave is its answer.
+    #[test]
+    fn an_unreached_worker_is_reported_as_no_answer() {
+        let mut unreached = (StatusCode::BAD_GATEWAY, "could not be reached").into_response();
+        unreached.extensions_mut().insert(crate::proxy::Unreached { connect: true });
+        assert_eq!(call_of(&unreached), WorkerCall::NoAnswer { connect: true });
+        assert!(call_of(&unreached).address_is_gone());
+
+        let mut from_worker = (StatusCode::BAD_GATEWAY, "the program's own").into_response();
+        from_worker.headers_mut().insert(weft_process::WORKER_ANSWER_HEADER, axum::http::HeaderValue::from_static("1"));
+        assert_eq!(call_of(&from_worker), WorkerCall::Answered { status: 502, from_worker: true });
+        let socket = StatusCode::SWITCHING_PROTOCOLS.into_response();
+        assert_eq!(call_of(&socket), WorkerCall::Answered { status: 101, from_worker: true });
+    }
 }

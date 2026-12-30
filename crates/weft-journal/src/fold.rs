@@ -770,6 +770,27 @@ impl Fold {
                     e.callback_id = token.clone();
                 }
             }
+            RunEvent::NodeTryFailed { node_id, frames, attempt, tries, error, wait_ms, token, at_unix, calls, .. } => {
+                // A failed try of a firing the journal never opened is
+                // corruption like every other lifecycle row.
+                if self.firing_record_id(node_id, frames, CorruptionSite::NodeLifecycle, ev).is_none() {
+                    return effects;
+                }
+                // The body is not running from here on: the firing waits
+                // on the retry's token, whoever holds that wait, and the
+                // wait's answer runs it again.
+                if let Some(e) = self.snap.firings.set_status(node_id, frames, NodeFiringStatus::WaitingForInput) {
+                    e.callback_id = Some(token.clone());
+                    e.tries.push(weft_core::retry::FailedTry {
+                        attempt: *attempt,
+                        tries: *tries,
+                        error: error.clone(),
+                        wait_ms: *wait_ms,
+                        at_unix: *at_unix,
+                        calls: calls.clone(),
+                    });
+                }
+            }
             RunEvent::NodeStateSaved { node_id, frames, saved, .. } => {
                 // A save of a firing the journal never opened is
                 // corruption like every other lifecycle row: a state
@@ -1315,8 +1336,8 @@ impl Fold {
             .filter(|p| p.run_id == self.snap.run_id && p.frames == *frames && p.status.is_pending()).collect();
         let kick = pending.is_empty().then(|| self.snap.kicked.get(&FiringLocation::new(node_id, frames.clone()))).flatten();
         let mut received = match kick {
-            Some(kick) => kicked_group(def, kick, frames, self.snap.run_id, &self.project, &self.program_idx, &self.snap.given).received,
-            None => firing_input(def, &pending, &wired_inputs(&self.project, &self.program_idx, node_id, frames), frames, &self.snap.given),
+            Some(kick) => kicked_group(def, kick, frames, self.snap.run_id, &self.project, &self.program_idx, &self.snap.given, weft_core::run::ready::Texts::Named).received,
+            None => firing_input(def, &pending, &wired_inputs(&self.project, &self.program_idx, node_id, frames), frames, &self.snap.given, weft_core::run::ready::Texts::Named),
         };
         // A trigger's fire hands it its setup's snapshot, never what the
         // run is given.
@@ -1640,6 +1661,7 @@ fn describe(ev: &RunEvent) -> String {
         | RunEvent::NodeResumed { node_id, frames, .. }
         | RunEvent::NodeCompleted { node_id, frames, .. }
         | RunEvent::NodeFailed { node_id, frames, .. }
+        | RunEvent::NodeTryFailed { node_id, frames, .. }
         | RunEvent::NodeSkipped { node_id, frames, .. }
         | RunEvent::NodeCancelled { node_id, frames, .. }
         | RunEvent::PulsesConsumed { node_id, frames, .. } => {
@@ -2672,6 +2694,24 @@ mod tests {
         assert!(error.contains("'in'"), "{error}");
     }
 
+    /// A run read back from its record, with the program as the build
+    /// left it (an `@file` text is a content marker there, which only a
+    /// worker replaces): the port shows the marker, and the firing that
+    /// ran fine is not said to have a type error or a null input.
+    #[test]
+    fn a_firing_read_back_shows_an_at_file_port_as_its_marker() {
+        let (content, _) = weft_core::content::ContentRef::of_text("select 1", &serde_json::from_value(json!("String")).unwrap(), "sql/q.sql").unwrap();
+        let mut definition = project(vec![node("src", "T", &[("query", "String", true)], &[], &[], Value::Null, Value::Null)], vec![]).as_ref().clone();
+        definition.nodes[0].port_literals.insert("query".into(), content.to_value());
+        let mut fold = Fold::new(run_id(), Arc::new(definition));
+        for event in [started_run(), kicked("src"), started("src", vec![], 0)] {
+            assert!(!fold.apply(&event).rejected());
+        }
+        let received = fold.firing_view_of("src", &vec![]).expect("src fired");
+        assert_eq!(received.error(), None);
+        assert_eq!(*received.input["query"], content.to_value());
+    }
+
     /// A seeded run whose reused gate source stands in for itself decides
     /// the scope again from what it sends: off, the members it runs again
     /// are told, as in the run they came from.
@@ -3153,6 +3193,42 @@ mod tests {
         let a = only_absorbed(&snap, "a");
         assert_eq!(snap.firings["a"][0].pulses_absorbed, vec![a.id]);
         assert_eq!(snap.firings["a"][0].status(), NodeFiringStatus::Running);
+    }
+
+    /// Every failed try of a firing is on its record, in order, and
+    /// while it waits for the next one the firing is parked on that try's
+    /// wait, never running: a worker that went away meanwhile left
+    /// nothing to fail. A try failed for a firing that never started is
+    /// corruption.
+    #[test]
+    fn a_failed_try_parks_the_firing_and_every_try_is_kept() {
+        let tried = |attempt: u32, token: &str, at: u64| RunEvent::NodeTryFailed {
+            run_id: run_id(), node_id: "a".into(), frames: vec![], attempt, tries: 3, error: format!("busy {attempt}"),
+            wait_ms: 1000 * u64::from(attempt), token: token.into(), at_unix: at, calls: vec![],
+        };
+        let mut events = vec![started("a", vec![], 0), tried(1, "t1", 1)];
+        let snap = fold_to_snapshot(run_id(), fan_out_project(), &events);
+        assert!(snap.corruptions.is_empty(), "{:?}", snap.corruptions);
+        let record = &snap.firings["a"][0];
+        assert_eq!(record.status(), NodeFiringStatus::WaitingForInput);
+        assert_eq!(record.callback_id.as_deref(), Some("t1"));
+        assert_eq!(record.tries.len(), 1);
+
+        events.extend([
+            RunEvent::NodeResumed { run_id: run_id(), node_id: "a".into(), frames: vec![], token: Some("t1".into()), at_unix: 2 },
+            tried(2, "t2", 3),
+            RunEvent::NodeResumed { run_id: run_id(), node_id: "a".into(), frames: vec![], token: Some("t2".into()), at_unix: 4 },
+        ]);
+        let snap = fold_to_snapshot(run_id(), fan_out_project(), &events);
+        assert!(snap.corruptions.is_empty(), "{:?}", snap.corruptions);
+        let record = &snap.firings["a"][0];
+        assert_eq!(record.status(), NodeFiringStatus::Running, "the third try runs");
+        let kept: Vec<(u32, u32, &str, u64)> = record.tries.iter().map(|t| (t.attempt, t.tries, t.error.as_str(), t.wait_ms)).collect();
+        assert_eq!(kept, vec![(1, 3, "busy 1", 1000), (2, 3, "busy 2", 2000)]);
+
+        let snap = fold_to_snapshot(run_id(), fan_out_project(), &[tried(1, "t1", 0)]);
+        let sites: Vec<CorruptionSite> = snap.corruptions.iter().map(|c| c.site).collect();
+        assert_eq!(sites, vec![CorruptionSite::NodeLifecycle], "{:?}", snap.corruptions);
     }
 
     /// A node fires once per frames: a second `NodeStarted` where the

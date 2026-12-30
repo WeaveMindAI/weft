@@ -115,7 +115,7 @@ secret of your fork: if you want to change it, update that secret and run
 **install on GCP** again ([deploying to your cloud](../running/cloud.md#once-by-hand)).
 
 If you want to keep it somewhere else, point `WEFT_ACCESS_APPS_FILE` at it
-and run `weft daemon start`. If the file is there but cannot be read or parsed, every lookup of its keys
+and run `./setup.sh`. If the file is there but cannot be read or parsed, every lookup of its keys
 fails with an error naming the file, because
 shipping no apps quietly shows up later as a service nobody can connect on a
 node the operator thought was configured.

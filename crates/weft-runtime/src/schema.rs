@@ -258,10 +258,15 @@ async fn let_go_of(tx: &weft_task_store::db::Transaction<'_>, found: &weft_acces
     use weft_task_store::db::Client as _;
     let subscriptions = found.rows_of("signal_subscription");
     if !subscriptions.is_empty() {
+        // The rows locked in token order first, the order everything that
+        // locks several signals takes them in.
         let marked = tx
             .execute(
-                "UPDATE signal SET access_stale = TRUE \
-                  WHERE token IN (SELECT signal_token FROM signal_subscription WHERE id = ANY($1)) AND NOT holds AND NOT access_stale",
+                "WITH locked AS MATERIALIZED ( \
+                     SELECT token FROM signal \
+                      WHERE token IN (SELECT signal_token FROM signal_subscription WHERE id = ANY($1)) AND NOT holds AND NOT access_stale \
+                      ORDER BY token FOR UPDATE) \
+                 UPDATE signal s SET access_stale = TRUE FROM locked l WHERE s.token = l.token",
                 &[&subscriptions],
             )
             .await

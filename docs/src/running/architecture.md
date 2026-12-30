@@ -142,10 +142,44 @@ the run starts.
 If a route's trigger is down, however it was taken down, or still being set
 up, the worker answers `503` with a `Retry-After` at once, so a client that retries
 gets through once the trigger is on. When a new version of the program takes
-over, on your machine its worker takes the project's port only once the old
-worker has nothing left running: the old one is then told to stop, killed 10
-seconds later if it has not, and the new one starts. A caller arriving in
-that moment is refused, as with any server restarting.
+over, on your machine weft starts the new version's worker first. Once that
+worker is up, the old one gives the project's port up and the new one takes
+it straight away, so a caller is refused only for the instant between the
+two. The old worker keeps the runs it has and the calls it was already
+answering, and stops once it has nothing left to do.
+
+If the new version's worker cannot start, or cannot take the port, the port
+stays with (or goes back to) the old worker, the project keeps answering on
+the version before, and `weft status` says why. The port changes hands even
+while your nodes keep every thread of the old worker busy. A caller that had
+connected to the old worker by then is still answered there once a thread is
+free. After a minute with none free, its connection is closed, and it has to
+call again.
+
+If the old worker gives weft no answer at all, weft goes on asking it. As soon
+as it answers, or is killed because it hangs, the new worker takes the port.
+
+On your machine, weft tells a worker that hangs from one that is only busy by
+asking it. Each worker answers weft on a port of its own, from a thread your nodes
+never run on, so it answers even while a node has every other thread
+busy, and it goes on answering after it was told to stop, until its last run
+has ended. weft asks every 30 seconds. When a worker gives no answer, weft asks
+it again every 5 seconds, and kills it after six questions in a row with no
+answer, so a worker that hangs is gone after about a minute at most. Its
+durable runs carry on in another worker and its fast runs end. If the project's own worker was the one that hung, another
+takes its place at the same address. If a worker does answer, weft never kills
+it for being slow, however long its runs last.
+
+If your nodes hold every thread of a worker for a minute or more, by computing
+without a pause or in a loop that never ends, the worker is stuck: it still
+answers weft, and none of its runs move. weft cannot tell a long computation
+from an endless loop, so it leaves the worker alone, and `weft status` shows it
+with its process id and for how long. If it is computing, it goes on by itself
+once that is done. If it never ends, fix the node and run `weft resync`: the
+new version takes the project's calls at once. If you want the stuck worker
+gone, `weft stop <run>` each of its runs you do not want carried on, then
+`kill -9 <pid>` with the id `weft status` gave you. Its other durable runs carry
+on in another worker, and its fast ones end.
 
 If a route still belongs to another version of the program than the one at
 the project's address (a new version is taking over), the call gets the same
@@ -168,16 +202,145 @@ once it can run. Otherwise the
 worker starts the run as a fast or durable run, whichever its trigger asks
 for, and writes what happens into [the journal](the-journal.md) as it goes.
 
-A webhook or a provider's push arrives at the install's own address: the
-dispatcher has the listener read it, then hands it to the worker the same
-way. An answer to a run that waits (a form, a person's reply) goes through
-the dispatcher, which resumes that run. When the listener cannot reach the
-worker (the project has no address now, the call fails or goes unanswered),
-the event waits in the trigger's queue the same way.
+A submitted form or a provider's push arrives at the install's own address. The
+dispatcher reads the signal's row, which says whether the event starts a run
+or answers one that waits, and asks the listener nothing. If it starts a run,
+the dispatcher hands it to the worker the same way. If it answers a run that
+waits (a form, a person's reply), the dispatcher resumes that run. If you
+send an event to the address of a route or a socket without `/connect` in
+front, it is refused with a message naming the address to call: a route
+answers its caller live, so it only runs when it is called there. When the
+listener cannot reach the worker (the project has no address now, the call
+fails or goes unanswered), the event waits in the trigger's queue the same way.
+
+A trigger's queue holds up to 1000 events. If an event has to wait and the
+queue is full, nobody takes it, and whoever handed it over is told so. What
+happens to it then depends on where it came from:
+
+- If it is a form somebody submitted, the sender gets a `503` whose body says
+  the event was not taken because the trigger's queue of waiting events is
+  full, and to send it again later. A call to a route never waits in this
+  queue: its caller is answered live.
+- If it is a provider's push, every trigger the push feeds is offered it
+  before the provider is answered. If any of them did not take it, the
+  provider gets a `503` whose body says how many did not and why, so it sends
+  the push again. The triggers that took it the first time recognize it then
+  (see [a provider's push](#a-providers-push) below), and only the others
+  start a run.
+- If its trigger remembers how far it has read (a polled feed, a watched
+  folder, a stream that numbers its items, an event stream whose events carry
+  an `id`), the trigger stays where it was, and weft asks it for the event
+  again as soon as the queue has room: a polled feed is polled then, a
+  watched folder offers the change again, a stream is asked from the last
+  item it handed on. This happens once each time room appears after the
+  queue was full, however many events left it. Until the asking has reached
+  the trigger, its row in the database says it is still owed. So if the
+  asking gets lost (the process holding its connection is restarting, say),
+  it is made again: by that process the next time it looks at what it holds,
+  or by the dispatcher the next time it looks at the queues, which it does at
+  once when it knows an asking failed. And whatever happens, the event is
+  offered the next time the trigger looks anyway: at its next poll, at the
+  next change in the folder, at its next connection. Nothing here runs on a
+  timer, so a full queue never keeps an idle install awake.
+- If it is a timer's tick, that tick is skipped. A repeating timer moves on to
+  its next moment; one set for a single moment does not fire.
+- If its source cannot be asked again, the event is lost, and the listener's
+  log says so (`weft daemon logs` on your machine; on a cloud install, [the
+  holders' logs](cloud.md#when-something-goes-wrong)). That is a WebSocket's
+  message, an item of a stream with no numbers, an event-stream event with no `id` of its own, the first event
+  of an event stream that had sent no `id` yet (there is nothing to ask again
+  from), and an event of an event stream whose source numbers its events but
+  does not keep them (for how weft finds that out, go and read
+  [server-sent events](../nodes/triggers.md#server-sent-events)).
+
+### A provider's push
+
+A provider does not wait long for its answer. Slack gives up after 3 seconds
+and sends the push again, and a provider that keeps getting late answers
+stops sending. A worker that is asleep takes longer than that to start, so
+the dispatcher does not make the provider wait for it.
+
+It offers the push to every trigger it feeds at the same time, so a slow one
+holds back none of the others. It waits for the workers until 2 seconds after
+the push arrived, then answers the provider. Before the offer, the broker
+checks the push's signature and the listener says which triggers it feeds;
+both normally take milliseconds, and neither is cut short: if one of them is
+slow, the answer is late by as much. When the 2 seconds are up:
+
+- If a trigger's worker has already said what became of the event (a run
+  started, or the event had to wait), nothing more is written for it.
+- If a trigger's worker has not answered yet, the dispatcher puts the event
+  in that trigger's queue and answers `200`: the event is in the database, so
+  it is safe. The offer that was already on its way to the worker carries on.
+  When the worker answers that the run started, the event leaves the queue.
+  While that offer is going, nobody else hands the queued event over, so the
+  slow worker and the queue never start two runs of it, for a fast run
+  either.
+- If that trigger's queue is full, the provider gets the `503` described
+  above.
+
+If the events ahead of it in the queue are still waiting, they go first as
+usual, and the new one waits its turn behind them.
+
+If the provider sends the same push again while the first copy is still in a
+trigger's queue, that trigger is not offered it a second time. The dispatcher
+sees the copy in the same read it already makes for every event, and answers
+`200`.
+
+If the provider sends it again while the first copy is still on its way to
+the worker and in no queue (the queue was full when its 2 seconds ended, say),
+the worker answers that it is already being handed that event. That is no
+proof the event is kept, so the dispatcher waits out the 2 seconds and then
+looks once: if the event is in the queue by then, or its run is recorded, it
+answers `200`, and otherwise `503`, so the provider sends it again.
+
+When an event that was queued this way leaves the queue, the same offer hands
+over whatever queued up behind it.
+
+If the dispatcher stops after it answered `200` and before the worker did
+(a crash, or a cloud instance going away), the event stays in the queue. Its
+hold runs out after 30 seconds, and the dispatcher's next look at the queues
+hands it over again. Putting an event in a queue books that look, so an
+install that went to sleep is woken for it. In that case the event waits
+about 30 seconds, plus the time the install takes to wake.
 
 Whoever handed the event over keeps its call to the worker open until the
 run ends, so the platform counts the run as work: Cloud Run keeps giving the
 worker CPU, and a local install does not stop it as idle.
+
+An event can be handed over twice. A listener that dies right after handing
+one over, before it wrote down how far it had read, offers the same event
+again when it is back. A provider whose push got a `503` sends it again too.
+So every event that can be told apart gets a name: a timer's moment, a polled
+item's id, a file with the size and time it was found at, a stream event's
+`id` together with what the event says, an item's number on a stream that
+numbers them, a provider's push by the id the provider gave it. The id of the
+run comes from that name, and the same event always asks for the same run.
+
+A push from a service that declares no id for its events (`eventId` in its
+[events recipe](../connections/events.md)) is named after what it says
+instead: its body and its named fields. Two such pushes that say exactly the
+same count as one event when they arrive in the same five minutes of the
+clock (the slices start at :00, :05, :10 and so on), which covers a provider's
+first retries, and as two events otherwise. So a retry that crosses the edge
+of a slice starts a second run, and two real events that say the same thing
+inside one slice start only one.
+
+If the trigger is `durable`, the run starts once per event: a durable run is
+written to the database before the worker accepts it, so the second hand-over
+finds the run already there and starts nothing. An event still waiting in the
+trigger's queue is recognized the same way. A fast run is written down only
+after it started, so a second hand-over is recognized only while the first run
+is still going on the same copy of the worker. A fast run starts twice when
+both of these happen: whoever handed the event over never learned that the
+worker took it (it died before noting it, or the worker's answer was lost),
+and by the time it offers the event again the first run has ended, or the
+offer reaches another copy of the worker. If a run must never happen twice for
+one event (it charges a card, it sends a message), make its trigger `durable`.
+
+An event with no name (a submitted form, a stream event that carries no `id`)
+is a new event every time it arrives, so if the sender delivers it twice, two
+runs start.
 
 ## The worker
 
@@ -219,10 +382,16 @@ daemon logs`), `every compile lane of this machine is busy; a build waits
 for one`, and a live test on your terminal, `every compile lane of this
 machine is busy with other builds; waiting for one (WEFT_COMPILE_LANES sets
 how many)`. If you want more builds at once and have the disk, set
-`WEFT_COMPILE_LANES` in every shell you run `./setup.sh` or `weft daemon
-start` from, since each start hands the install whatever that shell has,
-and in the shells you run `weft test-node` from, since the CLI compiles test
-servers itself.
+`WEFT_COMPILE_LANES` in every shell you run `./setup.sh` from, since each
+setup hands the install whatever that shell has, and in the shells you run
+`weft test-node` from, since the CLI compiles test servers itself.
+
+A build uses every core, at a lower priority than everything else on the
+machine (and, on Linux and macOS, behind everything else for the disk), so
+the runtime, your running programs and your editor stay responsive while it
+compiles. If you want builds to compete at normal priority, on a machine
+that does nothing but build say, set `WEFT_BUILD_PRIORITY=normal` the same
+way as `WEFT_COMPILE_LANES`.
 
 If you want to spend less disk, `WEFT_COMPILE_LANES=1` keeps one lane and
 the seed. Builds then take turns: when several agents ask for builds at
@@ -277,7 +446,7 @@ it from this same `weft.toml`.
 A worker gets none of the runtime's environment except `PATH` and `HOME`,
 so a variable you exported in your shell (an API key, say) never reaches
 your nodes. That `PATH` is the one your shell had when you last ran
-`./setup.sh` (or `weft daemon start`). If you install a program into a
+`./setup.sh`. If you install a program into a
 folder that was not on it then, run `./setup.sh` again for the workers to
 find it.
 
@@ -857,12 +1026,18 @@ and reach another copy.
 
 If you restart the daemon on your own machine, the new daemon sends the same
 `SIGTERM` to every worker the old one left running and forgets each once it
-has exited, so their runs go the same way. When the new daemon sets up a
-project's own address again, it kills that project's old workers 10 seconds
-after sending them `SIGTERM`, so the new worker can open its port.
-If you would rather not wait for an old worker to exit, `kill -9 <pid>`
-stops it now, and the runs still on it end as if it had died; the daemon's
-log (`~/.local/share/weft/runtime.log`) names each such worker with its pid.
+has exited, so their runs go the same way, with one difference: there is no
+time limit here, so a run that cannot pause is finished where it is. Only a
+worker that [hangs](#where-a-call-goes) is killed.
+When the new daemon sets up a project's own address again, the old worker
+hands the project's port to the new one first, the same way a new version
+takes over. A worker started by weft 0.2.296 or older cannot hand its port
+over: it is told to stop and killed 10 seconds later, which ends a run on it
+that cannot pause. If you update [with `weft maintenance on`
+first](cli.md#updating-weft), no run is left on it by then. If you would rather not wait for an old worker to exit,
+`kill -9 <pid>` stops it now, and the runs still on it end as if it had
+died; the daemon's log (`~/.local/share/weft/runtime.log`) names each such
+worker with its pid.
 
 If a worker cannot get a batch of records written, the runs in that batch end
 failed, except a durable run whose batch got no answer at all, which is handed
@@ -875,6 +1050,24 @@ run moves to another worker and a fast run ends. The run's row carries a
 number that goes up every time a worker takes the run or loses it, and the
 broker refuses any write made under another number. So from then on the frozen worker's writes to that run
 are refused, and it drops the run.
+
+If a dispatcher dies while it hands a queued event to a worker, the event
+stays in its trigger's queue. The dispatcher had marked it as held for 30
+seconds before calling the worker, and it marks it again every 10 seconds for
+as long as the hand-over runs, so no other dispatcher takes the event in the
+middle. The marks are stamped and read on the database's clock, so two
+dispatchers whose own clocks disagree still agree on who holds the event. If
+one of those renewals cannot be written, the next one, 10 seconds later, is
+still inside the 30; only two in a row stop the hand-over. Once a mark is 30
+seconds old with nobody renewing it, any dispatcher hands the same event over
+again, the events behind it still waiting their
+turn. If the worker had already started the run, it is recognized the way
+[an event handed over twice](#what-happens-when-an-event-arrives) is; if the
+worker is still deciding on the first hand-over, it says so and the event
+stays in the queue for a later try. A dispatcher takes an event off the queue
+only while its own mark is the one on it. Nothing checks the queue on a timer
+while it is empty: the look at the end of those 30 seconds is booked only when
+an event is held.
 
 ## Running it somewhere new
 

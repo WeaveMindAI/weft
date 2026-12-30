@@ -33,6 +33,7 @@ import {
 } from './version-tree';
 import { describeOutcome, statusThemeIcon } from './outcome';
 import type { CancelCause, RunPhase } from '../../../packages/weft-graph/src/protocol';
+import { shortRunId } from '../../../packages/weft-graph/src/run-id';
 
 export type RunsMode = 'flat' | 'byVersion';
 
@@ -624,7 +625,7 @@ export class VersionRunNode extends vscode.TreeItem {
     description: string,
     scopedToFocus: boolean,
   ) {
-    super(`${scopedToFocus ? '◉ ' : ''}${run.runId.slice(0, 8)}`, vscode.TreeItemCollapsibleState.None);
+    super(`${scopedToFocus ? '◉ ' : ''}${shortRunId(run.runId)}`, vscode.TreeItemCollapsibleState.None);
     this.id = `run:${run.runId}`;
     this.summary = { runId: run.runId, projectId: projectId };
     this.description = description;

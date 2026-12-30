@@ -119,7 +119,7 @@ pub use crate::node::ERROR_PORT;
 
 /// The message a failed body hands to [`ERROR_PORT`] if it is caught,
 /// or `None` for a failure that is never caught. An outcome of the
-/// firing (a [`WeftError::NodeFailed`], a [`WeftError::FileGone`], a [`WeftError::Runtime`], a
+/// firing (a [`WeftError::NodeFailed`], a [`WeftError::Temporary`], a [`WeftError::FileGone`], a [`WeftError::Runtime`], a
 /// wait it gave up, [`WeftError::WaitGaveUp`], or a need the machine
 /// lost since the program was checked, [`WeftError::NeedMissing`]) may
 /// be caught; a bad config, input or type, a suspension and a cancel
@@ -132,7 +132,10 @@ pub use crate::node::ERROR_PORT;
 /// infra apply), and `handle_node_failure` routes it like any other.
 pub fn catchable_message(error: &WeftError) -> Option<String> {
     match error {
-        WeftError::NodeFailed(message) | WeftError::FileGone(message) | WeftError::WaitGaveUp(message) => Some(message.clone()),
+        WeftError::NodeFailed(message)
+        | WeftError::FileGone(message)
+        | WeftError::WaitGaveUp(message)
+        | WeftError::Temporary { message, .. } => Some(message.clone()),
         WeftError::Runtime(error) => Some(format!("{error:#}")),
         WeftError::NeedMissing(_) => Some(error.to_string()),
         WeftError::Config(_)
@@ -826,7 +829,7 @@ impl RunContext {
         access: &crate::access::Access,
         window: std::time::Duration,
     ) -> WeftResult<crate::access::OpenedConnection> {
-        Ok(self.handle.open_connection(access, window).await?.ends_with_run(self.cancellation()))
+        Ok(self.handle.open_connection(access, window).await?.for_run(self.cancellation(), self.handle.effects()))
     }
 
     /// Something live this worker holds for its runs to share
@@ -849,6 +852,13 @@ impl RunContext {
     /// What comes back derefs to the thing and gives its place back when
     /// dropped. Never shared with another project, never held past the
     /// worker.
+    ///
+    /// weft does not see what a run does with it, so a node tried again
+    /// (`_retry`) counts taking it as something done, unless the node says
+    /// it declares what it does there (`features.declaresOutsideWork`,
+    /// [`Self::done_outside`]). A call on the client of the connection the
+    /// thing was built from counts by itself, for the node whose body
+    /// makes it.
     pub fn shared<K, F>(&self, key: K, build: F) -> crate::shared::SharedAsk<'_, K, F> {
         crate::shared::SharedAsk { ctx: self, key, build, limit: None }
     }
@@ -876,9 +886,13 @@ impl RunContext {
     /// change, and `make` is handed it opened) or a name (`make` is handed
     /// nothing). A take past the cap waits for an item to come back, and
     /// the wait ends with the cancelled error if the run is cancelled. An
-    /// item the run still holds when it is cancelled is let go rather than
-    /// given back, since whatever it was doing may still be under way on
-    /// it. Never shared with another project, never held past the worker.
+    /// item the body still holds when it stops part way (the run is
+    /// cancelled or handed back to another worker, or the body panics) is
+    /// let go rather than given back, since whatever it was doing may
+    /// still be under way on it (`crate::shared::pool::Lease`). Never
+    /// shared with another project, never held past the worker.
+    /// Taking an item counts as something done, as for [`Self::shared`];
+    /// one that could not be made does not.
     pub fn pool<K, T, M>(&self, key: K, make: M) -> crate::shared::pool::PoolAsk<'_, K, T, M> {
         crate::shared::pool::PoolAsk { ctx: self, key, make, settings: Default::default() }
     }
@@ -987,7 +1001,7 @@ impl RunContext {
     /// renewal, the runtime's own credential) fails the node saying to
     /// reconnect it; so does a renewal the service refuses.
     pub async fn renew(&self, access: &crate::access::Access) -> WeftResult<crate::access::OpenedConnection> {
-        Ok(self.handle.renew_connection(access, DEFAULT_PROVIDER_WINDOW).await?.ends_with_run(self.cancellation()))
+        Ok(self.handle.renew_connection(access, DEFAULT_PROVIDER_WINDOW).await?.for_run(self.cancellation(), self.handle.effects()))
     }
 
     // ----- Secrets ---------------------------------------------------
@@ -1162,6 +1176,10 @@ impl RunContext {
     /// caller runs in, and the broker refuses anything else.
     pub async fn stop_tagged(&self, tag: impl Into<String>, stop_self: StopSelf) -> WeftResult<()> {
         let tag = crate::tag::normalize_tag(&tag.into()).map_err(|e| WeftError::Input(e.to_string()))?;
+        // Asked again later, it would also stop the runs begun since.
+        if let Some(effects) = self.handle.effects() {
+            effects.does(format!("stopped the runs tagged '{tag}'"))?;
+        }
         self.handle.stop_tagged(tag, stop_self).await
     }
 
@@ -1230,9 +1248,14 @@ impl RunContext {
     /// send/receive/request/close); both share `is_connected` and
     /// `ensure_connected`. A node that needs the caller but may
     /// run without one checks `is_api_call`/`is_websocket` first, or
-    /// handles `None`.
+    /// handles `None`. On a node that could be tried again (`_retry`), a
+    /// task that asks for it after the body ended gets `None` too.
     pub fn caller(&self) -> Option<crate::caller::CallerHandle> {
         let caller = crate::caller::CallerHandle::from_connection(self.handle.caller_connection()?);
+        // What goes to the caller, or comes off it, does so once.
+        if let Some(effects) = self.handle.effects() {
+            effects.does("taken up the live caller").ok()?;
+        }
         Some(match self.handle.waits_here() {
             Some((liveness, node)) => caller.waited_by(liveness, node),
             None => caller,
@@ -1330,7 +1353,34 @@ impl RunContext {
     /// answer's body, end with the cancelled error the moment the run is
     /// cancelled.
     pub fn http(&self) -> reqwest_middleware::ClientWithMiddleware {
-        crate::cancellation::ends_with_run(self.handle.plain_http(), self.cancellation())
+        let client = crate::cancellation::ends_with_run(self.handle.plain_http(), self.cancellation());
+        match self.handle.effects() {
+            Some(effects) => crate::retry::watch(client, effects, None),
+            None => client,
+        }
+    }
+
+    // ----- Being tried again (`_retry`) -------------------------------
+
+    /// Say this node is about to do something outside weft that weft
+    /// cannot see: `what` finishes "this try had already ..." ("sent the
+    /// mail", "run the script"). Call it right before doing it.
+    ///
+    /// A program that sets `_retry` on the node has its whole body run
+    /// again after a failure that may pass by itself. weft sees what the
+    /// body does through ctx, and does not try again a body that already
+    /// acted; what a library dials by itself is only seen when said here.
+    /// Without `_retry` this does nothing. With it, a task that says it
+    /// after the body ended is refused, so stop on the error (`?`). A save (`ctx.keep`) accounts
+    /// for it like for everything else done before it, and a node whose
+    /// work is safe to do twice says so in its metadata instead
+    /// (`features.safeToRepeat`).
+    ///
+    /// A node with a library of its own that can reach outside is only
+    /// taken with `_retry` once its metadata says it does this, or does
+    /// nothing weft cannot see (`features.declaresOutsideWork`).
+    pub fn done_outside(&self, what: impl Into<String>) -> WeftResult<()> {
+        self.handle.effects().map_or(Ok(()), |effects| effects.does(what))
     }
 }
 
@@ -2078,7 +2128,12 @@ impl EndpointHandle {
                 "EndpointHandle::call path must start with '/': got '{path}'"
             )));
         }
-        self.handle.cancellation().race(self.handle.endpoint_call(&self.url, method, path, body)).await?
+        let acts = match method {
+            EndpointMethod::Get => None,
+            EndpointMethod::Post => Some(format!("sent a POST request to '{path}' of the node's infra")),
+        };
+        let call = async { self.handle.cancellation().race(self.handle.endpoint_call(&self.url, method, path, body)).await? };
+        crate::retry::acting(self.handle.effects(), acts, call).await
     }
 
     /// Ask the service to run one action, through the action envelope
@@ -2222,20 +2277,33 @@ impl StorageHandle {
     ) -> WeftResult<Value> {
         let bytes = bytes.into();
         let declared_size = Some(bytes.len() as u64);
-        let stored = self
-            .handle
-            .storage_put(
-                &self.scope,
-                self.identity.as_deref(),
-                self.ends_with_run(crate::storage::bytes_stream(bytes)),
-                mime_type,
-                filename,
-                keep,
-                declared_size,
-            )
-            .await
-            .map_err(|e| self.or_cancelled(e))?;
+        let put = self.handle.storage_put(
+            &self.scope,
+            self.identity.as_deref(),
+            self.ends_with_run(crate::storage::bytes_stream(bytes)),
+            mime_type,
+            filename,
+            keep,
+            declared_size,
+        );
+        let stored = self.storing(filename, keep, put).await.map_err(|e| self.or_cancelled(e))?;
         self.with_link_lifetime(stored)
+    }
+
+    /// Run `store`, which stores a new file: marked as something this try
+    /// does (`crate::retry`) where a second one would stay beside it. A
+    /// file of the run alone goes with the run, and an identified one is
+    /// stored once.
+    async fn storing(
+        &self,
+        filename: &str,
+        keep: Option<crate::storage::KeepTtl>,
+        store: impl std::future::Future<Output = WeftResult<Value>>,
+    ) -> WeftResult<Value> {
+        let goes_with_the_run = matches!(self.scope, crate::storage::StorageScope::Run) && keep.is_none();
+        let effects = self.handle.effects().filter(|_| !goes_with_the_run && self.identity.is_none());
+        let acts = effects.is_some().then(|| format!("stored the file '{filename}'"));
+        crate::retry::acting(effects, acts, store).await
     }
 
     /// Streaming variant of [`Self::put`]: pipe an incoming body
@@ -2250,11 +2318,16 @@ impl StorageHandle {
         filename: &str,
         keep: Option<crate::storage::KeepTtl>,
     ) -> WeftResult<Value> {
-        let stored = self
-            .handle
-            .storage_put(&self.scope, self.identity.as_deref(), self.ends_with_run(stream), mime_type, filename, keep, None)
-            .await
-            .map_err(|e| self.or_cancelled(e))?;
+        let put = self.handle.storage_put(
+            &self.scope,
+            self.identity.as_deref(),
+            self.ends_with_run(stream),
+            mime_type,
+            filename,
+            keep,
+            None,
+        );
+        let stored = self.storing(filename, keep, put).await.map_err(|e| self.or_cancelled(e))?;
         self.with_link_lifetime(stored)
     }
 
@@ -2388,14 +2461,17 @@ impl StorageHandle {
         expected_version: Option<u64>,
         bytes: &bytes::Bytes,
     ) -> WeftResult<crate::storage::ReplaceOutcome> {
-        self.handle
-            .storage_replace(
-                key,
-                expected_version,
-                crate::storage::bytes_stream(bytes.clone()),
-                Some(bytes.len() as u64),
-            )
-            .await
+        use crate::storage::ReplaceOutcome;
+        let effects = self.handle.effects();
+        let acts = effects.is_some().then(|| format!("changed the stored file '{key}'"));
+        let replace = self.handle.storage_replace(
+            key,
+            expected_version,
+            crate::storage::bytes_stream(bytes.clone()),
+            Some(bytes.len() as u64),
+        );
+        let changed_nothing = |outcome: &ReplaceOutcome| matches!(outcome, ReplaceOutcome::Stale | ReplaceOutcome::Busy);
+        crate::retry::acting_unless(effects, acts, replace, changed_nothing).await
     }
 
     /// Stream an already-sent HTTP response's body into this handle's
@@ -2459,10 +2535,8 @@ impl StorageHandle {
         filename: Option<&str>,
         keep: Option<crate::storage::KeepTtl>,
     ) -> WeftResult<Value> {
-        let stored = self
-            .handle
-            .storage_put_from_url(&self.scope, self.identity.as_deref(), url, mime, filename, keep)
-            .await?;
+        let put = self.handle.storage_put_from_url(&self.scope, self.identity.as_deref(), url, mime, filename, keep);
+        let stored = self.storing(filename.unwrap_or(url), keep, put).await?;
         self.with_link_lifetime(stored)
     }
 
@@ -2480,16 +2554,21 @@ impl StorageHandle {
         file: &crate::storage::FileHandle,
         keep: Option<crate::storage::KeepTtl>,
     ) -> WeftResult<Value> {
-        let stored = match file {
-            crate::storage::FileHandle::Key { key, .. } => {
-                self.handle.storage_copy(&self.scope, self.identity.as_deref(), key, keep).await?
-            }
-            crate::storage::FileHandle::Url { url, filename, .. } => {
-                self.handle
-                    .storage_put_from_url(&self.scope, self.identity.as_deref(), url, None, Some(filename), keep)
-                    .await?
+        let copy = async {
+            match file {
+                crate::storage::FileHandle::Key { key, .. } => {
+                    self.handle.storage_copy(&self.scope, self.identity.as_deref(), key, keep).await
+                }
+                crate::storage::FileHandle::Url { url, filename, .. } => {
+                    self.handle.storage_put_from_url(&self.scope, self.identity.as_deref(), url, None, Some(filename), keep).await
+                }
             }
         };
+        let of = match file {
+            crate::storage::FileHandle::Key { key, .. } => key,
+            crate::storage::FileHandle::Url { filename, .. } => filename,
+        };
+        let stored = self.storing(of, keep, copy).await?;
         self.with_link_lifetime(stored)
     }
 
@@ -2575,7 +2654,7 @@ impl StorageHandle {
             if crate::cancellation::is_cancel(&e) {
                 WeftError::Cancelled
             } else {
-                WeftError::NodeFailed(format!("storage get stream: {e}"))
+                crate::retry::failed_call(&e, false, format!("storage get stream: {e}"), WeftError::NodeFailed)
             }
         })?;
         Ok((meta, bytes))
@@ -2899,6 +2978,13 @@ pub trait ContextHandle: Send + Sync {
     /// node's EVERY outbound byte flow through one seam.
     fn plain_http(&self) -> reqwest_middleware::ClientWithMiddleware {
         crate::access::client::plain_client()
+    }
+
+    /// Where what this try does outside the run is marked, when another
+    /// try could follow it (`crate::retry::Effects`); `None` for a node
+    /// without `_retry` and for a last try, which then cost nothing.
+    fn effects(&self) -> Option<Arc<crate::retry::Effects>> {
+        None
     }
 
     /// Backs [`RunContext::keep`]: the state this firing saved before
@@ -3294,6 +3380,7 @@ mod caught_failure_tests {
     fn every_kind() -> Vec<(WeftError, bool)> {
         vec![
             (WeftError::NodeFailed("x".into()), true),
+            (crate::error::temporary("x"), true),
             (WeftError::FileGone("x".into()), true),
             (WeftError::WaitGaveUp("x".into()), true),
             (WeftError::Runtime(anyhow::anyhow!("x")), true),

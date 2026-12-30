@@ -78,14 +78,14 @@ pub fn install_crypto_provider() {
 /// would otherwise have its first client panic.
 pub fn http_client() -> reqwest::ClientBuilder {
     install_crypto_provider();
-    reqwest::Client::builder()
+    reqwest::Client::builder().redirect(crate::retry::follow_redirects())
 }
 
 /// The whole body of a GET of `url` (a text a program names: a prompt, a
 /// JSON shape, small by contract). An answer that is not a success is the
 /// error, naming the address and the status.
-pub async fn get_body(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
-    let resp = http.get(url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
+pub async fn get_body(http: &reqwest_middleware::ClientWithMiddleware, url: &str) -> Result<Vec<u8>, String> {
+    let resp = http.get(url).send().await.map_err(|e| format!("GET {url}: {}", crate::access::client::send_error(e)))?;
     if !resp.status().is_success() {
         return Err(format!("GET {url} answered {}", resp.status()));
     }
@@ -95,9 +95,30 @@ pub async fn get_body(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, Stri
 /// Dial `host:port` and wrap the pipe in TLS, verifying the peer
 /// against the system's trust roots (SNI from the host part). The
 /// address is checked against the process's private hosts
-/// ([`tls_connect_on`]).
+/// ([`tls_connect_on`]). weft does
+/// not see what is said over it, so for a node that could be tried again
+/// an opened pipe counts as something done (`crate::retry::Effects`),
+/// unless the node declares what it does where weft cannot see
+/// (`features.declaresOutsideWork`). Open it in the node's body and hand
+/// it to a task, not in the task: weft cannot tell which node a task
+/// belongs to, and counts what it opens against every node that could be
+/// tried again and is running then, even when the task's own node has no
+/// `_retry`.
 pub async fn tls_connect(address: &str) -> Result<TlsStream<TcpStream>, String> {
     tls_connect_on(crate::outside::process(), address).await
+}
+
+/// `dial`, a connection to `address`, counted once it is open: nothing is
+/// said over one that is not.
+async fn counted<T>(address: &str, dial: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+    let pipe = dial.await?;
+    let what = format!("a connection to {address}");
+    if let Some(effects) = crate::retry::current() {
+        effects.takes(format!("opened {what}, and weft does not see what it said over it")).map_err(|e| e.to_string())?;
+    } else if !crate::retry::in_a_body() {
+        crate::retry::note_unplaced(what);
+    }
+    Ok(pipe)
 }
 
 /// Dial `address` (`host:port`) through `hosts`, refusing a private one
@@ -116,7 +137,12 @@ pub async fn tcp_connect_on(hosts: &std::sync::Arc<crate::outside::PrivateHosts>
 /// [`tls_connect`] through the list `hosts`: a connection's own
 /// (`crate::access::client::connection_hosts`), or a program's.
 pub async fn tls_connect_on(hosts: &std::sync::Arc<crate::outside::PrivateHosts>, address: &str) -> Result<TlsStream<TcpStream>, String> {
-    let tcp = tcp_connect_on(hosts, address).await?;
+    counted(address, async { tls_over(tcp_connect_on(hosts, address).await?, address).await }).await
+}
+
+/// Wrap `tcp`, open to `address` (`host:port`), in TLS, verifying the
+/// peer against the system's trust roots (SNI from the host part).
+pub async fn tls_over(tcp: TcpStream, address: &str) -> Result<TlsStream<TcpStream>, String> {
     let host = address.rsplit_once(':').map(|(h, _)| h).unwrap_or(address).to_string();
     let server_name = rustls::pki_types::ServerName::try_from(host.clone())
         .map_err(|e| format!("'{host}' is not a valid TLS server name: {e}"))?;
@@ -317,6 +343,12 @@ pub trait EmptyBody {
 }
 
 impl EmptyBody for reqwest::RequestBuilder {
+    fn empty_body(self) -> Self {
+        self.header(reqwest::header::CONTENT_LENGTH, 0)
+    }
+}
+
+impl EmptyBody for reqwest_middleware::RequestBuilder {
     fn empty_body(self) -> Self {
         self.header(reqwest::header::CONTENT_LENGTH, 0)
     }
@@ -644,6 +676,44 @@ mod tests {
         ] {
             assert!(!is_loopback_url(public), "{public}");
         }
+    }
+}
+
+#[cfg(test)]
+mod counted_tests {
+    use super::counted;
+    use crate::retry::{watched, Effects};
+
+    /// A pipe weft does not read counts for the try that opened it; one
+    /// opened in a task, whose node is not known, for every try running
+    /// then; one that did not open for none; and a node that declares
+    /// what it does where weft cannot see is excused.
+    #[tokio::test]
+    async fn an_opened_pipe_counts_even_from_a_task() {
+        let refused = Effects::of_try(false);
+        watched(Some(refused.clone()), counted("mail:465", async { Err::<(), _>("refused".to_string()) })).await.unwrap_err();
+        assert_eq!(refused.first(), None);
+
+        let opened = Effects::of_try(false);
+        watched(Some(opened.clone()), counted("mail:465", async { Ok(()) })).await.unwrap();
+        assert!(opened.first().is_some_and(|did| did.starts_with("opened a connection to mail:465")), "{:?}", opened.first());
+
+        let (from_a_task, declares) = (Effects::of_try(false), Effects::of_try(true));
+        watched(Some(from_a_task.clone()), async { tokio::spawn(counted("mail:993", async { Ok(()) })).await.unwrap() }).await.unwrap();
+        assert!(from_a_task.first().is_some_and(|did| did.contains("a connection to mail:993")), "{:?}", from_a_task.first());
+        watched(Some(declares.clone()), counted("mail:465", async { Ok(()) })).await.unwrap();
+        assert_eq!(declares.first(), None);
+        assert_eq!(Effects::of_try(false).first(), None, "a try begun since is not blamed");
+    }
+
+    /// A body no try would follow (a node without `_retry`, a last try) is
+    /// known all the same, so what it opens is nobody else's.
+    #[tokio::test]
+    async fn a_body_no_try_follows_blames_no_other_node() {
+        let beside = Effects::of_try(false);
+        watched(None, counted("mail:587", async { Ok(()) })).await.unwrap();
+        let blamed = beside.first();
+        assert!(!blamed.as_ref().is_some_and(|did| did.contains("mail:587")), "{blamed:?}");
     }
 }
 

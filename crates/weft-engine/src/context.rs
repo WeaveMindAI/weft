@@ -51,6 +51,24 @@ const SELF_STOP_BREADCRUMB: Duration = Duration::from_secs(60);
 /// (`RunnerHandle::program_call`): generated once and frozen.
 const PROGRAM_CALL_CONTENT_NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x2b8f_04d7_6e1c_4a93_b5f2_9d07_3c6a_e481);
 
+/// What a program call asks, as its key carries it: the call, and the
+/// project it is made on and whether it may stop its own run where they are
+/// not the plain ones (the run's own project, [`weft_core::StopSelf::Keep`]).
+/// Those add nothing, so the key of a plain call stays what it has always
+/// been: what such a call made is named after it
+/// (`weft_core::program::program_call_id`), across an update too.
+fn program_call_digest(
+    call: &weft_core::program::ProgramCall,
+    stop_self: weft_core::StopSelf,
+    project: Option<uuid::Uuid>,
+) -> serde_json::Result<String> {
+    let mut asked = serde_json::to_vec(call)?;
+    if project.is_some() || stop_self != weft_core::StopSelf::Keep {
+        asked.extend(serde_json::to_vec(&(project, stop_self))?);
+    }
+    Ok(uuid::Uuid::new_v5(&PROGRAM_CALL_CONTENT_NAMESPACE, &asked).simple().to_string())
+}
+
 /// Namespace of the ids of instance tokens a program mints
 /// (`ctx.tokens().mint_for_instance`): generated once and frozen.
 const MINTED_TOKEN_NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x7c3e_51a9_d2b4_4f86_a0e1_6b9d_2c4f_8e13);
@@ -1672,6 +1690,48 @@ pub enum NodeTaskOutcome {
     /// The firing paused, its state saved: on a wait (carries its
     /// token), or inside the run while the whole run paused (no token).
     Waiting(Option<String>),
+    /// A try of the firing failed, its node's `_retry` gives it another,
+    /// and the wait before it (this token) was answered while its worker
+    /// held it: the answer is on the run's record, and the drive runs the
+    /// body again the way it resumes a paused one.
+    Retrying(String),
+}
+
+/// What a firing whose body failed does next ([`RunnerHandle::after_failed_try`]).
+pub enum AfterFailedTry {
+    /// It fails for good. The note says where its tries stand, or why it
+    /// is not tried again; `None` for a node that sets no `_retry`.
+    Final(Option<String>),
+    /// The run paused during the wait before the next try (its token).
+    Paused(String),
+    /// The wait before the next try (its token) is over.
+    Again(String),
+}
+
+/// A node's `_retry`, for one firing.
+struct RetryOf {
+    policy: weft_core::retry::Policy,
+    /// The node's metadata says doing its work twice is safe.
+    safe_to_repeat: bool,
+    /// How many tries of this firing failed before this one.
+    failed_before: u32,
+    /// Why this run cannot try the node again, if it cannot: known before
+    /// the body starts, so the body fails as one without `_retry` does.
+    cannot: Option<String>,
+    calls: Mutex<CallsOfTries>,
+    /// What this try does that a new one would do again; `None` on the
+    /// last try, which nothing follows.
+    effects: Option<Arc<weft_core::retry::Effects>>,
+}
+
+/// The program calls the tries of a firing made that change something.
+#[derive(Default)]
+struct CallsOfTries {
+    /// Made by an earlier try and not yet made again by this one. This
+    /// try makes the same ones, and gets their answers, before any other.
+    owed: Vec<weft_core::retry::MadeCall>,
+    /// Made by this one.
+    made: Vec<weft_core::retry::MadeCall>,
 }
 
 /// What the emission carries. A node either ships values on N output
@@ -1877,6 +1937,17 @@ pub struct RunnerHandle {
     /// The firing's stream inputs: how many items each took is saved
     /// with its state.
     feeds: Vec<Arc<weft_core::generator::GeneratorFeed>>,
+    /// How many items each of `feeds` had handed over when this run of the
+    /// body started: a try that took one more is not tried again.
+    feeds_taken_at_start: Vec<u64>,
+    /// The node's `_retry`; `None` for every node that sets none.
+    retry: Option<RetryOf>,
+    /// The try that just failed and waits for the next one, for the
+    /// drive's own copy of the firing's record.
+    failed_try: Mutex<Option<weft_core::retry::FailedTry>>,
+    /// Whether this run of the body was on a bus when it returned
+    /// ([`Self::end_body`]).
+    used_a_bus: AtomicBool,
     /// 0-based ordinal of the NEXT log line within this (node, frames):
     /// its place among its firing's lines (`RunEvent::LogLine::seq`).
     next_side_effect_index: AtomicU32,
@@ -2135,6 +2206,10 @@ impl RunnerHandle {
             open_waits: Mutex::new(std::collections::HashSet::new()),
             counters: Arc::new(Mutex::new(Counters::default())),
             feeds: Vec::new(),
+            feeds_taken_at_start: Vec::new(),
+            retry: None,
+            failed_try: Mutex::new(None),
+            used_a_bus: AtomicBool::new(false),
             next_side_effect_index: AtomicU32::new(0),
             entry_register_count: AtomicU32::new(0),
             emit_tx: None,
@@ -2445,8 +2520,232 @@ impl RunnerHandle {
 
     /// The firing's stream inputs, whose takes its saved state carries.
     pub fn with_feeds(mut self, feeds: Vec<Arc<weft_core::generator::GeneratorFeed>>) -> Self {
+        self.feeds_taken_at_start = feeds.iter().map(|feed| feed.taken_so_far()).collect();
         self.feeds = feeds;
         self
+    }
+
+    /// The node's `_retry` for this firing: its policy, what its metadata
+    /// says about doing its work twice, and the tries of the firing that
+    /// failed before this one. Set after everything that says whether the
+    /// run can pause, and after the saved state.
+    pub fn with_retry(
+        mut self,
+        policy: weft_core::retry::Policy,
+        features: &weft_core::node::NodeFeatures,
+        before: &[weft_core::retry::FailedTry],
+    ) -> Self {
+        let failed_before = u32::try_from(before.len()).unwrap_or(u32::MAX);
+        let cannot = self.cannot_retry_here();
+        let effects = (failed_before < policy.times && cannot.is_none())
+            .then(|| weft_core::retry::Effects::of_try(features.declares_outside_work));
+        // A call numbered before where the body's saved state carries on is
+        // behind it: the body does not come to it again.
+        let first = self.counters.lock().expect("counters poisoned").program_calls;
+        let owed = before.last().map_or_else(Vec::new, |last| last.calls.iter().filter(|call| call.number >= first).cloned().collect());
+        self.retry = Some(RetryOf {
+            policy,
+            safe_to_repeat: features.safe_to_repeat,
+            failed_before,
+            cannot,
+            calls: Mutex::new(CallsOfTries { owed, made: Vec::new() }),
+            effects,
+        });
+        self
+    }
+
+    /// The body is about to make program call `number`, one that changes
+    /// something, asking `content`. A try after a failed one makes the
+    /// calls the earlier ones made that name their result, under the same
+    /// numbers, and finds what those made. One that asks something else
+    /// there, or anything else while some are still owed, could be the
+    /// earlier call in other words: it is refused, unless the node says
+    /// doing its work twice is safe. `named`: this one names its result, so
+    /// the next try will be held to it.
+    fn held_to_earlier_tries(&self, number: u32, name: &str, content: String, named: bool) -> WeftResult<()> {
+        let Some(retry) = &self.retry else { return Ok(()) };
+        let call = weft_core::retry::MadeCall { number, name: name.to_string(), content };
+        let mut calls = retry.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let same = calls.owed.iter().position(|owed| *owed == call);
+        match (same, calls.owed.first()) {
+            (Some(at), _) => {
+                calls.owed.remove(at);
+            }
+            (None, Some(owed)) if !retry.safe_to_repeat => {
+                return Err(WeftError::NodeFailed(format!(
+                    "an earlier try of this node made the call '{}', and this one asks for '{name}' without having made \
+                     that same call again, so weft cannot tell whether it would do the same thing twice. The node's \
+                     author can keep the call's result (`once` on what `ctx.keep` gives), so a new try carries on after \
+                     it, make it ask the same thing every time, or say that doing its work twice is safe \
+                     (`features.safeToRepeat` in its metadata.json)",
+                    owed.name
+                )))
+            }
+            _ => {}
+        }
+        if named {
+            calls.made.push(call);
+        }
+        Ok(())
+    }
+
+    /// The try that failed and waits for the next one, if this run of the
+    /// body ended that way.
+    pub fn failed_try(&self) -> Option<weft_core::retry::FailedTry> {
+        self.failed_try.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// What this run of the body left outside itself that running it again
+    /// would do twice, said so it finishes "this try had already ...".
+    /// What it sent before an earlier pause does not count: the body run
+    /// again sends that as nothing.
+    fn left_behind(&self) -> Option<&'static str> {
+        {
+            let claims = self.lock_port_claims();
+            let new_output = claims.mentioned.iter().any(|port| {
+                if self.is_generator_output(port) {
+                    claims.stream_items > claims.items_on_record
+                        || (claims.ended_streams.contains(port) && !claims.streams_closed_before.contains(port))
+                } else {
+                    !claims.sent_before_pause.contains_key(port)
+                }
+            });
+            if new_output {
+                return Some("sent on an output, and a node downstream may have run on it");
+            }
+        }
+        if self.used_a_bus.load(Ordering::SeqCst) {
+            return Some("used a bus, and what it sent or read there cannot be taken back");
+        }
+        if self.feeds.iter().zip(&self.feeds_taken_at_start).any(|(feed, at_start)| feed.taken_so_far() > *at_start) {
+            return Some("taken items off a stream, which are not handed out twice");
+        }
+        None
+    }
+
+    /// Why this run cannot wait for another try, if it cannot. The body is
+    /// run again from the run's record, so a run that keeps none has
+    /// nothing to run it from.
+    fn cannot_retry_here(&self) -> Option<String> {
+        if self.without_program {
+            return Some("a node test runs one try (read `error.temporary()` to check what the node reports)".into());
+        }
+        if !self.settings.recorded() {
+            return Some(format!(
+                "this run keeps no record (`{}: false` on its trigger), and a try starts again from the record; \
+                 turn `{}` back on for this trigger to have the node tried again",
+                weft_core::run_settings::RECORDED_FIELD,
+                weft_core::run_settings::RECORDED_FIELD,
+            ));
+        }
+        match (self.unsuspendable(), self.settings.hold_secs()) {
+            (Some(why), 0) => Some(format!("the run cannot wait here: {}", crate::held_waits::gave_up_because(why, 0))),
+            _ => None,
+        }
+    }
+
+    /// The body failed with `error` (`message` is what its failure reads).
+    /// A node with a `_retry` whose failure may pass by itself, with tries
+    /// left, and whose try did nothing a new one would do again, waits
+    /// and is run again:
+    /// the wait is a timer like any wait of the run (registered, on its
+    /// record, held here while the run stays on its worker, paused with
+    /// it), under a number no wait of the body takes
+    /// (`weft_core::retry::wait_index`). The wait and the failed try go on
+    /// record in one write, so the record never says the firing waits for
+    /// a try without the wait it waits on.
+    pub async fn after_failed_try(&self, error: &WeftError, message: &str) -> AfterFailedTry {
+        use weft_core::retry::{decide, FailedTry, Tried, Verdict};
+        let Some(retry) = &self.retry else { return AfterFailedTry::Final(None) };
+        if let Some(why) = retry.cannot.as_ref().filter(|_| retry.failed_before < retry.policy.times) {
+            return AfterFailedTry::Final(Some(format!("not tried again: {why}")));
+        }
+        // The random part of the wait, rolled once: the wait it gives is
+        // what goes on record.
+        let roll = (uuid::Uuid::new_v4().as_u128() >> 75) as f64 / (1u64 << 53) as f64;
+        let did = retry.effects.as_ref().and_then(|effects| effects.first());
+        let tried = Tried {
+            failed_before: retry.failed_before,
+            fact: error.temporary(),
+            safe_to_repeat: retry.safe_to_repeat,
+            left_behind: self.left_behind(),
+            did: did.as_deref(),
+        };
+        let wait = match decide(&retry.policy, &tried, roll) {
+            Verdict::Final { note } => return AfterFailedTry::Final(Some(note)),
+            Verdict::Again { wait } => wait,
+        };
+        if let Some(why) = self.cannot_retry_here() {
+            return AfterFailedTry::Final(Some(format!("not tried again: {why}")));
+        }
+        let attempt = retry.failed_before + 1;
+        let n = weft_core::retry::wait_index(attempt);
+        let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        let spec = weft_core::signal::to_spec(weft_core::signal::Timer { spec: weft_core::signal::TimerSpec::After { duration_ms: wait_ms } });
+        let registered = enqueue_register_signal_task(
+            self.clients.tasks.as_ref(),
+            self.run_id,
+            &self.node_id,
+            &self.node_frames,
+            &spec,
+            true,
+            &self.tenant_id,
+            n,
+            None,
+        )
+        .await;
+        let token = match registered {
+            Ok(weft_core::primitive::RegisterSignalResult::Registered { token }) => token,
+            Ok(_) => return AfterFailedTry::Final(Some("not tried again: the wait before the next try was captured instead of registered".into())),
+            Err(e) => return AfterFailedTry::Final(Some(format!("not tried again: the wait before the next try could not be set up: {e:#}"))),
+        };
+        let at_unix = now_unix();
+        let calls = {
+            let calls = retry.calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            calls.made.iter().chain(&calls.owed).cloned().collect()
+        };
+        let tried = FailedTry { attempt, tries: retry.policy.tries(), error: message.to_string(), wait_ms, at_unix, calls };
+        let rows = [
+            RunEvent::SuspensionRegistered {
+                run_id: self.run_id,
+                node_id: self.node_id.clone(),
+                frames: self.node_frames.clone(),
+                token: token.clone(),
+                spec,
+                wait_index: n,
+                at_unix,
+            },
+            RunEvent::NodeTryFailed {
+                run_id: self.run_id,
+                node_id: self.node_id.clone(),
+                frames: self.node_frames.clone(),
+                attempt,
+                tries: tried.tries,
+                error: tried.error.clone(),
+                wait_ms,
+                token: token.clone(),
+                at_unix,
+                calls: tried.calls.clone(),
+            },
+        ];
+        if let Err(e) = self.record.journal.record_events(&rows, Some(&self.worker_replica)).await {
+            let withdrawn = self.withdraw(token).await.err().map_or_else(String::new, |e| format!("; and {e}"));
+            return AfterFailedTry::Final(Some(format!("not tried again: the failed try could not be put on the run's record: {e:#}{withdrawn}")));
+        }
+        tracing::info!(
+            target: "weft_engine::retry",
+            node = %self.node_id, run_id = %self.run_id, attempt, tries = tried.tries, wait_ms, token = %token,
+            "a try failed; waiting for the next one",
+        );
+        *self.failed_try.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tried);
+        match self.wait_in_call(token.clone()).await {
+            Ok(_) => AfterFailedTry::Again(token),
+            Err(WeftError::Suspended { .. }) => AfterFailedTry::Paused(token),
+            Err(e) => {
+                *self.failed_try.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                AfterFailedTry::Final(Some(format!("not tried again: {e}")))
+            }
+        }
     }
 
     /// What the firing being resumed sent or closed before it paused:
@@ -2487,6 +2786,11 @@ impl RunnerHandle {
     /// with nobody on it ends that way; a body that paused (`None`) leaves
     /// nothing, and carries on from its state, a member still.
     pub fn end_body(&self, end: Option<weft_core::bus::StreamEnd>) {
+        // Read before the body's names leave its buses: a try that used
+        // one is not tried again. Only a node with a `_retry` reads it.
+        if self.retry.is_some() {
+            self.used_a_bus.store(!self.buses.positions().is_empty(), Ordering::SeqCst);
+        }
         self.lock_port_claims().body_returned = true;
         match end {
             Some(end) => self.leave_buses(end),
@@ -3084,6 +3388,10 @@ impl ContextHandle for RunnerHandle {
         weft_core::access::client::client_in(&self.reach(), Vec::new())
     }
 
+    fn effects(&self) -> Option<Arc<weft_core::retry::Effects>> {
+        self.retry.as_ref()?.effects.clone()
+    }
+
     async fn keep_state(&self, initial: Value) -> WeftResult<Value> {
         if self.kept.swap(true, Ordering::SeqCst) {
             return Err(weft_core::context::kept_twice());
@@ -3438,6 +3746,8 @@ impl ContextHandle for RunnerHandle {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> WeftResult<serde_json::Value> {
+        use weft_core::retry::{failed_call, with_hops};
+        let runtime = |message: String| WeftError::Runtime(anyhow::anyhow!(message));
         let url = format!("{}{}", base.trim_end_matches('/'), path);
         let client = http_client();
         let req = match method {
@@ -3455,7 +3765,8 @@ impl ContextHandle for RunnerHandle {
                 "endpoint_call {url}: the request body cannot be retried"
             )));
         };
-        let resp = match first.send().await {
+        let (sent, followed) = with_hops(first.send()).await;
+        let resp = match sent {
             Ok(resp) => resp,
             // A CONNECT failure means the address stopped answering
             // between being resolved and being called, which is the
@@ -3465,31 +3776,29 @@ impl ContextHandle for RunnerHandle {
             // calls, so the workload restarting mid-run lands here
             // rather than at resolution.
             //
-            // Only a connect failure. A refusal from the service, a
-            // timeout, a TLS failure: those are ANSWERS, and they
-            // surface immediately.
-            Err(e) if e.is_connect() => {
+            // Only a connect failure of the service itself. A refusal
+            // from it, a timeout, a TLS failure: those are ANSWERS, and
+            // they surface immediately. So does a redirect whose next
+            // address refused the connection, unless it was a GET: the
+            // service got the request, and a POST sent again could do it
+            // twice.
+            Err(e) if e.is_connect() && (!followed || matches!(method, weft_core::EndpointMethod::Get)) => {
                 self.wait_until_routable_logging(base, "the endpoint's service").await?;
-                req.send().await.map_err(|e| {
-                    WeftError::Runtime(anyhow::anyhow!("endpoint_call {url}: {e}"))
-                })?
+                let (sent, followed) = with_hops(req.send()).await;
+                sent.map_err(|e| failed_call(&e, followed, format!("endpoint_call {url}: {e}"), runtime))?
             }
-            Err(e) => {
-                return Err(WeftError::Runtime(anyhow::anyhow!("endpoint_call {url}: {e}")))
-            }
+            Err(e) => return Err(failed_call(&e, followed, format!("endpoint_call {url}: {e}"), runtime)),
         };
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(WeftError::Runtime(anyhow::anyhow!(
-                "endpoint_call {url} returned {status}: {body}"
-            )));
+            let message = format!("endpoint_call {url} returned {status}: {body}");
+            return Err(weft_core::retry::failed_answer(status, &headers, &body, followed, message, runtime));
         }
-        resp.json::<serde_json::Value>().await.map_err(|e| {
-            WeftError::Runtime(anyhow::anyhow!(
-                "endpoint_call {url} response not JSON: {e}"
-            ))
-        })
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| failed_call(&e, followed, format!("endpoint_call {url} response not JSON: {e}"), runtime))
     }
 
     /// Entry-trigger registration. Synchronous: enqueues the
@@ -3715,7 +4024,8 @@ impl ContextHandle for RunnerHandle {
 
     /// Carried as a durable `program_call` task for the dispatcher, keyed
     /// to the call's number in the firing (which a body run again from
-    /// its saved counters reaches again) and its content, so a retried
+    /// its saved counters reaches again) and what it asks of which project
+    /// ([`program_call_digest`]), so a retried
     /// enqueue while the task lives is one task; the install names the
     /// call after that key
     /// (`weft_core::program::program_call_id`), so a call issued again
@@ -3737,14 +4047,16 @@ impl ContextHandle for RunnerHandle {
         let number = self.next_program_call();
         let frames = frames_dedup_key(&self.node_frames)
             .map_err(|e| WeftError::NodeFailed(format!("{name}: frames: {e}")))?;
-        // The call's own content is part of its key: a call carried again
+        // What the call asks is part of its key: a call carried again
         // under its number while its task lives (its answer lost on the
         // way) is the same call and gets its first answer, and a different
         // call that lands on the same number (a body run again after a
         // crash that went another way) is a call of its own, never handed
         // another's answer.
-        let content = serde_json::to_vec(&call).map_err(|e| WeftError::NodeFailed(format!("{name}: {e}")))?;
-        let digest = uuid::Uuid::new_v5(&PROGRAM_CALL_CONTENT_NAMESPACE, &content).simple();
+        let digest = program_call_digest(&call, stop_self, project).map_err(|e| WeftError::NodeFailed(format!("{name}: {e}")))?;
+        if !call.only_reads() {
+            self.held_to_earlier_tries(number, name, digest.clone(), call.names_its_result())?;
+        }
         // SYNC: the step's spelling <-> crates/weft-broker/src/handlers.rs (the program call's key check)
         let step = format!("program_call/{}/{}/{frames}/{number}/{digest}", self.run_id, self.node_id);
         let payload = weft_core::program::ProgramCallPayload { by: self.run_id, stop_self, project, call };
@@ -3812,6 +4124,12 @@ impl ContextHandle for RunnerHandle {
         let number = self.next_program_call();
         let frames = frames_dedup_key(&self.node_frames)
             .map_err(|e| WeftError::NodeFailed(format!("mint an instance token: frames: {e}")))?;
+        self.held_to_earlier_tries(
+            number,
+            "mint an instance token",
+            format!("{instance:?}/{expires_in_secs}/{displays}/{project:?}"),
+            false,
+        )?;
         let id = uuid::Uuid::new_v5(&MINTED_TOKEN_NAMESPACE, format!("{}/{}/{frames}/{number}", self.run_id, self.node_id).as_bytes());
         self.clients
             .access_broker
@@ -4360,6 +4678,84 @@ mod runner_tests {
 
     fn fresh() -> RunnerHandle {
         handle_with(FiringResume::default())
+    }
+
+    /// The infra endpoint got the POST and redirected it to an address that
+    /// refuses the connection: the request arrived, so it is not sent again.
+    #[tokio::test]
+    async fn a_redirected_post_whose_next_address_refuses_is_sent_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for moved in [302, 303, 307] {
+            // Held and not listening: every connection to it is refused.
+            let held = tokio::net::TcpSocket::new_v4().unwrap();
+            held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let to = held.local_addr().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let posts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let seen = posts.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut asked = [0u8; 8192];
+                    let read = sock.read(&mut asked).await.unwrap_or(0);
+                    if asked[..read].starts_with(b"POST") {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let answer = format!("HTTP/1.1 {moved} X\r\nlocation: http://{to}/next\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                }
+            });
+            fresh().endpoint_call(&base, weft_core::EndpointMethod::Post, "/order", None).await.expect_err("nobody answers");
+            assert_eq!(posts.load(Ordering::SeqCst), 1, "{moved}");
+        }
+    }
+
+    /// A GET is harmless to send again, so one whose redirect led to an
+    /// address that refused the connection waits and asks once more.
+    #[tokio::test]
+    async fn a_redirected_get_whose_next_address_refuses_is_sent_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let to = held.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut gets = 0;
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut asked = [0u8; 8192];
+                let read = sock.read(&mut asked).await.unwrap_or(0);
+                if !asked[..read].starts_with(b"GET") {
+                    continue;
+                }
+                gets += 1;
+                let answer = if gets == 1 {
+                    format!("HTTP/1.1 302 X\r\nlocation: http://{to}/next\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                } else {
+                    "HTTP/1.1 200 X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()
+                };
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        let answer = fresh().endpoint_call(&base, weft_core::EndpointMethod::Get, "/status", None).await;
+        assert_eq!(answer.expect("asked again"), serde_json::json!({}));
+    }
+
+    /// Two calls that ask the same thing of two projects, or that differ in
+    /// whether they may stop their own run, are two calls. A plain call's
+    /// digest is that of the call alone, as it was before those counted.
+    #[test]
+    fn a_program_call_is_keyed_by_its_project_and_whether_it_stops_itself() {
+        use weft_core::program::{infra::InfraCall, ProgramCall};
+        use weft_core::StopSelf::{Include, Keep};
+        let call = ProgramCall::Infra(InfraCall::Look);
+        let digest = |stop_self, project: Option<u128>| program_call_digest(&call, stop_self, project.map(uuid::Uuid::from_u128)).unwrap();
+        let all = [digest(Keep, None), digest(Include, None), digest(Keep, Some(1)), digest(Keep, Some(2)), digest(Include, Some(1))];
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len(), "{all:?}");
+        let alone = uuid::Uuid::new_v5(&PROGRAM_CALL_CONTENT_NAMESPACE, &serde_json::to_vec(&call).unwrap());
+        assert_eq!(all[0], alone.simple().to_string());
     }
 
     /// A recorded wait #`n` on a timer, ended as `ended`.

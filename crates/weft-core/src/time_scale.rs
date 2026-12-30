@@ -9,7 +9,7 @@
 //! makes a fast install the same system as a normal one, only quicker.
 //!
 //! The factor comes from `WEFT_TIME_SCALE`, set on every process of one
-//! install: `weft daemon start` puts it in the runtime's environment (every
+//! install: `./setup.sh` puts it in the runtime's environment (every
 //! role reads it there), and the local worker runner passes it on to each
 //! worker container, because a worker's heartbeat and the dispatcher's
 //! stale check must agree on it. Unset means `1`, real time; `0.05`

@@ -214,6 +214,62 @@ pub struct StreamReply {
     pub frame: SocketFrame,
 }
 
+/// For a stream whose service numbers its items in the order they come (a
+/// mailbox's UIDs, a log's offsets): how to read where the stream stands
+/// and how to ask for what came after a number. With one, the trigger
+/// keeps its place (the number of the last item it handed on) on its
+/// signal, fires once per item instead of once per unit matching `fire`,
+/// and after a dropped connection asks for what came meanwhile. Each fire
+/// carries `{ "numbering": <text>, "number": <n> }` and is named by the
+/// two, so an item handed over twice starts one durable run.
+///
+/// The first connection of a trigger only records where the stream
+/// stands and fires nothing, so activation means "from now on". If the
+/// service starts numbering afresh (`numbering` reads another value than
+/// the one kept), the numbers kept mean nothing any more: the trigger
+/// keeps running, from where the stream stands then, hands on nothing
+/// older, and says what it may have missed (the log, and its line in
+/// `weft status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamPlace {
+    /// A byte-level regex over the units of the connect dialogue; its
+    /// first group is the name of the numbering the items' numbers belong
+    /// to (IMAP: `\[UIDVALIDITY (\d+)\]`). The last match wins.
+    pub numbering: String,
+    /// A byte-level regex over the units of the connect dialogue; its
+    /// first group is the number the service gives its next item (IMAP:
+    /// `\[UIDNEXT (\d+)\]`). Read at a trigger's first connection, to
+    /// start from there.
+    pub next: String,
+    /// What to send to learn the items after the last one handed on, run
+    /// once the connect dialogue completed and again each time a unit
+    /// matches `fire`: steps like the dialogue's, whose text frames may
+    /// also name `{after}` (the number of the last item handed on) and
+    /// `{from}` (that number plus one). It leaves the stream the way the
+    /// connect dialogue did, since `fire` listens again once it completed.
+    /// The heartbeat waits while it runs.
+    pub ask: Vec<ScriptStep>,
+    /// A byte-level regex over the units received while `ask` runs: a
+    /// unit matching it is the service refusing the ask (IMAP: `^a\d+
+    /// (NO|BAD)`). The connection is dropped with that unit as the
+    /// reason, and the next one asks again from the same place. Without
+    /// it, write each step's `until` so that only a success completes it:
+    /// a refusal that completes a step reads as "nothing new".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_fails: Option<String>,
+    /// A byte-level regex over the units received while `ask` runs; its
+    /// first group is one item's number (IMAP: `^\* \d+ FETCH \(UID
+    /// (\d+)\)`). Numbers at or below the last one handed on are passed
+    /// over.
+    pub item: String,
+}
+
+/// The placeholders an [`StreamPlace::ask`] frame may name beside the
+/// connection's values.
+pub const PLACE_AFTER: &str = "after";
+pub const PLACE_FROM: &str = "from";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamListen {
     /// `host:port`, usually with `{placeholders}` resolved from the
@@ -230,6 +286,27 @@ pub struct StreamListen {
     /// The connect dialogue, run in order on every (re)connect.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub script: Vec<ScriptStep>,
+
+    /// A byte-level regex over the units received while the connect
+    /// dialogue runs: a unit matching it is the service refusing a step
+    /// (IMAP: `^a\d+ (NO|BAD)|^\* BYE`). The connection is dropped with
+    /// that unit as the reason shown on the node, and the next one starts
+    /// the dialogue again. Without it a refused step is never told from a
+    /// slow one: the dialogue waits for its `until`, and a service that
+    /// hangs up after refusing shows only "pipe closed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_fails: Option<String>,
+
+    /// A byte-level regex over the same units: a unit matching it is the
+    /// service refusing the credentials the dialogue signed in with (IMAP:
+    /// a `NO` to the LOGIN that speaks of authentication). The same
+    /// credentials are never sent twice: the connection's are fetched
+    /// again and tried once, and when the service refuses those too (or
+    /// the trigger has no connection to fetch from) the trigger stops,
+    /// with the service's words as the reason. Checked before
+    /// `script_fails`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_refused: Option<String>,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replies: Vec<StreamReply>,
@@ -249,6 +326,11 @@ pub struct StreamListen {
     /// else base64).
     pub fire: String,
 
+    /// Set for a stream that numbers its items: the trigger keeps its
+    /// place and fires once per item ([`StreamPlace`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<StreamPlace>,
+
     /// The connection whose values interpolate the address and
     /// frames. Lifted onto the spec by [`super::to_spec`].
     #[serde(skip)]
@@ -267,13 +349,23 @@ impl StreamListen {
             tls: true,
             framing,
             script: Vec::new(),
+            script_fails: None,
+            credential_refused: None,
             replies: Vec::new(),
             heartbeat: None,
             heartbeat_secs: DEFAULT_HEARTBEAT_SECS,
             fire: fire.into(),
+            place: None,
             access: None,
             filters: Vec::new(),
         }
+    }
+
+    /// Keep the stream's place and fire once per numbered item
+    /// ([`StreamPlace`]).
+    pub fn keeping_place(mut self, place: StreamPlace) -> Self {
+        self.place = Some(place);
+        self
     }
 
     /// Attach the connection whose values the address and frames
@@ -286,6 +378,15 @@ impl StreamListen {
     /// Append one dialogue step.
     pub fn step(mut self, send: SocketFrame, until: impl Into<String>) -> Self {
         self.script.push(ScriptStep { send, until: until.into() });
+        self
+    }
+
+    /// Say what a refused step of the connect dialogue looks like
+    /// (`script_fails`), and which of those refusals is the service
+    /// refusing the credentials (`credential_refused`).
+    pub fn refused_by(mut self, script_fails: impl Into<String>, credential_refused: Option<&str>) -> Self {
+        self.script_fails = Some(script_fails.into());
+        self.credential_refused = credential_refused.map(str::to_string);
         self
     }
 
@@ -304,6 +405,16 @@ fn compiled(pattern: &str, what: &str) -> Result<(), String> {
     regex::bytes::Regex::new(pattern)
         .map(|_| ())
         .map_err(|e| format!("stream_listen {what} pattern does not compile: {e}"))
+}
+
+/// A pattern of a [`StreamPlace`] whose first group is what it reads: it
+/// must compile and have that group.
+fn capturing(pattern: &str, what: &str) -> Result<(), String> {
+    let regex = regex::bytes::Regex::new(pattern).map_err(|e| format!("stream_listen {what} pattern does not compile: {e}"))?;
+    if regex.captures_len() < 2 {
+        return Err(format!("stream_listen {what} pattern needs a group around what it reads, like `(\\d+)`"));
+    }
+    Ok(())
 }
 
 impl Signal for StreamListen {
@@ -331,12 +442,38 @@ impl Signal for StreamListen {
             compiled(&step.until, &format!("script[{i}].until"))?;
             check_frame(&step.send, &format!("stream_listen.script[{i}].send"))?;
         }
+        for (pattern, what) in [(&self.script_fails, "script_fails"), (&self.credential_refused, "credential_refused")] {
+            if let Some(pattern) = pattern {
+                compiled(pattern, what)?;
+                if self.script.is_empty() {
+                    return Err(format!("stream_listen.{what} needs a connect dialogue (`script`): it reads the answers to its steps"));
+                }
+            }
+        }
         for (i, reply) in self.replies.iter().enumerate() {
             compiled(&reply.when, &format!("replies[{i}].when"))?;
             check_frame(&reply.frame, &format!("stream_listen.replies[{i}].frame"))?;
         }
         if let Some(frame) = &self.heartbeat {
             check_frame(frame, "stream_listen.heartbeat")?;
+        }
+        if let Some(place) = &self.place {
+            capturing(&place.numbering, "place.numbering")?;
+            capturing(&place.next, "place.next")?;
+            capturing(&place.item, "place.item")?;
+            if self.script.is_empty() {
+                return Err("stream_listen.place needs a connect dialogue (`script`): its answers are where the stream says how it numbers its items".into());
+            }
+            if place.ask.is_empty() {
+                return Err("stream_listen.place.ask needs at least one step: what to send to learn the items after the last one".into());
+            }
+            for (i, step) in place.ask.iter().enumerate() {
+                compiled(&step.until, &format!("place.ask[{i}].until"))?;
+                check_frame(&step.send, &format!("stream_listen.place.ask[{i}].send"))?;
+            }
+            if let Some(fails) = &place.ask_fails {
+                compiled(fails, "place.ask_fails")?;
+            }
         }
         if self.heartbeat.is_some() && self.heartbeat_secs == 0 {
             return Err(
@@ -463,6 +600,44 @@ mod tests {
         assert!(d.split(&long).is_err());
     }
 
+    /// A place is refused when one of its patterns reads nothing (no
+    /// group) or it has nothing to ask with, and a spec without one
+    /// reads and writes as it always did.
+    #[test]
+    fn a_place_needs_its_groups_and_something_to_ask() {
+        let place = StreamPlace {
+            numbering: r"\[UIDVALIDITY (\d+)\]".into(),
+            next: r"\[UIDNEXT (\d+)\]".into(),
+            ask: vec![ScriptStep { send: SocketFrame::Text { body: "a4 UID FETCH {from}:* (UID)\r\n".into() }, until: "^a4 OK".into() }],
+            ask_fails: Some(r"^a\d+ (NO|BAD)".into()),
+            item: r"^\* \d+ FETCH \(UID (\d+)\)".into(),
+        };
+        let stream = || StreamListen::new("imap.example.com:993", crlf(), r"^\* \d+ EXISTS").step(SocketFrame::Text { body: "a2 SELECT INBOX\r\n".into() }, "^a2 OK");
+        let ok = stream().keeping_place(place.clone());
+        ok.validate().expect("a well-formed place validates");
+        let wire = serde_json::to_value(&ok).unwrap();
+        assert_eq!(serde_json::from_value::<StreamListen>(wire).unwrap().place, Some(place.clone()));
+
+        for (field, set) in [
+            ("place.numbering", (|p: &mut StreamPlace| p.numbering = "UIDVALIDITY".into()) as fn(&mut StreamPlace)),
+            ("place.next", |p| p.next = "UIDNEXT \\d+".into()),
+            ("place.item", |p| p.item = "(unclosed".into()),
+            ("place.ask", |p| p.ask.clear()),
+            ("place.ask[0].until", |p| p.ask[0].until = "[bad".into()),
+            ("place.ask_fails", |p| p.ask_fails = Some("(bad".into())),
+        ] {
+            let mut bad = place.clone();
+            set(&mut bad);
+            let err = stream().keeping_place(bad).validate().unwrap_err();
+            assert!(err.contains(field), "{field}: {err}");
+        }
+        let err = StreamListen::new("imap.example.com:993", crlf(), "x").keeping_place(place.clone()).validate().unwrap_err();
+        assert!(err.contains("needs a connect dialogue"), "{err}");
+
+        let plain = StreamListen::new("imap.example.com:993", crlf(), "x");
+        assert!(serde_json::to_value(&plain).unwrap().get("place").is_none(), "a stream without a place stores none");
+    }
+
     #[test]
     fn validation_refuses_the_silent_never_fires_shapes() {
         let ok = StreamListen::new("imap.example.com:993", crlf(), r"^\* \d+ EXISTS");
@@ -478,6 +653,14 @@ mod tests {
             until: "[bad".into(),
         });
         assert!(bad.validate().unwrap_err().contains("script[0]"));
+
+        // What a refused dialogue looks like is a pattern like the others,
+        // and reads nothing without a dialogue.
+        let signing_in = ok.clone().step(SocketFrame::Text { body: "a1 LOGIN\r\n".into() }, "^a1 OK");
+        signing_in.clone().refused_by(r"^a\d+ (NO|BAD)", Some("^a1 NO")).validate().expect("both patterns compile");
+        assert!(signing_in.clone().refused_by("(bad", None).validate().unwrap_err().contains("script_fails"));
+        assert!(signing_in.refused_by("^a1 NO", Some("(bad")).validate().unwrap_err().contains("credential_refused"));
+        assert!(ok.clone().refused_by("^a1 NO", None).validate().unwrap_err().contains("needs a connect dialogue"));
 
         let mut bad = ok.clone();
         bad.framing = Framing::Delimiter { bytes: String::new() };

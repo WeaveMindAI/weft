@@ -45,7 +45,7 @@ pub async fn run(ctx: Ctx, node_set: weft_core::builds::NodeSet) -> Result<()> {
 /// image, the worker builder base and the standard worker image exist
 /// locally under their content-addressed refs, then optionally push each to
 /// its registry. The release workflow's verb: it runs on every push to the
-/// release branch so a clean checkout's `weft daemon start` pulls its
+/// release branch so a clean checkout's `./setup.sh` pulls its
 /// runtime image instead of compiling it, and a cloud install's worker
 /// images build FROM a ready base. With a suffix, each ref is pushed as
 /// `<ref><suffix>` (one architecture's half; the workflow stitches the bare

@@ -87,6 +87,9 @@ export type DispatcherEvent = { eventId: string } & (
   | { kind: 'node_started'; runId: string; node: string; frames: Frame[]; input: Record<string, ValueRef>; closedPorts: string[]; providedPorts?: string[]; inheritedPorts?: Record<string, string>; inheritedFrom?: string; projectId: string; atUnix: number }
   | { kind: 'node_suspended'; runId: string; node: string; frames: Frame[]; token: string | null; inheritedFrom?: string; projectId: string; atUnix: number }
   | { kind: 'node_resumed'; runId: string; node: string; frames: Frame[]; token: string | null; inheritedFrom?: string; projectId: string; atUnix: number }
+  // A try of the firing failed and its node's `_retry` gives it another:
+  // the firing waits on `token` (a timer) for `waitMs`, then runs again.
+  | { kind: 'node_try_failed'; runId: string; node: string; frames: Frame[]; attempt: number; tries: number; error: string; waitMs: number; token: string; inheritedFrom?: string; projectId: string; atUnix: number }
   // The firing registered a wait that had not ended yet: it waits on
   // `token` from here, whether its worker holds the wait (the firing stays
   // running) or the run pauses on it. A wait answered before it was
@@ -511,6 +514,22 @@ export class RunFollower implements vscode.Disposable {
           atUnix: e.atUnix,
           state: firingStatus(waits),
           frames: e.frames,
+          inheritedFrom: e.inheritedFrom,
+        };
+        this.post({ kind: 'firingEvent', event: firingEvent });
+        break;
+      }
+      case 'node_try_failed': {
+        // The record parks the firing on the wait before its next try,
+        // as a suspension naming a token does.
+        const waits = this.waitsOf(e.node, e.frames);
+        waits.parkedOn = e.token;
+        const firingEvent: NodeFiringEvent = {
+          nodeId: e.node,
+          atUnix: e.atUnix,
+          state: firingStatus(waits),
+          frames: e.frames,
+          retry: { attempt: e.attempt, tries: e.tries, waitMs: e.waitMs, error: e.error, atUnix: e.atUnix },
           inheritedFrom: e.inheritedFrom,
         };
         this.post({ kind: 'firingEvent', event: firingEvent });

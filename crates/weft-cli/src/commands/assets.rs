@@ -73,7 +73,7 @@ async fn resolve_asset_map(
     // deferred ref: named by their content in a program, as the
     // install's build names them, which also stores them.
     if !weft_compiler::file_ref::collect_text_refs(target).is_empty() {
-        let source = MachineTexts { http: weft_core::net::http_client().build()?, client, files };
+        let source = MachineTexts { http: weft_core::net::http_client().build()?.into(), client, files };
         let read = weft_compiler::file_ref::read_texts(target, &source)
             .await
             .map_err(|failed| anyhow::anyhow!("text assets could not be read:\n  {}", failed.join("\n  ")))?;
@@ -101,7 +101,7 @@ pub async fn resolve_project_assets(
 /// a URL fetched whole (a prompt, a JSON shape: small by contract), a
 /// stored file downloaded through the install, a path read from `files`.
 struct MachineTexts<'a> {
-    http: reqwest::Client,
+    http: weft_core::reqwest_middleware::ClientWithMiddleware,
     client: &'a DispatcherClient,
     files: &'a dyn weft_assets::AssetSource,
 }

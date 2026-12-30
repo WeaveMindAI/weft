@@ -329,12 +329,11 @@ pub trait RunStore: Send + Sync {
         run_ids: &[RunId],
     ) -> anyhow::Result<std::collections::HashMap<RunId, RunSummary>>;
 
-    /// Every run of `tenant`'s that starts with `prefix`
-    /// (the first characters of a uuid, as a person types them). At most
-    /// two come back: the caller only needs to know whether the prefix
-    /// names one run, none, or several. Node-test runs never
-    /// match, the way they never list.
-    async fn run_ids_with_prefix(&self, tenant: &str, prefix: &str) -> anyhow::Result<Vec<RunId>>;
+    /// The runs of `tenant`'s that `reference` may mean: how many there
+    /// are (counted up to [`RUNS_NAMED_COUNTED`], [`RunsNamed::total`]),
+    /// and the `shown` newest with when each started (unix seconds).
+    /// Node-test runs never match, the way they never list.
+    async fn runs_named(&self, tenant: &str, reference: &weft_core::run_id::RunRef, shown: usize) -> anyhow::Result<RunsNamed>;
 
     /// Every run of `project_id` going right now (queued for a worker, or
     /// being driven), each with its phase (a run, or the setup an `infra
@@ -653,6 +652,10 @@ pub struct SignalRegistration {
     /// Whether the signal keeps a connection open between fires, as the
     /// listener's `/prepare` decided: a holder holds it.
     pub holds: bool,
+    /// Whether, while no holder has it, the listener wakes it when its
+    /// queue that had been full gets room, as its `/prepare` said: who
+    /// the dispatcher has ask the source again (`crate::parked_drain`).
+    pub wakes_for_room: bool,
     /// Which registration the row is (the `signal.generation` column),
     /// read back: every write of a registration moves it to a number never
     /// used before, so the value a registration carries into a write is
@@ -1256,6 +1259,25 @@ impl LogEntry {
                 written_at_ms: Self::end_of_second_ms(*at_unix),
                 seq: None,
             },
+            // A failed try another follows (`_retry`): a warning, since
+            // the node has not failed yet.
+            RunEvent::NodeTryFailed { node_id, frames, attempt, tries, error, wait_ms, at_unix, .. } => LogEntry {
+                inherited_from: None,
+                at_unix: *at_unix,
+                level: "warn".into(),
+                node: Some(node_id.clone()),
+                frames: frames.clone(),
+                message: weft_core::retry::waiting_line(&weft_core::retry::FailedTry {
+                    attempt: *attempt,
+                    tries: *tries,
+                    error: error.clone(),
+                    wait_ms: *wait_ms,
+                    at_unix: *at_unix,
+                    calls: Vec::new(),
+                }),
+                written_at_ms: Self::end_of_second_ms(*at_unix),
+                seq: None,
+            },
             RunEvent::NodeCancelled { node_id, frames, reason, at_unix, .. } => LogEntry {
                 inherited_from: None,
                 at_unix: *at_unix,
@@ -1297,6 +1319,7 @@ impl LogEntry {
     pub const KINDS: &'static [&'static str] = &[
         "log_line",
         "node_failed",
+        "node_try_failed",
         "node_cancelled",
         "run_failed",
         "run_cancelled",
@@ -1367,6 +1390,21 @@ mod bake_tests {
     }
 }
 
+/// How many runs [`RunStore::runs_named`] counts under one reference
+/// before it stops: a short reference covers weeks of runs, and nobody
+/// reads past "more than a thousand".
+pub const RUNS_NAMED_COUNTED: u64 = 1000;
+
+/// What [`RunStore::runs_named`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsNamed {
+    /// The runs the reference may mean, counted up to one past
+    /// [`RUNS_NAMED_COUNTED`]: that one more says there are more.
+    pub total: u64,
+    /// The newest of them, each with its start (unix seconds).
+    pub newest: Vec<(RunId, u64)>,
+}
+
 #[cfg(test)]
 mod log_entry_tests {
     use super::LogEntry;
@@ -1392,6 +1430,18 @@ mod log_entry_tests {
                 error: "boom".into(),
                 at_unix: 2,
                 gave_up_wait: false,
+            },
+            RunEvent::NodeTryFailed {
+                run_id,
+                node_id: "llm".into(),
+                frames: Default::default(),
+                attempt: 1,
+                tries: 4,
+                error: "busy".into(),
+                wait_ms: 1_000,
+                token: "t".into(),
+                at_unix: 2,
+                calls: vec![],
             },
             RunEvent::NodeCancelled {
                 run_id,
@@ -1419,13 +1469,15 @@ mod log_entry_tests {
     fn failures_project_to_log_lines() {
         let events = sample_events();
         let lines: Vec<LogEntry> = events.iter().filter_map(LogEntry::from_event).collect();
-        assert_eq!(lines.len(), 5, "five log-worthy events: {lines:?}");
+        assert_eq!(lines.len(), 6, "six log-worthy events: {lines:?}");
         assert_eq!((lines[0].level.as_str(), lines[0].node.as_deref()), ("info", Some("greet")));
         assert_eq!((lines[1].level.as_str(), lines[1].node.as_deref()), ("error", Some("llm")));
         assert!(lines[1].message.contains("boom"), "{}", lines[1].message);
-        assert_eq!(lines[2].level, "warn");
-        assert_eq!((lines[3].level.as_str(), lines[3].node.as_deref()), ("error", None));
-        assert!(lines[4].message.contains("by hand"), "{}", lines[4].message);
+        // A failed try another follows is a warning: the node has not failed.
+        assert_eq!((lines[2].level.as_str(), lines[2].message.as_str()), ("warn", "try 1 of 4 failed, next try in 1 s: busy"));
+        assert_eq!(lines[3].level, "warn");
+        assert_eq!((lines[4].level.as_str(), lines[4].node.as_deref()), ("error", None));
+        assert!(lines[5].message.contains("by hand"), "{}", lines[5].message);
     }
 
     /// Every kind in `KINDS` has a sample here and projects: the
@@ -1494,5 +1546,54 @@ mod log_entry_tests {
         let messages: Vec<&str> = read.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(messages, ["c 0", "a 0", "b 0", "a 1", "node failed: boom"]);
         assert_eq!(read[0].written_at_ms, LogEntry::end_of_second_ms(9));
+    }
+}
+
+#[cfg(test)]
+mod cancel_call_tests {
+    use super::SignalRegistration;
+
+    /// The last call of a cancelled wait goes to the listener with the
+    /// connection it signs in through and the private hosts it may reach, as
+    /// the wait's row kept them.
+    #[test]
+    fn a_waits_last_call_carries_what_its_row_kept() {
+        let mut spec = weft_core::primitive::SignalSpec::of_kind("poll_endpoint", serde_json::json!({}));
+        spec.access = Some(weft_core::primitive::AccessRef { id: "a1".into(), service: "jobs".into(), required_values: Vec::new() });
+        spec.on_cancel = Some(weft_core::signal::CancelCall::delete("http://10.0.0.5:8080/jobs/1".to_string()));
+        spec.private_hosts = vec!["10.0.0.5:8080".into()];
+        let wait = SignalRegistration {
+            instance: Some("user-42".parse().unwrap()),
+            activation_trigger: None,
+            source_version: None,
+            setup_run_id: None,
+            program: None,
+            token: "wait".into(),
+            tenant_id: "tenant-a".into(),
+            project_id: uuid::Uuid::nil(),
+            run_id: None,
+            node_id: "jobs".into(),
+            is_resume: true,
+            spec_json: serde_json::to_string(&spec).unwrap(),
+            access_id: Some("a1".into()),
+            consumer_kind: None,
+            tags: Vec::new(),
+            port_snapshot: None,
+            consumer_payload: None,
+            surface_kind: "task_callback".into(),
+            mount_path: None,
+            mount_methods: Vec::new(),
+            auth_kind: "none".into(),
+            auth_config: None,
+            kind_state: serde_json::json!({}),
+            kind_state_seq: 0,
+            holds: false,
+            wakes_for_room: false,
+            generation: 0,
+        };
+        let call = wait.cancel_call().unwrap().expect("the wait carries a last call");
+        assert_eq!(call.private_hosts, spec.private_hosts);
+        assert_eq!(call.access, spec.access);
+        assert_eq!(call.for_instance.map(|scope| scope.instance), wait.instance);
     }
 }

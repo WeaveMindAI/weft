@@ -19,11 +19,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use weft_broker_client::BrokerSignalClient;
 use weft_core::door_fire::{DoorFire, Fired, WaitsOn};
-use weft_core::signal::listener_protocol::ProcessTarget;
 use weft_task_wire::tasks::NewTask;
 use weft_task_wire::{TaskKind, TaskStoreClient};
 
@@ -71,8 +69,12 @@ impl WorkerDoors for HttpWorkerDoors {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivered {
     /// Handed over: a run, a parked fire, an answer queued, or dropped by
-    /// the worker for a reason of its own (logged there).
+    /// the worker because its trigger takes no work or is gone (logged
+    /// there).
     Taken,
+    /// Not taken: the event had to wait and its trigger's queue of
+    /// waiting events is full. The kind still has it.
+    NoRoom,
     /// This copy no longer holds the signal: another holder took it.
     NotHeld,
 }
@@ -156,26 +158,43 @@ impl FireSignalSink {
                 body: format!("no signal is registered under {token}"),
             }));
         };
-        // The kind's own work on the event, done once here: the dispatcher
-        // hands what it made over without asking again.
-        let processed = crate::kinds::process_in(&self.registry, &self.signals, token, payload).await?;
-        let payload = match processed.target.for_signal(token, target.is_resume)? {
-            ProcessTarget::Drop { reason } => {
-                tracing::debug!(target: "weft_listener::fire_sink", %token, ?reason, "the kind dropped the event");
-                return Ok(Delivered::Taken);
-            }
-            ProcessTarget::Resume { run_id } => {
-                return self.enqueue_answer(token, tenant_id, held_by, run_id, processed.value, fire_id).await;
-            }
-            ProcessTarget::Entry => processed.value,
-        };
+        // The row says what the event is: an answer to the run that waits
+        // on it, or an entry's event.
+        if target.is_resume {
+            // No wait is stored without its run (a check on the row).
+            let run_id = target.run_id.ok_or_else(|| anyhow::anyhow!("the wait {token} names no run"))?;
+            return self.enqueue_answer(token, tenant_id, held_by, run_id, payload, fire_id).await;
+        }
         let fire = DoorFire { token: token.to_string(), fire_id, payload, caller: None, held_by: held_by.map(str::to_string), attempts: 0, released: false };
         let (unreached, on) = match (to, target.address.as_deref()) {
             (HandTo::Queue { why }, _) => (why.to_string(), WaitsOn::Room),
             (HandTo::Worker, None) => ("its project serves no address now".to_string(), WaitsOn::Failure),
             (HandTo::Worker, Some(address)) => match self.doors.fire(target.project_id, address, &fire).await {
                 Ok(Fired::NotHeld) => return Ok(Delivered::NotHeld),
-                Ok(_) => return Ok(Delivered::Taken),
+                Ok(Fired::QueueFull { reason }) => {
+                    tracing::warn!(target: "weft_listener::fire_sink", %token, %reason, "an event had to wait and its trigger's queue is full; it is not taken");
+                    return Ok(Delivered::NoRoom);
+                }
+                // Another hand-over of this event is at the worker's door
+                // and has not said what became of it: this one did not
+                // hand it over, and queueing it would put it behind what
+                // came after.
+                Ok(Fired::BeingTaken) => anyhow::bail!("another hand-over of this event to its worker has not ended yet"),
+                // Said, since nothing else shows it: the event starts no run
+                // because one was started under its name before. That is an
+                // event handed over twice, or two events a source gave the
+                // same name (an id it reused for the same words).
+                Ok(Fired::AlreadyBorn) => {
+                    tracing::info!(
+                        target: "weft_listener::fire_sink", %token, %fire_id,
+                        "an event was taken for one already handed over (same name), so it starts no second run"
+                    );
+                    return Ok(Delivered::Taken);
+                }
+                Ok(Fired::Started { .. } | Fired::Parked { .. } | Fired::Dropped { .. }) => return Ok(Delivered::Taken),
+                // Only a caller is refused, and an event a listener
+                // picked up has none.
+                Ok(Fired::Refused { reason, .. }) => anyhow::bail!("the worker refused an event nobody called: {reason}"),
                 Err(e) => (format!("{e:#}"), weft_platform_traits::event_waits_on(&e)),
             },
         };
@@ -183,7 +202,7 @@ impl FireSignalSink {
     }
 
     /// Put an entry's event whose worker could not be reached in its
-    /// trigger's queue, already processed, so the install hands it to the
+    /// trigger's queue, so the install hands it to the
     /// worker once it is back (`weft_task_store::parked_fires`). Its id is
     /// the fire's: if the worker did take it before the call failed, handing
     /// it over again finds the run already born. What it waits `on` is the
@@ -210,7 +229,8 @@ impl FireSignalSink {
                 tracing::info!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event was not handed to its worker; it waits in its trigger's queue");
             }
             DoorParked::QueueFull => {
-                tracing::warn!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event was not handed to its worker and its trigger's queue is full; the event is dropped");
+                tracing::warn!(target: "weft_listener::fire_sink", %token, reason = %unreached, "an event was not handed to its worker and its trigger's queue is full; it is not taken");
+                return Ok(Delivered::NoRoom);
             }
             DoorParked::Gone | DoorParked::TakesNoWork => {
                 tracing::info!(target: "weft_listener::fire_sink", %token, "an event's trigger takes no work any more; the event is dropped");
@@ -262,6 +282,13 @@ impl FireSignalSink {
         Ok(self.signals.get_held(token).await?.map(|row| crate::kinds::RowState { state: row.kind_state, seq: row.kind_state_seq }))
     }
 
+    /// Write on registration `generation` of signal `token` that its
+    /// trigger may have missed something, and why
+    /// ([`crate::event_context::FireContext::may_have_missed`]).
+    pub async fn missed(&self, token: &str, generation: i64, why: &str) -> Result<()> {
+        self.signals.missed(&weft_broker_client::protocol::SignalMissedRequest { token: token.to_string(), generation, why: why.to_string() }).await
+    }
+
     /// Give up registration `generation` of signal `token` for good: the
     /// row says why (and lets go of its holder), and whatever runs under
     /// the token here stops, keeping none of the credentials it connected
@@ -297,16 +324,8 @@ impl FireSignalSink {
 /// moment), so a re-fire of it is born once; a fresh one for an event that
 /// carries no name of its own, whose every delivery is its own event.
 fn fire_id(token: &str, identity: FireIdentity<'_>) -> uuid::Uuid {
-    /// Namespace of named events' ids: generated once and frozen.
-    const NAMED: uuid::Uuid = uuid::Uuid::from_u128(0x6f1d_2a77_93b4_4c0e_8a52_3e1f_9d0c_b7a4);
     match identity {
-        FireIdentity::Named(name) => {
-            let mut h = Sha256::new();
-            h.update(token.as_bytes());
-            h.update(b"\0name\0");
-            h.update(name.as_bytes());
-            uuid::Uuid::new_v5(&NAMED, &h.finalize())
-        }
+        FireIdentity::Named(name) => weft_core::door_fire::fire_named(token, name),
         // Distinct events with identical payloads are distinct fires.
         FireIdentity::Payload => uuid::Uuid::new_v4(),
     }

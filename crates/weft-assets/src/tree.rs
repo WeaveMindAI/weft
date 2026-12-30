@@ -102,14 +102,21 @@ fn walk(root: &Path, dir: &Path, out: &mut Walked) -> Result<()> {
             //
             // A link anywhere else is nobody's business here, and most
             // links in a project are exactly that: a symlinked `README.md`
-            // or `docker-compose.yml` at the root is ordinary, and no
-            // version would ever take it. So the question asked matches
-            // what the link IS. `path.is_dir()` follows the link, which is
-            // safe to ASK (it recurses nothing) and is the only way to know
-            // which of the two questions applies.
-            let refuse = if path.is_dir() { !prunes_whole_tree(&rel) } else { covers(&rel) };
+            // or `docker-compose.yml` at the root is ordinary, and so are
+            // the folder links a frontend or a phone app beside the
+            // program is full of (pnpm, Flutter and Xcode outputs). No
+            // version would take them. So a link is refused when a version
+            // would take the link itself, or, for a link to a folder, when
+            // it sits where a version takes everything (`prompts/`,
+            // `nodes/`...). A folder link elsewhere is passed over without
+            // being followed: only a `.weft` file could be behind it, and a
+            // program naming one through the link is refused by the
+            // compiler, here as in the build (`FileReader::resolve_and_read`).
+            // `path.is_dir()` follows the link, which is safe to ASK (it
+            // recurses nothing).
+            let refuse = covers(&rel) || (path.is_dir() && takes_whole(&rel));
             if refuse {
-                bail!("{}", symlink_refusal(&rel));
+                bail!("{}", weft_core::project::coverage::symlink_refusal(&rel));
             }
         } else if covers(&rel) {
             out.files.push(rel);
@@ -118,25 +125,6 @@ fn walk(root: &Path, dir: &Path, out: &mut Walked) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// What a person reads when a version would have to take the link at
-/// `rel`. The standard library's folder has a command that makes it real
-/// files, so that one is named; any other link is the person's to replace.
-fn symlink_refusal(rel: &str) -> String {
-    let why = format!(
-        "'{rel}' is a symlink, and a version is the files themselves: a link can point out of \
-         the project or back at a folder above it, and switching back would write through it."
-    );
-    if weft_core::project::coverage::is_base_catalog(rel) {
-        format!(
-            "{why} Run `weft catalog update` in this project: it removes the link and copies \
-             the installed weft's standard library there as real files (what the link points \
-             at is left as it is, and is not what gets copied)"
-        )
-    } else {
-        format!("{why} Replace it with the file, or move it out of the project")
-    }
 }
 
 /// Whether the directory at `dir` is Cargo's build output: a `target/`
@@ -162,6 +150,13 @@ pub fn walk_takes(root: &Path, rel: &str) -> bool {
         dir.push(part);
         !is_cargo_output(&dir)
     })
+}
+
+/// Whether a version takes every file of the DIRECTORY at `rel`, whatever
+/// the file is called: it is, or is inside, one of the folders the rule
+/// names whole. Asked of `covers`, like [`prunes_whole_tree`].
+fn takes_whole(rel: &str) -> bool {
+    covers(&format!("{rel}/x"))
 }
 
 /// Whether a DIRECTORY holds nothing a version covers, so the walk can
@@ -468,7 +463,19 @@ mod tests {
             std::os::unix::fs::symlink(root.join("weft.toml"), root.join("README.md")).expect("symlink");
             std::fs::create_dir_all(root.join("docs")).expect("mkdir");
             std::os::unix::fs::symlink(root.join("weft.toml"), root.join("docs/notes.txt")).expect("symlink");
-            covered_paths(root).expect("a link a version would not take is passed over");
+            // A folder link outside the folders a version takes whole (a
+            // phone app's build output beside the program) is passed over
+            // without being followed, even one that loops back to the root.
+            std::fs::create_dir_all(root.join("phone/ios/.symlinks")).expect("mkdir");
+            std::os::unix::fs::symlink(root, root.join("phone/ios/.symlinks/plugins")).expect("symlink");
+            std::os::unix::fs::symlink(root.join("prompts"), root.join("linked")).expect("symlink");
+            let walked = covered_paths(root).expect("a link a version would not take is passed over");
+            assert_eq!(walked, ["prompts/real.txt", "weft.toml"], "nothing behind a link is taken");
+            // A link a version would take itself is refused, folder or not.
+            std::os::unix::fs::symlink(root.join("prompts"), root.join("phone/flows.weft")).expect("symlink");
+            let err = covered_paths(root).expect_err("a link named like a program file is refused");
+            assert!(err.to_string().contains("phone/flows.weft"), "{err}");
+            std::fs::remove_file(root.join("phone/flows.weft")).expect("remove the link");
 
             std::os::unix::fs::symlink(root, root.join("prompts/loop")).expect("symlink");
             let err = covered_paths(root).expect_err("a symlink is refused");

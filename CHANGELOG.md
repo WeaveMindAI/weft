@@ -4,6 +4,319 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## 2026-12-30 (0.2.300)
+
+**What you need to do:**
+
+**If a program calls a private address it does not write, list the address in
+its `weft.toml`.** A private address is your own machine (`localhost`) or a
+private network (`192.168.x`, `10.x`, `nas.local`). A node or a trigger now calls
+one only in these cases:
+
+- the program writes it as a whole value, like
+  `HttpRequest { url: "http://localhost:8080/items" }`
+- it is the program's own infrastructure
+- you typed it into a connection of your own
+- `weft.toml` lists it:
+
+```toml
+[network]
+private_hosts = ["localhost:11434"]
+```
+
+So an address that comes from a webhook, a model, a value given to `weft run`,
+or a visitor of your program is refused until you list it, and the error gives
+the line to add. `weft maintenance off` builds your projects again, which opens
+the addresses they write. If it says a project has nothing stored to build again
+from, run `weft resync` in its folder.
+
+An open address is open to the whole program, so a visitor who can type an
+address into it can reach that one too. If your program does both, go and read
+[an open address is open to your visitors
+too](docs/src/nodes/ctx.md#an-open-address-is-open-to-your-visitors-too).
+
+**If you filled `private_hosts` in `deploy/terraform/gcp/variables.tf` for your
+triggers, copy those hosts into the program's `weft.toml`.** That list came with
+6abc38d3 and now covers only what weft calls to connect an account: signing in,
+renewing, testing a key, a picker's list, asking a provider for its events. What
+your nodes and triggers call follows the program. For the whole rule, go and read
+[services on a private
+network](docs/src/running/cloud.md#services-on-a-private-network).
+
+**What breaks after this update:**
+
+**A program's calls no longer go through a proxy.** If `HTTPS_PROXY` was set for
+your workers, their calls now go straight to the address. weft's own calls still
+use the proxy.
+
+**`InstanceCosts` reads at most 200 records at a time.** If more calls match and
+you wired `records`, the node fails instead of handing you part of them. Set
+`limit` and wire `next` into `after` to read page by page. `totalUsd`,
+`unpricedCalls` and the new `count` always cover every matching call. If you call
+`ctx.costs()` in a node of your own, `list` now takes that limit too.
+
+**What is new:**
+
+**`PostgresExecuteQuery` runs whole SQL files**: `files: [@file("schema.sql")]`,
+in one transaction unless you set `transaction` to `per_statement`.
+
+**The Mistral document node takes a `model`**, if you want to keep one version
+and its price.
+
+**For node authors:**
+
+- A connection can have a field that is a dropdown (`options`), fields traded for
+  a token that weft keeps fresh, and a tenant in its sign-in addresses. For all
+  three, go and read `docs/src/connections/declaring-a-service.md`.
+- A `verify` block can carry the provider's own example request
+  (`verifyExamples`). weft checks it when it loads the node.
+- A test can answer by host, by body or call after call, and it refuses a private
+  address the way a run does. If your node connects with a library of its own,
+  ask the connection for the address first (`conn.addresses`,
+  `conn.tls_connect`). For both, go and read `docs/src/nodes/testing.md` and
+  `docs/src/nodes/ctx.md`.
+
+## 2026-12-30 (0.2.299)
+
+**What is new:**
+
+**A node can be tried again when a service is busy.** Write `_retry` on it:
+
+```weft
+answer = LlmInference { prompt: "Name a fruit.", _retry: 3 }
+```
+
+If the service turns the call away (a rate limit, a 503), weft waits a little
+longer each time and runs the node again, up to three more times here. The run
+is paused while it waits.
+
+If you write `_retry` on a node that sends, charges or creates something, you
+accept that it may, rarely, happen twice: a service that answers 503 may have
+carried out the first request before it went down. For which failures are tried
+again, go and read [trying a node again](docs/src/language/retries.md).
+
+**If you wrote a node with a library of its own that can reach outside** (an
+HTTP client, a database driver), the compiler asks for one line in its
+`metadata.json` before it takes `_retry` on it. For which line, go and read
+[what your own library
+does](docs/src/nodes/values-and-emission.md#what-your-own-library-does).
+
+## 2026-12-30 (0.2.298)
+
+**What breaks after this update:**
+
+**`ReceiveEmail` now fires once for each mail, and its `count` and `messages`
+outputs are gone.** It used to fire when the server said "something arrived"
+and hand the run a list. Now each mail starts its own run and comes out on
+`from`, `to`, `subject`, `body` and `messageId`. To move a project to the new
+node, run `weft catalog update` in its folder after `weft maintenance off` (it
+replaces `nodes/base_catalog/`, so any edit you made in there goes). If your
+program reads `count` or `messages`, change it to read those outputs. Then run
+`weft resync`.
+
+**`ReceiveEmail` no longer marks mail as read, and no longer starts on mail
+that was already there.** It used to mark every mail it read, even the ones
+your filters rejected. If you want mail marked, set the new `markRead` input
+to true: it marks the mails that pass the filters. Unread mail that was in the
+inbox before you activated the trigger used to come along the first time
+something arrived. Now it never starts a run.
+
+**`ReceiveEmail` cuts a long body, like the Gmail nodes.** One wire carries
+100 KB, so a long mail used to fail its run. `body` is now cut at
+`maxBodyChars` (50,000 by default) and the new `bodyTruncated` output says
+when. `from`, `to` and `subject` carry at most 20,000 characters, and `to` is
+cut after a whole address. The filters still read the whole header, and the
+whole mail stays in the mailbox. If a program needs more of the body, raise
+`maxBodyChars`.
+
+**What gets better:**
+
+**An event that finds its trigger's queue full is no longer lost while its
+sender is told it was taken.** A trigger's queue holds 1000 events. Past that,
+a provider, or whoever submits a form, gets a `503` asking them to send it
+again. A polled feed, a watched folder, a mailbox and an event stream whose
+events carry an `id` stay where they were, and are asked for the event again
+as soon as the queue has room, once each time room appears.
+When the source cannot be asked again (a WebSocket message, a stream event
+with no `id`), the listener's log says the event is lost. To read that log, run
+`weft daemon logs` on your machine; on a cloud install, open the logs of the
+worker pool `weft-holder` in the Cloud Run console.
+
+**A provider's push no longer waits for a worker that is asleep.** Slack
+gives up on a push after 3 seconds and sends it again, and a worker takes
+longer than that to start. weft now waits at most 2 seconds for the workers
+before it answers. Every trigger the push feeds is offered it at the same
+time, and an event whose worker has not answered in time waits in the
+trigger's queue while the same offer carries on. One slow trigger no longer
+holds back the others.
+
+**A push the provider sends twice starts one run on a `durable` trigger.**
+Slack's messages, reactions and files and Google Drive's changes are told
+apart by the provider's own event id (`eventId` in the events recipe). Any
+other push, a Slack button click included, counts as the same event only if it
+says exactly the same and arrives in the same five minutes of the clock.
+
+**If a Slack trigger should watch a private channel**, the Slack app has to
+subscribe to the `message.groups` event, on top of `message.channels`, and be
+reinstalled to the workspace. Slack gives no error without it: the messages just
+never arrive. The setup text and the node now say so.
+
+**`weft connect --forget` works in the folder of a project you removed or never
+ran.** It used to refuse, saying it could not tell which nodes use the
+connection.
+
+**A trigger on an event stream gets back what it missed while its connection
+was down**, if the source keeps its events: weft sends `Last-Event-ID` when it
+connects again. The WhatsApp bridge now keeps its last 1000 events for this. To
+get that in a project whose bridge is running, run `weft catalog update`,
+`weft resync` and then `weft infra upgrade` in its folder. The upgrade
+restarts the bridge on its new image and keeps its disk, so you do not pair
+the phone again. If the bridge is stopped, run `weft infra start` instead of
+the upgrade.
+
+**`ReceiveEmail` remembers the last mail it handed on.** Mail that arrives
+while the connection is down fires once it is back, and so does mail you
+opened on another device first.
+
+**`ReceiveEmail` and `SendEmail` no longer sign in once per run.** Mail
+servers allow few connections per account (Gmail allows 15 over IMAP), and a
+burst of mail used to open one for every run. The runs of a worker now share
+up to 3 signed-in connections per mailbox and give each back as soon as they
+are done with it. `SendEmail` asks a connection that sat unused whether it is
+still there before it hands a mail over, and never hands one over twice: if
+the connection breaks while a mail is going out, the run fails and says the
+mail may have been sent.
+
+**`ReceiveEmail` says what the mail server answered.** If the server refuses to
+send a mail, the run fails with its answer. If it refuses to mark a mail read,
+the mail is still handed on, and the run logs a warning saying it is still
+unread and why.
+
+**A trigger whose saved place stops meaning anything keeps running.** When the
+place a polled feed or a watched folder had kept could not be read, the
+trigger used to stop. It now goes on from what arrives from that moment, hands
+on nothing older, and `weft status` says on its line when that happened and
+that events may have been missed. A mailbox whose server numbers the inbox
+afresh does the same. For an event stream, that line says when its source did
+not send a missed event again.
+
+**A mailbox that refuses the password stops the trigger and says why.** It
+used to show "connected", then "pipe closed", and sign in again with the same
+password for ever. Now the node shows what the server answered. Reconnect the
+connection with the right password, and the trigger comes back by itself.
+
+**An event from a shared socket starts one run, even when handing it over is
+cut short.** When several triggers listen on one connection (Slack's socket,
+for example) and the handing over of an event was interrupted, the next try
+counted as a new event and could start a second run.
+
+**Queued events are no longer left waiting after what they waited on came
+back.** When infra came back, or a trigger was activated again, while a
+dispatcher was handing over the first event of a queue, the events behind it
+could stay stopped until the next such change.
+
+**For node authors:** a `StreamListen` can keep its place in a stream that
+numbers its items (`keeping_place`), and say what a refused sign-in looks
+like (`refused_by`). For both, and for what a trigger does when its place
+stops meaning anything, go and read `docs/src/nodes/triggers.md`. A node whose
+service allows few connections per account borrows them from a pool: go and
+read "Sharing something between runs" in `docs/src/nodes/ctx.md`. A pooled
+item now goes back to its pool only from a body that ran to its end or
+dropped it itself: a body stopped part way, or one that panicked, may have
+left it half used, so weft lets it go. If your node can return an error with a
+pooled item half used, call `lease.discard()` first: weft cannot see that one.
+
+## 2026-12-30 (0.2.297)
+
+**What breaks after this update:**
+
+**On your own machine, a run left going through this update may be cut, this
+one time.** weft now moves a project's address from one worker to the next
+without stopping either, but a worker started by the weft you have now does
+not know how. When its project's address is set up again, that worker is told
+to stop and is killed 10 seconds later. A durable run that can pause carries
+on in the new worker. A run that cannot pause ends. If you run `weft
+maintenance on` before you update, it waits for your runs to finish, and
+nothing is cut.
+
+**On a Mac, run `weft daemon stop` before this update**, after `weft
+maintenance on`. weft recognizes the processes it started by when they
+started, and it used to write that down in your Mac's own time zone. It now
+writes it in UTC, so a worker still running from before the update would be
+taken for another program and left running.
+
+**`weft daemon start` no longer installs anything.** It starts weft exactly as
+your last `./setup.sh` left it, so it is safe to run whenever weft is down. Run
+`./setup.sh` once for this update before you use it. If you passed it
+`--rebuild`, `--public-url` or `--no-public-url`, pass those to `./setup.sh`
+now. `weft daemon restart` stops weft and starts it again the same way.
+
+**Run ids are printed longer**, as `0195a3b2-7c4d-7a1f` where it was the first
+eight characters. Any start of an id, from four characters on, still names a run
+when only one matches.
+
+**What is new:**
+
+- If the bucket refused to delete some stored files (`weft status` names them),
+  `weft files retry-removals` tries them again.
+- If you want to know whether a run with `--seed` could start, add `--check`: it
+  checks the seeded run and starts nothing.
+
+## 2026-12-30 (6abc38d3)
+
+**What you need to do:**
+
+**If your program has instances on a cloud install, and they connect accounts
+to a service on a private network, fill in `private_hosts` before you update.**
+It is a new list in `deploy/terraform/gcp/variables.tf`, of the hosts spelled
+the way your instances type them:
+
+```hcl
+default = ["idp.corp.example", "10.0.0.5:8443"]
+```
+
+weft now calls a private address with an instance's connection only when you
+wrote the address in your program or put its host in that list. If a host is
+missing, these stop for the instances that use it:
+
+- signing in there, and renewing a sign-in they already have
+- the events the service sends them
+- runs that were already waiting on it when you updated
+- triggers that listen to it. The ones at an address you wrote come back once
+  their project is built again, which `weft maintenance off` does
+
+A token server on a private network needs listing even when you wrote its
+address in the recipe. For the other addresses of yours that do, go and read
+[services on a private
+network](docs/src/running/cloud.md#services-on-a-private-network). Your own
+connections, and installs on your own machine, need nothing. If you are not
+sure what to list, ask us on [Discord](https://discord.com/invite/FGwNu6mDkU).
+
+If you update first, the refusal says "weft did not call '...'" and the
+install's log names the entry to add. Add it and run the install workflow
+again: nobody has to connect again for their triggers to work.
+
+**If a program of yours has instances and was built long ago, run `weft build`
+in its folder.** An instance now connects with the sign-in recipe of the program
+your install built. A program built before weft kept recipes has none, and
+connecting an account to it is refused with a message that says to build it
+again.
+
+**What breaks after this update:**
+
+**An instance connects only to the services your program asks it for.** Those
+are the connection fields you wrote `@instance_filled` on. Connecting to any
+other service is refused, naming the service.
+
+**weft never calls a link-local address or a cloud's metadata service** to
+connect an account or to watch for a trigger. That holds on every install,
+listed or not.
+
+**On a cloud install with a proxy set, the calls weft makes with an instance's
+connection go direct.** If `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set for
+weft's services, they still use it for your own connections, and the log says so
+when they start.
+
 ## 2026-12-29 (0.2.296)
 
 **What you need to do:**

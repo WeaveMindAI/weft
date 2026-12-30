@@ -92,6 +92,7 @@ fn validate_scoped(
     check_shared_trigger_runs(project, &mut d);
     check_instance_filled(project, &mut d);
     check_run_settings(project, &mut d);
+    check_retry(project, catalog, &mut d);
     d
 }
 
@@ -111,6 +112,82 @@ fn check_run_settings(project: &ProjectDefinition, d: &mut Vec<Diagnostic>) {
         if let Err(refused) = weft_core::run_settings::RunSettings::from_node_fields(&config) {
             cfg_push(d, node, refused.field, Severity::Error, "run-settings", format!("'{}': {refused}", author_name(node)));
         }
+    }
+}
+
+/// retry-refused / retry-wired: `_retry` runs a node's body again after a
+/// failure that may pass by itself, so it is refused where a second run
+/// is never right, each with what to do instead: a trigger (its setup is
+/// not a call that fails for a moment, and its fires are the run's
+/// start), an infra node (its provisioning is applied by the install,
+/// which already waits for it), a node that answers its run's caller (an
+/// answer partly sent cannot be sent again), a node whose metadata says
+/// it calls no service (`pure`), so nothing it fails on is a service busy
+/// for a moment, and a node with a library of its own that can reach
+/// outside, until its metadata says that what it does there is declared
+/// (`declaresOutsideWork`) or safe to do twice (`safeToRepeat`): weft does
+/// not see it, so it could do it twice.
+/// `_retry` is written on the node, never wired: how often to try is
+/// part of the program, not a value a run computes.
+// SYNC: which nodes take `_retry` <-> packages/weft-graph/src/webview/lib/node-retry.ts takesRetry
+fn check_retry(project: &ProjectDefinition, catalog: &dyn MetadataCatalog, d: &mut Vec<Diagnostic>) {
+    let key = weft_core::retry::CONFIG_KEY;
+    for edge in project.edges.iter().filter(|e| e.target_handle.as_deref() == Some(key)) {
+        let Some(node) = project.nodes.iter().find(|n| n.id == edge.target) else { continue };
+        // On the line that wires it, where there is one.
+        let (file, span) = match edge.span {
+            Some(span) => (edge.source_file.as_deref(), span),
+            None => (node.source_file.as_deref(), node.header_span_or_default()),
+        };
+        push(
+            d,
+            &[node.part()],
+            file,
+            span,
+            Severity::Error,
+            "retry-wired",
+            format!(
+                "`{key}` of '{}' is wired, and it is written, never wired: how many times a node is tried again is \
+                 part of the program. Write it in the node's braces (`{key}: 3`)",
+                author_name(node)
+            ),
+        );
+    }
+    for node in project.nodes.iter().filter(|n| n.config.get(key).is_some()) {
+        let why = if node.features.is_trigger {
+            "it is a trigger: setting one up is not a call that fails for a moment, and a fire that failed is a \
+             run to start again, not a node. Put `_retry` on the nodes the trigger starts"
+                .to_string()
+        } else if node.requires_infra {
+            "it is an infra node: the install applies its infrastructure and already waits for it to come up. \
+             Put `_retry` on the nodes that call it"
+                .to_string()
+        } else if node.features.answers_caller.is_some() {
+            "it answers its run's caller, and an answer partly sent cannot be sent again. Put `_retry` on the \
+             node that makes the call that can fail, before this one"
+                .to_string()
+        } else if node.features.pure {
+            "its metadata.json says it calls no service (`features.pure`), so it has no failure that passes by \
+             itself. Remove `_retry` here; if it does call one, its author removes `pure`"
+                .to_string()
+        } else if node.features.declares_outside_work || node.features.safe_to_repeat {
+            continue;
+        } else {
+            let ways = catalog.own_ways_outside(&node.node_type);
+            if ways.is_empty() {
+                continue;
+            }
+            let ways: Vec<String> = ways.iter().map(|way| format!("`{way}`")).collect();
+            format!(
+                "`{ty}` is built with {}, which can reach outside without weft seeing it, so a new try could do the same \
+                 thing twice. Its author adds one line to the `features` of its metadata.json: \
+                 `\"declaresOutsideWork\": true` when the node does nothing outside that way, or says it right before with \
+                 `ctx.done_outside(\"...\")`, or `\"safeToRepeat\": true` when doing its work twice is as good as once",
+                ways.join(", "),
+                ty = node.node_type,
+            )
+        };
+        cfg_push(d, node, key, Severity::Error, "retry-refused", format!("'{}' cannot take `{key}`: {why}", author_name(node)));
     }
 }
 
@@ -2043,7 +2120,8 @@ fn check_port_resolution(project: &ProjectDefinition, d: &mut Vec<Diagnostic>) {
         match &line.to {
             LineEnd::Node { id, port } => {
                 let Some(tgt) = by_id.get(id.as_str()) else { continue };
-                if !tgt.inputs.iter().any(|p| p.name == *port) {
+                // A wire into `_retry` has its own message (`retry-wired`).
+                if !tgt.inputs.iter().any(|p| p.name == *port) && port != weft_core::retry::CONFIG_KEY {
                     let names: Vec<&str> = tgt.inputs.iter().map(|p| p.name.as_str()).collect();
                     let msg = match did_you_mean(port, &names) {
                         Some(s) => format!("node '{}' has no input port '{port}'. Did you mean '{s}'?", author_name(tgt)),

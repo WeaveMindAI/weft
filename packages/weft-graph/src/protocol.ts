@@ -690,6 +690,17 @@ export interface NodeFeaturesWire {
   /// input and the output follows.
   pairsAddedPorts?: boolean;
   isTrigger?: boolean;
+  /// The node calls no service, so it takes no `_retry`.
+  // SYNC: pure <-> crates/weft-core/src/node.rs NodeFeatures.pure
+  pure?: boolean;
+  /// The node answers its run's caller, which it does once, so it takes
+  /// no `_retry`.
+  // SYNC: answersCaller <-> crates/weft-core/src/node.rs NodeFeatures.answers_caller
+  answersCaller?: string;
+  /// The node says doing its work twice is safe, so `_retry` also tries
+  /// it again when an answer was lost after the request went out.
+  // SYNC: safeToRepeat <-> crates/weft-core/src/node.rs NodeFeatures.safe_to_repeat
+  safeToRepeat?: boolean;
   /// The node checks its callers: its `auth` names a scheme, and its
   /// `connection` field, picked on the install, holds what it checks.
   // SYNC: checksCallers <-> crates/weft-core/src/node.rs NodeFeatures.checks_callers
@@ -1707,6 +1718,18 @@ export interface TriggerCopy {
   progress?: ChangeProgress;
   /// The fires and calls dropped in the last minute or two.
   dropped?: Dropped;
+  /// What it may have missed, and when.
+  missed?: Missed;
+}
+
+/// What a trigger may have missed, and when: the place it kept in its
+/// source stopped meaning anything, so it went on from what the source
+/// held then and handed on nothing older. The trigger kept running.
+// SYNC: Missed <-> crates/weft-core/src/projects.rs Missed
+export interface Missed {
+  atUnix: number;
+  /// Why, as the listener said it.
+  why: string;
 }
 
 /// The fires and calls of a trigger dropped in the last minute or two:
@@ -1885,9 +1908,24 @@ export interface ValuesAnswer {
   values: KeptValue[];
 }
 
+/// A try of a firing that failed with another to come (`_retry`): try
+/// `attempt` of `tries`, the next one `waitMs` after `atUnix`, and why
+/// this one failed.
+// SYNC: RetryWait <-> crates/weft-core/src/retry.rs FailedTry, crates/weft-core/src/live_event.rs DispatcherEvent::NodeTryFailed
+export interface RetryWait {
+  attempt: number;
+  tries: number;
+  waitMs: number;
+  error: string;
+  atUnix: number;
+}
+
 export interface NodeFiringEvent {
   nodeId: string;
   state: NodeFiringStatus;
+  /// The try that just failed, on the event that says the firing waits
+  /// for its next one.
+  retry?: RetryWait;
   /// The journal's stamp for this transition (unix seconds), so a
   /// replay renders when the firing started and ended rather than
   /// when it was read.

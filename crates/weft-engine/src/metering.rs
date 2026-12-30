@@ -883,6 +883,9 @@ impl reqwest_middleware::Middleware for MeteringMiddleware {
             let relayed =
                 weft_providers::relay_join(meter.base_url(), relay, req.url().as_str())
                     .map_err(middleware_err)?;
+            if route.as_deref().is_some_and(|route| matches!(meter.classify(req.method().as_str(), route), RouteClass::Billable(_))) {
+                extensions.insert(weft_core::retry::Paid);
+            }
             *req.url_mut() = reqwest::Url::parse(&relayed).map_err(|e| {
                 middleware_err(format!("relay URL {relayed:?} does not parse: {e}"))
             })?;
@@ -931,6 +934,7 @@ impl reqwest_middleware::Middleware for MeteringMiddleware {
         // ends, and the only moment that costs nothing to prevent is
         // this one.
         if matches!(class, RouteClass::Billable(_)) {
+            extensions.insert(weft_core::retry::Paid);
             if let Err(e) = meter.priceable(route, self.follow_up.follow_up(meter.base_url())).await {
                 return Err(middleware_err(format!(
                     "refusing a billable call on '{}': {e:#}",
@@ -2212,9 +2216,11 @@ pub(crate) mod tests {
     /// may have been billed, so it is booked as an unknown spend.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_send_books_unknown_only_once_the_provider_was_reached() {
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Bound and never listening: it refuses every connection, and no
+        // other test can be given its port.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let closed_base: &'static str = Box::leak(format!("http://{}/api/v1", closed.local_addr().unwrap()).into_boxed_str());
-        drop(closed);
         let (client, tasks, pending) = rig(closed_base, None);
         let err = client.post(format!("{closed_base}/chat/completions")).json(&serde_json::json!({"model": "m", "messages": []})).send().await.unwrap_err();
         assert!(never_connected(&err), "{err:?}");

@@ -76,6 +76,12 @@ pub struct NodeFiring {
     pub gave_up_wait: bool,
     /// Suspension token (set while `status == WaitingForInput`).
     pub callback_id: Option<String>,
+    /// The tries of this firing that failed and were followed by another
+    /// (`_retry`, `RunEvent::NodeTryFailed`), in order. How many there
+    /// are is which try the body is on; the last one, while the firing
+    /// waits on its token, is what the views say it is waiting for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tries: Vec<crate::retry::FailedTry>,
     pub started_at: u64,
     pub completed_at: Option<u64>,
     pub cost_usd: f64,
@@ -146,6 +152,7 @@ impl NodeFiring {
             error: None,
             gave_up_wait: false,
             callback_id: None,
+            tries: Vec::new(),
             started_at,
             completed_at: None,
             cost_usd: 0.0,

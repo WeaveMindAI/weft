@@ -5,6 +5,7 @@
 //! only a role runs: the platform traits (how workers, images and infra
 //! are run) are `weft-platform-traits`, which no worker links.
 
+pub mod ask;
 pub mod clock;
 pub mod identity;
 pub mod metadata;

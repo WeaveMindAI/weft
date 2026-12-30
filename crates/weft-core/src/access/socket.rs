@@ -223,15 +223,23 @@ impl SocketTransport for EndsWithRun {
 
 /// A dialer whose sessions end with their run
 /// ([`ProviderSocket::ends_with_run`]), and whose dial does too.
-pub(crate) struct EndsWithRunDial {
+pub(crate) struct RunDial {
     pub(crate) inner: std::sync::Arc<dyn SocketDial>,
     pub(crate) flag: std::sync::Arc<crate::cancellation::CancellationFlag>,
+    /// Where an opened session is marked as something the try did, and
+    /// the service it is with: what goes over it, weft does not read.
+    pub(crate) watched: Option<(std::sync::Arc<crate::retry::Effects>, String)>,
 }
 
 #[async_trait::async_trait]
-impl SocketDial for EndsWithRunDial {
+impl SocketDial for RunDial {
     async fn dial(&self, url: &str) -> WeftResult<ProviderSocket> {
-        let socket = self.flag.race(self.inner.dial(url)).await??;
+        let (effects, acts) = self
+            .watched
+            .as_ref()
+            .map(|(effects, service)| (effects.clone(), format!("opened a live session with '{service}'")))
+            .unzip();
+        let socket = crate::retry::acting(effects, acts, async { self.flag.race(self.inner.dial(url)).await? }).await?;
         Ok(socket.ends_with_run(self.flag.clone()))
     }
 }

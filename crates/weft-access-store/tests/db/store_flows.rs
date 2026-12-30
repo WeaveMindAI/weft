@@ -17,6 +17,8 @@ use weft_access_store::{
 use weft_core::access::spec::Door;
 use weft_core::install::InstallKind;
 use weft_core::access::wire::{BeginOAuth, ConnectDirect, GrantSummary};
+use weft_core::outside::services::{for_owner, for_visitor, set_rules, Rules};
+use weft_core::outside::HostEntry;
 use weft_core::{AccessSpec, AppRegistration, CredentialOwner};
 
 /// The app a project declares for the OAuth fixture service (client id +
@@ -1163,6 +1165,97 @@ async fn a_refresh_the_provider_could_not_answer_is_tried_again_not_a_reconnect(
     assert_eq!(resolved.values.get("token").map(String::as_str), Some("tok-back"));
 }
 
+/// On a cloud install, an instance's paste whose own values lead to a
+/// private address nobody listed stores nothing and says whom to ask,
+/// however they are spelled into the recipe; one at a listed host is
+/// stored, and so is one whose recipe writes the unlisted address itself,
+/// and the owner's. A list the program asks for follows the same rule.
+/// Each connection a trigger resolves says who connected it.
+#[weft_db_macros::test]
+async fn a_cloud_connect_checks_where_the_service_is(pool: Pool) {
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
+    set_rules(Rules::Cloud { private_hosts: vec![HostEntry::parse("localhost").unwrap()] });
+    let fake = FakeProvider::new();
+    let base = fake.serve().await;
+    let project = uuid::Uuid::from_u128(7);
+    let instance: weft_core::instance::InstanceId = "user-42".parse().unwrap();
+    let recipe = |test: &str| -> AccessSpec {
+        let mut spec = serde_json::to_value(static_spec("https://unused.example")).unwrap();
+        spec["acquisition"]["ways"][0]["fields"] = json!([{ "name": "token" }, { "name": "base" }]);
+        spec["test"]["url"] = json!(test);
+        serde_json::from_value(spec).unwrap()
+    };
+    let connect = |test: &str, typed: &str, by: Option<&weft_core::instance::InstanceId>| {
+        connect_direct(
+            &pool,
+            InstallKind::Cloud,
+            TENANT_A,
+            ConnectDirect {
+                paste: false,
+                way: None,
+                spec: recipe(test),
+                door: Door::Own,
+                registration: None,
+                values: [("token".to_string(), "tok-abc".to_string()), ("base".to_string(), typed.to_string())].into_iter().collect(),
+                label: None,
+                permissions: Vec::new(),
+                project_id: by.map(|_| project),
+                instance: by.cloned(),
+            },
+        )
+    };
+    let theirs = || {
+        let scope = weft_access_store::GrantOwnerScope::Instance { project_id: project, instance: &instance };
+        list_grants(&pool, TENANT_A, None, scope)
+    };
+    let host = base.strip_prefix("http://").unwrap().to_string();
+    // An address a typed value has a part in is the instance's own.
+    for (test, typed) in [("{base}/whoami", base.clone()), ("http://{base}/whoami", host.clone()), ("http://user@{base}/whoami", host)] {
+        let err = connect(test, &typed, Some(&instance)).await.expect_err("refused");
+        assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{test} {typed}: {err:#}");
+        assert!(err.to_string().contains("Ask whoever runs this site") && !err.to_string().contains("tok-abc"), "{test} {typed}: {err:#}");
+    }
+    assert!(theirs().await.unwrap().is_empty());
+    assert!(fake.calls.lock().unwrap().is_empty(), "the refused address gets no request");
+
+    let listed = connect("{base}/whoami", &base.replace("127.0.0.1", "localhost"), Some(&instance)).await.unwrap();
+    // A value never moves a host the recipe closed.
+    connect(&format!("{base}/whoami?at={{base}}"), "other.example", Some(&instance)).await.expect("the recipe writes the address");
+
+    // A consent's test call reaches the address the recipe writes too.
+    let mut consented = oauth_spec(&base.replace("127.0.0.1", "localhost"), "coexisting");
+    consented.test = recipe(&format!("{base}/whoami")).test;
+    let begun = BeginOAuth {
+        spec: consented,
+        door: Door::Own,
+        registration: Some(oauth_app()),
+        permissions: vec!["read".into()],
+        project_id: Some(project),
+        instance: Some(instance.clone()),
+        upgrade_grant_id: None,
+        redirect_uri: "http://disp.example/access/oauth/callback".into(),
+    };
+    let started = begin_oauth(&pool, TENANT_A, begun).await.unwrap();
+    complete_oauth(&pool, &started.state, &ProviderSaid::Code("the-code".into())).await.expect("the recipe writes the test call's address");
+    assert_eq!(theirs().await.unwrap().len(), 3);
+    let owners = connect("{base}/whoami", &base, None).await.expect("the owner's own connection");
+
+    for (get, reached) in [(format!("{base}/channels?q={{query}}"), true), ("{at}/channels?q={query}".to_string(), false)] {
+        let list: weft_core::node::Lookup =
+            serde_json::from_value(json!({ "get": get, "items": "channels", "label": "name", "value": "id", "public": true })).unwrap();
+        let url = weft_access_store::lookup_url(&list, "x", &BTreeMap::from([("at".to_string(), base.clone())])).unwrap();
+        assert_eq!(lookup(for_visitor(), None, &list, None, &url).await.is_ok(), reached, "{get}");
+    }
+
+    let scope = weft_core::instance::InstanceScope { project_id: project, instance: instance.clone() };
+    for (user, id, connected_by) in
+        [(GrantUser::of(Some(&scope)), listed.grant.id, Some(&instance)), (GrantUser::Author, owners.grant.id, None)]
+    {
+        let source = weft_access_store::resolve_event_source(&pool, InstallKind::Cloud, TENANT_A, user, id, "fakestatic", &[]).await.unwrap();
+        assert_eq!(source.connected_by.as_ref(), connected_by);
+    }
+}
+
 #[weft_db_macros::test]
 async fn lookups_run_authed_substitute_and_paginate(pool: Pool) {
     weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
@@ -1199,14 +1292,14 @@ async fn lookups_run_authed_substitute_and_paginate(pool: Pool) {
     let resolved =
         resolve_for_worker(&pool, InstallKind::Local, TENANT_A, GrantUser::Author, done.grant.id, "fakestatic", &[], &[]).await.unwrap();
     let url = weft_access_store::lookup_url(&lookup_spec, "gen", &parents).unwrap();
-    let page = lookup(Some(&resolved), &lookup_spec, None, &url).await.unwrap();
+    let page = lookup(resolved.outside(), Some(&resolved), &lookup_spec, None, &url).await.unwrap();
     assert_eq!(page.items.len(), 2);
     assert_eq!(page.items[0].id, "C1");
     assert_eq!(page.items[0].label, "one");
     assert_eq!(page.next_cursor.as_deref(), Some("next-1"));
 
     let page2 =
-        lookup(Some(&resolved), &lookup_spec, page.next_cursor.as_deref(), &url).await.unwrap();
+        lookup(resolved.outside(), Some(&resolved), &lookup_spec, page.next_cursor.as_deref(), &url).await.unwrap();
     assert_eq!(page2.items.len(), 1);
     assert_eq!(page2.next_cursor, None, "an empty cursor ends the pages");
 
@@ -1226,7 +1319,7 @@ async fn lookups_run_authed_substitute_and_paginate(pool: Pool) {
     }))
     .unwrap();
     let url = weft_access_store::lookup_url(&public_spec, "pub", &BTreeMap::new()).unwrap();
-    let page = lookup(None, &public_spec, None, &url).await.unwrap();
+    let page = lookup(for_owner(), None, &public_spec, None, &url).await.unwrap();
     assert_eq!(page.items.len(), 2);
     let calls = fake.calls.lock().unwrap().clone();
     let public_call = calls.iter().find(|c| c.contains("\"q\": \"pub\"")).unwrap();
@@ -3205,7 +3298,7 @@ async fn a_success_flag_refuses_only_where_the_recipe_declares_it(pool: Pool) {
     }))
     .unwrap();
     let url = weft_access_store::lookup_url(&lookup_spec, "", &BTreeMap::new()).unwrap();
-    let err = lookup(Some(&resolved), &lookup_spec, None, &url).await.unwrap_err();
+    let err = lookup(resolved.outside(), Some(&resolved), &lookup_spec, None, &url).await.unwrap_err();
     assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::NeedsReconnect { .. })), "{err:#}");
     assert!(err.to_string().contains("invalid_auth"), "{err:#}");
 }

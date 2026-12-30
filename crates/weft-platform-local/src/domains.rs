@@ -12,7 +12,7 @@ impl DomainHosting for NoDomains {
         anyhow::ensure!(
             domains.is_empty(),
             "a local install has no door to point a domain at: the internet reaches it through its tunnel \
-             (`weft daemon start --public-url`), at the tunnel's address; domains are for a cloud install"
+             (`./setup.sh --public-url`), at the tunnel's address; domains are for a cloud install"
         );
         Ok(None)
     }

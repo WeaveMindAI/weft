@@ -1,8 +1,10 @@
 <script lang="ts">
+	import { retryLine } from '../../node-retry';
 	import { Search } from '@lucide/svelte';
 	import type { RunTerminal, NodeFiring } from '../../types';
 	import { frameText, type FileEditWire, type BusInspectorEvent, type BusMeta, type CorruptionSite, type Frame, type LoopInspectorEvent, type ValueRef } from '../../../../protocol';
 	import { displayStatus, getStatusIcon, skipReasonText } from '../../utils/status';
+	import { shortRunId } from '../../../../run-id';
 	import { busClosedLine, busLeftLine, formatClockTime, formatStreamBody } from '../../utils/stream-log';
 	import PayloadCards from './PayloadCards.svelte';
 	import { runValues } from '../../utils/run-values.svelte';
@@ -198,7 +200,7 @@
 				? 'reused input'
 				: null;
 		if (!how) return null;
-		return origin ? `${how} from run ${short ? origin.slice(0, 8) : origin}` : how;
+		return origin ? `${how} from run ${short ? shortRunId(origin) : origin}` : how;
 	}
 
 	function parentFramesLabel(frames: Frame[]): string {
@@ -477,7 +479,12 @@
 		<div class="px-4 py-2 space-y-2">
 			{#if selected.inheritedFrom}
 				<div class="rounded-md border border-sky-200 bg-sky-50 p-2.5 text-[11px] text-sky-800">
-					Inherited from run <span class="font-mono">{selected.inheritedFrom.slice(0, 8)}</span>: this firing was reused, not run again.
+					Inherited from run <span class="font-mono">{shortRunId(selected.inheritedFrom)}</span>: this firing was reused, not run again.
+				</div>
+			{/if}
+			{#if retryLine(selected.status, selected.retry)}
+				<div class="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-800">
+					{retryLine(selected.status, selected.retry)}
 				</div>
 			{/if}
 			{#if selected.error}
@@ -644,11 +651,11 @@
 					     (none when that run took this one's triggers down). -->
 					{#if runTerminal.cause.tag !== undefined}
 						<span title="Stopped by run {runTerminal.cause.by} (a sibling run's stop_tagged)">
-							stopped by run <span class="font-mono">{runTerminal.cause.by.slice(0, 8)}</span> on tag <span class="font-mono">{runTerminal.cause.tag}</span>
+							stopped by run <span class="font-mono">{shortRunId(runTerminal.cause.by)}</span> on tag <span class="font-mono">{runTerminal.cause.tag}</span>
 						</span>
 					{:else}
 						<span title="Stopped by run {runTerminal.cause.by}, which took this run's triggers down">
-							stopped by run <span class="font-mono">{runTerminal.cause.by.slice(0, 8)}</span>, which took its triggers down
+							stopped by run <span class="font-mono">{shortRunId(runTerminal.cause.by)}</span>, which took its triggers down
 						</span>
 					{/if}
 				{:else if runTerminal.reason}

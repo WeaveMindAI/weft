@@ -84,7 +84,7 @@ pub async fn read_url(
         Some(r) => Some(ByteRange { start: r.start - body_starts_at, end: r.end.map(|e| e - body_starts_at) }),
         None => None,
     };
-    let stream = super::response_stream(resp);
+    let stream = body_of(resp);
     match range {
         Some(range) => Ok((meta(mime, size), slice_to_range(stream, range))),
         None => Ok((meta(mime, size), stream)),
@@ -127,7 +127,13 @@ pub async fn fetch_url(
                 .and_then(super::filename_from_disposition)
         })
         .unwrap_or_else(|| super::filename_from_url(url));
-    Ok(Fetched { mime_type, filename, size: resp.content_length(), bytes: super::response_stream(resp) })
+    Ok(Fetched { mime_type, filename, size: resp.content_length(), bytes: body_of(resp) })
+}
+
+/// The bytes of `resp`, a file fetched with a GET: one that stops arriving
+/// says so, and that asking again can bring it.
+fn body_of(resp: reqwest::Response) -> ByteStream {
+    Box::pin(resp.bytes_stream().map_err(|e| crate::retry::Lost::fetching("fetch stream", e)))
 }
 
 /// The answer to `req`, a GET of `url`, or why there is none: the call
@@ -137,16 +143,21 @@ async fn fetched(req: reqwest_middleware::RequestBuilder, url: &str) -> WeftResu
     let resp = req
         .send()
         .await
-        .map_err(|e| WeftError::NodeFailed(format!("fetch {url}: {}", crate::access::client::send_error(e))))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(WeftError::NodeFailed(format!(
-            "fetch {url} returned {status}: {}",
-            crate::truncate_user_string(&body, 512)
-        )));
+        .map_err(|e| match e {
+            reqwest_middleware::Error::Reqwest(e) => {
+                let e = e.without_url();
+                crate::retry::failed_call(&e, false, format!("fetch {url}: {e}"), WeftError::NodeFailed)
+            }
+            refused => WeftError::NodeFailed(format!("fetch {url}: {}", crate::access::client::send_error(refused))),
+        })?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
     }
-    Ok(resp)
+    let headers = resp.headers().clone();
+    let body = resp.text().await.unwrap_or_default();
+    let message = format!("fetch {url} returned {status}: {}", crate::truncate_user_string(&body, 512));
+    Err(crate::retry::failed_answer(status, &headers, &body, false, message, WeftError::NodeFailed))
 }
 
 /// Where a partial answer's body starts in the whole resource, and the

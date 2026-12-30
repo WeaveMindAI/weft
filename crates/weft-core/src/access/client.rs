@@ -20,11 +20,13 @@ use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+use crate::outside::services::{self, Outside};
 use crate::project::hash::sha256_hex;
 use super::hex_of;
 use super::spec::{AnswerReader, AuthStep, RefusalPaths, SignKind, Template};
 
-/// The shared hygiene base for every connection HTTP client:
+/// The shared hygiene base for every HTTP client a worker calls a
+/// service with (weft's own services use [`crate::outside::services`]):
 /// connection establishment bounded, NO total timeout (streams run
 /// long, and user-facing waits take no deadline). Redirects are
 /// followed (ten at most) with the request's headers, the well-known
@@ -69,6 +71,15 @@ impl TypedBy {
         match published_by {
             Some(_) => TypedBy::WhoRunsTheProgram,
             None => TypedBy::of(owner),
+        }
+    }
+
+    /// [`Self::of_connection`] of a connection already read as "which
+    /// instance connected it", `None` when none did.
+    pub fn of_connected(connected_by: Option<&crate::instance::InstanceId>) -> Self {
+        match connected_by {
+            Some(_) => TypedBy::AVisitor,
+            None => TypedBy::WhoRunsTheProgram,
         }
     }
 }
@@ -217,6 +228,32 @@ struct OutsideGuard {
     follows: bool,
 }
 
+/// The layers that sit right before the send ([`right_before_the_send`]),
+/// carried by each request made on a client that has them: a call to an
+/// address weft runs for the run leaves on another client, and passes
+/// through them there.
+#[derive(Clone, Default)]
+struct LastLayers(Vec<std::sync::Arc<dyn reqwest_middleware::Middleware>>);
+
+struct Carried(std::sync::Arc<dyn reqwest_middleware::Middleware>);
+
+impl reqwest_middleware::RequestInitialiser for Carried {
+    fn init(&self, mut req: reqwest_middleware::RequestBuilder) -> reqwest_middleware::RequestBuilder {
+        req.extensions().get_or_insert_default::<LastLayers>().0.push(self.0.clone());
+        req
+    }
+}
+
+/// `client` with `layer` under every layer it has, right before the send.
+/// The one way to add a layer to a client this module made: one added
+/// without it is skipped by a call to an address weft runs for the run.
+pub(crate) fn right_before_the_send(
+    client: reqwest_middleware::ClientWithMiddleware,
+    layer: std::sync::Arc<dyn reqwest_middleware::Middleware>,
+) -> reqwest_middleware::ClientWithMiddleware {
+    reqwest_middleware::ClientBuilder::from_client(client).with_arc(layer.clone()).with_init(Carried(layer)).build()
+}
+
 fn refused_error(refused: crate::outside::Refused) -> reqwest_middleware::Error {
     reqwest_middleware::Error::Middleware(anyhow::Error::new(refused))
 }
@@ -241,10 +278,15 @@ impl reqwest_middleware::Middleware for OutsideGuard {
     ) -> reqwest_middleware::Result<reqwest::Response> {
         let hosts = self.reach.hosts_for(req.url()).await.map_err(refused_error)?;
         let asked = crate::outside::HostEntry::of_url(req.url());
-        let sent = match std::sync::Arc::ptr_eq(&hosts, self.reach.hosts()) {
-            true => next.run(req, extensions).await,
-            false if self.follows => hosts.client().execute(req).await.map_err(Into::into),
-            false => hosts.client_following_nothing().execute(req).await.map_err(Into::into),
+        let sent = if std::sync::Arc::ptr_eq(&hosts, self.reach.hosts()) {
+            next.run(req, extensions).await
+        } else {
+            // A request built by hand carries no layers: what it does is
+            // still marked in the try whose body sends it.
+            let last = extensions.get::<LastLayers>().cloned().unwrap_or_else(|| LastLayers(vec![crate::retry::marks_whoever_calls()]));
+            let client = if self.follows { hosts.client() } else { hosts.client_following_nothing() };
+            let client = last.0.into_iter().fold(reqwest_middleware::ClientBuilder::new(client.clone()), |client, layer| client.with_arc(layer));
+            client.build().execute_with_extensions(req, extensions).await
         };
         sent.map_err(|e| said_as_refusal(e, asked))
     }
@@ -388,11 +430,12 @@ impl RefusalKind {
     /// [`RefusalKind::Other`]). The one reading of every provider answer
     /// weft classifies.
     pub fn of(status: reqwest::StatusCode, paths: RefusalPaths<'_>, body: &serde_json::Value) -> Self {
-        let named: Vec<RefusalKind> = paths.codes(body).into_iter().filter_map(RefusalKind::of_code).collect();
-        [RefusalKind::Temporary, RefusalKind::Auth, RefusalKind::Other]
-            .into_iter()
-            .find(|kind| named.contains(kind))
-            .unwrap_or_else(|| RefusalKind::of_status(status))
+        let named = paths.codes(body).into_iter().filter_map(Says::of_code);
+        match Says::between(named).unwrap_or_else(|| Says::of_status(status)) {
+            Says::Busy | Says::Failed => RefusalKind::Temporary,
+            Says::Auth => RefusalKind::Auth,
+            Says::Other => RefusalKind::Other,
+        }
     }
 
     /// [`RefusalKind::of`] for an answer no recipe declares a reader for
@@ -400,14 +443,42 @@ impl RefusalKind {
     pub fn of_answer(status: reqwest::StatusCode, body: &serde_json::Value) -> Self {
         Self::of(status, RefusalPaths::default(), body)
     }
+}
 
-    fn of_status(status: reqwest::StatusCode) -> Self {
-        use reqwest::StatusCode;
-        match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => RefusalKind::Auth,
-            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => RefusalKind::Temporary,
-            s if s.is_server_error() => RefusalKind::Temporary,
-            _ => RefusalKind::Other,
+/// What a refusing answer says, by the code it names or by its status.
+/// [`RefusalKind`] reads it for what fixes a refusal; `crate::retry` reads
+/// it for whether a node is worth running again, with a few codes more of
+/// its own (`crate::retry::reading`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Says {
+    /// Too many requests, or too much load: the request was turned away,
+    /// and the same one can pass later.
+    Busy,
+    /// The service failed, was not there or ran out of time: the same
+    /// request can pass later, and this one may have been carried out.
+    Failed,
+    /// Who is calling was refused.
+    Auth,
+    /// The request itself was refused.
+    Other,
+}
+
+impl Says {
+    /// What several codes of one answer say between them, `None` when none
+    /// is known: one that can pass later wins, then one a new sign-in
+    /// fixes. `Failed` goes before `Busy`: a request is only known to have
+    /// been turned away when no code leaves that open.
+    pub(crate) fn between(named: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let named: Vec<Says> = named.into_iter().collect();
+        [Says::Failed, Says::Busy, Says::Auth, Says::Other].into_iter().find(|says| named.contains(says))
+    }
+
+    pub(crate) fn of_status(status: reqwest::StatusCode) -> Self {
+        match status.as_u16() {
+            401 | 403 => Says::Auth,
+            429 | 529 => Says::Busy,
+            408 | 500..=599 => Says::Failed,
+            _ => Says::Other,
         }
     }
 
@@ -418,14 +489,14 @@ impl RefusalKind {
     /// `insufficientPermissions`); Google's API not switched on for the
     /// project (`accessNotConfigured`) is no credential's fault. Google's
     /// `PERMISSION_DENIED` is left to the status, since it stands for both.
-    fn of_code(code: &str) -> Option<Self> {
+    pub(crate) fn of_code(code: &str) -> Option<Self> {
         Some(match code {
             "invalid_auth" | "not_authed" | "token_revoked" | "token_expired" | "account_inactive" | "missing_scope"
-            | "not_allowed_token_type" | "insufficientPermissions" | "authError" | "UNAUTHENTICATED" => RefusalKind::Auth,
-            "ratelimited" | "service_unavailable" | "request_timeout" | "internal_error" | "fatal_error"
-            | "temporarily_unavailable" | "server_error" | "rateLimitExceeded" | "userRateLimitExceeded" | "backendError"
-            | "RESOURCE_EXHAUSTED" | "UNAVAILABLE" => RefusalKind::Temporary,
-            "accessNotConfigured" => RefusalKind::Other,
+            | "not_allowed_token_type" | "insufficientPermissions" | "authError" | "UNAUTHENTICATED" => Says::Auth,
+            "ratelimited" | "rateLimitExceeded" | "userRateLimitExceeded" | "RESOURCE_EXHAUSTED" => Says::Busy,
+            "service_unavailable" | "temporarily_unavailable" | "UNAVAILABLE" | "request_timeout" | "internal_error"
+            | "fatal_error" | "server_error" | "backendError" => Says::Failed,
+            "accessNotConfigured" => Says::Other,
             _ => return None,
         })
     }
@@ -460,19 +531,31 @@ pub fn without_values<'v>(text: &str, values: impl IntoIterator<Item = &'v str>)
 /// non-success answer loudly with the provider's own words, and hand
 /// back the JSON body (Null when the provider answers empty, which
 /// several stop calls do). The one executor behind every recipe call
-/// (socket mints, subscribe/unsubscribe), wherever it runs. This is a
-/// service's own call, on its process's list; one made for a program's
-/// signal goes through [`run_connect_call_on`].
+/// (socket mints, subscribe/unsubscribe) one of weft's services makes;
+/// `outside` is whom it is made for. One made for a program's signal goes
+/// through [`run_connect_call_on`].
 pub async fn run_connect_call<A: AnswerReader>(
+    outside: &Outside,
     call: &crate::access::spec::ConnectCall<A>,
     values: &BTreeMap<String, String>,
 ) -> Result<serde_json::Value, ConnectCallError> {
-    run_connect_call_on(crate::outside::process(), call, values).await
+    run_call(|steps| outside.signed_in(steps), call, values).await
 }
 
-/// [`run_connect_call`] checked against the list `hosts`.
+/// [`run_connect_call`] made for a program's signal, checked against the
+/// list `hosts`.
 pub async fn run_connect_call_on<A: AnswerReader>(
     hosts: &std::sync::Arc<crate::outside::PrivateHosts>,
+    call: &crate::access::spec::ConnectCall<A>,
+    values: &BTreeMap<String, String>,
+) -> Result<serde_json::Value, ConnectCallError> {
+    // The call's address is the recipe's own, so its steps open none.
+    run_call(|steps| connection_client_with(hosts, Vec::new(), steps, TypedBy::AVisitor), call, values).await
+}
+
+/// `call`, sent by the client `signed_in` makes of its sign-in steps.
+async fn run_call<A: AnswerReader>(
+    signed_in: impl FnOnce(Vec<AppliedStep>) -> reqwest_middleware::ClientWithMiddleware,
     call: &crate::access::spec::ConnectCall<A>,
     values: &BTreeMap<String, String>,
 ) -> Result<serde_json::Value, ConnectCallError> {
@@ -483,8 +566,7 @@ pub async fn run_connect_call_on<A: AnswerReader>(
     // travel to logs and the user.
     let shown = &call.url.0;
     let steps = resolve_steps(&call.auth, values).map_err(ConnectCallError::Unbuildable)?;
-    // The call's address is the recipe's own, so its steps open none.
-    let client = connection_client_with(hosts, Vec::new(), steps, TypedBy::AVisitor);
+    let client = signed_in(steps);
     let mut req = match call.method {
         TestMethod::Get => client.get(&url),
         TestMethod::Post => client.post(&url),
@@ -549,6 +631,9 @@ pub fn send_error(e: reqwest_middleware::Error) -> String {
     if let Some(refused) = refusal_in(&e) {
         return refused.to_string();
     }
+    if let Some(refused) = services::Refused::in_error(&e) {
+        return refused.to_string();
+    }
     match e {
         reqwest_middleware::Error::Reqwest(e) => e.without_url().to_string(),
         e => e.to_string(),
@@ -583,56 +668,85 @@ pub async fn post_json(
 
 /// Send a prepared request, any status an answer: the cancelled error
 /// when the run was cancelled under it, a node failure naming `what`
-/// (without the URL) when it never got one. For a node whose answer is
-/// the status itself; [`checked_send`] refuses a non-success one.
+/// (without the URL) when it never got one, which says whether it may
+/// pass by itself (`crate::retry::of_outside`): never connected, or its
+/// answer lost, which may have been carried out unless the request is
+/// safe to send twice (a read by its method, or one its node marked,
+/// [`crate::retry::SafeToRepeat`]). For a node whose answer is the status
+/// itself; [`checked_send`] refuses a non-success one.
 #[cfg(feature = "runtime")]
 pub async fn send(req: reqwest_middleware::RequestBuilder, what: &str) -> crate::WeftResult<reqwest::Response> {
     req.send().await.map_err(|e| {
         let cancelled = match &e {
-            reqwest_middleware::Error::Middleware(e) => {
-                matches!(e.downcast_ref::<crate::WeftError>(), Some(crate::WeftError::Cancelled))
-            }
+            reqwest_middleware::Error::Middleware(e) => crate::cancellation::is_cancel(&**e),
             reqwest_middleware::Error::Reqwest(e) => crate::cancellation::is_cancel(e),
         };
         if cancelled {
-            crate::WeftError::Cancelled
-        } else {
-            crate::error::node_error(format!("{what}: {}", send_error(e)))
+            return crate::WeftError::Cancelled;
         }
+        let fact = crate::retry::of_outside(&e);
+        failed_with(fact, format!("{what}: {}", send_error(e)))
     })
+}
+
+/// A node failure reading `message`, temporary when `fact` says it may
+/// pass by itself.
+#[cfg(feature = "runtime")]
+fn failed_with(fact: Option<crate::retry::Temporary>, message: String) -> crate::WeftError {
+    match fact {
+        Some(fact) => fact.failure(message),
+        None => crate::error::node_error(message),
+    }
 }
 
 /// Send a prepared request and refuse a non-success status, quoting
 /// the provider's own words (see [`error_detail`]). The success
 /// response comes back unread, for callers whose answer is not JSON (a
-/// download, a raw text body); [`json_call`] is this plus the parse.
+/// download, a raw text body); [`json_call`] is this plus the parse. A
+/// refusal that says "not now" (a busy status, a code naming a rate
+/// limit) fails as temporary, with the `Retry-After` it carried, when the
+/// node can be tried again.
 #[cfg(feature = "runtime")]
 pub async fn checked_send(
     req: reqwest_middleware::RequestBuilder,
     what: &str,
 ) -> crate::WeftResult<reqwest::Response> {
-    use crate::error::node_error;
+    use crate::retry::{current, read, Seen, Temporary, UNSEEN_CALL};
     let resp = send(req, what).await?;
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
     }
-    let body = resp.text().await.map_err(|e| body_error(what, e))?;
-    Err(node_error(format!(
-        "the service answered {status} trying to {what}: {}",
-        error_detail(&body)
-    )))
+    let seen = Seen::on(&resp);
+    let body = resp.text().await.map_err(|e| match &seen {
+        // The status came: it says more than the body that did not.
+        Some(seen) if current().is_some() && !crate::cancellation::is_cancel(&e) => {
+            failed_with(seen.fact(&serde_json::Value::Null), format!("{what}: {e}"))
+        }
+        _ => body_error(what, e),
+    })?;
+    let message = format!("the service answered {status} trying to {what}: {}", error_detail(&body));
+    if current().is_none() {
+        return Err(crate::error::node_error(message));
+    }
+    let json = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    let fact = match seen {
+        Some(seen) => seen.fact(&json),
+        None => read(status, &json).passes.then(|| Temporary::not_known(UNSEEN_CALL)),
+    };
+    Err(failed_with(fact, message))
 }
 
 /// A failed read of an answer's body: the cancelled error when the run
-/// was cancelled under it, a node failure naming `what` otherwise.
+/// was cancelled under it, a node failure naming `what` otherwise, which
+/// may pass by itself (the answer was lost on the way); what its request
+/// did stands.
 #[cfg(feature = "runtime")]
 pub fn body_error(what: &str, e: reqwest::Error) -> crate::WeftError {
     if crate::cancellation::is_cancel(&e) {
-        crate::WeftError::Cancelled
-    } else {
-        crate::error::node_error(format!("{what}: {e}"))
+        return crate::WeftError::Cancelled;
     }
+    failed_with(crate::retry::of_outside(&e), format!("{what}: {e}"))
 }
 
 /// The provider's own words in a failure body, when it carries one of
@@ -744,9 +858,84 @@ pub async fn json_call(
     req: reqwest_middleware::RequestBuilder,
     what: &str,
 ) -> crate::WeftResult<serde_json::Value> {
+    Ok(json_answer(req, what).await?.0)
+}
+
+/// [`json_call`], with what the try knows of the answer
+/// (`crate::retry::Seen`).
+#[cfg(feature = "runtime")]
+async fn json_answer(
+    req: reqwest_middleware::RequestBuilder,
+    what: &str,
+) -> crate::WeftResult<(serde_json::Value, Option<crate::retry::Seen>)> {
     use crate::error::NodeErrExt;
-    let body = checked_send(req, what).await?.text().await.map_err(|e| body_error(what, e))?;
-    serde_json::from_str(&body).node_err(what)
+    let resp = checked_send(req, what).await?;
+    let seen = crate::retry::Seen::on(&resp);
+    let body = resp.text().await.map_err(|e| body_error(what, e))?;
+    Ok((serde_json::from_str(&body).node_err(what)?, seen))
+}
+
+/// [`json_call`] to a service that answers every call 200 and says inside
+/// the body whether it worked ([`require_ok_flag`]). A refusal there did
+/// nothing, so a node tried again does not count the request as sent.
+#[cfg(feature = "runtime")]
+pub async fn flagged_call(
+    req: reqwest_middleware::RequestBuilder,
+    ok_field: &str,
+    detail_field: &str,
+    what: &str,
+) -> crate::WeftResult<serde_json::Value> {
+    let (answer, seen) = json_answer(req, what).await?;
+    match (flag_refusal(&answer, ok_field, detail_field, what), seen) {
+        (None, _) => Ok(answer),
+        // Only a flag that says no is a refusal: an answer without one says
+        // nothing about whether the call was carried out.
+        (Some(refusal), Some(seen)) if refusal.said_no => {
+            let fact = seen.refused_inside(&refusal.detail).filter(|_| crate::retry::current().is_some());
+            Err(failed_with(fact, refusal.message))
+        }
+        (Some(refusal), _) => Err(refusal.failure()),
+    }
+}
+
+/// An answer whose success flag is not `true`.
+#[cfg(feature = "runtime")]
+struct FlagRefusal {
+    /// The flag is there and says no.
+    said_no: bool,
+    detail: String,
+    message: String,
+}
+
+#[cfg(feature = "runtime")]
+impl FlagRefusal {
+    /// The node failure it is, read on its own, with nothing known of the
+    /// call it answered.
+    fn failure(self) -> crate::WeftError {
+        let read = crate::retry::of_code(&self.detail);
+        let fact = (self.said_no && read.passes && crate::retry::current().is_some()).then(|| match read.refused {
+            true => crate::retry::Temporary::nothing_done(),
+            false => crate::retry::Temporary::not_known(
+                "the service answered that it failed on its own side, so the call may have been carried out",
+            ),
+        });
+        failed_with(fact, self.message)
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn flag_refusal(answer: &serde_json::Value, ok_field: &str, detail_field: &str, what: &str) -> Option<FlagRefusal> {
+    let flag = answer.get(ok_field).and_then(serde_json::Value::as_bool);
+    if flag == Some(true) {
+        return None;
+    }
+    let detail = answer
+        .get(detail_field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| answer.to_string().chars().take(500).collect());
+    let message = format!("the service refused to {what}: {detail}");
+    Some(FlagRefusal { said_no: flag == Some(false), detail, message })
 }
 
 /// Refuse a JSON answer whose success flag is not `true`. Some services
@@ -754,8 +943,9 @@ pub async fn json_call(
 /// (Slack: `ok` / `error`, Telegram: `ok` / `description`): `ok_field`
 /// names the flag, `detail_field` the string naming what went wrong.
 /// A missing or non-`true` flag fails loudly with that detail (or the
-/// whole answer, truncated, when the detail is absent too); a passing
-/// answer comes back for the caller to read.
+/// whole answer, truncated, when the detail is absent too), as temporary
+/// when it is a code saying "not now" (`ratelimited`); a passing answer
+/// comes back for the caller to read. [`flagged_call`] makes the call too.
 #[cfg(feature = "runtime")]
 pub fn require_ok_flag(
     answer: serde_json::Value,
@@ -763,15 +953,10 @@ pub fn require_ok_flag(
     detail_field: &str,
     what: &str,
 ) -> crate::WeftResult<serde_json::Value> {
-    if answer.get(ok_field).and_then(serde_json::Value::as_bool) == Some(true) {
-        return Ok(answer);
+    match flag_refusal(&answer, ok_field, detail_field, what) {
+        None => Ok(answer),
+        Some(refusal) => Err(refusal.failure()),
     }
-    let detail = answer
-        .get(detail_field)
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| answer.to_string().chars().take(500).collect());
-    Err(crate::error::node_error(format!("the service refused to {what}: {detail}")))
 }
 
 /// The most pages [`cursor_paged`] follows before failing: a bound on a
@@ -834,7 +1019,10 @@ pub async fn cursor_paged<T>(
         if let (Some(param), Some(c)) = (paging.param, &cursor) {
             req = req.query(&[(param, c.as_str())]);
         }
-        let answer = check(json_call(req, what).await?)?;
+        let (answer, seen) = json_answer(req, what).await?;
+        // A page is only read, whatever its body says went wrong.
+        let only_read = seen.is_some_and(|seen| seen.is_harmless());
+        let answer = check(answer).map_err(|e| if only_read { e.of_a_harmless_call() } else { e })?;
         let page: &[serde_json::Value] = match answer.pointer(paging.items) {
             Some(serde_json::Value::Array(items)) => items,
             None if paging.items_may_be_absent => &[],
@@ -1840,6 +2028,7 @@ pub mod oauth1a {
 mod tests {
     use super::*;
     use crate::access::spec::{AuthStep, SignKind, Template};
+    use crate::outside::services::for_owner;
     use chrono::TimeZone;
 
     fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -1869,7 +2058,7 @@ mod tests {
             "url": format!("http://127.0.0.1:{port}/exchange?client_secret={{client_secret}}"),
         }))
         .unwrap();
-        let err = run_connect_call(&call, &values(&[("client_secret", "s3cr3t-value")]))
+        let err = run_connect_call(for_owner(), &call, &values(&[("client_secret", "s3cr3t-value")]))
             .await
             .unwrap_err();
         assert!(matches!(err, ConnectCallError::Unreached(_)), "a provider not reached is not a refusal: {err:?}");
@@ -1884,17 +2073,12 @@ mod tests {
     #[cfg(feature = "runtime")]
     #[tokio::test]
     async fn a_refusal_that_quotes_the_request_back_hides_its_secrets() {
-        let refusing = serve_raw(|head| {
-            let asked = head.split(' ').nth(1).unwrap_or_default();
-            let said = format!("bad request: {asked} with s3cr3t/value for app-id-1 in eu");
-            format!("HTTP/1.1 400 Bad Request\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{said}", said.len())
-        })
-        .await;
+        let (refusing, _) = serve(|asked| (400, format!("bad request: {asked} with s3cr3t/value for app-id-1 in eu"))).await;
         let call: crate::access::spec::ConnectCall = serde_json::from_value(serde_json::json!({
-            "url": format!("http://{refusing}/exchange?secret={{client_secret}}"),
+            "url": format!("{refusing}/exchange?secret={{client_secret}}"),
         }))
         .unwrap();
-        let err = run_connect_call(&call, &values(&[("client_secret", "s3cr3t/value"), ("client_id", "app-id-1"), ("region", "eu")]))
+        let err = run_connect_call(for_owner(), &call, &values(&[("client_secret", "s3cr3t/value"), ("client_id", "app-id-1"), ("region", "eu")]))
             .await
             .unwrap_err()
             .to_string();
@@ -1928,7 +2112,7 @@ mod tests {
             // Slack's reader: a success flag at `ok`, its code at `error`.
             let call: crate::access::spec::ConnectCall =
                 serde_json::from_value(serde_json::json!({ "url": base, "okPath": "ok", "errorPath": "error" })).unwrap();
-            match run_connect_call(&call, &values(&[])).await {
+            match run_connect_call(for_owner(), &call, &values(&[])).await {
                 Err(ConnectCallError::Refused { kind, .. }) => assert_eq!(kind, expected, "{status} {body}"),
                 other => panic!("{status} {body}: expected a refusal, got {other:?}"),
             }
@@ -1943,12 +2127,12 @@ mod tests {
     async fn a_declared_call_refuses_only_where_its_reader_says() {
         let (base, _) = serve(|_| (200, r#"{"ok":false,"error":{"code":"ok"},"url":"wss://x"}"#.to_string())).await;
         let plain: crate::access::spec::ConnectCall = serde_json::from_value(serde_json::json!({ "url": base })).unwrap();
-        assert!(run_connect_call(&plain, &values(&[])).await.is_ok(), "nothing declared, nothing refused");
+        assert!(run_connect_call(for_owner(), &plain, &values(&[])).await.is_ok(), "nothing declared, nothing refused");
 
         let (base, _) = serve(|_| (200, r#"{"status":"failed","why":"ratelimited","error":"invalid_auth"}"#.to_string())).await;
         let declared: crate::access::spec::ConnectCall =
             serde_json::from_value(serde_json::json!({ "url": base, "errorPath": "why" })).unwrap();
-        match run_connect_call(&declared, &values(&[])).await {
+        match run_connect_call(for_owner(), &declared, &values(&[])).await {
             Err(ConnectCallError::Refused { kind, why }) => {
                 assert_eq!(kind, RefusalKind::Temporary, "classified by the code at `why`, not at `error`");
                 assert!(why.ends_with("refused: ratelimited"), "{why}");
@@ -1977,6 +2161,21 @@ mod tests {
         assert_eq!(RefusalKind::of_answer(bad_request, &oauth("invalid_grant")), RefusalKind::Other);
         assert_eq!(RefusalKind::of_answer(bad_request, &oauth("temporarily_unavailable")), RefusalKind::Temporary);
         assert_eq!(RefusalKind::of_answer(bad_request, &oauth("invalid_auth")), RefusalKind::Auth, "a code a reconnect fixes, on any status");
+    }
+
+    /// The codes only a retry reads (`crate::retry::reading`) change nothing
+    /// here: the status decides, so a trigger whose provider answers 429
+    /// keeps trying whatever the body names.
+    #[test]
+    fn a_code_only_a_retry_reads_leaves_the_kind_to_the_status() {
+        let named = |code: &str| serde_json::json!({ "error": { "type": code, "code": code } });
+        let bare = |code: &str| serde_json::json!({ "error": code });
+        for body in [named("insufficient_quota"), bare("insufficient_quota"), bare("rate_limited"), bare("overloaded_error")] {
+            for (status, kind) in [(429, RefusalKind::Temporary), (400, RefusalKind::Other), (403, RefusalKind::Auth)] {
+                let status = reqwest::StatusCode::from_u16(status).unwrap();
+                assert_eq!(RefusalKind::of_answer(status, &body), kind, "{status} {body}");
+            }
+        }
     }
 
     /// A code in the body wins over the status it came with: Google
@@ -2213,7 +2412,7 @@ mod tests {
             "url": format!("{base}/x/{{id}}?client_secret={{client_secret}}&grant_type=g"),
         }))
         .unwrap();
-        run_connect_call(&call, &values(&[("client_secret", "a&b=c"), ("id", "1/2")])).await.unwrap();
+        run_connect_call(for_owner(), &call, &values(&[("client_secret", "a&b=c"), ("id", "1/2")])).await.unwrap();
         let target = seen.lock().unwrap()[0].clone();
         assert!(target.starts_with("/x/1%2F2?"), "{target}");
         assert_eq!(query_param(&target, "client_secret").as_deref(), Some("a&b=c"));
@@ -2699,269 +2898,5 @@ mod tests {
         );
         let auth = req.headers()["authorization"].to_str().unwrap();
         assert!(auth.ends_with(&format!("Signature={expected}")), "{auth}");
-    }
-
-    fn typed(base: &str) -> Vec<AppliedStep> {
-        vec![
-            AppliedStep::BaseUrl { value: base.to_string() },
-            AppliedStep::Header { name: "x-api-key".into(), value: "s3cret".into() },
-        ]
-    }
-
-    /// An address typed in a connection opens for that connection's own
-    /// list, and only when whoever runs the program typed it: a
-    /// visitor's opens nothing, and neither reaches the list under it.
-    #[test]
-    fn a_typed_address_opens_for_its_own_connection_and_never_for_a_visitors() {
-        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
-        let there = url::Url::parse("http://192.168.1.20:9000/v1/models").unwrap();
-        let steps = typed("http://192.168.1.20:9000/v1");
-        let own = connection_hosts(&on, &steps, TypedBy::WhoRunsTheProgram);
-        assert!(own.check_url(&there).is_ok());
-        assert!(own.check_url(&url::Url::parse("http://192.168.1.20:22/").unwrap()).is_err(), "its port only");
-        assert!(on.check_url(&there).is_err(), "the list under it opens nothing");
-        let other = connection_hosts(&on, &typed("http://10.0.0.5:8080"), TypedBy::WhoRunsTheProgram);
-        assert!(other.check_url(&there).is_err(), "another connection does not reach it");
-        let visitors = connection_hosts(&on, &steps, TypedBy::AVisitor);
-        assert!(std::sync::Arc::ptr_eq(&visitors, &on), "a visitor's address opens nothing");
-        assert!(visitors.check_url(&there).is_err());
-
-        use crate::access::CredentialOwner;
-        assert_eq!(TypedBy::of(&CredentialOwner::Platform), TypedBy::WhoRunsTheProgram);
-        assert_eq!(TypedBy::of(&CredentialOwner::Author), TypedBy::WhoRunsTheProgram);
-        assert_eq!(TypedBy::of(&CredentialOwner::own(Some("i1".parse().unwrap()))), TypedBy::AVisitor);
-    }
-
-    /// An address filled in somewhere else than the connection opens only
-    /// when the connection holds its port too; one built from the
-    /// connection's own fields opens on the host alone.
-    #[test]
-    fn a_host_alone_opens_no_port_somebody_else_chose() {
-        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
-        let url = "ws://192.168.1.20:9000/live";
-        let opens = |hosts: &std::sync::Arc<crate::outside::PrivateHosts>| {
-            hosts.check_url(&url::Url::parse(&url.replace("ws", "http")).unwrap()).is_ok()
-        };
-        let through = |held: &[(&str, &str)], typed_by| opens(&dialed_url_hosts(&on, &values(held), typed_by, url));
-        let author = TypedBy::WhoRunsTheProgram;
-        assert!(!through(&[("host", "192.168.1.20")], author), "the port is not the connection's");
-        assert!(!through(&[("host", "192.168.1.20"), ("port", "22")], author));
-        for held in [
-            &[("host", "192.168.1.20"), ("port", "9000")][..],
-            &[("server", "192.168.1.20:9000")],
-            &[("endpoint", "http://192.168.1.20:9000/v1")],
-        ] {
-            assert!(through(held, author), "{held:?}");
-            assert!(!through(held, TypedBy::AVisitor), "{held:?}");
-        }
-        assert!(opens(&dialed_hosts(&on, &values(&[("host", "192.168.1.20")]), author, "192.168.1.20", 9000)));
-    }
-
-    /// The address a recipe writes opens when the connection storing that
-    /// recipe is the author's. A visitor's opens nothing, and neither does
-    /// a recipe a node put in the signal's settings.
-    #[test]
-    fn a_recipe_opens_its_address_only_from_the_authors_connection() {
-        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
-        let mint = |url: &str| -> crate::access::spec::ConnectCall { serde_json::from_value(serde_json::json!({ "url": url })).unwrap() };
-        let there = url::Url::parse("http://192.168.1.20:9000/mint").unwrap();
-        let opens = |url: &str, held: &[(&str, &str)], typed_by, recipe| {
-            connect_call_hosts(&on, &mint(url), &values(held), typed_by, recipe).check_url(&there).is_ok()
-        };
-        use {RecipeFrom::*, TypedBy::*};
-        let (written, built, host) = ("http://192.168.1.20:9000/mint", "http://{host}:9000/mint", &[("host", "192.168.1.20")][..]);
-        for (url, held) in [(written, &[][..]), (built, host)] {
-            assert!(opens(url, held, WhoRunsTheProgram, TheConnection), "{url}");
-            assert!(!opens(url, held, AVisitor, TheConnection), "{url}");
-            assert!(!opens(url, held, WhoRunsTheProgram, TheSignal), "{url}");
-            assert!(!opens(url, held, AVisitor, TheSignal), "{url}");
-        }
-        assert!(opens("http://{host}:{port}/mint", &[("host", "192.168.1.20"), ("port", "9000")], WhoRunsTheProgram, TheSignal));
-    }
-
-    /// A hop to another origin loses what the sign-in added and the
-    /// headers no tool carries elsewhere; https going down to http on
-    /// the same host is another origin too. A hop within the origin
-    /// keeps them.
-    #[test]
-    fn a_redirect_to_another_origin_loses_what_the_sign_in_added() {
-        let added = [reqwest::header::HeaderName::from_static("x-api-key")];
-        let sent = || {
-            let mut req = reqwest::Request::new(reqwest::Method::POST, "https://api.example.com/v1/jobs".parse().unwrap());
-            for (name, value) in [("x-api-key", "s3cret"), ("authorization", "Bearer t"), ("cookie", "c=1"), ("accept", "text/csv")] {
-                req.headers_mut().insert(name, value.parse().unwrap());
-            }
-            *req.body_mut() = Some("{}".into());
-            req
-        };
-        let names = |req: &reqwest::Request| {
-            let mut names: Vec<String> = req.headers().keys().map(|name| name.to_string()).collect();
-            names.sort();
-            names
-        };
-        let within = redirected(sent(), 307, "https://api.example.com/v2/jobs".parse().unwrap(), &added);
-        assert_eq!(names(&within), ["accept", "authorization", "cookie", "x-api-key"]);
-        assert_eq!(within.method(), reqwest::Method::POST);
-        assert!(within.body().is_some(), "a 307 sends the body again");
-        for elsewhere in ["https://files.example.net/x", "http://api.example.com/v1/jobs", "https://api.example.com:8443/v1/jobs"] {
-            let hop = redirected(sent(), 307, elsewhere.parse().unwrap(), &added);
-            assert_eq!(names(&hop), ["accept"], "{elsewhere}");
-            assert_eq!(hop.url().as_str(), elsewhere);
-        }
-        // A 303 is followed with a GET and no body.
-        let mut posted = sent();
-        posted.headers_mut().insert("content-type", "application/json".parse().unwrap());
-        let got = redirected(posted, 303, "https://api.example.com/done".parse().unwrap(), &added);
-        assert_eq!(got.method(), reqwest::Method::GET);
-        assert!(got.body().is_none());
-        assert!(!got.headers().contains_key("content-type"));
-    }
-
-    /// A loopback server answering each request with what `answer`
-    /// makes of its head: a whole HTTP answer, written as it is.
-    #[cfg(feature = "runtime")]
-    async fn serve_raw(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> std::net::SocketAddr {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap();
-                let reply = answer(&String::from_utf8_lossy(&buf[..n]));
-                sock.write_all(reply.as_bytes()).await.unwrap();
-            }
-        });
-        addr
-    }
-
-    #[cfg(feature = "runtime")]
-    fn ok(body: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
-    }
-
-    #[cfg(feature = "runtime")]
-    fn hop(to: &str) -> String {
-        format!("HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-    }
-
-    /// The connection's client, end to end on a list that guards: the
-    /// typed address is reached by its owner's connection and by no
-    /// visitor's, a redirect from it to another private address is
-    /// refused, and a redirect to another origin arrives without the
-    /// connection's key.
-    #[cfg(feature = "runtime")]
-    #[tokio::test]
-    async fn a_connections_client_reaches_its_typed_address_and_follows_no_hop_inside() {
-        let heads: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
-        let log = heads.clone();
-        let inside = serve_raw(move |head| {
-            log.lock().unwrap().push(head.to_string());
-            ok("inside")
-        })
-        .await;
-        let front = serve_raw(move |head| match head.split(' ').nth(1) {
-            Some("/hop") => hop(&format!("http://{inside}/secret")),
-            _ => ok("front"),
-        })
-        .await;
-        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
-        let steps = || typed(&format!("http://{front}"));
-
-        let visitors = connection_client_with(&on, Vec::new(), steps(), TypedBy::AVisitor);
-        let err = visitors.get("https://service.example/x").send().await.unwrap_err();
-        let refused = refusal_in(&err).unwrap_or_else(|| panic!("a refusal, not {err:?}"));
-        assert_eq!(refused.entry.as_ref().unwrap().to_string(), front.to_string());
-
-        let own = connection_client_with(&on, Vec::new(), steps(), TypedBy::WhoRunsTheProgram);
-        let body = own.get("https://service.example/x").send().await.unwrap().text().await.unwrap();
-        assert_eq!(body, "front");
-        // Where the typed address sends the call next is not opened by it.
-        let err = own.get("https://service.example/hop").send().await.unwrap_err();
-        let refused = refusal_in(&err).unwrap_or_else(|| panic!("a refusal, not {err:?}"));
-        assert_eq!(refused.entry.as_ref().unwrap().to_string(), inside.to_string());
-        // The connection's meter asks on the same reach, so a figure read
-        // from the typed store is read, and no visitor's is.
-        let asks = |typed_by| {
-            let reach = crate::outside::Reach::of(&connection_hosts(&on, &steps(), typed_by));
-            follow_up_client(&reach, steps(), std::time::Duration::from_secs(5)).get("https://service.example/usage").send()
-        };
-        assert_eq!(asks(TypedBy::WhoRunsTheProgram).await.unwrap().text().await.unwrap(), "front");
-        let err = asks(TypedBy::AVisitor).await.unwrap_err();
-        assert!(refusal_in(&err).is_some(), "{err:?}");
-        assert!(heads.lock().unwrap().is_empty(), "nothing reached the address behind the hop");
-        // A plain client on the same list reaches neither.
-        let err = client_on(&on, Vec::new()).get(format!("http://{front}/x")).send().await.unwrap_err();
-        assert!(refusal_in(&err).is_some(), "{err:?}");
-
-        // With the address behind the hop opened by the program, the hop
-        // is followed, and the connection's key stays behind: it is
-        // another origin.
-        on.allow(&inside.to_string()).unwrap();
-        let body = own.get("https://service.example/hop").send().await.unwrap().text().await.unwrap();
-        assert_eq!(body, "inside");
-        let head = heads.lock().unwrap()[0].to_ascii_lowercase();
-        assert!(head.starts_with("get /secret"), "{head}");
-        assert!(!head.contains("x-api-key") && !head.contains("s3cret"), "{head}");
-    }
-
-    /// A name that leads inside, and a redirect that does, print as the
-    /// refusal itself, line to add included: a node prints the error with
-    /// `{e}`, and reqwest's own text says only that sending failed.
-    #[cfg(feature = "runtime")]
-    #[tokio::test]
-    async fn a_refusal_is_the_whole_error_whatever_refused() {
-        crate::net::install_crypto_provider();
-        struct Inside;
-        impl reqwest::dns::Resolve for Inside {
-            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-                let refused = crate::outside::PrivateHosts::default()
-                    .admit_resolved(name.as_str(), vec!["10.0.0.1:0".parse().unwrap()])
-                    .unwrap_err();
-                Box::pin(async move { Err(Box::new(refused) as Box<dyn std::error::Error + Send + Sync>) })
-            }
-        }
-        let named = reqwest::Client::builder().dns_resolver(std::sync::Arc::new(Inside)).build().unwrap();
-        let err = named.get("http://models.example/v1").send().await.unwrap_err();
-        assert!(!err.to_string().contains("private_hosts"), "reqwest says nothing of it: {err}");
-        let asked = crate::outside::HostEntry::of_url(&"http://models.example/v1".parse().unwrap());
-        let said = said_as_refusal(err.into(), asked).to_string();
-        assert!(said.contains("the name leads to an address on a private network (10.0.0.1)"), "{said}");
-        assert!(said.contains("private_hosts = [\"models.example:80\"]"), "{said}");
-
-        let inside = serve_raw(|_| ok("inside")).await;
-        let front = serve_raw(move |_| hop(&format!("http://{inside}/"))).await;
-        let on = std::sync::Arc::new(crate::outside::PrivateHosts::of([front.to_string().as_str()]).unwrap());
-        let said = client_on(&on, Vec::new()).get(format!("http://{front}/")).send().await.unwrap_err().to_string();
-        assert!(said.contains(&format!("private_hosts = [\"{inside}\"]")), "{said}");
-    }
-
-    /// An upload that streams cannot be sent twice, and a 301, 302 or 303
-    /// after it asks for no such thing: it is followed with a GET and no
-    /// body. A 307 asks for the body again, so it is handed back.
-    #[cfg(feature = "runtime")]
-    #[tokio::test]
-    async fn a_streamed_upload_follows_a_redirect_that_drops_its_body() {
-        let front = serve_raw(|head| match head.split(' ').nth(1) {
-            Some("/done") => ok(head.split(' ').next().unwrap()),
-            Some(status) => format!(
-                "HTTP/1.1 {} Moved\r\nlocation: /done\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                status.trim_start_matches('/')
-            ),
-            None => unreachable!("a request names a path"),
-        })
-        .await;
-        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
-        let client = connection_client_with(&on, Vec::new(), typed(&format!("http://{front}")), TypedBy::WhoRunsTheProgram);
-        let upload = |status: u16| {
-            let body = reqwest::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>("part")]));
-            client.post(format!("https://service.example/{status}")).body(body).send()
-        };
-        for status in [301, 302, 303] {
-            let answer = upload(status).await.unwrap();
-            assert_eq!((answer.status().as_u16(), answer.text().await.unwrap().as_str()), (200, "GET"), "after a {status}");
-        }
-        assert_eq!(upload(307).await.unwrap().status().as_u16(), 307);
     }
 }

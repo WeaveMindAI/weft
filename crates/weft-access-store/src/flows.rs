@@ -11,9 +11,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use weft_task_store::db::{self, Client, FromRow, JsonText, Pool, Row};
 
-use weft_core::access::client::{authed_client, base_client, resolve_steps, RefusalKind};
+use weft_core::access::client::{resolve_steps, send_error, RefusalKind};
 use weft_core::access::spec::{
-    lookup_path, storable_values, Acquisition, AnswerReader, CredentialField, Door, GrantCoexistence, OAuthGrant, TestCall,
+    lookup_path, storable_values, written_host_of, Acquisition, AnswerReader, CredentialField, Door, GrantCoexistence, OAuthGrant, TestCall,
     TokenAnswer, TokenCall, TokenExpiry, TokenLife, TokenRead, VerificationRung,
 };
 // The connect wire shapes live in the core (weft-core `access::wire`),
@@ -22,6 +22,7 @@ use weft_core::access::wire::{
     BeginOAuth, CompletedConnect, ConnectDirect, GrantSummary, PublishedConnection, StartedOAuth,
 };
 use weft_core::install::InstallKind;
+use weft_core::outside::services::{on_behalf_of, Outside};
 use weft_core::{AccessSpec, AppRegistration, CredentialOwner};
 
 use crate::{door_of, door_str, owner_of, owner_str, scopes_of, AccessError};
@@ -394,7 +395,7 @@ pub async fn connect_direct(
         .await;
     }
 
-    let typed_by = weft_core::access::client::TypedBy::of(&CredentialOwner::own(req.instance.clone()));
+    let outside = on_behalf_of(req.instance.as_ref());
     let mut values = req.values;
     let mut life: Option<TokenLife> = None;
     match (&spec.acquisition, way) {
@@ -415,7 +416,7 @@ pub async fn connect_direct(
                 // wrong password is refused at the connect, and `resolve`
                 // makes it again whenever the token is due.
                 Some(weft_core::access::spec::WayRenewal { paste: None, call }) => {
-                    let expiry = run_token_call(&spec.service, call, &BTreeMap::new(), &mut values, AnswerOf::First).await?;
+                    let expiry = run_token_call(outside, &spec.service, call, &BTreeMap::new(), &mut values, AnswerOf::First).await?;
                     life = Some(traded_life(expiry, call).map_err(AccessError::Invalid)?);
                 }
                 None => {}
@@ -434,12 +435,12 @@ pub async fn connect_direct(
             // connect instead of at first run. The minted token is
             // stored like any other value and re-minted lazily on
             // expiry at resolution time.
-            life = crate::resolve::mint_and_exchange(spec, &mut values).await?;
+            life = crate::resolve::mint_and_exchange(outside, spec, &mut values).await?;
         }
         (Acquisition::OAuth2 { grant: OAuthGrant::ClientCredentials, .. }, _) => {
             let reg = require_registration(&req.registration, spec)?;
             let expiry =
-                crate::resolve::client_credentials_token(spec, &reg.to_values(), &mut values, AnswerOf::First)
+                crate::resolve::client_credentials_token(outside, spec, &reg.to_values(), &mut values, AnswerOf::First)
                     .await?;
             life = connect_expiry(spec, expiry, &values)?;
         }
@@ -459,7 +460,7 @@ pub async fn connect_direct(
     // credential is recorded as claimed and the first real call
     // surfaces the truth.
     if spec.verification.cost.may_auto_run() {
-        run_test_call(spec.test.as_ref(), &spec.auth, &mut values, typed_by).await?;
+        run_test_call(&testing(outside, spec), spec.test.as_ref(), &spec.auth, &mut values).await?;
     }
     let identity = spec.identity_of(&values).map_err(AccessError::Invalid)?;
     // What the row records as granted: the introspected set when the
@@ -1605,7 +1606,8 @@ async fn finish_connect(
         params.push(("code_verifier".into(), verifier));
     }
     let basic = token_params(&spec, &reg, &mut params)?;
-    let resp = token_request(&token_address(token_url, &reg)?, &params, basic, answer).await.map_err(sign_in_spent)?;
+    let outside = on_behalf_of(instance.as_ref());
+    let resp = token_request(outside, &token_address(token_url, &reg)?, &params, basic, answer).await.map_err(sign_in_spent)?;
 
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let read = read_token(answer, &resp, "the token endpoint")?;
@@ -1616,7 +1618,7 @@ async fn finish_connect(
     apply_captures(captures, &resp, &mut values, AnswerOf::First)?;
     // A short-lived token swapped at once for the one to keep.
     if let Some(call) = after_exchange {
-        expiry = run_token_call(&spec.service, call, &reg, &mut values, AnswerOf::First)
+        expiry = run_token_call(outside, &spec.service, call, &reg, &mut values, AnswerOf::First)
             .await
             .map_err(sign_in_spent)?;
     }
@@ -1634,8 +1636,7 @@ async fn finish_connect(
         recorded_permissions(spec.verification.rung, echo, ticked.clone());
 
     if spec.verification.cost.may_auto_run() {
-        let typed_by = weft_core::access::client::TypedBy::of(&CredentialOwner::own(instance.clone()));
-        run_test_call(spec.test.as_ref(), &spec.auth, &mut values, typed_by).await.map_err(sign_in_spent)?;
+        run_test_call(&testing(outside, &spec), spec.test.as_ref(), &spec.auth, &mut values).await.map_err(sign_in_spent)?;
     }
     let identity = spec.identity_of(&values).map_err(AccessError::Invalid)?;
     let label = Some(registration.label.clone());
@@ -1758,6 +1759,7 @@ pub(crate) fn store_token(read: TokenRead, values: &mut BTreeMap<String, String>
 /// (as `of` says), and write its captures back. Hands back the token's
 /// expiry. The call's own reader refuses a refusal in its answer.
 pub(crate) async fn run_token_call(
+    outside: &Outside,
     service: &str,
     call: &TokenCall,
     reg: &BTreeMap<String, String>,
@@ -1768,7 +1770,7 @@ pub(crate) async fn run_token_call(
     for (k, v) in reg {
         inputs.entry(k.clone()).or_insert_with(|| v.clone());
     }
-    let resp = crate::run_connect_call(service, call, &inputs).await?;
+    let resp = crate::run_connect_call(outside, service, call, &inputs).await?;
     let read = read_token(&call.answer, &resp, &call.url.0)?;
     let expiry = store_token(read, values, of);
     apply_captures(&call.captures, &resp, values, of)?;
@@ -1904,6 +1906,7 @@ pub(crate) fn token_address(
 /// included, is [`AccessError::Invalid`], which the caller names for
 /// what it is.
 pub(crate) async fn token_request(
+    outside: &Outside,
     token_url: &str,
     params: &[(String, String)],
     basic: Option<(String, String)>,
@@ -1918,7 +1921,8 @@ pub(crate) async fn token_request(
         .collect();
     secrets.extend(basic.iter().map(|(_, pass)| pass.clone()));
     let said = |text: &str| weft_core::access::client::without_values(text, secrets.iter().map(String::as_str));
-    let mut req = base_client()
+    let mut req = outside
+        .client()
         .post(token_url)
         .header(reqwest::header::ACCEPT, "application/json")
         .form(params);
@@ -1928,7 +1932,7 @@ pub(crate) async fn token_request(
     let resp = req
         .send()
         .await
-        .map_err(|e| AccessError::Unreached(format!("token endpoint unreachable: {}", e.without_url())))?;
+        .map_err(|e| AccessError::Unreached(format!("token endpoint unreachable: {}", send_error(e))))?;
     let status = resp.status();
     let body = crate::read_answer(resp, "the token endpoint").await?;
     let parsed: Option<Value> = serde_json::from_str(&body).ok();
@@ -1984,19 +1988,28 @@ pub(crate) fn apply_captures(
     Ok(())
 }
 
+/// Who a connect's test call is made as: `outside`, who may also call the
+/// host the recipe writes, since the recipe is the program's and so its
+/// author's. The token calls are made again at each renewal, from the
+/// recipe the connection stored, which does not say who wrote it: they
+/// stay `outside`'s.
+fn testing(outside: &Outside, spec: &weft_core::AccessSpec) -> Outside {
+    outside.also_at(spec.test.as_ref().and_then(|test| written_host_of(&test.url, &spec.auth)))
+}
+
 /// Run the spec's declared test call with the values acquired so far;
 /// merge its captures back in. The connect fails here when the
 /// credential does not actually work.
 pub(crate) async fn run_test_call(
+    outside: &Outside,
     test: Option<&TestCall>,
     auth: &[weft_core::access::spec::AuthStep],
     values: &mut BTreeMap<String, String>,
-    typed_by: weft_core::access::client::TypedBy,
 ) -> anyhow::Result<()> {
     let Some(test) = test else { return Ok(()) };
     let url = test.url.resolve_url(values).map_err(AccessError::Invalid)?;
     let steps = resolve_steps(auth, values).map_err(AccessError::Invalid)?;
-    let client = authed_client(steps, typed_by);
+    let client = outside.signed_in(steps);
     let req = match test.method {
         weft_core::access::spec::TestMethod::Get => client.get(&url),
         weft_core::access::spec::TestMethod::Post => client.post(&url),
@@ -2008,7 +2021,7 @@ pub(crate) async fn run_test_call(
             // The template, never the resolved URL: it may interpolate a
             // secret, and the send error's own URL carries the applied
             // auth (a query token, a path-prefix token).
-            AccessError::Unreached(format!("test call to {} failed: {}", test.url.0, weft_core::access::client::send_error(e)))
+            AccessError::Unreached(format!("test call to {} failed: {}", test.url.0, send_error(e)))
         })?;
     let status = resp.status();
     let body: Value = crate::read_json_answer(resp, &test.url.0).await?;
@@ -2519,6 +2532,8 @@ pub async fn forget_instance_grants(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use weft_core::outside::services::{for_owner, for_visitor, set_rules, Rules};
+    use weft_core::outside::HostEntry;
 
     /// A token endpoint answering every request with `status` and `body`;
     /// returns its URL.
@@ -2546,7 +2561,7 @@ mod tests {
             (200, "not json: app-id-1 form-secret one-time-code basic-secret"),
         ] {
             let basic = Some(("app-id-1".to_string(), "basic-secret".to_string()));
-            let err = format!("{:#}", token_request(&token_endpoint(status, body).await, &params, basic, &oauth).await.unwrap_err());
+            let err = format!("{:#}", token_request(for_owner(), &token_endpoint(status, body).await, &params, basic, &oauth).await.unwrap_err());
             for secret in ["form-secret", "one-time-code", "basic-secret"] {
                 assert!(!err.contains(secret), "{status} {body}: {err}");
             }
@@ -2561,11 +2576,11 @@ mod tests {
     async fn a_token_endpoint_busy_or_down_is_not_reached_and_a_refusal_is_invalid() {
         let oauth = TokenAnswer::default();
         for status in [408, 429, 500, 502, 503] {
-            let err = token_request(&token_endpoint(status, "busy").await, &[], None, &oauth).await.unwrap_err();
+            let err = token_request(for_owner(), &token_endpoint(status, "busy").await, &[], None, &oauth).await.unwrap_err();
             assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{status}: {err:#}");
         }
         for status in [400, 401, 403, 404] {
-            let err = token_request(&token_endpoint(status, r#"{"error":"invalid_grant"}"#).await, &[], None, &oauth).await.unwrap_err();
+            let err = token_request(for_owner(), &token_endpoint(status, r#"{"error":"invalid_grant"}"#).await, &[], None, &oauth).await.unwrap_err();
             assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{status}: {err:#}");
         }
         // A refusal answered 200 is seen where the reader says, and read
@@ -2574,7 +2589,7 @@ mod tests {
         let slack: TokenAnswer = serde_json::from_value(serde_json::json!({ "okPath": "ok" })).unwrap();
         let instagram: TokenAnswer = serde_json::from_value(serde_json::json!({ "errorPath": "error_type" })).unwrap();
         let refused_200 = |reader: TokenAnswer, body: &'static str| async move {
-            token_request(&token_endpoint(200, body).await, &[], None, &reader).await.unwrap_err()
+            token_request(for_owner(), &token_endpoint(200, body).await, &[], None, &reader).await.unwrap_err()
         };
         for (reader, body) in [
             (slack.clone(), r#"{"ok":false,"error":"ratelimited"}"#),
@@ -2596,13 +2611,13 @@ mod tests {
         }
         assert!(refused_200(oauth.clone(), r#"{"error":{"message":"bad code"}}"#).await.to_string().contains("bad code"));
         // A success flag nobody declared is just data.
-        let ok = token_request(&token_endpoint(200, r#"{"ok":false,"access_token":"t"}"#).await, &[], None, &oauth).await.unwrap();
+        let ok = token_request(for_owner(), &token_endpoint(200, r#"{"ok":false,"access_token":"t"}"#).await, &[], None, &oauth).await.unwrap();
         assert_eq!(ok["access_token"], "t");
         // Nothing listens on the port once its listener is dropped.
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-        let err = token_request(&format!("http://{closed}/token"), &[], None, &oauth).await.unwrap_err();
+        let err = token_request(for_owner(), &format!("http://{closed}/token"), &[], None, &oauth).await.unwrap_err();
         assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{err:#}");
-        let ok = token_request(&token_endpoint(200, r#"{"access_token":"t"}"#).await, &[], None, &oauth).await.unwrap();
+        let ok = token_request(for_owner(), &token_endpoint(200, r#"{"access_token":"t"}"#).await, &[], None, &oauth).await.unwrap();
         assert_eq!(ok["access_token"], "t");
     }
 
@@ -2618,7 +2633,7 @@ mod tests {
             serde_json::from_value(raw).unwrap()
         };
         let slack = serde_json::json!({ "okPath": "ok", "errorPath": "error" });
-        let run = |call: TestCall| async move { run_test_call(Some(&call), &[], &mut BTreeMap::new(), weft_core::access::client::TypedBy::AVisitor).await };
+        let run = |call: TestCall| async move { run_test_call(for_owner(), Some(&call), &[], &mut BTreeMap::new()).await };
         for status in [429, 500, 503] {
             let err = run(test(token_endpoint(status, "busy").await, serde_json::json!({}))).await.unwrap_err();
             assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{status}: {err:#}");
@@ -2632,6 +2647,35 @@ mod tests {
             assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{status} {body}: {err:#}");
         }
         run(test(token_endpoint(200, r#"{"ok":true}"#).await, slack)).await.expect("a passing test call");
+    }
+
+    /// From a cloud install, an instance's connection calls public
+    /// addresses and the private hosts the install's owner listed: any
+    /// other is not reached, says whom to ask, and gets no
+    /// request. The owner's own calls every private one.
+    #[tokio::test]
+    async fn an_instances_connection_reaches_what_the_owner_listed_and_the_owners_every_private_host() {
+        set_rules(Rules::Cloud { private_hosts: vec![HostEntry::parse("localhost").unwrap()] });
+        let private = token_endpoint(200, r#"{"access_token":"t"}"#).await;
+        let listed = private.replace("127.0.0.1", "localhost");
+        let oauth = TokenAnswer::default();
+        let test = |url: &str| -> TestCall { serde_json::from_value(serde_json::json!({ "url": url, "method": "POST" })).unwrap() };
+        let renewal = |url: &str| -> TokenCall { serde_json::from_value(serde_json::json!({ "url": url, "method": "POST" })).unwrap() };
+        let refused = [
+            token_request(for_visitor(), &private, &[], None, &oauth).await.unwrap_err(),
+            run_test_call(for_visitor(), Some(&test(&private)), &[], &mut BTreeMap::new()).await.unwrap_err(),
+            run_token_call(for_visitor(), "svc", &renewal(&private), &BTreeMap::new(), &mut BTreeMap::new(), AnswerOf::First)
+                .await
+                .unwrap_err(),
+        ];
+        for err in refused {
+            assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Unreached(_))), "{err:#}");
+            assert!(err.to_string().contains("Ask whoever runs this site"), "{err:#}");
+        }
+        for (outside, url) in [(for_visitor(), &listed), (for_owner(), &listed), (for_owner(), &private)] {
+            assert_eq!(token_request(outside, url, &[], None, &oauth).await.unwrap()["access_token"], "t", "{url}");
+            run_test_call(outside, Some(&test(url)), &[], &mut BTreeMap::new()).await.unwrap();
+        }
     }
 
     /// A renewal answer naming no expiry, or one that does not read,

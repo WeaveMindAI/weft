@@ -483,6 +483,7 @@ impl RegisterSignalExecutor {
                         kind_state: prepared.kind_state,
                         kind_state_seq: prior_seq,
                         holds,
+                        wakes_for_room: prepared.wakes_for_room,
                         generation: 0,
                     })
                     .await?;
@@ -1500,6 +1501,7 @@ pub(crate) mod db_tests {
             routing: SignalRouting { surface: SignalSurface::Internal, auth: SignalAuth::None, auth_config: json!(null) },
             kind_state: json!({}),
             rendered: json!(null),
+            wakes_for_room: false,
             holds: false,
         };
         let listener = axum::Router::new()

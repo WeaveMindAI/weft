@@ -34,8 +34,12 @@ pub struct Parts {
     /// shared by everything that calls Google (the object store too).
     pub google: Option<weft_platform_gcp::Google>,
     /// Work the platform itself needs done for as long as the process
-    /// lives (delivering local wakes, stopping idle local workers).
-    pub background: Vec<(&'static str, futures::future::BoxFuture<'static, anyhow::Result<()>>)>,
+    /// lives (delivering local wakes, stopping idle local workers): it
+    /// never ends well, and one that fails takes the process down.
+    pub background: Vec<(&'static str, futures::future::BoxFuture<'static, anyhow::Result<std::convert::Infallible>>)>,
+    /// What the platform does once as the process starts, beside it: one
+    /// that ends is done, and one that fails is a line in the log.
+    pub at_start: Vec<(&'static str, futures::future::BoxFuture<'static, anyhow::Result<()>>)>,
 }
 
 /// How long a process unit's agent and process get to exit once asked to
@@ -63,6 +67,7 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
                 ))?),
                 identity.clone(),
                 Arc::new(weft_process::SystemClock),
+                Arc::new(weft_platform_local::StoredLeases(pool.clone())),
                 weft_platform_local::LocalRunnerConfig {
                     // A worker is a process on the machine.
                     broker_url: config.role_addresses(Vantage::Machine).broker,
@@ -128,11 +133,12 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
             let wakes = alarm.clone();
             let sweeper = runner.clone();
             let cache_docker = docker.clone();
+            let toolchain_scratch = weft_platform_local::InstallLayout::new(local.data_dir.clone()).toolchain_check();
             Ok(Parts {
                 runner,
                 images: Arc::new(weft_platform_local::LocalImageBuilder::new(
                     docker,
-                    Arc::new(weft_platform_local::MachineToolchain),
+                    Arc::new(weft_platform_local::MachineToolchain::from_env()?),
                     config.install.clone(),
                     weft_platform_local::InstallLayout::new(local.data_dir.clone()),
                     weft_platform_local::MachineLayout::here(),
@@ -172,6 +178,14 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
                         }),
                     ),
                 ],
+                // A missing cargo, or one of another version than weft's
+                // pin, is named in the log before a build meets it. A
+                // warning and never a refusal, because a project on the
+                // standard worker compiles nothing.
+                at_start: vec![(
+                    "toolchain_check",
+                    Box::pin(async move { weft_platform_local::toolchain_check::at_start(&toolchain_scratch).await }),
+                )],
             })
         }
         PlatformConfig::Gcp(gcp) => {
@@ -202,6 +216,7 @@ pub async fn build(config: &InstallConfig, pool: Option<&weft_task_store::db::Po
                 )),
                 tokens,
                 background: Vec::new(),
+                at_start: Vec::new(),
             })
         }
     }
@@ -307,6 +322,7 @@ pub fn holder_news(
             signals.context("a local install's process listens to its database")?.clone(),
             weft_dispatcher::holders::HELD_SIGNALS_CHANNEL,
             weft_dispatcher::holders::ACCESS_REMADE_CHANNEL,
+            weft_dispatcher::holders::ROOM_MADE_CHANNEL,
         )),
         PlatformConfig::Gcp(gcp) => {
             let google = parts.google.clone().context("a process on Google Cloud holds its Google client")?;

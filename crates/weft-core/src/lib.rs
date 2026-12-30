@@ -51,8 +51,8 @@ pub mod install;
 pub mod instance;
 pub mod instance_door;
 pub mod live;
-#[cfg(feature = "runtime")]
 pub mod hosts;
+#[cfg(feature = "runtime")]
 pub mod live_event;
 pub mod maintenance;
 pub mod migrate;
@@ -74,10 +74,12 @@ pub mod project;
 pub mod projects;
 pub mod pulse;
 pub mod record_ref;
+pub mod retry;
 pub mod route;
 pub mod rules;
 pub mod run;
 pub mod run_flags;
+pub mod run_id;
 pub mod run_settings;
 pub mod run_spec;
 pub mod secret;
@@ -289,8 +291,11 @@ pub type RunId = uuid::Uuid;
 /// birth of a new run mints it here. A fire's run is the exception: its id
 /// comes from the fire's (`door_fire::run_of_fire`), so an event sent twice
 /// is born once.
+/// Every bit after the millisecond is random (no counter shared by the
+/// ids of one millisecond), which is what lets the short form
+/// ([`run_id::short`]) tell apart runs born together.
 pub fn new_run_id() -> RunId {
-    uuid::Uuid::now_v7()
+    uuid::Uuid::new_v7(uuid::Timestamp::now(uuid::NoContext))
 }
 
 #[cfg(test)]

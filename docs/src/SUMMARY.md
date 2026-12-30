@@ -24,6 +24,7 @@
 - [Types](language/types.md)
 - [Groups](language/groups.md)
 - [Loops](language/loops.md)
+- [Trying a node again](language/retries.md)
 - [Streams and buses](language/streams-and-buses.md)
 - [Triggers and routes](language/triggers-and-routes.md)
 - [Files and reuse](language/files-and-reuse.md)

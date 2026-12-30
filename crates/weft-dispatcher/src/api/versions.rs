@@ -40,6 +40,16 @@ pub async fn run(
     Ok((StatusCode::ACCEPTED, Json(crate::actions::runs::start(&state, &operator(caller), id, &ask).await?)))
 }
 
+/// `GET /projects/{id}/seed/{reference}`: the run a `--seed=<reference>`
+/// names, held to the gate its start holds it to (`weft run --check`).
+pub async fn seed(
+    State(state): State<DispatcherState>,
+    caller: CallerTenant,
+    Path((id, reference)): Path<(uuid::Uuid, String)>,
+) -> Result<Json<weft_core::program::ResolvedRun>, Refused> {
+    Ok(Json(crate::actions::runs::seed(&state, &operator(caller), id, &reference).await?))
+}
+
 /// Whose bakes a preview asks about: the shared triggers' by default.
 #[derive(Debug, Default, Deserialize)]
 pub struct BakesQuery {

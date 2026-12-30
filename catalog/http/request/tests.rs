@@ -20,6 +20,9 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("a_body_of_the_wrong_shape_fails_naming_the_field", wrong_shape_body),
         NodeTest::fake("a_stored_file_object_in_a_response_is_refused", file_marker_body),
         NodeTest::fake("a_refusal_status_still_emits", refusal_status),
+        NodeTest::fake("a_busy_status_is_asked_again_while_a_try_is_left", busy_status_with_a_try_left),
+        NodeTest::fake("a_rate_limit_is_asked_again_for_a_read_and_a_write", rate_limit_with_a_try_left),
+        NodeTest::fake("a_write_that_may_have_been_carried_out_hands_its_status_out", lost_write_with_a_try_left),
         NodeTest::fake("method_headers_and_body_ride_the_request", request_shape),
         NodeTest::fake("a_binary_body_is_stored_whole_as_a_file", binary_body),
         NodeTest::fake("a_text_body_too_big_for_a_wire_is_stored_whole_as_a_file", oversize_text_body),
@@ -208,6 +211,41 @@ async fn file_marker_body(rig: FakeRig) -> WeftResult<()> {
         .await
         .failure()?;
     assert!(err.contains("stored-file object"), "{err}");
+    Ok(())
+}
+
+async fn busy_status_with_a_try_left(rig: FakeRig) -> WeftResult<()> {
+    rig.with_retry();
+    rig.respond_with_headers("GET", "/busy", 503, "text/plain", &[("retry-after", "7")], "later");
+    let inputs = json!({ "url": "https://api.example.com/busy", "method": "GET" });
+    let error = rig.run(&HttpRequestNode, inputs).await.result.unwrap_err();
+    let fact = error.temporary().expect("a busy answer may pass");
+    assert_eq!((fact.retry_after(), fact.is_refusal()), (Some(std::time::Duration::from_secs(7)), true));
+    assert_eq!(rig.would_repeat(), None);
+    Ok(())
+}
+
+/// A rate limit or a 503 is asked again whatever the method.
+async fn rate_limit_with_a_try_left(rig: FakeRig) -> WeftResult<()> {
+    rig.with_retry();
+    for (method, path, status) in [("GET", "/busy", 429), ("POST", "/busy", 429), ("POST", "/down", 503)] {
+        rig.respond_status(method, path, status, json!({}));
+        let inputs = json!({ "url": format!("https://api.example.com{path}"), "method": method });
+        let error = rig.run(&HttpRequestNode, inputs).await.result.unwrap_err();
+        assert!(error.temporary().is_some_and(weft::retry::Temporary::is_refusal), "{method} {status}: {error:?}");
+        assert_eq!(rig.would_repeat(), None, "{method} {status}");
+    }
+    Ok(())
+}
+
+async fn lost_write_with_a_try_left(rig: FakeRig) -> WeftResult<()> {
+    rig.with_retry();
+    for (path, status) in [("/pay", 504), ("/order", 502)] {
+        rig.respond_status("POST", path, status, json!({}));
+        let inputs = json!({ "url": format!("https://api.example.com{path}"), "method": "POST" });
+        let outcome = rig.run(&HttpRequestNode, inputs).await.ok()?;
+        assert_eq!(outcome.output("status")?, &json!(status));
+    }
     Ok(())
 }
 

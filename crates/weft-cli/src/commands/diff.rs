@@ -8,7 +8,7 @@ use anyhow::bail;
 use std::collections::BTreeSet;
 use weft_core::run_spec::{Expected, ExpectedWire};
 
-use super::versions::{diff_wires, fetch_tree, frames_key, read_spec, resolve_run, short, WiresDiff};
+use super::versions::{diff_wires, fetch_tree, frames_key, read_spec, resolve_run, WiresDiff};
 use super::Ctx;
 
 /// The wires a ref names, normalized for comparison.
@@ -31,7 +31,7 @@ pub async fn wires_of(ctx: &Ctx, client: &crate::client::DispatcherClient, refer
     // Label with the RESOLVED run, not the prefix the user typed, so
     // `weft diff 3f a1b2c3d4` does not print one side as `3f` and the
     // other as `a1b2c3d`.
-    let label = if reference.starts_with("example:") { reference.to_string() } else { short(&resolved_run_id).to_string() };
+    let label = if reference.starts_with("example:") { reference.to_string() } else { weft_core::run_id::short_of(&resolved_run_id).to_string() };
     Ok((label, wires))
 }
 

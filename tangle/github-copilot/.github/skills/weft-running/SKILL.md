@@ -559,9 +559,12 @@ more than any list of names:
   activation time, and never replays history (Telegram, Gmail, sheets,
   notion, airtable and RSS all work this way).
 - It HOLDS a connection open, or recomputes its next moment on every fire.
-  No cursor either way, so anything that happened while it was down is
-  gone: `ReceiveEmail` watches over IMAP IDLE, and `Cron` works out its
-  next tick from now, so missed ticks do not fire late.
+  What happened while a held connection was down comes back only when the
+  service can be asked for it: `ReceiveEmail` keeps the number of the last
+  mail it handed on, so mail that arrived meanwhile fires once it is back,
+  while a WebSocket trigger has nothing to ask from and that stretch is
+  gone. `Cron` works out its next tick from now, so missed ticks do not fire
+  late.
 - It waits to be PUSHED at, which needs the runtime reachable from the
   internet. The user opens that with `./setup.sh --public-url` (the
   `weft-public-address` skill walks them through it), and the trigger's

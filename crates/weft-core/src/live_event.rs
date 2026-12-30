@@ -276,6 +276,12 @@ pub enum DispatcherEvent<V = ValueRef> {
     /// paused inside the run (a bus read, a stream pull, a yield) while
     /// the whole run paused.
     NodeSuspended { run_id: RunId, node: String, frames: LoopFrames, token: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] inherited_from: Option<RunId>, project_id: uuid::Uuid, at_unix: u64 },
+    /// A try of the firing failed with `error`, a failure that may pass by
+    /// itself, and its node's `_retry` gives it another: try `attempt` of
+    /// `tries`, the next one `wait_ms` after `at_unix`, on the wait
+    /// `token` (whose `WaitStarted` and `WaitEnded` ride beside this).
+    // SYNC: NodeTryFailed <-> extension-vscode/src/runFollower.ts DispatcherEvent, packages/weft-graph/src/protocol.ts RetryWait
+    NodeTryFailed { run_id: RunId, node: String, frames: LoopFrames, attempt: u32, tries: u32, error: String, wait_ms: u64, token: String, #[serde(default, skip_serializing_if = "Option::is_none")] inherited_from: Option<RunId>, project_id: uuid::Uuid, at_unix: u64 },
     /// `token`: the wait the firing resumed from, `None` for a resume no
     /// wait drove (a boundary fired again). How that wait ended is its
     /// [`Self::WaitEnded`].
@@ -651,6 +657,9 @@ impl<V> DispatcherEvent<V> {
             Self::NodeResumed { run_id, node, frames, token, inherited_from, project_id, at_unix } => {
                 DispatcherEvent::NodeResumed { run_id, node, frames, token, inherited_from, project_id, at_unix }
             }
+            Self::NodeTryFailed { run_id, node, frames, attempt, tries, error, wait_ms, token, inherited_from, project_id, at_unix } => {
+                DispatcherEvent::NodeTryFailed { run_id, node, frames, attempt, tries, error, wait_ms, token, inherited_from, project_id, at_unix }
+            }
             Self::WaitStarted { run_id, node, frames, token, inherited_from, project_id, at_unix } => {
                 DispatcherEvent::WaitStarted { run_id, node, frames, token, inherited_from, project_id, at_unix }
             }
@@ -724,6 +733,7 @@ impl<V> DispatcherEvent<V> {
             | Self::RunParked { project_id, .. }
             | Self::NodeStarted { project_id, .. }
             | Self::NodeSuspended { project_id, .. }
+            | Self::NodeTryFailed { project_id, .. }
             | Self::NodeResumed { project_id, .. }
             | Self::WaitStarted { project_id, .. }
             | Self::WaitEnded { project_id, .. }
@@ -773,6 +783,7 @@ impl<V> DispatcherEvent<V> {
         match self {
             Self::NodeStarted { node, frames, .. }
             | Self::NodeSuspended { node, frames, .. }
+            | Self::NodeTryFailed { node, frames, .. }
             | Self::NodeResumed { node, frames, .. }
             | Self::WaitStarted { node, frames, .. }
             | Self::WaitEnded { node, frames, .. }
@@ -841,6 +852,7 @@ impl<V> DispatcherEvent<V> {
             | Self::RunParked { run_id, .. }
             | Self::NodeStarted { run_id, .. }
             | Self::NodeSuspended { run_id, .. }
+            | Self::NodeTryFailed { run_id, .. }
             | Self::NodeResumed { run_id, .. }
             | Self::WaitStarted { run_id, .. }
             | Self::WaitEnded { run_id, .. }

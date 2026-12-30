@@ -325,8 +325,41 @@ pub fn inbound_payload(msg: Message) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{mint_failed, PrepareError};
+    use super::{dial, mint_failed, CyclePlan, PrepareError};
     use weft_core::access::client::{ConnectCallError, RefusalKind};
+    use weft_core::outside::opening_nothing;
+
+    /// A socket is opened at a private address its signal's list opens, by
+    /// name or in numbers, and at no other.
+    #[tokio::test]
+    async fn a_socket_opens_only_where_its_list_says() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio_tungstenite::accept_async(tcp).await.unwrap();
+            }
+        });
+        let plan = |url: String, listed: &[String]| CyclePlan {
+            url,
+            handshake: None,
+            heartbeat: None,
+            heartbeat_secs: 30,
+            replies: Vec::new(),
+            hosts: opening_nothing().opening_written(listed.iter().map(String::as_str)).unwrap(),
+        };
+        for host in ["127.0.0.1", "localhost"] {
+            let (url, listed) = (format!("ws://{host}:{port}/feed?x=1"), [format!("{host}:{port}")]);
+            dial(&plan(url.clone(), &listed)).await.unwrap();
+            let why = dial(&plan(url.clone(), &[])).await.expect_err(&url).to_string();
+            assert!(why.contains("private_hosts"), "{url}: {why}");
+        }
+        for url in ["ws://169.254.0.1/feed", "wss://[fe80::1]/feed"] {
+            let why = dial(&plan(url.into(), &[])).await.expect_err(url).to_string();
+            assert!(why.contains("weft did not call"), "{url}: {why}");
+        }
+        assert!(dial(&plan("https://example.com/feed".into(), &[])).await.is_err());
+    }
 
     /// A mint the service said a definite no to gives the signal up; one
     /// it was busy or down for, or whose credential it refused, is tried

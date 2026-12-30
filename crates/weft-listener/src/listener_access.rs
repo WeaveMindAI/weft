@@ -27,7 +27,7 @@ pub struct Resolved {
 impl Resolved {
     /// Who typed the addresses the connection stores.
     fn typed_by(&self) -> TypedBy {
-        TypedBy::of_connection(&self.source.owner, self.source.published_by.as_deref())
+        TypedBy::of_connected(self.source.connected_by.as_ref())
     }
 
     /// What the signal's frames, addresses and mint call interpolate.
@@ -116,10 +116,7 @@ pub fn refused(ctx: &SpawnCtx) {
 /// (`SpawnCtx::hosts`); an address typed in the connection opens for
 /// this client alone, and only when whoever runs the program typed it
 /// or its own infra published it.
-pub async fn client_for(
-    access: &Option<AccessRef>,
-    ctx: &SpawnCtx,
-) -> Result<(reqwest_middleware::ClientWithMiddleware, bool)> {
+pub async fn client_for(access: &Option<AccessRef>, ctx: &SpawnCtx) -> Result<(reqwest_middleware::ClientWithMiddleware, bool)> {
     let Some(access) = access else { return Ok((client_on(&ctx.hosts, Vec::new()), false)) };
     let resolved = resolve(access, ctx).await?;
     let steps = resolve_steps(&resolved.source.auth, &resolved.source.values)

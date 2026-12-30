@@ -573,6 +573,56 @@ private network, so a project's code can reach another project's
 infrastructure there; keep projects you would not trust with each other on
 installs of their own.
 
+### Services on a private network
+
+If you join a private network to the install's (over a VPN, say), two lists say
+who may call the services on it.
+
+**What your program calls**, from its nodes and its triggers, follows the
+program: a private address you write in it is open, and any other one goes in
+`private_hosts` in its `weft.toml`. It is the same on every install. For the
+whole rule, go and read [addresses weft
+refuses](../nodes/ctx.md#addresses-weft-refuses).
+
+**What weft calls to connect an account** (signing in, renewing a token, testing
+a key, filling a picker's list, asking a provider for its events) reaches private
+services with nothing to set when the connection is yours. Your
+[instances](instances.md) sign in with their own accounts to any address you
+wrote in the service's recipe.
+
+If an instance types a private address itself (the server of a self-hosted
+shop, say), weft refuses to sign in there unless you allow it. To allow one, list
+its host in `private_hosts` in `deploy/terraform/gcp/variables.tf`, spelled the
+way they type it, and run the install workflow again:
+
+```hcl
+default = ["idp.corp.example", "10.0.0.5:8443"]
+```
+
+Add it to the program's `weft.toml` too, so its nodes and triggers can use the
+connection once it is made. If you need this and are not sure what to list, ask
+us on [Discord](https://discord.com/invite/FGwNu6mDkU) and tell us which service
+it is and how your network reaches it.
+
+A host with a port opens that port alone. Until the host is listed, the
+instance is told "weft did not call '...'" and to ask whoever runs the site,
+and the entry to add is in the install's log. An install on your own machine has
+no such list: there, weft signs in at private hosts for everybody.
+
+A few private addresses of a recipe of yours need listing in `variables.tf`
+too, because weft cannot tell that you wrote them:
+
+- the server that gives an instance its token: a recipe's `tokenUrl`,
+  `afterExchange` or `refresh`, the `renewal` of one of its ways, a `mint_jwt`
+  exchange
+- the calls of a recipe's `events` that ask the provider to send them
+- an address a recipe sets with a `base_url` step in its `auth`, when the list
+  in a field's picker calls it
+
+weft never calls a link-local address (`169.254.0.0/16`, `fe80::/10`) or a
+cloud's metadata service to connect an account or to watch for a trigger, on
+any install, and neither can be listed.
+
 ### Your own domain
 
 If you want the install, or one of your projects, at a name like
@@ -950,6 +1000,14 @@ waiting for it to start.
   minutes later, and after the third refusal it stops and leaves the
   message in `weft domain list`. Once you have fixed the cause, any `weft
   domain add` or `weft domain rm` tries again at once.
+- **A connection fails with "weft did not call '...'"**: an instance's
+  connection leads to a private address you did not write. If you want your
+  instances to reach that service, add the entry the install's log names
+  ([services on a private network](#services-on-a-private-network)). If it is a
+  node or a trigger that fails with it, the message names the line to add to
+  the program's `weft.toml`. A link-local address or a
+  metadata service is never called, for you or for them, so it
+  cannot be listed.
 - **weft does not start, and its log says the database session "cannot
   LISTEN"**: `WEFT_DATABASE_URL` goes through a pooler. Add a direct address
   of the same database as the `WEFT_DATABASE_LISTEN_URL` secret ([a

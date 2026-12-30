@@ -12,6 +12,8 @@
 	import ContextBar from "./ContextBar.svelte";
 	import NodeTagsEditor from "./NodeTagsEditor.svelte";
 	import { nodeTags, TAGS_CONFIG_KEY } from "../../node-tags";
+	import NodeRetryEditor from "./NodeRetryEditor.svelte";
+	import { nodeRetry, retryConfigValue, takesRetry, RETRY_CONFIG_KEY, type RetryPolicy } from "../../node-retry";
 	import { runCheckKey, runProgress, runTargetsOf, whyNothingToRun } from "../../run-targets";
 	import { infraBadge, runUnavailable, triggerBadge, type SelectedNode } from "../../lifecycle";
 	import { isVerbOffered, type VerbInputs } from "../../verb-gates";
@@ -1617,6 +1619,9 @@
 					sourceLine: (n as typeof n & { sourceLine?: number }).sourceLine,
 					onUpdate: createNodeUpdateHandler(n.id),
 					onToggleGate: createGateToggleHandler(n.id),
+					onEditRetry: takesRetry(n)
+						? (at: { x: number; y: number }) => { retryEditor = { nodeId: n.id, x: at.x, y: at.y }; justOpenedContextMenu = true; setTimeout(() => (justOpenedContextMenu = false), 100); }
+						: undefined,
 					onSaveFileRef: saveFileRef,
 					onOpenInclude: openInclude,
 					// The inputs a metadata wire fills, shown read-only with
@@ -2630,6 +2635,23 @@
 		const config = {
 			...((node.config as Record<string, unknown>) ?? {}),
 			[TAGS_CONFIG_KEY]: next.length > 0 ? next : undefined,
+		};
+		createNodeUpdateHandler(nodeId)({ config });
+	}
+
+	// The node whose `_retry` editor is open, and where: launched from the
+	// node's retry badge or its context menu. A source edit like the tags.
+	let retryEditor = $state<{ nodeId: string; x: number; y: number } | null>(null);
+
+	// Apply a `_retry` change through the config edit path, as
+	// `setNodeTags` does: read from `fold`, and pass `undefined` to
+	// remove the key.
+	function setNodeRetry(nodeId: string, next: RetryPolicy | null) {
+		const node = fold.project.nodes.find((n) => n.id === nodeId);
+		if (!node) return;
+		const config = {
+			...((node.config as Record<string, unknown>) ?? {}),
+			[RETRY_CONFIG_KEY]: retryConfigValue(next),
 		};
 		createNodeUpdateHandler(nodeId)({ config });
 	}
@@ -4292,7 +4314,7 @@
 	<div 
 		class="flex flex-1 relative overflow-hidden"
 		oncontextmenu={onContextMenu}
-		onclick={() => { if (!justOpenedContextMenu) { contextMenu = null; edgeMenu = null; pendingConnection = null; tagEditor = null; } }}
+		onclick={() => { if (!justOpenedContextMenu) { contextMenu = null; edgeMenu = null; pendingConnection = null; tagEditor = null; retryEditor = null; } }}
 	>
 	<!-- Main Canvas (code panel removed for VS Code embedding) -->
 	<div class="flex-1 relative" oncontextmenucapture={(e: MouseEvent) => {
@@ -4569,6 +4591,15 @@
 							<span class="text-muted-foreground text-xs">#</span>
 							<span>Tags…</span>
 						</button>
+						{#if takesRetry(fold.project.nodes.find(n => n.id === contextMenu!.nodeId))}
+							<button
+								class="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-muted text-sm text-left transition-colors"
+								onclick={() => { const id = contextMenu!.nodeId!; const x = contextMenu!.x; const y = contextMenu!.y; contextMenu = null; retryEditor = { nodeId: id, x, y }; }}
+							>
+								<span class="text-muted-foreground text-xs">↻</span>
+								<span>Retry…</span>
+							</button>
+						{/if}
 						<!-- `@per_instance`: only on a node that owns something per
 						     instance (an infra container, a connection). A node the
 						     compiler reached from a marked one follows it and has
@@ -4645,6 +4676,29 @@
 					tags={nodeTags({ config: tagNode.config as Record<string, unknown> })}
 					onChange={(next) => setNodeTags(tagEditor!.nodeId, next)}
 					note="A listener authorized for a tag reaches every node carrying that tag, across all your projects."
+				/>
+			</div>
+		{/if}
+	{/if}
+
+	<!-- Node Retry popover: launched from the node's retry badge or its
+	     context menu. Edits the node's `_retry` through the normal edit path. -->
+	{#if retryEditor}
+		{@const retryNode = fold.project.nodes.find(n => n.id === retryEditor!.nodeId)}
+		{#if retryNode}
+			<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+			<div
+				class="fixed z-50 w-72 rounded-xl border bg-popover p-3 shadow-xl backdrop-blur-sm"
+				style="left: {retryEditor.x}px; top: {retryEditor.y}px;"
+				onclick={(e) => e.stopPropagation()}
+			>
+				<div class="mb-2 flex items-center justify-between">
+					<span class="text-xs font-semibold text-foreground">Retry</span>
+					<button class="text-muted-foreground hover:text-foreground text-xs" onclick={() => (retryEditor = null)} aria-label="Close">✕</button>
+				</div>
+				<NodeRetryEditor
+					policy={nodeRetry({ config: retryNode.config as Record<string, unknown> })}
+					onChange={(next) => setNodeRetry(retryEditor!.nodeId, next)}
 				/>
 			</div>
 		{/if}

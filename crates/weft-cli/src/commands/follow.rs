@@ -216,7 +216,7 @@ fn format_event(value: &Value) -> String {
     match kind {
         "run_started" => format!(
             "→ started run={} entry={}",
-            short(value.get("runId")),
+            short_run(value.get("runId")),
             value.get("entryNode").and_then(|v| v.as_str()).unwrap_or("?")
         ),
         "node_suspended" => {
@@ -226,17 +226,35 @@ fn format_event(value: &Value) -> String {
                 None => format!("… paused at {node} (with its run)"),
             }
         }
-        "run_completed" => format!("✓ completed run={}", short(value.get("runId"))),
+        // A try that failed with another to come (`_retry`): which one,
+        // when the next comes, and why this one failed.
+        "node_try_failed" => {
+            let number = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let tried = weft_core::retry::FailedTry {
+                attempt: number("attempt") as u32,
+                tries: number("tries") as u32,
+                error: value.get("error").and_then(|v| v.as_str()).unwrap_or("?").to_string(),
+                wait_ms: number("waitMs"),
+                at_unix: number("atUnix"),
+                calls: Vec::new(),
+            };
+            format!(
+                "↻ {}: {}",
+                value.get("node").and_then(|v| v.as_str()).unwrap_or("?"),
+                weft_core::retry::waiting_line(&tried)
+            )
+        }
+        "run_completed" => format!("✓ completed run={}", short_run(value.get("runId"))),
         "run_failed" => format!(
             "✗ failed run={}: {}",
-            short(value.get("runId")),
+            short_run(value.get("runId")),
             value.get("error").and_then(|v| v.as_str()).unwrap_or("?")
         ),
         // The reason says who stopped it: a person, or a sibling run's
         // `ctx.stop_tagged` naming the run and the tag.
         "run_cancelled" => format!(
             "■ cancelled run={}: {}",
-            short(value.get("runId")),
+            short_run(value.get("runId")),
             value.get("reason").and_then(|v| v.as_str()).unwrap_or("?")
         ),
         "cost_reported" => {
@@ -252,6 +270,11 @@ fn format_event(value: &Value) -> String {
         // node's output is a summary rather than a raw JSON row.
         _ => format!("  {}", crate::commands::runs::event_line(value, false)),
     }
+}
+
+/// A run's short form (`weft_core::run_id`), from an event's `runId`.
+fn short_run(v: Option<&serde_json::Value>) -> String {
+    v.and_then(|v| v.as_str()).map_or_else(|| "?".into(), |id| weft_core::run_id::short_of(id).to_string())
 }
 
 fn short(v: Option<&serde_json::Value>) -> String {
@@ -549,6 +572,12 @@ mod tests {
         assert_eq!(format_event(&waiting), "… suspended at ask token=abcdefgh");
         let paused = json!({ "kind": "node_suspended", "node": "read", "token": null });
         assert_eq!(format_event(&paused), "… paused at read (with its run)");
+    }
+
+    #[test]
+    fn a_failed_try_says_which_one_and_when_the_next_comes() {
+        let tried = json!({ "kind": "node_try_failed", "node": "ask", "attempt": 2, "tries": 4, "waitMs": 30000, "error": "the service is busy", "token": "t" });
+        assert_eq!(format_event(&tried), "↻ ask: try 2 of 4 failed, next try in 30 s: the service is busy");
     }
 
     #[test]

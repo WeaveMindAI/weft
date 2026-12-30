@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use weft::access::client::{post_json, url};
+use weft::access::client::{json_call, url};
 use weft::node::NodeOutput;
 use weft::storage::over_wire;
 use weft::{Access, RunContext, Node, NodeManifest, WeftResult};
@@ -52,7 +52,9 @@ impl Node for NotionQueryDatabaseNode {
             body["start_cursor"] = json!(cursor);
         }
         let what = "notion: query the database";
-        let mut answer = post_json(&http, query.as_str(), &body, what).await?;
+        // A read that Notion takes as a POST.
+        let read = http.post(query.as_str()).json(&body).with_extension(weft::retry::SafeToRepeat);
+        let mut answer = json_call(read, what).await?;
         let Some(Value::Array(items)) = answer.get_mut("results").map(Value::take) else {
             weft::node_bail!("{what}: the answer carries no results array");
         };

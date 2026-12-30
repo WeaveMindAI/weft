@@ -21,7 +21,8 @@
   {
     "kind": "poll_endpoint",
     "config": { "url": "http://localhost:8188/history/7", "interval_secs": 5, "headers": { "Referer": "https://queue.example" } },
-    "onCancel": { "method": "post", "url": "http://192.168.1.20:9000/jobs/7/cancel" }
+    "onCancel": { "method": "post", "url": "http://192.168.1.20:9000/jobs/7/cancel" },
+    "writtenHosts": ["192.168.1.20:9000", "localhost:8188"]
   },
   {
     "kind": "poll_endpoint",

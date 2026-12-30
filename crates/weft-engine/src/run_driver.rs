@@ -1138,7 +1138,9 @@ async fn cut_short(
         body_ended(ended, task_tx, run_id);
     }
     bodies.shutdown().await;
-    apply_task_msgs(task_rx, run_id, project, program_idx, pulses, firings, forgetting, journal, replica, stream_rt, false).await;
+    // A firing whose next try was due stays parked on its answered wait:
+    // the worker that carries the run on runs it.
+    apply_task_msgs(task_rx, run_id, project, program_idx, pulses, firings, forgetting, journal, replica, stream_rt, &mut Vec::new(), false).await;
     // Every delivery wait died with its task: no producer reads a success
     // that never happened.
     stream_rt.fail_all_gates("the run was handed back to another worker");
@@ -1189,6 +1191,11 @@ impl Bodies {
     ) -> Option<Ended> {
         let at = loc.clone();
         let mut body: futures::future::BoxFuture<'static, Ended> = Box::pin(async move {
+            // Run whole, so what the body borrowed from a pool goes back
+            // only if it dropped it as it ran: a body dropped part way
+            // (`cut_short`) or one that panicked leaves nothing half
+            // used behind (`weft_core::shared::pool::Lease`).
+            let body = weft_core::shared::pool::whole(body);
             let panicked = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(body)).await.err();
             Ended { loc: Some(at), runner: Some(runner), panicked: panicked.map(|panic| panic_message(panic.as_ref())) }
         });
@@ -1968,6 +1975,9 @@ async fn drive(
     // (an answer from outside picks it up again) or, paused for a
     // hand-back, `HandedBack` (the next worker does).
     let mut paused: Option<RunOutcome> = None;
+    // The firings whose wait before another try was answered on this
+    // worker, until the turn that resumes them (see the drain below).
+    let mut tried_again: Vec<FiringLocation> = Vec::new();
     // The buses nobody is on that a node of the run may still join: each
     // turn ends the ones none can join any more ([`end_unattended_buses`]).
     let mut unattended: HashSet<uuid::Uuid> = HashSet::new();
@@ -2188,7 +2198,7 @@ async fn drive(
                 // phase (`settle_table`).
                 ready.push((
                     loc.node_id.clone(),
-                    weft_core::run::ready::kicked_group(node, info, &loc.frames, run_id, project, program_idx, given),
+                    weft_core::run::ready::kicked_group(node, info, &loc.frames, run_id, project, program_idx, given, weft_core::run::ready::Texts::PutBack),
                 ));
             }
             kicked.set_dispatched(&loc, true);
@@ -2295,12 +2305,30 @@ async fn drive(
             // values: the body run again sends those ports as no-ops.
             let parked_token: Option<String> = resuming.and_then(|record| record.callback_id.clone());
             let resume = carried.resume_of(&loc, resuming);
+            // The node's `_retry` (one lookup in its config; nothing more
+            // for a node that sets none), and the tries of this firing
+            // that failed before this dispatch.
+            let retry = match node_def.retry() {
+                Ok(retry) => retry,
+                // The compiler refuses a malformed one, so this is a
+                // program compiled by something else: the firing fails.
+                Err(why) => {
+                    group.error.get_or_insert(format!("`{}` of '{}': {why}", weft_core::retry::CONFIG_KEY, place_of(project, &loc)));
+                    None
+                }
+            };
+            let failed_before = retry.and(resuming).map_or_else(Vec::new, |record| record.tries.clone());
+            // Parked on the wait before another try: its body starts
+            // over, from the state it saved if it saved any.
+            let on_retry_wait = parked_token.as_deref().is_some_and(|token| {
+                resume.waits.iter().any(|wait| wait.token == token && weft_core::retry::is_retry_wait(wait.wait_index))
+            });
             // A firing parked on a wait carries on from the state it saved
             // before it waited. One with none paused before weft kept node
             // states (it resumed by running its body over its record), and
             // its node's code, moved to a saved state since, cannot carry on
             // from that record.
-            let paused_before_states = (parked_token.is_some() && resume.saved.is_none()).then(|| {
+            let paused_before_states = (parked_token.is_some() && resume.saved.is_none() && !on_retry_wait).then(|| {
                 format!(
                     "this run paused before this version of weft, which picks a paused node up from the state it \
                      saved (`ctx.keep`), and '{}' saved none: it cannot carry on. Start the run again \
@@ -2463,7 +2491,9 @@ async fn drive(
             if let Some(err) = &group.error {
                 // Pre-dispatch failure: the body never ran, so no port
                 // was ever emitted. Empty mentioned set → close every
-                // declared output port.
+                // declared output port. Said here, by the engine that
+                // runs the firing, never by a reader folding the run.
+                tracing::error!(target: "weft::run::ready", node = %node_id, "{err}");
                 let mentioned = std::collections::HashSet::new();
                 handle_node_failure(
                     &node_id, &mentioned, group.run_id, &group.frames, err, None, false,
@@ -2695,6 +2725,9 @@ async fn drive(
             .with_declared_infra(declared_infra.clone())
             .with_baked_outputs(node_def.baked_outputs.clone())
             .with_settings(settings);
+            if let Some(policy) = retry {
+                runner = runner.with_retry(policy, &node_def.features, &failed_before);
+            }
             // What a trigger wakes with is a declared contract
             // (`firesWith` in its metadata), so a payload that does not
             // match fails the firing HERE, naming the field, instead of
@@ -2849,7 +2882,7 @@ async fn drive(
                         provision_place.clone(),
                         provision_tenant_id.clone(),
                     );
-                    let spec = match node_impl.provision_infra(infra_ctx, provision_input).await {
+                    let spec = match weft_core::retry::watched(None, node_impl.provision_infra(infra_ctx, provision_input)).await {
                         Ok(s) => s,
                         Err(e) => {
                             let (message, catchable) = weft_core::context::node_failure(
@@ -2931,9 +2964,10 @@ async fn drive(
                 let access_guard = AccessCloseGuard(Some(runner_for_close));
                 let body_end = BodyEnd(Some(runner_for_bake.clone()));
                 let runs_body = matches!(body, NodeBody::Run);
+                let effects = weft_core::context::ContextHandle::effects(runner_for_bake.as_ref());
                 let result = match body {
-                    NodeBody::Run => node_impl.run(ctx).await,
-                    NodeBody::SetupTrigger => node_impl.setup_trigger(ctx).await,
+                    NodeBody::Run => weft_core::retry::watched(effects, node_impl.run(ctx)).await,
+                    NodeBody::SetupTrigger => weft_core::retry::watched(None, node_impl.setup_trigger(ctx)).await,
                     // A trigger has no infra-phase work: terminate as
                     // Completed without invoking the node, so its ports
                     // close and downstream learns nothing is coming.
@@ -2989,10 +3023,27 @@ async fn drive(
                     Err(e) => {
                         let (message, catchable) =
                             weft_core::context::node_failure(&e, &failing_type, &loc_task.node_id, provision_clients.needs_from);
-                        NodeTaskOutcome::Failed {
-                            message: runner_for_bake.with_infra_hint(message),
-                            catchable,
-                            gave_up_wait: matches!(e, weft_core::error::WeftError::WaitGaveUp(_)),
+                        // A node with a `_retry` whose failure may pass by
+                        // itself waits here and is run again; every other
+                        // failure is final, and says where its tries stand.
+                        let after = match runs_body {
+                            true => runner_for_bake.after_failed_try(&e, &message).await,
+                            false => crate::context::AfterFailedTry::Final(None),
+                        };
+                        match after {
+                            crate::context::AfterFailedTry::Paused(token) => NodeTaskOutcome::Waiting(Some(token)),
+                            crate::context::AfterFailedTry::Again(token) => NodeTaskOutcome::Retrying(token),
+                            crate::context::AfterFailedTry::Final(note) => {
+                                let noted = |text: String| match &note {
+                                    Some(note) => format!("{text} ({note})"),
+                                    None => text,
+                                };
+                                NodeTaskOutcome::Failed {
+                                    message: runner_for_bake.with_infra_hint(noted(message)),
+                                    catchable: catchable.map(noted),
+                                    gave_up_wait: matches!(e, weft_core::error::WeftError::WaitGaveUp(_)),
+                                }
+                            }
                         }
                     }
                 };
@@ -3040,9 +3091,25 @@ async fn drive(
             journal,
             replica,
             &mut stream_rt,
+            &mut tried_again,
             /* is_cancel = */ false,
         )
         .await;
+
+        // A firing whose wait before another try was answered while this
+        // worker held it runs again the way a paused one resumes in place:
+        // from the run's record, which holds its failed try, its wait and
+        // the answer. Done before anything below reads a run with no body
+        // left as one with nothing left to do.
+        if !tried_again.is_empty() {
+            tried_again.clear();
+            drive_journal.flush().await?;
+            let journal_now: &DriveJournal = drive_journal;
+            let snap = fold.caught_up(journal_now).await?;
+            resume_resolved_suspensions_in_place(snap, firings, pulses, kicked, &mut carried)?;
+            idled_since_progress = false;
+            continue;
+        }
 
         // What the run is done with goes: a firing that ended (its body
         // reaped, and every message it sent drained just above), and an
@@ -3339,7 +3406,7 @@ async fn drive(
                 moved = !answers.is_empty();
                 apply_task_msgs(
                     &mut task_rx, run_id, project, program_idx, pulses, firings, forgetting, journal, replica,
-                    &mut stream_rt, false,
+                    &mut stream_rt, &mut tried_again, false,
                 )
                 .await;
                 let suspended_on = suspended_tokens(firings);
@@ -3372,7 +3439,7 @@ async fn drive(
                 if let Some(msg) = task_msg {
                     apply_one_task_msg(
                         msg, run_id, project, program_idx, pulses, firings, forgetting, journal, replica,
-                                &mut stream_rt,
+                                &mut stream_rt, &mut tried_again,
                         /* is_cancel = */ false,
                     )
                     .await;
@@ -5770,6 +5837,7 @@ async fn apply_task_msgs(
     journal: &dyn JournalClient,
     replica: &str,
     stream_rt: &mut StreamRuntime,
+    tried_again: &mut Vec<FiringLocation>,
     is_cancel: bool,
 ) -> bool {
     let mut any = false;
@@ -5777,7 +5845,7 @@ async fn apply_task_msgs(
         any = true;
         apply_one_task_msg(
             msg, run_id, project, program_idx, pulses, firings, forgetting, journal, replica,
-            stream_rt, is_cancel,
+            stream_rt, tried_again, is_cancel,
         )
         .await;
     }
@@ -5797,7 +5865,7 @@ async fn withdrawn_at_end(
     loc: &FiringLocation,
     run_id: RunId,
 ) -> NodeTaskOutcome {
-    let Some(runner) = runner.filter(|_| !matches!(outcome, NodeTaskOutcome::Waiting(_))) else { return outcome };
+    let Some(runner) = runner.filter(|_| !matches!(outcome, NodeTaskOutcome::Waiting(_) | NodeTaskOutcome::Retrying(_))) else { return outcome };
     let Err(e) = runner.withdraw_abandoned_waits().await else { return outcome };
     match outcome {
         NodeTaskOutcome::Completed { .. } => {
@@ -5813,7 +5881,9 @@ async fn withdrawn_at_end(
 
 /// Apply ONE task message. The single message the idle-wait `select!`
 /// consumes goes through here too (it can't be re-queued), so emissions
-/// and terminals are both handled in one place.
+/// and terminals are both handled in one place. `tried_again` takes the
+/// firings whose wait before another try was answered on this worker
+/// (`NodeTaskOutcome::Retrying`): the drive resumes them in place.
 #[allow(clippy::too_many_arguments)]
 async fn apply_one_task_msg(
     msg: TaskMsg,
@@ -5826,6 +5896,7 @@ async fn apply_one_task_msg(
     journal: &dyn JournalClient,
     replica: &str,
     stream_rt: &mut StreamRuntime,
+    tried_again: &mut Vec<FiringLocation>,
     is_cancel: bool,
 ) {
     match msg {
@@ -5846,7 +5917,7 @@ async fn apply_one_task_msg(
             let outcome = withdrawn_at_end(outcome, runner.as_deref(), &loc, task_run_id).await;
             // A firing that ended (in any way but a pause) sends the calls
             // it owed before its ending is written.
-            if let (Some(runner), false) = (runner.as_deref(), matches!(outcome, NodeTaskOutcome::Waiting(_))) {
+            if let (Some(runner), false) = (runner.as_deref(), matches!(outcome, NodeTaskOutcome::Waiting(_) | NodeTaskOutcome::Retrying(_))) {
                 runner.settle_end_calls().await;
             }
             match outcome {
@@ -5961,10 +6032,45 @@ async fn apply_one_task_msg(
                     set_pulse_status(pulses, &loc.node_id, pulse, PulseStatus::Pending);
                 }
                 mark_waiting(firings, &loc.node_id, task_run_id, &loc.frames, token.as_deref());
+                note_failed_try(firings, runner.as_deref(), &loc, task_run_id);
                 ship_node_suspended(journal, replica, task_run_id, &loc.node_id, &loc.frames, token.as_deref())
                     .await;
             }
+            NodeTaskOutcome::Retrying(token) => {
+                // Same stale-terminal guard as the Waiting arm: a firing
+                // the engine already failed stays failed.
+                if firing_already_terminal(firings, forgetting, project, program_idx, &loc.node_id, task_run_id, &loc.frames) {
+                    if let Some(runner) = runner.as_deref() {
+                        runner.settle_end_calls().await;
+                    }
+                    retire_consumer_streams(project, &loc, task_run_id, pulses, journal, replica, stream_rt).await;
+                    return;
+                }
+                // As for a pause: its feeds go, and what was routed into
+                // them untaken goes back on its wire for the next try's.
+                for pulse in stream_rt.set_aside(&loc) {
+                    set_pulse_status(pulses, &loc.node_id, pulse, PulseStatus::Pending);
+                }
+                // The record already says it waits on this token
+                // (`NodeTryFailed`) and holds the answer: no row is owed.
+                mark_waiting(firings, &loc.node_id, task_run_id, &loc.frames, Some(&token));
+                note_failed_try(firings, runner.as_deref(), &loc, task_run_id);
+                tried_again.push(loc);
             }
+            }
+        }
+    }
+}
+
+/// Keep on the drive's copy of a firing's record the try that just failed
+/// (`NodeFiring::tries`), as the fold does on `NodeTryFailed`: its next
+/// dispatch counts its tries from there.
+fn note_failed_try(firings: &mut NodeFiringTable, runner: Option<&RunnerHandle>, loc: &FiringLocation, run_id: RunId) {
+    let Some(tried) = runner.and_then(RunnerHandle::failed_try) else { return };
+    // Called on a firing just marked waiting: the status stays.
+    if let Some(record) = set_firing_status(firings, &loc.node_id, run_id, &loc.frames, NodeFiringStatus::WaitingForInput) {
+        if record.tries.last().is_none_or(|last| last.attempt < tried.attempt) {
+            record.tries.push(tried);
         }
     }
 }
@@ -6032,7 +6138,13 @@ async fn drain_task_msgs_for_cancel(
                 {
                     mark_waiting(firings, &loc.node_id, task_run_id, &loc.frames, token.as_deref());
                 }
-                NodeTaskOutcome::Waiting(_) => {}
+                // Waiting for another try is parked the same way.
+                NodeTaskOutcome::Retrying(token)
+                    if !firing_already_terminal(firings, forgetting, project, program_idx, &loc.node_id, task_run_id, &loc.frames) =>
+                {
+                    mark_waiting(firings, &loc.node_id, task_run_id, &loc.frames, Some(&token));
+                }
+                NodeTaskOutcome::Waiting(_) | NodeTaskOutcome::Retrying(_) => {}
             },
         }
     }
@@ -6397,6 +6509,12 @@ mod hand_back_tests;
 #[cfg(test)]
 #[path = "run_driver_tests/pause_window.rs"]
 mod pause_window_tests;
+
+// Layer 3: a node's `_retry`: which failures are tried again, the wait
+// before a try as a wait of the run, and `_error` after the last one.
+#[cfg(test)]
+#[path = "run_driver_tests/retry.rs"]
+mod retry_tests;
 
 // Layer 3: a run's secrets: only their markers on record, their values
 // riding its batches, revealed from memory, from the record, and never

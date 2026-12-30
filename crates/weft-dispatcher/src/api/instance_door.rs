@@ -38,6 +38,7 @@ use weft_core::access::wire::{
 };
 use weft_core::instance::InstanceId;
 use weft_core::instance_door::{FilledField, ValuesChanged};
+use weft_core::project::NodeDefinition;
 use weft_core::storage::Tenanted;
 
 use super::access_store_error;
@@ -110,6 +111,39 @@ pub(crate) fn field_entry(place: &str, node: &weft_core::project::NodeDefinition
         connection: weft_core::instance_door::FieldConnection::None,
         value: None,
     }
+}
+
+/// The recipe a connect to `service` runs on: the program's own, off the
+/// first of the fields it asks for (`asked`, each with its node) that
+/// connects to that service. A caller names the service (in the recipe it
+/// sends, which is read for nothing else); one the program asks for in no
+/// field is refused.
+pub(crate) fn asked_recipe<'a>(
+    asked: impl IntoIterator<Item = (&'a NodeDefinition, &'a str)>,
+    service: &str,
+) -> Result<weft_core::AccessSpec, ApiError> {
+    let connects = |(node, field): &(&NodeDefinition, &str)| weft_core::picks::service_of(node, field) == Some(service);
+    let (node, _) = asked.into_iter().find(connects).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("the program asks for no '{service}' connection here; read the fields it asks for again, and connect one of those"),
+        )
+    })?;
+    node.connection_service.clone().ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            format!("the program this install built carries no '{service}' recipe; build it again with this weft (`weft build`)"),
+        )
+    })
+}
+
+/// [`asked_recipe`] among the fields `program` asks each instance to fill.
+fn instance_recipe(program: &weft_core::ProjectDefinition, service: &str) -> Result<weft_core::AccessSpec, ApiError> {
+    let places = weft_core::project::instance_filled_places(program);
+    let asked = places
+        .iter()
+        .flat_map(|at| weft_core::instance::instance_filled_fields(at.node).map(move |(field, _)| (at.node, field)));
+    asked_recipe(asked, service)
 }
 
 /// Who is at the door: one instance of one project, from its token.
@@ -251,36 +285,42 @@ pub async fn delete_connection(
 }
 
 /// `POST /instance/doors`: which doors a connect page offers for a
-/// service, as `/access/doors` answers the editor.
+/// service the program asks for ([`asked_recipe`]), as `/access/doors`
+/// answers the editor.
 pub async fn doors(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
-    Json(req): Json<DoorsRequest>,
+    Json(mut req): Json<DoorsRequest>,
 ) -> Result<Json<DoorsStatus>, ApiError> {
-    instance_caller(&state, &headers).await?;
+    let caller = instance_caller(&state, &headers).await?;
+    req.spec = instance_recipe(&*caller_project(&state, &caller).await?, &req.spec.service)?;
     crate::api::access::doors_status(&state, &req).await.map(Json)
 }
 
 /// `POST /instance/connections/direct`: a paste connect for the instance,
-/// stored as theirs in the token's project.
+/// stored as theirs in the token's project. It runs on the program's own
+/// recipe ([`asked_recipe`]).
 pub async fn connect_direct(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
-    Json(req): Json<SharedDoorPick<ConnectDirect>>,
+    Json(mut req): Json<SharedDoorPick<ConnectDirect>>,
 ) -> Result<Json<CompletedConnect>, ApiError> {
     let caller = instance_caller(&state, &headers).await?;
+    req.inner.spec = instance_recipe(&*caller_project(&state, &caller).await?, &req.inner.spec.service)?;
     let owner = ConnectionOwner::Instance(caller.scope());
     store_direct(&state, caller.tenant, owner, req).await.map(Json)
 }
 
 /// `POST /instance/connections/begin`: start a browser consent for the
-/// instance, whose result lands as theirs in the token's project.
+/// instance, whose result lands as theirs in the token's project. It runs
+/// on the program's own recipe ([`asked_recipe`]).
 pub async fn connect_begin(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
     Json(mut req): Json<SharedDoorPick<BeginOAuth>>,
 ) -> Result<Json<StartedOAuth>, ApiError> {
     let caller = instance_caller(&state, &headers).await?;
+    req.inner.spec = instance_recipe(&*caller_project(&state, &caller).await?, &req.inner.spec.service)?;
     req.inner.redirect_uri = crate::api::access::redirect_uri(&state, &req.inner.spec).await?;
     req.inner.project_id = Some(caller.project);
     req.inner.instance = Some(caller.instance);
@@ -546,8 +586,73 @@ fn plain_failures(mut page: weft_core::program::RunPage) -> weft_core::program::
 
 #[cfg(test)]
 mod tests {
-    use super::plain_failures;
+    use super::{instance_recipe, plain_failures};
+    use axum::http::StatusCode;
     use weft_core::program::{RunPage, RunStatus, RunSummary};
+
+    fn recipe(service: &str, asks: &str) -> serde_json::Value {
+        serde_json::json!({
+            "service": service,
+            "acquisition": { "kind": "static", "ways": [{ "fields": [{ "name": "key" }, { "name": "base" }] }] },
+            "test": { "url": format!("{{base}}/{asks}") }
+        })
+    }
+
+    /// A program asking each instance for the account of two services,
+    /// one of them twice, beside a connection its owner picks.
+    fn program() -> weft_core::ProjectDefinition {
+        let node = |id: &str, service: &str, filled: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "nodeType": "Access", "position": { "x": 0, "y": 0 }, "outputs": [],
+                "inputs": [
+                    { "name": "account", "portType": "Access", "required": true, "widget": { "kind": "access", "service": service } },
+                    { "name": "note", "portType": "String", "required": false }
+                ],
+                "portLiterals": { "account": filled, "note": { "__weft_instance_filled__": {} } },
+                "connectionService": recipe(service, "me")
+            })
+        };
+        let filled = || serde_json::json!({ "__weft_instance_filled__": {} });
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::nil(),
+            "nodes": [
+                node("shop", "shop", filled()),
+                node("mail", "mail", filled()),
+                node("mail2", "mail", filled()),
+                node("ours", "ours", weft_core::picks::install_picked_literal()),
+            ],
+            "edges": []
+        }))
+        .unwrap()
+    }
+
+    /// An instance's connect runs on the recipe of the program it talks
+    /// to, whichever of the services it asks for is named.
+    #[test]
+    fn an_instances_connect_runs_on_the_programs_recipe() {
+        let program = program();
+        for service in ["shop", "mail"] {
+            let own: weft_core::AccessSpec = serde_json::from_value(recipe(service, "me")).unwrap();
+            assert_eq!(instance_recipe(&program, service).unwrap(), own);
+        }
+    }
+
+    /// A service the program does not ask the instance for is refused,
+    /// the ones its owner picks included, and a program built before
+    /// recipes traveled with it says to build it again.
+    #[test]
+    fn an_instance_connects_only_what_the_program_asks_it_for() {
+        let mut program = program();
+        for service in ["other", "ours"] {
+            let (status, why) = instance_recipe(&program, service).unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(why.contains(&format!("'{service}'")), "{why}");
+        }
+        program.nodes[0].connection_service = None;
+        let (status, why) = instance_recipe(&program, "shop").unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(why.contains("weft build"), "{why}");
+    }
 
     fn run(status: RunStatus, error: Option<&str>) -> RunSummary {
         RunSummary {

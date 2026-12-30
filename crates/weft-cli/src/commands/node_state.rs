@@ -30,6 +30,9 @@ fn lines(node: &str, state: &NodeState) -> Vec<String> {
     match (&state.live, state.status) {
         (Some(LastAnswer::Kept(live)), _) => out.push(format!("last answer: {live}")),
         (Some(LastAnswer::TooLarge(bytes)), _) => out.push(format!("last answer: {bytes} bytes, too large for the wait to keep")),
+        // Between two tries (`_retry`) it waits on a timer, and the error
+        // above says which try failed and when the next one comes.
+        (None, NodeStatus::Waiting) if state.error.is_some() => {}
         (None, NodeStatus::Waiting) => out.push("last answer: none yet".to_string()),
         (None, NodeStatus::Paused) => out.push("no wait of its own: its run paused with it inside, and it carries on when the run does".to_string()),
         (None, _) => {}
@@ -48,6 +51,8 @@ mod tests {
         assert_eq!(lines("render", &waiting), vec!["render: waiting", "last answer: {\"status\":\"IN_QUEUE\"}"]);
         let quiet = state(NodeStatus::Waiting, None, None);
         assert_eq!(lines("render", &quiet), vec!["render: waiting", "last answer: none yet"]);
+        let between_tries = state(NodeStatus::Waiting, None, Some("try 1 of 4 failed, next try in 2 s: busy"));
+        assert_eq!(lines("render", &between_tries), vec!["render: waiting", "error: try 1 of 4 failed, next try in 2 s: busy"]);
         let large = state(NodeStatus::Waiting, Some(LastAnswer::TooLarge(70_000)), None);
         assert_eq!(lines("render", &large), vec!["render: waiting", "last answer: 70000 bytes, too large for the wait to keep"]);
         let paused = state(NodeStatus::Paused, None, None);
