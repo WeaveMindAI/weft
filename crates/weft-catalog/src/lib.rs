@@ -52,6 +52,7 @@ use weft_core::access::spec::{Acquisition, AppRegistration};
 use weft_core::node::{MetadataCatalog, NodeMetadata};
 
 mod spelling;
+mod ways_outside;
 
 /// Entry names that are never part of a node's source tree: build
 /// outputs, VCS/dependency caches, local secrets and databases. The
@@ -813,6 +814,16 @@ impl MetadataCatalog for FsCatalog {
     }
     fn all(&self) -> Vec<&NodeMetadata> {
         self.entries.values().map(|e| &e.metadata).collect()
+    }
+    fn own_ways_outside(&self, node_type: &str) -> Vec<String> {
+        // A `deps.toml` that does not read fails the build with its own
+        // error, so it says nothing here.
+        let own = self.deps(node_type).ok().flatten().map(|deps| deps.dependencies);
+        let packages = self.with_used(self.package_of(node_type));
+        let tables = own.iter().chain(packages.iter().filter_map(|package| package.package_deps.as_ref()));
+        let ways: BTreeSet<String> =
+            tables.flatten().filter(|(name, spec)| ways_outside::can_reach_outside(name, spec)).map(|(name, _)| name.clone()).collect();
+        ways.into_iter().collect()
     }
     fn type_registry(&self) -> std::sync::Arc<weft_core::weft_type::TypeRegistry> {
         self.type_registry.clone()

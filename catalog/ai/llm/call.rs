@@ -82,7 +82,8 @@ impl LlmCall {
     /// go on. That is a settings mistake (`Config`), which fails the run
     /// even with `_error` wired: retrying cannot help, the params must
     /// change. Every other failure (a timeout, an overload, a 5xx whose
-    /// text happens to say "reason") stays a catchable node failure.
+    /// text happens to say "reason") stays a catchable node failure, and
+    /// one that may pass by itself says so, for a node with `_retry`.
     pub fn call_error(&self, err: MiniLLMError) -> WeftError {
         // The ctx's client ended the call because the run was cancelled.
         if weft::cancellation::is_cancel(&err) {
@@ -94,7 +95,23 @@ impl LlmCall {
                  (the provider's lowest effort unless you pick one)"
             ));
         }
-        weft::node_error(format!("llm: {err}"))
+        let message = format!("llm: {err}");
+        match may_pass(&err) {
+            Some(fact) => fact.failure(message),
+            None => weft::node_error(message),
+        }
+    }
+}
+
+/// What a failed call says about passing by itself, read off the lib's
+/// error: a busy provider, or one that could not be reached.
+fn may_pass(err: &MiniLLMError) -> Option<weft::retry::Temporary> {
+    match err {
+        MiniLLMError::Api { status, message } => weft::retry::of_answer(*status, message),
+        MiniLLMError::Http(e) => weft::retry::of_transport(e),
+        MiniLLMError::Timeout => weft::retry::of_unanswered(),
+        MiniLLMError::SideRequest(e) => may_pass(e),
+        _ => None,
     }
 }
 

@@ -193,17 +193,36 @@ Branching is one rule: a closed port skips the node it lands on, which
 closes its outputs, which cascades. `_should_flow` is that rule with a
 handle on it (a node runs unless its permission says no), `Switch` picks
 which permission is granted, and `FirstInOrder` brings the branches back
-to one wire. Retries are a different story: whatever a node does about
-them, it does inside itself.
+to one wire.
+
+Retrying one node is built: `_retry: 3` on a node tries it again after a
+failure that may pass by itself, the wait a pause of the run, and
+`_error` fires once the tries run out (`docs/src/language/retries.md`).
+So "call this, and if it fails three times, take the other path" is
+`_retry: 3` plus a wire out of `_error`, with no node code.
 
 That is enough to express branching, and it may not be the nicest way to
-write it. An author who wants "call this, and if it fails three times,
-take the other path" is writing node code for something that reads like
-control flow. The question is whether the language should grow a native
-`if` / `else` and a native retry, and if so what a retry means when the
-thing being retried is a subgraph rather than a call (what re-fires,
-what keeps its state, what the journal records, and what a person
-watching the graph sees while it happens).
+write it. The question is whether the language should grow a native
+`if` / `else`, and whether a retry should ever cover a subgraph rather
+than a node (what re-fires, what keeps its state, what the journal
+records, and what a person watching the graph sees while it happens).
+`_retry` is refused on a group, a loop and an included file today,
+because trying one again would run again every node in it that already
+worked.
+
+Still open on the retry itself:
+
+- A run that keeps no record (`recorded: false`) does not retry: a try
+  starts again from the record. Retrying it would need the failed try's
+  saved state and waits kept in memory instead.
+- A node that maps its service's errors itself (a database driver's
+  codes) has to mark the ones that may pass (`weft::error::temporary`),
+  and say what its own library did (`ctx.done_outside`, with
+  `features.declaresOutsideWork`). The catalog's database and mail nodes
+  do neither yet, so the compiler refuses `_retry` on them, and no node
+  sets `features.safeToRepeat`.
+- `_retry` is written, never wired, and has no "retry on these errors
+  only" filter.
 
 Two pieces of the old version of this question are now built, and what
 they taught is worth keeping:

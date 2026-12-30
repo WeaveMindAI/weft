@@ -31,6 +31,7 @@ const RESERVED_PORTS: &[(&str, &str)] = &[
     (weft_core::run::skip::SHOULD_NOT_FLOW_PORT, "the inverted gate, owned by the language"),
     (weft_core::node::ERROR_PORT, "the failure output every node has, owned by the language"),
     (weft_core::tag::TAGS_CONFIG_KEY, "the tags key the language reads off every node"),
+    (weft_core::retry::CONFIG_KEY, "the retry key the language reads off every node"),
 ];
 
 /// Declared types whose record fields copy a third-party wire format

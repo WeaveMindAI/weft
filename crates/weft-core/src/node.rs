@@ -3266,6 +3266,21 @@ pub struct NodeFeatures {
     /// naming this flag, so a wrong `pure` cannot quietly break that.
     #[serde(default, rename = "pure", skip_serializing_if = "std::ops::Not::not")]
     pub pure: bool,
+    /// Doing what the node does twice is as good as doing it once (it
+    /// reads, or it writes under a key its service dedups on). A try runs
+    /// the whole node again, so with its program's `_retry` set, this lets
+    /// a failure be tried again where the node had already done something,
+    /// or may have (its answer was lost after the request went out).
+    /// Without it such a failure stands (`crate::retry::decide`).
+    #[serde(default, rename = "safeToRepeat", skip_serializing_if = "std::ops::Not::not")]
+    pub safe_to_repeat: bool,
+    /// Whatever the node does outside weft where weft cannot see it (over
+    /// a library of its own, a shared thing or a pool's item, a program it
+    /// starts) it says right before, with `ctx.done_outside`, or it does
+    /// nothing there. The compiler asks for this on a node with a library
+    /// that can reach outside before it takes a `_retry`.
+    #[serde(default, rename = "declaresOutsideWork", skip_serializing_if = "std::ops::Not::not")]
+    pub declares_outside_work: bool,
     /// The trigger's run answers a caller who holds the connection
     /// open for it, over the named wire (`"http"` for a route,
     /// `"websocket"` for a socket), so the run is always one request
@@ -3832,6 +3847,12 @@ pub trait MetadataCatalog: Send + Sync {
     /// `None` for a type the catalog never saw.
     fn unavailable(&self, _node_type: &str) -> Option<String> {
         None
+    }
+    /// The cargo dependencies of a node's own (its `deps.toml`, its
+    /// package's) that can reach outside weft without weft seeing it.
+    /// Default: none, the honest answer for hand-rolled test catalogs.
+    fn own_ways_outside(&self, _node_type: &str) -> Vec<String> {
+        Vec::new()
     }
     /// The type registry this catalog's metadata was loaded under
     /// (builtin aliases plus the project's `types` declarations). The

@@ -184,15 +184,31 @@ impl OpenedConnection {
         &self.service
     }
 
+    /// This connection as a thing many runs share is built from it
+    /// (`RunContext::shared`): a call on its client counts for the try
+    /// whose body makes it (`crate::retry::Effects`).
+    pub(crate) fn for_whoever_calls(self) -> Self {
+        let client = crate::retry::watch_whoever_calls(self.client, &self.service);
+        Self { client, ..self }
+    }
+
     /// This connection as a run is handed it (`RunContext::open`): its
     /// client's requests and answers, its sockets, and its dial all end
-    /// with the cancelled error the moment `flag`, the run's, is set.
-    pub(crate) fn ends_with_run(self, flag: std::sync::Arc<crate::cancellation::CancellationFlag>) -> Self {
-        Self {
-            client: crate::cancellation::ends_with_run(self.client, flag.clone()),
-            socket: std::sync::Arc::new(socket::EndsWithRunDial { inner: self.socket, flag }),
-            ..self
-        }
+    /// with the cancelled error the moment `flag`, the run's, is set, and
+    /// what they do is marked in `effects` when the node could be tried
+    /// again (`crate::retry::Effects`).
+    pub(crate) fn for_run(
+        self,
+        flag: std::sync::Arc<crate::cancellation::CancellationFlag>,
+        effects: Option<std::sync::Arc<crate::retry::Effects>>,
+    ) -> Self {
+        let client = crate::cancellation::ends_with_run(self.client, flag.clone());
+        let client = match &effects {
+            Some(effects) => crate::retry::watch(client, effects.clone(), Some(&self.service)),
+            None => client,
+        };
+        let watched = effects.map(|effects| (effects, self.service.clone()));
+        Self { client, socket: std::sync::Arc::new(socket::RunDial { inner: self.socket, flag, watched }), ..self }
     }
 
     /// Display identity of the connected account, if recorded.

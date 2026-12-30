@@ -19,6 +19,9 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("a_post_at_schedules_instead_of_posting", scheduled_post),
         NodeTest::fake("a_refused_post_fails_the_run_when_error_is_unwired", refused_unwired),
         NodeTest::fake("a_refused_post_comes_out_on_error_when_it_is_wired", refused_wired),
+        NodeTest::fake("a_rate_limited_post_may_be_tried_again", rate_limited),
+        NodeTest::fake("a_post_answered_429_may_be_tried_again", rate_limited_by_status),
+        NodeTest::fake("a_dm_opened_before_a_rate_limited_post_does_not_stop_another_try", rate_limited_dm),
         NodeTest::live("one_real_send_then_delete", "slack", live_send_then_delete).with_fixture(
             fixture_spec(
                 "SLACK_CHANNEL_ID",
@@ -261,6 +264,39 @@ async fn permalink_failure(rig: FakeRig) -> WeftResult<()> {
 }
 
 /// Slack refusing the post, the failure both `_error` tests read.
+/// Slack says "later" inside a 200 answer: nothing was posted.
+async fn rate_limited(rig: FakeRig) -> WeftResult<()> {
+    rig.with_retry();
+    rig.respond("POST", "/api/chat.postMessage", json!({ "ok": false, "error": "ratelimited" }));
+    let error = rig.run(&SlackSendMessageNode, post_inputs(&rig)).await.result.unwrap_err();
+    assert!(error.temporary().is_some_and(weft::retry::Temporary::is_refusal), "{error:?}");
+    assert_eq!(rig.would_repeat(), None);
+    Ok(())
+}
+
+/// The same said by the status.
+async fn rate_limited_by_status(rig: FakeRig) -> WeftResult<()> {
+    rig.with_retry();
+    rig.respond_with_headers("POST", "/api/chat.postMessage", 429, "text/plain", &[("retry-after", "30")], "");
+    let error = rig.run(&SlackSendMessageNode, post_inputs(&rig)).await.result.unwrap_err();
+    let fact = error.temporary().expect("a rate limit passes");
+    assert_eq!((fact.is_refusal(), fact.retry_after()), (true, Some(std::time::Duration::from_secs(30))));
+    assert_eq!(rig.would_repeat(), None);
+    Ok(())
+}
+
+/// Opening a conversation that is open answers the same one.
+async fn rate_limited_dm(rig: FakeRig) -> WeftResult<()> {
+    rig.with_retry();
+    rig.respond("POST", "/api/conversations.open", json!({ "ok": true, "channel": { "id": "D1" } }));
+    rig.respond("POST", "/api/chat.postMessage", json!({ "ok": false, "error": "ratelimited" }));
+    let inputs = json!({ "account": rig.access("slack"), "user": "U1", "text": "hi" });
+    let error = rig.run(&SlackSendMessageNode, inputs).await.result.unwrap_err();
+    assert!(error.temporary().is_some(), "{error:?}");
+    assert_eq!(rig.would_repeat(), None);
+    Ok(())
+}
+
 fn refuse_the_post(rig: &FakeRig) {
     rig.respond(
         "POST",

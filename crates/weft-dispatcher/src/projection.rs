@@ -301,6 +301,20 @@ impl RunProjector {
                     project_id,
                 }]
             }
+            RunEvent::NodeTryFailed { node_id, frames, attempt, tries, error, wait_ms, token, .. } => {
+                vec![DispatcherEvent::NodeTryFailed {
+                    run_id, at_unix,
+                    node: node_id.clone(),
+                    frames: frames.clone(),
+                    attempt: *attempt,
+                    tries: *tries,
+                    error: error.clone(),
+                    wait_ms: *wait_ms,
+                    token: token.clone(),
+                    inherited_from,
+                    project_id,
+                }]
+            }
             RunEvent::NodeSuspended { node_id, frames, token, .. } => {
                 vec![DispatcherEvent::NodeSuspended {
                     run_id, at_unix,
@@ -694,6 +708,7 @@ impl AncestorPainting {
             match &mut event {
                 DispatcherEvent::NodeStarted { run_id, node, frames, inherited_from, .. }
                 | DispatcherEvent::NodeSuspended { run_id, node, frames, inherited_from, .. }
+                | DispatcherEvent::NodeTryFailed { run_id, node, frames, inherited_from, .. }
                 | DispatcherEvent::NodeResumed { run_id, node, frames, inherited_from, .. }
                 | DispatcherEvent::WaitStarted { run_id, node, frames, inherited_from, .. }
                 | DispatcherEvent::WaitEnded { run_id, node, frames, inherited_from, .. }

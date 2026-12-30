@@ -161,6 +161,14 @@ impl<'a> ProjectCalls<'a> {
     /// again under it (its answer lost) is the same call.
     pub(super) async fn call<T: DeserializeOwned>(self, call: ProgramCall, stop_self: StopSelf) -> WeftResult<T> {
         let name = call.name();
+        if let Some(effects) = self.ctx.handle.effects().filter(|_| !call.only_reads()) {
+            let made = format!("made the call '{name}'");
+            if call.names_its_result() {
+                effects.called(made);
+            } else {
+                effects.did(made);
+            }
+        }
         let value = self.ctx.handle.program_call(call, stop_self, self.project).await?;
         serde_json::from_value(value)
             .map_err(|e| {

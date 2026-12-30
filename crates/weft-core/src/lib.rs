@@ -71,6 +71,7 @@ pub mod project;
 pub mod projects;
 pub mod pulse;
 pub mod record_ref;
+pub mod retry;
 pub mod route;
 pub mod rules;
 pub mod run;

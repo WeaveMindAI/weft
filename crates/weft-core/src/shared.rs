@@ -64,7 +64,9 @@ impl SharedKey for &Access {
         // Opened apart from the run's cancellation: what it builds is
         // shared with every run of the worker, and must not end with the
         // run that happened to build it.
-        let opened = ctx.handle.open_connection(self, crate::context::DEFAULT_PROVIDER_WINDOW).await?;
+        // Its client marks each call in the try whose body makes it
+        // (`crate::retry`), for the same reason.
+        let opened = ctx.handle.open_connection(self, crate::context::DEFAULT_PROVIDER_WINDOW).await?.for_whoever_calls();
         Ok(Resolved {
             slot: format!("connection:{}", self.access_id()),
             fingerprint: fingerprint_of(opened.values()),
@@ -87,6 +89,15 @@ impl SharedKey for &str {
 /// [`Shared::named`].
 fn named_slot(name: &str) -> String {
     format!("named:{name}")
+}
+
+/// A slot as a person reads it in a node's failure.
+fn shown_as(slot: &str) -> String {
+    match slot.split_once(':') {
+        Some(("connection", _)) => "what its worker keeps on a connection".to_string(),
+        Some((_, name)) => format!("the shared '{name}'"),
+        None => format!("the shared '{slot}'"),
+    }
 }
 
 /// What a worker holds for its runs (see the module doc).
@@ -180,7 +191,11 @@ where
         Box::pin(async move {
             let SharedAsk { ctx, key, build, limit } = self;
             let Resolved { slot, fingerprint, from } = key.resolve(ctx).await?;
-            ctx.handle.shared().get_or_build(&slot, fingerprint, limit, || build(from)).await
+            let thing = ctx.handle.shared().get_or_build(&slot, fingerprint, limit, || build(from)).await?;
+            if let Some(effects) = ctx.handle.effects() {
+                effects.takes(format!("taken up {}, and weft does not see what it did with it", shown_as(&slot)))?;
+            }
+            Ok(thing)
         })
     }
 }

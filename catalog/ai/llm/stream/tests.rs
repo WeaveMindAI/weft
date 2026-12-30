@@ -19,6 +19,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("the_journal_settings_reach_the_bus", journal_settings),
         NodeTest::fake("a_dropped_stream_fails_loud_after_partial_deltas", truncated),
         NodeTest::fake("a_call_refused_before_its_first_chunk_opens_no_bus", refused),
+        NodeTest::fake("a_rate_limited_stream_may_be_tried_again", rate_limited),
         NodeTest::fake("a_deleted_attachment_of_an_earlier_turn_still_streams", deleted_earlier_media),
         NodeTest::live("one_real_streamed_completion", "openrouter", live_stream),
     ]
@@ -108,6 +109,16 @@ async fn truncated(rig: FakeRig) -> WeftResult<()> {
 /// opened, so no reader ever started, and the failure is the node's
 /// outcome to catch on a wired `_error`, where a backup branch can
 /// answer instead.
+async fn rate_limited(rig: FakeRig) -> WeftResult<()> {
+    rig.with_retry();
+    rig.respond_status("POST", "/api/v1/chat/completions", 429, json!({ "error": { "message": "slow down" } }));
+    let provider = json!({ "kind": "openrouter", "model": "test/model", "account": rig.access("openrouter") });
+    let busy = rig.run(&LlmStreamNode, json!({ "provider": provider, "prompt": "hi" })).await.result.unwrap_err();
+    assert!(busy.temporary().is_some_and(weft::retry::Temporary::is_refusal), "{busy:?}");
+    assert_eq!(rig.would_repeat(), None);
+    Ok(())
+}
+
 async fn refused(rig: FakeRig) -> WeftResult<()> {
     rig.respond_raw(
         "POST",

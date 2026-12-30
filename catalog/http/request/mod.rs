@@ -56,7 +56,9 @@ impl Node for HttpRequestNode {
 
     async fn run(&self, ctx: RunContext) -> WeftResult<()> {
         // A failure is no answer at all or an unreadable body. An answer
-        // with any status is a success: `status` and `ok` say it.
+        // with any status is a success: `status` and `ok` say it. On a node
+        // with `_retry`, one that says "not now" is asked again while a
+        // try is left; the last try hands out what it got.
         let url: String = ctx.inputs.get("url")?;
         let method: HttpMethod = ctx.inputs.get("method")?;
 
@@ -101,6 +103,9 @@ impl Node for HttpRequestNode {
 
         let resp = client::send(req, "send the request").await?;
         let status = resp.status();
+        if let Some(fact) = weft::retry::of_busy_answer(&resp) {
+            return Err(fact.failure(format!("the service answered {status}")));
+        }
         let out = NodeOutput::new().set("status", status.as_u16()).set("ok", status.is_success());
         let content_type = resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
         let filename = resp

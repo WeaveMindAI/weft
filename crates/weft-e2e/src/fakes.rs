@@ -94,6 +94,47 @@ async fn poll_handler(State(body): State<Arc<Mutex<String>>>) -> impl IntoRespon
     ([(axum::http::header::CONTENT_TYPE, "application/json")], b)
 }
 
+/// A fake service that is busy for its first request (503, naming how
+/// long to stay away) and answers `ready` to every one after, for a node
+/// with `_retry`.
+pub struct BusyOnceFake {
+    base_url: String,
+    state: BusyState,
+    _server: AbortOnDrop,
+}
+
+#[derive(Clone)]
+struct BusyState {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    retry_after_secs: u64,
+}
+
+impl BusyOnceFake {
+    pub async fn start(retry_after_secs: u64) -> Result<Self> {
+        let state = BusyState { calls: Arc::default(), retry_after_secs };
+        let (base_url, listener) = bind_host("busy").await?;
+        let app = Router::new().route("/busy", get(busy_once)).with_state(state.clone());
+        Ok(Self { base_url, state, _server: serve_axum(listener, app) })
+    }
+
+    pub fn url(&self) -> String {
+        format!("{}/busy", self.base_url)
+    }
+
+    /// How many requests reached it.
+    pub fn calls(&self) -> usize {
+        self.state.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+async fn busy_once(State(state): State<BusyState>) -> axum::response::Response {
+    if state.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+        return "ready".into_response();
+    }
+    let wait = [(axum::http::header::RETRY_AFTER, state.retry_after_secs.to_string())];
+    (axum::http::StatusCode::SERVICE_UNAVAILABLE, wait, "busy").into_response()
+}
+
 /// A scripted model behind an OpenAI-compatible chat endpoint
 /// (`POST /chat/completions`), for a `CustomProvider` whose base URL is
 /// [`ChatFake::base_url`]: the Nth call answers the Nth scripted

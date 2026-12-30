@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { retryLine } from '../../node-retry';
 	import { Search } from '@lucide/svelte';
 	import type { RunTerminal, NodeFiring } from '../../types';
 	import { frameText, type FileEditWire, type BusInspectorEvent, type BusMeta, type CorruptionSite, type Frame, type LoopInspectorEvent, type ValueRef } from '../../../../protocol';
@@ -478,6 +479,11 @@
 			{#if selected.inheritedFrom}
 				<div class="rounded-md border border-sky-200 bg-sky-50 p-2.5 text-[11px] text-sky-800">
 					Inherited from run <span class="font-mono">{selected.inheritedFrom.slice(0, 8)}</span>: this firing was reused, not run again.
+				</div>
+			{/if}
+			{#if retryLine(selected.status, selected.retry)}
+				<div class="rounded-md border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-800">
+					{retryLine(selected.status, selected.retry)}
 				</div>
 			{/if}
 			{#if selected.error}

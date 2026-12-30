@@ -35,7 +35,7 @@ impl Node for SlackUpdateMessageNode {
         api::set_content(&mut payload, text, blocks);
         let client = ctx.client(&access).await?;
 
-        let answer = api::call(&client, "chat.update", payload).await?;
+        let answer = api::call_repeatable(&client, "chat.update", payload).await?;
         let ts = required_str(&answer, "chat.update", "ts")?.to_string();
         ctx.pulse_downstream(NodeOutput::new().set("ts", ts)).await
     }

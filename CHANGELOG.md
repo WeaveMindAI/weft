@@ -4,6 +4,31 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What is new:**
+
+**A node can be tried again when a service is busy.** Write `_retry` on it:
+
+```weft
+answer = LlmInference { prompt: "Name a fruit.", _retry: 3 }
+```
+
+If the service turns the call away (a rate limit, a 503), weft waits a little
+longer each time and runs the node again, up to three more times here. The run
+is paused while it waits.
+
+If you write `_retry` on a node that sends, charges or creates something, you
+accept that it may, rarely, happen twice: a service that answers 503 may have
+carried out the first request before it went down. For which failures are tried
+again, go and read [trying a node again](docs/src/language/retries.md).
+
+**If you wrote a node with a library of its own that can reach outside** (an
+HTTP client, a database driver), the compiler asks for one line in its
+`metadata.json` before it takes `_retry` on it. For which line, go and read
+[what your own library
+does](docs/src/nodes/values-and-emission.md#what-your-own-library-does).
+
 ## 2026-12-29 (0.2.296)
 
 **What you need to do:**

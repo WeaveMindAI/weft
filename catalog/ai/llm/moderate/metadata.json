@@ -53,5 +53,8 @@
       "name": "scores",
       "type": "JsonDict"
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

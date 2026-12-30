@@ -593,3 +593,14 @@ fn every_stdlib_node_has_the_error_output() {
     }
     assert!(nodes > 100, "the standard library loaded: {nodes} nodes");
 }
+
+/// What `_retry` is refused on until a node says what it does there: the
+/// crates of its own that can reach outside, its package's included.
+#[test]
+fn a_node_with_a_library_that_reaches_outside_is_known_by_its_dependencies() {
+    use weft_core::node::MetadataCatalog;
+    let catalog = FsCatalog::discover(&weft_catalog::stdlib_root().expect("stdlib root")).expect("stdlib catalog");
+    assert_eq!(catalog.own_ways_outside("HttpRequest"), ["reqwest"]);
+    assert_eq!(catalog.own_ways_outside("LlmInference"), ["minillmlib"]);
+    assert!(catalog.own_ways_outside("SlackSendMessage").is_empty());
+}

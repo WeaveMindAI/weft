@@ -178,7 +178,11 @@ impl<'c, K, T, M> PoolAsk<'c, K, T, M> {
     {
         let PoolAsk { ctx, key, make, settings } = self;
         let super::Resolved { slot, fingerprint, from } = key.resolve(ctx).await?;
-        settings.take(&ctx.handle.shared(), &slot, fingerprint, ctx.cancellation(), || make(from)).await
+        let lease = settings.take(&ctx.handle.shared(), &slot, fingerprint, ctx.cancellation(), || make(from)).await?;
+        if let Some(effects) = ctx.handle.effects() {
+            effects.takes(format!("taken up {}, and weft does not see what it did with it", super::shown_as(&slot)))?;
+        }
+        Ok(lease)
     }
 }
 

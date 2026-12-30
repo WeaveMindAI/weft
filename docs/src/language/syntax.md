@@ -225,17 +225,18 @@ for a port the node already has, write the `?` in the signature, like
 Extra inputs stay in the order you wrote them, which matters for
 `FirstInOrder`, since it takes the first one that supplied a value.
 
-## The four underscore keys
+## The five underscore keys
 
 | Key | What it does |
 |---|---|
 | `_label: "Review the draft"` | Puts a label on the box. A string literal only; it cannot come over a wire |
 | `_tags: ["support"]` | Tags the node, including for deciding which runs a stop reaches |
+| `_retry: 3` | Tries the node again, up to 3 more times, when it fails in a way that may pass by itself. A number or a record only; it cannot come over a wire. Go and read [trying a node again](retries.md) |
 | `_should_flow: decision.approved` | Decides whether the node runs. Takes true, false, or an arrow |
 | `_should_not_flow: decision.sent` | The same decision inverted: the node runs when the thing wired here did NOT happen |
 
 <!-- SYNC: reserved keys <-> crates/weft-core/src/run/skip.rs SHOULD_FLOW_PORT
-     and SHOULD_NOT_FLOW_PORT, packages/weft-graph/src/protocol.ts
+     and SHOULD_NOT_FLOW_PORT, crates/weft-core/src/retry.rs CONFIG_KEY, packages/weft-graph/src/protocol.ts
      SHOULD_FLOW_PORT and SHOULD_NOT_FLOW_PORT,
      packages/weft-syntax/weft.tmLanguage.json (reserved-key rule; see its README) -->
 

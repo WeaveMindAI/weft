@@ -82,6 +82,7 @@ attaches, a signal nobody answers.
 | Canned HTTP | `rig.respond(method, path, body)`, `rig.respond_status(...)`, `rig.respond_raw(...)`, `rig.respond_with_headers(...)` for an answer that lives partly in a header (a created id, an ETag) |
 | A server it cannot reach at all | `rig.fail_connection(method, path)`: the call errors with no status and no body |
 | Check what it sent | `rig.requests()`, `rig.assert_sent(method, path)` |
+| Check that a failure is tried again under `_retry` | `rig.with_retry()` before the run. Then `outcome.result.unwrap_err().temporary()` is `Some` for a failure that may pass, and `rig.would_repeat()` is `None` when the node had done nothing a new try would do twice. The rig runs the one try |
 | What it saved, and a resume | `rig.saved_state(&node)` is the state its body last saved. Run the node a second time on the same rig and it picks the firing up the way a resumed run does: the body gets that state back, a wait it already made hands back its answer, and a stream input skips what it took. So a publish that must happen once is something you can prove: two runs, one request. Each node keeps its own, so two nodes on one rig never pick up each other's |
 | A connection | `rig.access("slack")`, `rig.connection_value(...)`, `rig.connection_permissions(...)` |
 | A trigger's event | `rig.wake(payload)`, `rig.signal(payload)` |

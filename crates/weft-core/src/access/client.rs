@@ -27,7 +27,7 @@ use super::spec::{AnswerReader, AuthStep, RefusalPaths, SignKind, Template};
 /// The shared hygiene base for every connection HTTP client:
 /// connection establishment bounded, NO total timeout (streams run
 /// long, and user-facing waits take no deadline). Redirects follow the
-/// library's STANDARD handling, nothing custom: the hop is followed
+/// library's STANDARD handling, at most ten (`crate::net::http_client`): the hop is followed
 /// with the request's headers, and the well-known auth headers are
 /// dropped when the host changes, exactly as every ordinary HTTP tool
 /// does. Whether a redirecting service is acceptable is the caller's
@@ -36,7 +36,6 @@ pub fn base_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         crate::net::http_client()
-            .redirect(reqwest::redirect::Policy::limited(10))
             .connect_timeout(std::time::Duration::from_secs(10))
             // Some APIs (GitHub) refuse UA-less requests outright.
             .user_agent("weft")
@@ -99,11 +98,12 @@ impl RefusalKind {
     /// [`RefusalKind::Other`]). The one reading of every provider answer
     /// weft classifies.
     pub fn of(status: reqwest::StatusCode, paths: RefusalPaths<'_>, body: &serde_json::Value) -> Self {
-        let named: Vec<RefusalKind> = paths.codes(body).into_iter().filter_map(RefusalKind::of_code).collect();
-        [RefusalKind::Temporary, RefusalKind::Auth, RefusalKind::Other]
-            .into_iter()
-            .find(|kind| named.contains(kind))
-            .unwrap_or_else(|| RefusalKind::of_status(status))
+        let named = paths.codes(body).into_iter().filter_map(Says::of_code);
+        match Says::between(named).unwrap_or_else(|| Says::of_status(status)) {
+            Says::Busy | Says::Failed => RefusalKind::Temporary,
+            Says::Auth => RefusalKind::Auth,
+            Says::Other => RefusalKind::Other,
+        }
     }
 
     /// [`RefusalKind::of`] for an answer no recipe declares a reader for
@@ -111,14 +111,42 @@ impl RefusalKind {
     pub fn of_answer(status: reqwest::StatusCode, body: &serde_json::Value) -> Self {
         Self::of(status, RefusalPaths::default(), body)
     }
+}
 
-    fn of_status(status: reqwest::StatusCode) -> Self {
-        use reqwest::StatusCode;
-        match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => RefusalKind::Auth,
-            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => RefusalKind::Temporary,
-            s if s.is_server_error() => RefusalKind::Temporary,
-            _ => RefusalKind::Other,
+/// What a refusing answer says, by the code it names or by its status.
+/// [`RefusalKind`] reads it for what fixes a refusal; `crate::retry` reads
+/// it for whether a node is worth running again, with a few codes more of
+/// its own (`crate::retry::reading`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Says {
+    /// Too many requests, or too much load: the request was turned away,
+    /// and the same one can pass later.
+    Busy,
+    /// The service failed, was not there or ran out of time: the same
+    /// request can pass later, and this one may have been carried out.
+    Failed,
+    /// Who is calling was refused.
+    Auth,
+    /// The request itself was refused.
+    Other,
+}
+
+impl Says {
+    /// What several codes of one answer say between them, `None` when none
+    /// is known: one that can pass later wins, then one a new sign-in
+    /// fixes. `Failed` goes before `Busy`: a request is only known to have
+    /// been turned away when no code leaves that open.
+    pub(crate) fn between(named: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let named: Vec<Says> = named.into_iter().collect();
+        [Says::Failed, Says::Busy, Says::Auth, Says::Other].into_iter().find(|says| named.contains(says))
+    }
+
+    pub(crate) fn of_status(status: reqwest::StatusCode) -> Self {
+        match status.as_u16() {
+            401 | 403 => Says::Auth,
+            429 | 529 => Says::Busy,
+            408 | 500..=599 => Says::Failed,
+            _ => Says::Other,
         }
     }
 
@@ -129,14 +157,14 @@ impl RefusalKind {
     /// `insufficientPermissions`); Google's API not switched on for the
     /// project (`accessNotConfigured`) is no credential's fault. Google's
     /// `PERMISSION_DENIED` is left to the status, since it stands for both.
-    fn of_code(code: &str) -> Option<Self> {
+    pub(crate) fn of_code(code: &str) -> Option<Self> {
         Some(match code {
             "invalid_auth" | "not_authed" | "token_revoked" | "token_expired" | "account_inactive" | "missing_scope"
-            | "not_allowed_token_type" | "insufficientPermissions" | "authError" | "UNAUTHENTICATED" => RefusalKind::Auth,
-            "ratelimited" | "service_unavailable" | "request_timeout" | "internal_error" | "fatal_error"
-            | "temporarily_unavailable" | "server_error" | "rateLimitExceeded" | "userRateLimitExceeded" | "backendError"
-            | "RESOURCE_EXHAUSTED" | "UNAVAILABLE" => RefusalKind::Temporary,
-            "accessNotConfigured" => RefusalKind::Other,
+            | "not_allowed_token_type" | "insufficientPermissions" | "authError" | "UNAUTHENTICATED" => Says::Auth,
+            "ratelimited" | "rateLimitExceeded" | "userRateLimitExceeded" | "RESOURCE_EXHAUSTED" => Says::Busy,
+            "service_unavailable" | "temporarily_unavailable" | "UNAVAILABLE" | "request_timeout" | "internal_error"
+            | "fatal_error" | "server_error" | "backendError" => Says::Failed,
+            "accessNotConfigured" => Says::Other,
             _ => return None,
         })
     }
@@ -251,56 +279,85 @@ pub async fn post_json(
 
 /// Send a prepared request, any status an answer: the cancelled error
 /// when the run was cancelled under it, a node failure naming `what`
-/// (without the URL) when it never got one. For a node whose answer is
-/// the status itself; [`checked_send`] refuses a non-success one.
+/// (without the URL) when it never got one, which says whether it may
+/// pass by itself (`crate::retry::of_outside`): never connected, or its
+/// answer lost, which may have been carried out unless the request is
+/// safe to send twice (a read by its method, or one its node marked,
+/// [`crate::retry::SafeToRepeat`]). For a node whose answer is the status
+/// itself; [`checked_send`] refuses a non-success one.
 #[cfg(feature = "runtime")]
 pub async fn send(req: reqwest_middleware::RequestBuilder, what: &str) -> crate::WeftResult<reqwest::Response> {
     req.send().await.map_err(|e| {
         let cancelled = match &e {
-            reqwest_middleware::Error::Middleware(e) => {
-                matches!(e.downcast_ref::<crate::WeftError>(), Some(crate::WeftError::Cancelled))
-            }
+            reqwest_middleware::Error::Middleware(e) => crate::cancellation::is_cancel(&**e),
             reqwest_middleware::Error::Reqwest(e) => crate::cancellation::is_cancel(e),
         };
         if cancelled {
-            crate::WeftError::Cancelled
-        } else {
-            crate::error::node_error(format!("{what}: {}", send_error(e)))
+            return crate::WeftError::Cancelled;
         }
+        let fact = crate::retry::of_outside(&e);
+        failed_with(fact, format!("{what}: {}", send_error(e)))
     })
+}
+
+/// A node failure reading `message`, temporary when `fact` says it may
+/// pass by itself.
+#[cfg(feature = "runtime")]
+fn failed_with(fact: Option<crate::retry::Temporary>, message: String) -> crate::WeftError {
+    match fact {
+        Some(fact) => fact.failure(message),
+        None => crate::error::node_error(message),
+    }
 }
 
 /// Send a prepared request and refuse a non-success status, quoting
 /// the provider's own words (see [`error_detail`]). The success
 /// response comes back unread, for callers whose answer is not JSON (a
-/// download, a raw text body); [`json_call`] is this plus the parse.
+/// download, a raw text body); [`json_call`] is this plus the parse. A
+/// refusal that says "not now" (a busy status, a code naming a rate
+/// limit) fails as temporary, with the `Retry-After` it carried, when the
+/// node can be tried again.
 #[cfg(feature = "runtime")]
 pub async fn checked_send(
     req: reqwest_middleware::RequestBuilder,
     what: &str,
 ) -> crate::WeftResult<reqwest::Response> {
-    use crate::error::node_error;
+    use crate::retry::{current, read, Seen, Temporary, UNSEEN_CALL};
     let resp = send(req, what).await?;
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
     }
-    let body = resp.text().await.map_err(|e| body_error(what, e))?;
-    Err(node_error(format!(
-        "the service answered {status} trying to {what}: {}",
-        error_detail(&body)
-    )))
+    let seen = Seen::on(&resp);
+    let body = resp.text().await.map_err(|e| match &seen {
+        // The status came: it says more than the body that did not.
+        Some(seen) if current().is_some() && !crate::cancellation::is_cancel(&e) => {
+            failed_with(seen.fact(&serde_json::Value::Null), format!("{what}: {e}"))
+        }
+        _ => body_error(what, e),
+    })?;
+    let message = format!("the service answered {status} trying to {what}: {}", error_detail(&body));
+    if current().is_none() {
+        return Err(crate::error::node_error(message));
+    }
+    let json = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+    let fact = match seen {
+        Some(seen) => seen.fact(&json),
+        None => read(status, &json).passes.then(|| Temporary::not_known(UNSEEN_CALL)),
+    };
+    Err(failed_with(fact, message))
 }
 
 /// A failed read of an answer's body: the cancelled error when the run
-/// was cancelled under it, a node failure naming `what` otherwise.
+/// was cancelled under it, a node failure naming `what` otherwise, which
+/// may pass by itself (the answer was lost on the way); what its request
+/// did stands.
 #[cfg(feature = "runtime")]
 pub fn body_error(what: &str, e: reqwest::Error) -> crate::WeftError {
     if crate::cancellation::is_cancel(&e) {
-        crate::WeftError::Cancelled
-    } else {
-        crate::error::node_error(format!("{what}: {e}"))
+        return crate::WeftError::Cancelled;
     }
+    failed_with(crate::retry::of_outside(&e), format!("{what}: {e}"))
 }
 
 /// The provider's own words in a failure body, when it carries one of
@@ -412,9 +469,84 @@ pub async fn json_call(
     req: reqwest_middleware::RequestBuilder,
     what: &str,
 ) -> crate::WeftResult<serde_json::Value> {
+    Ok(json_answer(req, what).await?.0)
+}
+
+/// [`json_call`], with what the try knows of the answer
+/// (`crate::retry::Seen`).
+#[cfg(feature = "runtime")]
+async fn json_answer(
+    req: reqwest_middleware::RequestBuilder,
+    what: &str,
+) -> crate::WeftResult<(serde_json::Value, Option<crate::retry::Seen>)> {
     use crate::error::NodeErrExt;
-    let body = checked_send(req, what).await?.text().await.map_err(|e| body_error(what, e))?;
-    serde_json::from_str(&body).node_err(what)
+    let resp = checked_send(req, what).await?;
+    let seen = crate::retry::Seen::on(&resp);
+    let body = resp.text().await.map_err(|e| body_error(what, e))?;
+    Ok((serde_json::from_str(&body).node_err(what)?, seen))
+}
+
+/// [`json_call`] to a service that answers every call 200 and says inside
+/// the body whether it worked ([`require_ok_flag`]). A refusal there did
+/// nothing, so a node tried again does not count the request as sent.
+#[cfg(feature = "runtime")]
+pub async fn flagged_call(
+    req: reqwest_middleware::RequestBuilder,
+    ok_field: &str,
+    detail_field: &str,
+    what: &str,
+) -> crate::WeftResult<serde_json::Value> {
+    let (answer, seen) = json_answer(req, what).await?;
+    match (flag_refusal(&answer, ok_field, detail_field, what), seen) {
+        (None, _) => Ok(answer),
+        // Only a flag that says no is a refusal: an answer without one says
+        // nothing about whether the call was carried out.
+        (Some(refusal), Some(seen)) if refusal.said_no => {
+            let fact = seen.refused_inside(&refusal.detail).filter(|_| crate::retry::current().is_some());
+            Err(failed_with(fact, refusal.message))
+        }
+        (Some(refusal), _) => Err(refusal.failure()),
+    }
+}
+
+/// An answer whose success flag is not `true`.
+#[cfg(feature = "runtime")]
+struct FlagRefusal {
+    /// The flag is there and says no.
+    said_no: bool,
+    detail: String,
+    message: String,
+}
+
+#[cfg(feature = "runtime")]
+impl FlagRefusal {
+    /// The node failure it is, read on its own, with nothing known of the
+    /// call it answered.
+    fn failure(self) -> crate::WeftError {
+        let read = crate::retry::of_code(&self.detail);
+        let fact = (self.said_no && read.passes && crate::retry::current().is_some()).then(|| match read.refused {
+            true => crate::retry::Temporary::nothing_done(),
+            false => crate::retry::Temporary::not_known(
+                "the service answered that it failed on its own side, so the call may have been carried out",
+            ),
+        });
+        failed_with(fact, self.message)
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn flag_refusal(answer: &serde_json::Value, ok_field: &str, detail_field: &str, what: &str) -> Option<FlagRefusal> {
+    let flag = answer.get(ok_field).and_then(serde_json::Value::as_bool);
+    if flag == Some(true) {
+        return None;
+    }
+    let detail = answer
+        .get(detail_field)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| answer.to_string().chars().take(500).collect());
+    let message = format!("the service refused to {what}: {detail}");
+    Some(FlagRefusal { said_no: flag == Some(false), detail, message })
 }
 
 /// Refuse a JSON answer whose success flag is not `true`. Some services
@@ -422,8 +554,9 @@ pub async fn json_call(
 /// (Slack: `ok` / `error`, Telegram: `ok` / `description`): `ok_field`
 /// names the flag, `detail_field` the string naming what went wrong.
 /// A missing or non-`true` flag fails loudly with that detail (or the
-/// whole answer, truncated, when the detail is absent too); a passing
-/// answer comes back for the caller to read.
+/// whole answer, truncated, when the detail is absent too), as temporary
+/// when it is a code saying "not now" (`ratelimited`); a passing answer
+/// comes back for the caller to read. [`flagged_call`] makes the call too.
 #[cfg(feature = "runtime")]
 pub fn require_ok_flag(
     answer: serde_json::Value,
@@ -431,15 +564,10 @@ pub fn require_ok_flag(
     detail_field: &str,
     what: &str,
 ) -> crate::WeftResult<serde_json::Value> {
-    if answer.get(ok_field).and_then(serde_json::Value::as_bool) == Some(true) {
-        return Ok(answer);
+    match flag_refusal(&answer, ok_field, detail_field, what) {
+        None => Ok(answer),
+        Some(refusal) => Err(refusal.failure()),
     }
-    let detail = answer
-        .get(detail_field)
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| answer.to_string().chars().take(500).collect());
-    Err(crate::error::node_error(format!("the service refused to {what}: {detail}")))
 }
 
 /// The most pages [`cursor_paged`] follows before failing: a bound on a
@@ -502,7 +630,10 @@ pub async fn cursor_paged<T>(
         if let (Some(param), Some(c)) = (paging.param, &cursor) {
             req = req.query(&[(param, c.as_str())]);
         }
-        let answer = check(json_call(req, what).await?)?;
+        let (answer, seen) = json_answer(req, what).await?;
+        // A page is only read, whatever its body says went wrong.
+        let only_read = seen.is_some_and(|seen| seen.is_harmless());
+        let answer = check(answer).map_err(|e| if only_read { e.of_a_harmless_call() } else { e })?;
         let page: &[serde_json::Value] = match answer.pointer(paging.items) {
             Some(serde_json::Value::Array(items)) => items,
             None if paging.items_may_be_absent => &[],
@@ -1533,6 +1664,21 @@ mod tests {
         assert_eq!(RefusalKind::of_answer(bad_request, &oauth("invalid_auth")), RefusalKind::Auth, "a code a reconnect fixes, on any status");
     }
 
+    /// The codes only a retry reads (`crate::retry::reading`) change nothing
+    /// here: the status decides, so a trigger whose provider answers 429
+    /// keeps trying whatever the body names.
+    #[test]
+    fn a_code_only_a_retry_reads_leaves_the_kind_to_the_status() {
+        let named = |code: &str| serde_json::json!({ "error": { "type": code, "code": code } });
+        let bare = |code: &str| serde_json::json!({ "error": code });
+        for body in [named("insufficient_quota"), bare("insufficient_quota"), bare("rate_limited"), bare("overloaded_error")] {
+            for (status, kind) in [(429, RefusalKind::Temporary), (400, RefusalKind::Other), (403, RefusalKind::Auth)] {
+                let status = reqwest::StatusCode::from_u16(status).unwrap();
+                assert_eq!(RefusalKind::of_answer(status, &body), kind, "{status} {body}");
+            }
+        }
+    }
+
     /// A code in the body wins over the status it came with: Google
     /// answers a rate limit 403, which alone reads as a refused credential.
     #[test]
@@ -2255,4 +2401,3 @@ mod tests {
         assert!(auth.ends_with(&format!("Signature={expected}")), "{auth}");
     }
 }
-

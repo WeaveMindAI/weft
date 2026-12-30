@@ -889,6 +889,9 @@ impl reqwest_middleware::Middleware for MeteringMiddleware {
             let relayed =
                 weft_providers::relay_join(meter.base_url(), relay, req.url().as_str())
                     .map_err(middleware_err)?;
+            if route.as_deref().is_some_and(|route| matches!(meter.classify(req.method().as_str(), route), RouteClass::Billable(_))) {
+                extensions.insert(weft_core::retry::Paid);
+            }
             *req.url_mut() = reqwest::Url::parse(&relayed).map_err(|e| {
                 middleware_err(format!("relay URL {relayed:?} does not parse: {e}"))
             })?;
@@ -937,6 +940,7 @@ impl reqwest_middleware::Middleware for MeteringMiddleware {
         // ends, and the only moment that costs nothing to prevent is
         // this one.
         if matches!(class, RouteClass::Billable(_)) {
+            extensions.insert(weft_core::retry::Paid);
             if let Err(e) = meter.priceable(route, self.follow_up.follow_up(meter.base_url())).await {
                 return Err(middleware_err(format!(
                     "refusing a billable call on '{}': {e:#}",

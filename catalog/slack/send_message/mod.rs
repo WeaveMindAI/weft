@@ -63,7 +63,7 @@ impl Node for SlackSendMessageNode {
                 // A user destination is a DM: open (or reuse) the
                 // conversation with them and post into its channel id.
                 let opened =
-                    api::call(&client, "conversations.open", json!({ "users": u })).await?;
+                    api::call_repeatable(&client, "conversations.open", json!({ "users": u })).await?;
                 required_str(&opened["channel"], "conversations.open", "id")?.to_string()
             }
             _ => unreachable!("`oneOfRequired` skips the node with neither destination, and a rule refuses both"),

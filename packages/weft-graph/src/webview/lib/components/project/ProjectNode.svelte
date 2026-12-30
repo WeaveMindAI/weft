@@ -39,6 +39,8 @@
 	import FilePreview from './FilePreview.svelte';
 	import FlowDock from './FlowDock.svelte';
 	import ErrorDock from './ErrorDock.svelte';
+	import RetryBadge from "./RetryBadge.svelte";
+	import { nodeRetry, retryLine } from "../../node-retry";
 	import type { FileValueWire } from "../../../../protocol";
 	import { parseFileValue, isGatePort, SHOULD_FLOW_PORT, SHOULD_NOT_FLOW_PORT, instanceFilled, type InstanceFilled, instanceFilledValue, installPicked, portVar } from "../../../../protocol";
 
@@ -93,6 +95,10 @@
 			/// read-only view, which hides the gesture instead of
 			/// offering a dead one.
 			onToggleGate?: () => void;
+			/// Open the `_retry` editor for this node at a screen point.
+			/// Absent on a node that cannot take `_retry` (a trigger, an
+			/// infra node): the badge is then not drawn at all.
+			onEditRetry?: (at: { x: number; y: number }) => void;
 			onSaveFileRef?: (path: string, content: string) => void;
 			onOpenInclude?: (path: string, alias: string) => void;
 			/// The inputs a metadata wire fills (`MetadataInput`): shown
@@ -561,6 +567,7 @@
 	 *  COMPLETE list (edits round-trip the full set). */
 	const rowOutputs = $derived(outputRows(outputs));
 	const errorDockState = $derived(errorMarker(id, outputs, edgesState.current));
+	const retryPolicy = $derived(nodeRetry({ config: (data.config ?? {}) as Record<string, unknown> }));
 	/** The node's metadata ports: no port the config list adds may take
 	 *  one of their names. */
 	const metadataPorts = $derived(data.metadataPorts ?? []);
@@ -1661,6 +1668,14 @@
 	{/if}
 {/snippet}
 
+<!-- Retry badge: `_retry`, under the error dock it answers to. Small and
+     faint while unset, a pill with the number of extra tries once set. -->
+{#snippet retryBadge()}
+	{#if errorDockState && (retryPolicy || data.onEditRetry)}
+		<RetryBadge top={32} policy={retryPolicy} line={retryLine(displayedStatus ?? '', latestFiring?.retry)} onEdit={data.onEditRetry} />
+	{/if}
+{/snippet}
+
 {#if data.simplified}
 	<!-- Simplified view. A bare node is a square: icon, type, editable label, one
 	     in/out dot. A node with LIVE DISPLAY content (infra feed, debug preview,
@@ -2445,6 +2460,7 @@
 
 {@render flowDock()}
 {@render errorDock()}
+{@render retryBadge()}
 
 {/if}
 

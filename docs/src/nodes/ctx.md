@@ -313,6 +313,11 @@ type gets the same thing, so pick a name that is your node's own, the way
 `ExecPython` uses `"exec_python"`. A worker serves one project, so nothing
 another project builds can collide with yours.
 
+If a program writes `_retry` on your node, taking a shared thing or a pool's item
+counts as something done, because weft does not see what you do with it. For how
+to have the node tried again anyway, go and read
+[what your own library does](values-and-emission.md#what-your-own-library-does).
+
 `ctx.shared` hands back a `weft::shared::SharedHandle<T>`, which derefs to the
 thing. If two runs ask at the same moment, it is built only once. A build that
 fails keeps nothing, so the next run tries again.

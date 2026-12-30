@@ -62,6 +62,75 @@ impl ProgramCall {
         }
     }
 
+    /// Whether the call only looks, so making it twice changes nothing.
+    /// Anything not listed counts as changing something.
+    pub fn only_reads(&self) -> bool {
+        use {
+            infra::InfraCall, instances::InstanceCall, project::ProjectCall, runs::RunCall, settings::SettingsCall,
+            versions::VersionCall,
+        };
+        match self {
+            ProgramCall::Infra(call) => matches!(
+                call,
+                InfraCall::Status { .. }
+                    | InfraCall::Copies { .. }
+                    | InfraCall::Look
+                    | InfraCall::Logs { .. }
+                    | InfraCall::Doors
+                    | InfraCall::Command { .. }
+                    | InfraCall::Show { .. }
+                    | InfraCall::Setup { .. }
+            ),
+            ProgramCall::Triggers(_) => false,
+            ProgramCall::Instances(call) => matches!(
+                call,
+                InstanceCall::ConnectionsList { .. } | InstanceCall::ValuesGet { .. } | InstanceCall::List
+            ),
+            ProgramCall::Runs(call) => matches!(
+                call,
+                RunCall::List(_)
+                    | RunCall::Count { .. }
+                    | RunCall::NodeState { .. }
+                    | RunCall::Costs { .. }
+                    | RunCall::Logs { .. }
+                    | RunCall::Events { .. }
+                    | RunCall::Outputs { .. }
+                    | RunCall::Detail { .. }
+            ),
+            ProgramCall::Versions(call) => matches!(
+                call,
+                VersionCall::WorkingCopies
+                    | VersionCall::WorkingState { .. }
+                    | VersionCall::ReadFile { .. }
+                    | VersionCall::Tree
+                    | VersionCall::Running
+                    | VersionCall::BuildState { .. }
+            ),
+            ProgramCall::Project(call) => matches!(
+                call,
+                ProjectCall::List | ProjectCall::Get | ProjectCall::Status { .. } | ProjectCall::Follow { .. }
+            ),
+            ProgramCall::Settings(call) => matches!(
+                call,
+                SettingsCall::FrontendsList
+                    | SettingsCall::WorkersGet
+                    | SettingsCall::PicksList
+                    | SettingsCall::SignalTokensList
+            ),
+        }
+    }
+
+    /// Whether what the call makes is named after the call
+    /// ([`program_call_id`]), so making it again finds what the first one
+    /// made and changes nothing. Every other call that changes something
+    /// does it again: the install forgets a call once it answered it.
+    pub fn names_its_result(&self) -> bool {
+        matches!(
+            self,
+            ProgramCall::Runs(runs::RunCall::Start { .. }) | ProgramCall::Project(project::ProjectCall::Declare { .. })
+        )
+    }
+
     /// The call's name: the dispatcher's action it is carried to, and
     /// what its errors start with.
     pub fn name(&self) -> &'static str {
@@ -97,8 +166,8 @@ const PROGRAM_CALL_NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x5e1f_93c2_7a0
 
 /// The id of the call a run makes at `step`, the place in the run that
 /// makes it (the run, its node, the node's loop frames, the call's
-/// program-call number there and a digest of the call itself, as the
-/// worker spells them in the call's task's dedup key, which a resumed body
+/// program-call number there and a digest of what it asks and of which
+/// project, as the worker spells them in the call's task's dedup key, which a resumed body
 /// making the same call reaches again): the same however often the call is
 /// issued again, so what the call makes (a run it starts) is made once.
 /// Derived by the install from the task's own key, never taken from what
@@ -877,6 +946,23 @@ mod tests {
         assert_eq!(program_call_id("program_call/r1/n/f/0"), program_call_id("program_call/r1/n/f/0"));
         assert_ne!(program_call_id("program_call/r1/n/f/0"), program_call_id("program_call/r1/n/f/1"));
         assert_ne!(program_call_id("program_call/r1/n/f/0"), program_call_id("program_call/r2/n/f/0"));
+    }
+
+    /// Only what is named after its call is found again by the same call:
+    /// stopping runs, waking one or removing a project is done again.
+    #[test]
+    fn only_a_call_that_names_what_it_makes_is_safe_to_make_again() {
+        let run = uuid::Uuid::nil();
+        let declare = ProgramCall::Project(project::ProjectCall::Declare { name: "shop".into(), id: None });
+        assert!(declare.names_its_result() && !declare.only_reads());
+        for again in [
+            ProgramCall::Runs(runs::RunCall::Stop { run }),
+            ProgramCall::Runs(runs::RunCall::Delete { run }),
+            ProgramCall::Project(project::ProjectCall::CancelBuild),
+            ProgramCall::Project(project::ProjectCall::Remove { force: true }),
+        ] {
+            assert!(!again.names_its_result() && !again.only_reads(), "{}", again.name());
+        }
     }
 
     #[test]
