@@ -6,7 +6,7 @@ use std::pin::Pin;
 
 use crate::activation::{ActivateRequest, ActivateResponse, ActivationScope, BakeRequest, CancelActivateResponse};
 use crate::builds::BuildHashes;
-use crate::deactivation::{DeactivateRequest, ResyncAnswer, ResyncRequest, ResyncResponse};
+use crate::deactivation::{DeactivateRequest, ResyncAnswer, ResyncRequest, ResyncResponse, SetupOrder};
 use crate::instance::{InstanceId, InstanceTarget};
 use crate::program::triggers::{BakeAnswer, TriggerCall};
 use crate::context::kept::Step;
@@ -67,6 +67,10 @@ impl<'a> ProjectCalls<'a> {
                     None => match self.call::<ResyncAnswer>(ProgramCall::Triggers(call.clone()), StopSelf::Keep).await? {
                         ResyncAnswer::Done(response) => return Ok(Step::Done(response)),
                         ResyncAnswer::UnderWay { task, brought_back } => Resyncing { task, brought_back },
+                        // A call never asks only to check.
+                        ResyncAnswer::Checked(_) => {
+                            return Err(WeftError::NodeFailed("the install checked this resync instead of doing it".into()));
+                        }
                     },
                 };
                 Ok(match self.task_ended::<ResyncResponse>(place.task).await? {
@@ -182,14 +186,18 @@ impl<'a> TriggerCalls<'a> {
     /// (`weft resync`): each owner's taken down as `take_down` says (the
     /// same answers and defaults as [`Self::deactivate`]), and, once the
     /// old version has nothing left running, turned back on on the new
-    /// build. One that is off is never turned on; the answer names it.
-    /// Chain `.on_build(..)` before awaiting it. It returns once the
+    /// build. Their setup is tried on the new build before any goes down,
+    /// and one that fails ends the resync there; chain `.setup(..)` to
+    /// have it run only once they are down. One that is off is never
+    /// turned on; the answer names it. One the build no longer has goes
+    /// down for good, and is refused while it holds work, unless
+    /// `take_down` drops it. Chain `.on_build(..)` before awaiting it. It returns once the
     /// resync ended, however long the old version's runs take: between
     /// looks the run pauses on a timer (where `state` comes in) and holds
     /// no worker. Refused on this run's own project, whose runs on the old
     /// version include this one.
     pub fn resync<'k, S>(self, take_down: TakeDownChoice, state: &'k mut Kept<S>) -> Resync<'a, 'k, S> {
-        Resync { calls: self, take_down, build: BuildHashes::default(), state }
+        Resync { calls: self, take_down, build: BuildHashes::default(), setup: SetupOrder::default(), state }
     }
 }
 
@@ -235,10 +243,18 @@ pub struct Resync<'a, 'k, S> {
     calls: TriggerCalls<'a>,
     take_down: TakeDownChoice,
     build: BuildHashes,
+    setup: SetupOrder,
     state: &'k mut Kept<S>,
 }
 
 impl<S> Resync<'_, '_, S> {
+    /// When the triggers are set up on the new build (`weft resync
+    /// --setup`): [`SetupOrder::First`] unless said.
+    pub fn setup(mut self, setup: SetupOrder) -> Self {
+        self.setup = setup;
+        self
+    }
+
     /// The build to bring the triggers onto (what a build call answered):
     /// the resync is refused when another build registered since.
     pub fn on_build(mut self, build: BuildHashes) -> Self {
@@ -256,7 +272,7 @@ where
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            let request = ResyncRequest { build: self.build, choice: self.take_down, scope: self.calls.scope()? };
+            let request = ResyncRequest { build: self.build, choice: self.take_down, scope: self.calls.scope()?, setup: self.setup, check: false };
             self.calls.at.resync_followed("triggers.resync", TriggerCall::Resync { request }, self.state).await
         })
     }

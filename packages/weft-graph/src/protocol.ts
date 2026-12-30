@@ -1517,10 +1517,19 @@ export interface ConnectionHandle {
   identity?: string;
 }
 
-/// The install's picks for a project: place (`slack`, `one.slack`) ->
-/// field -> handle.
+/// Picks made for one node each: place (`slack`, `one.slack`) -> field ->
+/// handle.
 // SYNC: Picks <-> crates/weft-core/src/picks.rs Picks
 export type Picks = Record<string, Record<string, ConnectionHandle>>;
+
+/// Every pick the install keeps for a project: each node's own, and the
+/// project's connection to a service, by service, which a node that needs
+/// the service uses when it has none of its own.
+// SYNC: InstallPicks <-> crates/weft-core/src/picks.rs InstallPicks
+export interface InstallPicks {
+  nodes: Picks;
+  services: Record<string, ConnectionHandle>;
+}
 
 /// One pick to keep: `connection` for `field` of the node at `node`.
 // SYNC: PickInput <-> crates/weft-core/src/picks.rs PickInput
@@ -1531,11 +1540,20 @@ export interface PickInput {
   service: string;
 }
 
-/// A change of the install's picks.
+/// `connection` as the project's connection to `service`.
+// SYNC: ServicePickInput <-> crates/weft-core/src/picks.rs ServicePickInput
+export interface ServicePickInput {
+  service: string;
+  connection: string;
+}
+
+/// A change of the install's picks, all or none.
 // SYNC: ChangePicks <-> crates/weft-core/src/picks.rs ChangePicks
 export interface ChangePicks {
   set?: PickInput[];
   clear?: { node: string; field: string }[];
+  setServices?: ServicePickInput[];
+  clearServices?: string[];
 }
 
 /// The literal `@instance_filled` (or `@instance_filled(<fallback>)`) lowers to.
@@ -1663,6 +1681,8 @@ export interface TakeDownReport {
   triggers: OwnerTriggers[];
   held: HeldWork;
   runs: number;
+  /// Of `triggers`, the ones the program no longer has that nothing is left of.
+  gone?: OwnerTriggers[];
 }
 
 /// Where one activation stands in detail: never turned on, its setup
@@ -2389,10 +2409,12 @@ export type CliPhase =
   | 'infra_wait'
   /// The call about to be made will wait for the project's running
   /// runs to finish before it lands. Detail carries `on` (`infra`,
-  /// `resync` or `deactivate`). Sent before the call, because the wait
+  /// `resync` or `deactivate`), and for a resync `setup` (`first` or
+  /// `after`). Sent before the call, because the wait
   /// happens on the dispatcher: without it the command looks hung. A
-  /// resync sends it again each time the runs it waits for change, with
-  /// `waitsFor`: `{ runId, sinceUnix }` per run on the old version, empty
+  /// resync sends it again each time what it waits for changes, with
+  /// `trying`, the run setting the triggers up on the new version while
+  /// they stay on (null once that is over), `waitsFor`: `{ runId, sinceUnix }` per run on the old version, empty
   /// once every run named before has ended, and `turningOn`
   /// (`ChangeProgress`) while it turns an owner's triggers back on; again
   /// every half minute while neither changes, each time with

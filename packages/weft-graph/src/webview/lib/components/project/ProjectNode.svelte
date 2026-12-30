@@ -32,7 +32,14 @@
 	import FieldStrip from './FieldStrip.svelte';
 	import FileDropField from './FileDropField.svelte';
 	import AccessField from './AccessField.svelte';
-	import { changeInstallPick, effectiveAccessValue } from './install-picks.svelte';
+	import {
+		changeInstallPick,
+		clearProjectsConnection,
+		effectiveAccessValue,
+		pickedAt,
+		projectsConnection,
+		shareWithProject,
+	} from './install-picks.svelte';
 	import { accessFeedingEdge } from '../../utils/access-trace';
 	import RemoteSelectField from './RemoteSelectField.svelte';
 	import { grantsForService, grantsGeneration } from './grants-cache.svelte';
@@ -906,10 +913,6 @@
 	 *  the service off the owning template's recipe. There is no data
 	 *  flow between nodes at edit time; this structural read is what
 	 *  makes the dropdown live with nothing running. */
-	/** Whether the named access input is an access WIDGET on this node
-	 *  (the connection is picked on this node itself) rather than
-	 *  an Access-typed port fed by a wire. Drives both the trace below
-	 *  and the dropdown's connect-first wording (pick here vs wire in). */
 	/** Keep `v` as this install's pick for the connection field `key` at
 	 *  the node's place (never in the source), or forget it (`v` null).
 	 *  Picking unlocks the unpicked pin, so the node is persisted as
@@ -922,25 +925,37 @@
 		if (v != null && !(data.config?.expanded as boolean)) {
 			data.onUpdate?.({ config: { ...data.config, expanded: true } });
 		}
+		await keepPicks(() => changeInstallPick(place, key, service, v?.id ?? null));
+	}
+
+	/** This node's place, which its picks are kept under. */
+	const place = $derived(data.placeOf?.(id) ?? id);
+
+	/** Make a change of the install's picks and say what it did: the
+	 *  triggers it set up again, or why it was not kept. */
+	async function keepPicks(change: () => Promise<string[]>): Promise<void> {
 		try {
-			const rearmed = await changeInstallPick(data.placeOf?.(id) ?? id, key, service, v?.id ?? null);
+			const rearmed = await change();
 			if (rearmed.length > 0) toast.info(`Set up again with the new connection: ${rearmed.join(', ')}`);
 		} catch (e) {
 			toast.error(`Could not keep the pick: ${e instanceof Error ? e.message : String(e)}`);
 		}
 	}
 
-	function accessInputIsOwnWidget(accessInput: string | undefined): boolean {
-		if (!accessInput) return false;
-		const ownInputs = inputsOf(data.inputs);
-		return ownInputs.some((i) => i.name === accessInput && i.widget?.kind === 'access');
+	/** The named access input when it is an access WIDGET on this node
+	 *  (the connection is picked on this node itself) rather than
+	 *  an Access-typed port fed by a wire. Drives both the trace below
+	 *  and the dropdown's connect-first wording (pick here vs wire in). */
+	function ownAccessInput(accessInput: string | undefined): PortDefinition | undefined {
+		return inputsOf(data.inputs).find((i) => i.name === accessInput && i.widget?.kind === 'access');
 	}
 
 	function traceAccessRef(accessInput: string): { accessId: string; service: string } | null {
-		if (accessInputIsOwnWidget(accessInput)) {
+		const own = ownAccessInput(accessInput);
+		if (own) {
 			const service = connectionSpec?.service;
 			if (!service) return null;
-			const handle = effectiveAccessValue(ownValue(portLiterals, accessInput), data.placeOf?.(id) ?? id, accessInput);
+			const handle = effectiveAccessValue(ownValue(portLiterals, accessInput), place, own);
 			const grantId =
 				handle && typeof handle === 'object' ? (handle as { id?: unknown }).id : undefined;
 			return typeof grantId === 'string' ? { accessId: grantId, service } : null;
@@ -962,7 +977,7 @@
 		if (!connectInput) return null;
 		// The feeding node's place: a sibling in this view.
 		const srcPlace = data.placeOf?.(src.id) ?? src.id;
-		const handle = effectiveAccessValue(ownValue(srcData.portLiterals, connectInput.name), srcPlace, connectInput.name);
+		const handle = effectiveAccessValue(ownValue(srcData.portLiterals, connectInput.name), srcPlace, connectInput);
 		const grantId =
 			handle && typeof handle === 'object' ? (handle as { id?: unknown }).id : undefined;
 		return typeof grantId === 'string' ? { accessId: grantId, service } : null;
@@ -2255,12 +2270,18 @@
 							     through the host's access channel and never touch node
 							     config. -->
 							{#if connectionSpec}
+								{@const accessInput = ownAccessInput(field.key)}
+								{@const service = connectionSpec.service}
 								<AccessField
 									spec={connectionSpec}
 									projectApp={typeConfig.accessApps?.[connectionSpec.service]}
 									nodeType={data.nodeType}
-									value={effectiveAccessValue(declaredValue(field), data.placeOf?.(id) ?? id, field.key) as { id: string; identity?: string } | undefined}
+									value={pickedAt(place, field.key)}
+									optional={accessInput?.widget?.kind === 'access' && accessInput.widget.optional === true}
+									projects={accessInput && projectsConnection(accessInput)}
 									onUpdate={(v) => pickConnection(field.key, v)}
+									onShare={(v) => keepPicks(() => shareWithProject(place, field.key, service, v.id))}
+									onUnshare={() => keepPicks(() => clearProjectsConnection(service))}
 								/>
 							{:else if typeConfig.features?.checksCallers && ownValue(portLiterals, 'auth') === undefined}
 								<div class="text-[10px] text-muted-foreground">
@@ -2288,7 +2309,7 @@
 								{field}
 								value={declaredValue(field) as string | undefined}
 								accessRef={field.access ? traceAccessRef(field.access) : null}
-								accessIsOwnField={accessInputIsOwnWidget(field.access)}
+								accessIsOwnField={ownAccessInput(field.access) !== undefined}
 								grantedScopes={field.access ? (tracedGrants[field.access]?.scopes ?? null) : null}
 								parents={remoteSelectParents(field)}
 								onUpdate={(v) => updateFieldValue(field.key, v, field.portDriven)}

@@ -197,10 +197,9 @@ pub struct FreshPlace {
 /// signal of `project` it is not running, except those in `skip`. Only
 /// the activating project's rows: another project's broken row is not
 /// this activation's to fail on, and the walk stays the size of one
-/// project. The dispatcher's activate names the rows it is about to
-/// delete (triggers the source no longer has), so a row on its way out
-/// is never brought up, and one that could not come up does not fail the
-/// activation deleting it.
+/// project. The dispatcher's activate skips the rows of triggers the
+/// program no longer has: they are left as they are, so one that cannot come
+/// up does not fail the activation of the program's own.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RehydrateRequest {
     pub project: uuid::Uuid,

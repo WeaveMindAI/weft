@@ -19,7 +19,7 @@ import type { LivePause } from './presence';
 import { runWeftJson, docDirOf } from './cli';
 import type { ParseServer } from './parseServer';
 import { afterTabModelSettles, isReviewDoc } from './tabs';
-import type { ActionErrorDetails, CatalogEntry, CatalogWarning, EditOp, ErrorVerb, FollowMode, HostMessage, InstallView, LifecycleAction, LiveDataItem, NodeFeedState, ParseResponse, ProjectDefinition, RunCheck, SourceLocation, StoredFileDownload, TextEdit, ValuesAnswer, ValuesRequest, WebviewMessage } from '../../packages/weft-graph/src/protocol';
+import type { ActionErrorDetails, CatalogEntry, CatalogWarning, EditOp, ErrorVerb, FollowMode, HostMessage, InstallPicks, InstallView, LifecycleAction, LiveDataItem, NodeFeedState, ParseResponse, ProjectDefinition, RunCheck, SourceLocation, StoredFileDownload, TextEdit, ValuesAnswer, ValuesRequest, WebviewMessage } from '../../packages/weft-graph/src/protocol';
 import { lifecycleCommand } from '../../packages/weft-graph/src/lifecycle-cli';
 import { addressOf, groupOfCallPath } from '../../packages/weft-graph/src/run-spec';
 import { typeReferencesFile } from '../../packages/weft-graph/src/protocol';
@@ -1522,7 +1522,7 @@ export class GraphViewController {
           result = await this.client.get<unknown>(route);
         } catch (e) {
           if (!(e instanceof HttpError && e.status === 404)) throw e;
-          result = {};
+          result = { nodes: {}, services: {} } satisfies InstallPicks;
         }
       } else {
         // SYNC: body <-> crates/weft-core/src/projects.rs DeclareRequest

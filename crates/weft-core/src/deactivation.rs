@@ -27,6 +27,11 @@ pub struct TakeDownReport {
     /// cancel`), or left to finish on their own version, the command going
     /// on once they have (`wait`).
     pub runs: u64,
+    /// Of `triggers`, the ones the program no longer has that nothing is
+    /// left of: they refuse whatever door was asked, and an address they had
+    /// is free.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<OwnerTriggers>,
 }
 
 impl TakeDownReport {
@@ -37,6 +42,29 @@ impl TakeDownReport {
         if self.triggers.is_empty() {
             return "no trigger it names was on, so nothing was taken down".into();
         }
+        let still_here = self.still_here();
+        let door = (!still_here.is_empty()).then(|| format!("{}: {}", OwnerTriggers::list_words(&still_here), self.take_down.door_words()));
+        let gone = (!self.gone.is_empty())
+            .then(|| format!("{} (no longer in the program, so gone for good)", OwnerTriggers::list_words(&self.gone)));
+        let took: Vec<String> = door.into_iter().chain(gone).collect();
+        format!("took down {}; {}", took.join("; "), self.work_words())
+    }
+
+    /// The triggers it took down that something is left of: all but `gone`.
+    fn still_here(&self) -> Vec<OwnerTriggers> {
+        let is_gone = |owner: &Owner, trigger: &String| self.gone.iter().any(|gone| gone.owner == *owner && gone.triggers.contains(trigger));
+        self.triggers
+            .iter()
+            .map(|owned| OwnerTriggers {
+                owner: owned.owner.clone(),
+                triggers: owned.triggers.iter().filter(|trigger| !is_gone(&owned.owner, trigger)).cloned().collect(),
+            })
+            .filter(|owned| !owned.triggers.is_empty())
+            .collect()
+    }
+
+    /// What became of the work: "3 arrivals kept; no run going".
+    pub fn work_words(&self) -> String {
         let held = match (self.take_down.held, self.held.is_empty()) {
             (_, true) => "nothing held".to_string(),
             (Held::Keep, false) => format!("{} kept", self.held.describe()),
@@ -47,7 +75,7 @@ impl TakeDownReport {
             (n, Running::Wait) => format!("{} waited for, finishing on their own version", runs_counted(n)),
             (n, Running::Cancel) => format!("{} cancelled", runs_counted(n)),
         };
-        format!("took down {}: {}; {held}; {runs}", OwnerTriggers::list_words(&self.triggers), self.take_down.door_words())
+        format!("{held}; {runs}")
     }
 }
 
@@ -87,6 +115,21 @@ pub enum ResyncAnswer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brought_back: Option<crate::maintenance::ProjectLifted>,
     },
+    /// What the resync would do, asked with [`ResyncRequest::check`]: no
+    /// trigger and no infra was touched.
+    Checked(ResyncChecked),
+}
+
+/// What a resync asked only to check answers: the triggers it would bring
+/// onto the build, and the ones the build no longer has, which it would
+/// take down for good.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResyncChecked {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub behind: Vec<OwnerTriggers>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<OwnerTriggers>,
 }
 
 /// What one look at a task a person follows answers
@@ -116,7 +159,8 @@ pub struct DeactivateRequest {
 /// caller built), how the triggers it refreshes go down for the swap, and
 /// which: the named triggers (every one when none is) of the owners named
 /// (the shared ones when none is), of which only those on and behind the
-/// build are refreshed. They come back at once on the new build.
+/// build are refreshed. They come back at once on the new build. The ones
+/// among them the build no longer has go down for good.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ResyncRequest {
     #[serde(flatten)]
@@ -125,7 +169,38 @@ pub struct ResyncRequest {
     pub choice: TakeDownChoice,
     #[serde(default)]
     pub scope: ActivationScope,
+    /// When the triggers are set up on the new build: before anything goes
+    /// down too, unless it says after.
+    #[serde(default)]
+    pub setup: SetupOrder,
+    /// Only check it (`weft resync --check`): refuse what would refuse this
+    /// resync whatever state its infra is in (work held by a trigger the
+    /// build no longer has, a connection not picked, a part that does not
+    /// compile, a signal this install cannot bring up), and touch no trigger
+    /// and no infra ([`ResyncAnswer::Checked`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check: bool,
 }
+
+crate::wire_enum! {
+    /// When a resync sets the triggers it refreshes up on the new build
+    /// (`weft resync --setup`).
+    #[derive(Default)]
+    pub enum SetupOrder {
+        /// Once with every trigger still on, where a setup that fails ends
+        /// the resync with nothing taken down, and again as they come back
+        /// on, which is the setup they run with (and can fail in its turn,
+        /// with the triggers down). A setup has to be safe to repeat.
+        #[default]
+        First = "first",
+        /// Only as they come back on, once the old version is down: for a
+        /// setup that cannot work beside it. One that fails leaves them
+        /// down.
+        After = "after",
+    }
+}
+
+crate::take_down::parse_flag!(SetupOrder: "setup order");
 
 /// What a resync answers: what its take-down did, the addresses its
 /// triggers answer on again, whose it refreshed in order, and the
@@ -140,9 +215,17 @@ pub struct ResyncResponse {
     /// Paused runs of the refreshed triggers moved onto the new build:
     /// they resume on it.
     pub moved_runs: u64,
+    /// Triggers the new build no longer has, taken down for good, by
+    /// owner. What they held is in the report's count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<OwnerTriggers>,
     /// Triggers of the new build that are off, by owner.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub off: Vec<OwnerTriggers>,
+    /// The triggers the program no longer has, outside what this resync
+    /// was asked about, that still hold work: kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone_holding: Vec<crate::activation::GoneHolding>,
     /// What the install's maintenance took down in the project and could
     /// not bring back then (its code did not build on the new weft), brought
     /// back first on this build: what came back, and what still did not.
@@ -152,11 +235,15 @@ pub struct ResyncResponse {
 
 /// Where a resync is, as its task says while it runs (its task's
 /// progress), and what `weft status` shows of a resync under way. Its
-/// task says it each time the runs it waits for change, and says none
+/// task says it each time what it waits for changes, and says nothing
 /// once it waits for no more.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResyncProgress {
+    /// The setup run trying the triggers on the new build, with every
+    /// trigger still on ([`SetupOrder::First`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trying: Option<crate::RunId>,
     /// The runs going on the old version, oldest first: the new version
     /// takes over once they end. A run a worker took at its door and has
     /// not put on record yet is waited for too, and is not named here.
@@ -202,13 +289,26 @@ mod tests {
     use crate::instance::InstanceTarget;
     use crate::take_down::Door;
 
+    crate::wire_enum_roundtrip_tests!(SetupOrder);
+
+    /// A resync that says no setup order tries the setup first.
+    #[test]
+    fn a_resync_sets_up_first_unless_said() {
+        let body: ResyncRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(body.setup, SetupOrder::First);
+        assert!(!body.check, "a resync that asks for no check is carried out");
+        let body: ResyncRequest = serde_json::from_value(serde_json::json!({ "setup": "after" })).unwrap();
+        assert_eq!(body.setup, SetupOrder::After);
+    }
+
     /// What a resync waits for reads back, camelCase on the wire, and a
     /// resync that waits for nothing says nothing.
     #[test]
     fn where_a_resync_is_reads_back() {
-        let progress = ResyncProgress { waits_for: vec![RunGoing { run_id: uuid::Uuid::nil(), since_unix: 7 }] };
+        let progress = ResyncProgress { trying: Some(uuid::Uuid::from_u128(3)), waits_for: vec![RunGoing { run_id: uuid::Uuid::nil(), since_unix: 7 }] };
         let wire = serde_json::to_value(&progress).unwrap();
         assert_eq!(wire["waitsFor"][0]["sinceUnix"], 7);
+        assert_eq!(wire["trying"], uuid::Uuid::from_u128(3).to_string());
         assert_eq!(serde_json::from_value::<ResyncProgress>(wire).unwrap(), progress);
         assert_eq!(serde_json::to_value(ResyncProgress::default()).unwrap(), serde_json::json!({}));
         // A follower is answered what the task said, flat, beside what it
@@ -240,7 +340,7 @@ mod tests {
         let body = ResyncRequest {
             build: BuildHashes { binary_hash: Some("b".into()), ..Default::default() },
             choice: TakeDownChoice { held: Some(Held::Drop), ..Default::default() },
-            scope: ActivationScope::default(),
+            ..Default::default()
         };
         let wire = serde_json::to_value(&body).unwrap();
         assert_eq!(wire["binaryHash"], "b");
@@ -260,12 +360,16 @@ mod tests {
             ],
             held: crate::projects::HeldWork { arrivals: 3, paused: 1 },
             runs: 2,
+            gone: Vec::new(),
         };
         assert_eq!(
             report.describe(),
             "took down 'door', 'feed'; 'inbox' of instance 'ada': the door holds what arrives; \
              3 arrivals and 1 paused run kept; 2 runs waited for, finishing on their own version"
         );
+        let removed = TakeDownReport { gone: vec![OwnerTriggers { owner: Owner::Shared, triggers: vec!["door".into()] }], ..report.clone() }.describe();
+        assert!(removed.starts_with("took down 'feed'; 'inbox' of instance 'ada': the door holds what arrives; "), "{removed}");
+        assert!(removed.contains("'door' (no longer in the program, so gone for good)"), "{removed}");
         let nothing = TakeDownReport { triggers: Vec::new(), ..report };
         assert!(nothing.describe().contains("nothing was taken down"));
     }

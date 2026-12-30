@@ -656,7 +656,7 @@ pub struct TriggerCut {
 /// runs, with every bakeable infra place's baked outputs taken as saved,
 /// so it reads the source alone, never what an install has saved.
 pub fn trigger_cut(project: &ProjectDefinition, trigger: &str) -> Result<TriggerCut, String> {
-    let bakeable = bakeable_as_saved(project, |_| true);
+    let bakeable = all_stand_ins(project);
     // The places read baked stand in, as a fire's do: the cut says so, and
     // they are no infra the trigger's fires run.
     let FireCut { fired, program, .. } = fire_cut(project, trigger, &bakeable)?;
@@ -686,6 +686,12 @@ pub fn trigger_cut(project: &ProjectDefinition, trigger: &str) -> Result<Trigger
     let listens_through = fed_by.into_iter().filter(|place| is_infra(place)).map(|place| crate::project::address_of(project, &place.id, &place.path));
     let depends_on: BTreeSet<String> = crate::project::infra_reached(&program).into_iter().chain(listens_through).collect();
     Ok(TriggerCut { fingerprint, depends_on: depends_on.into_iter().collect() })
+}
+
+/// Every bakeable infra place, its baked outputs taken as saved: what is
+/// read of `project` then is read from the source alone.
+pub fn all_stand_ins(project: &ProjectDefinition) -> crate::infra::bake::Saved {
+    bakeable_as_saved(project, |_| true)
 }
 
 /// Every bakeable infra place `keep` accepts, its baked outputs taken as

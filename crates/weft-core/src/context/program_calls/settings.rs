@@ -5,7 +5,7 @@
 use crate::error::{WeftError, WeftResult};
 use crate::frontend::{AddFrontendRequest, AddedFrontend, Frontend, FrontendHost, Repository, VisitorAddressRequest};
 use crate::instance_door::ValuesChanged;
-use crate::picks::{ChangePicks, MovePicks, PickInput, Picks, PicksMoved};
+use crate::picks::{ChangePicks, InstallPicks, MovePicks, PickInput, PicksMoved, ServicePickInput};
 use crate::program::settings::SettingsCall;
 use crate::program::ProgramCall;
 use crate::run_spec::InstanceFieldRef;
@@ -180,10 +180,11 @@ pub struct PickCalls<'a> {
 }
 
 impl<'a> PickCalls<'a> {
-    /// Every pick the install keeps for the project, by place and field,
-    /// each as its `{id, identity}` handle.
-    pub async fn list(self) -> WeftResult<Picks> {
-        settings(self.at, SettingsCall::PicksList).await
+    /// Every pick the install keeps for the project: each node's own, by
+    /// place and field, and the project's connection per service, each as
+    /// its `{id, identity}` handle.
+    pub async fn list(self) -> WeftResult<InstallPicks> {
+        settings(self.at, SettingsCall::InstallPicksList).await
     }
 
     /// Pick the connection `connection` (one of the owner's, to `service`)
@@ -196,6 +197,19 @@ impl<'a> PickCalls<'a> {
     /// [`PickChange::apply`].
     pub fn clear(self, node: impl Into<String>, field: impl Into<String>) -> PickChange<'a> {
         PickChange { at: self.at, change: ChangePicks::default() }.clear(node, field)
+    }
+
+    /// Use the connection `connection` (one of the owner's, to `service`)
+    /// for every node of the project that needs `service` and has no pick
+    /// of its own; chain more, then [`PickChange::apply`].
+    pub fn set_service(self, service: impl Into<String>, connection: uuid::Uuid) -> PickChange<'a> {
+        PickChange { at: self.at, change: ChangePicks::default() }.set_service(service, connection)
+    }
+
+    /// Forget the project's connection to `service`; chain more, then
+    /// [`PickChange::apply`].
+    pub fn clear_service(self, service: impl Into<String>) -> PickChange<'a> {
+        PickChange { at: self.at, change: ChangePicks::default() }.clear_service(service)
     }
 
     /// Carry everything the install keeps at the place `from` (its picks
@@ -223,6 +237,18 @@ impl PickChange<'_> {
     /// See [`PickCalls::clear`].
     pub fn clear(mut self, node: impl Into<String>, field: impl Into<String>) -> Self {
         self.change.clear.push(InstanceFieldRef { node: node.into(), field: field.into() });
+        self
+    }
+
+    /// See [`PickCalls::set_service`].
+    pub fn set_service(mut self, service: impl Into<String>, connection: uuid::Uuid) -> Self {
+        self.change.set_services.push(ServicePickInput { service: service.into(), connection });
+        self
+    }
+
+    /// See [`PickCalls::clear_service`].
+    pub fn clear_service(mut self, service: impl Into<String>) -> Self {
+        self.change.clear_services.push(service.into());
         self
     }
 

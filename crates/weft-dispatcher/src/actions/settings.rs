@@ -13,7 +13,7 @@
 
 use axum::http::StatusCode;
 use weft_core::frontend::{AddFrontendRequest, AddedFrontend, Frontend, FrontendHost, FrontendWithToken, VisitorAddressRequest};
-use weft_core::picks::{ChangePicks, MovePicks, Picks, PicksMoved};
+use weft_core::picks::{ChangePicks, InstallPicks, MovePicks, PicksMoved};
 use weft_core::program::settings::SettingsCall;
 use weft_core::program::{ProgramCallOutcome, TokensRevoked};
 use weft_core::signal_token::{MintTokenRequest, MintedToken, TokenKind, TokenSummary};
@@ -70,7 +70,7 @@ pub(crate) async fn program_call(
         SettingsCall::FrontendTokenDrop { name, token } => answered(&frontend_token_drop(state, actor, project_id, name, *token).await?),
         SettingsCall::WorkersGet => answered(&workers_get(state, actor, project_id).await?),
         SettingsCall::WorkersPut { levers } => answered(&workers_put(state, actor, project_id, levers).await?),
-        SettingsCall::PicksList => answered(&picks_list(state, actor, project_id).await?),
+        SettingsCall::InstallPicksList => answered(&picks_list(state, actor, project_id).await?),
         SettingsCall::PicksChange { request } => answered(&picks_change(state, actor, project_id, request).await?),
         SettingsCall::PicksMove { request } => answered(&picks_move(state, actor, project_id, request).await?),
         SettingsCall::SignalTokensList => answered(&signal_tokens_list(state, actor).await?),
@@ -254,9 +254,10 @@ pub async fn workers_put(
 
 // ---- picks ------------------------------------------------------------
 
-/// Every pick this install keeps for `project`, by place and field, each
-/// as its `{id, identity}` handle.
-pub async fn picks_list(state: &DispatcherState, actor: &Actor, project: uuid::Uuid) -> Result<Picks, Refused> {
+/// Every pick this install keeps for `project`: each node's, by place and
+/// field, and the project's per service, each as its `{id, identity}`
+/// handle.
+pub async fn picks_list(state: &DispatcherState, actor: &Actor, project: uuid::Uuid) -> Result<InstallPicks, Refused> {
     actor.may_act_on(state, project).await?;
     crate::api::project::stored_picks(state, project).await
 }
@@ -270,8 +271,7 @@ pub async fn picks_change(
     request: &ChangePicks,
 ) -> Result<weft_core::instance_door::ValuesChanged, Refused> {
     actor.may_act_on(state, project).await?;
-    let clear: Vec<(String, String)> = request.clear.iter().map(|f| (f.node.clone(), f.field.clone())).collect();
-    crate::install_picks::change(state, project, &request.set, &clear).await
+    crate::install_picks::change(state, project, request).await
 }
 
 /// Carry a place's picks and every instance's values to another place,

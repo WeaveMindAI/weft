@@ -20,7 +20,7 @@
 
 use anyhow::Context;
 
-use weft_core::activation::{ActivateRequest, ActivateResponse, ActivateStarted};
+use weft_core::activation::{ActivateRequest, ActivateResponse, ActivateStarted, GoneHolding};
 use weft_core::ReleaseHeld;
 
 use super::Ctx;
@@ -121,6 +121,12 @@ async fn run_inner(
     if let Some(note) = behind_note(&answer.behind, ctx.on()) {
         progress.warn(&note);
     }
+    if let Some(note) = gone_holding_note(&answer.gone_holding, ctx.on()) {
+        progress.warn(&note);
+    }
+    if let Some(note) = gone_on_note(&answer.gone_on, ctx.on()) {
+        progress.warn(&note);
+    }
     super::ensure::warn_broken(progress, &answer.broken);
     progress.complete_with(&summary, serde_json::to_value(&answer)?);
     Ok(())
@@ -160,6 +166,34 @@ fn behind_note(behind: &[weft_core::activation::OwnerTriggers], on: Option<&str>
     ))
 }
 
+/// What a person is told about the triggers the program no longer has that
+/// still hold work, which an activate and a resync leave where it is.
+pub(super) fn gone_holding_note(gone: &[GoneHolding], on: Option<&str>) -> Option<String> {
+    if gone.is_empty() {
+        return None;
+    }
+    let drop: Vec<String> = GoneHolding::drop_commands(gone).iter().map(|command| format!("`{}`", super::weft_on(on, command))).collect();
+    Some(format!(
+        "the program no longer has these triggers, and they still hold work, which is kept: {}. If you want it to run, put the \
+         trigger back in the program; if you want it gone, run {}",
+        GoneHolding::list_words(gone),
+        drop.join(" and ")
+    ))
+}
+
+/// What a person is told about the triggers the program no longer has that
+/// an activate leaves on.
+fn gone_on_note(gone: &[weft_core::activation::OwnerTriggers], on: Option<&str>) -> Option<String> {
+    if gone.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the program no longer has these triggers, and they are still on, firing the version they were turned on with: {}. `{}` takes them down",
+        weft_core::activation::OwnerTriggers::list_words(gone),
+        super::weft_on(on, "resync")
+    ))
+}
+
 /// What a person is told about the per-instance triggers a plain activate
 /// left off: each exists once per instance, so an instance has to be named.
 fn left_out_note(left_out: &[String], on: Option<&str>) -> Option<String> {
@@ -177,7 +211,7 @@ fn left_out_note(left_out: &[String], on: Option<&str>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use weft_core::activation::{ActivateResponse, HeldReleased, OwnerTriggers};
+    use weft_core::activation::{ActivateResponse, GoneHolding, HeldReleased, OwnerTriggers};
     use weft_core::instance::{InstanceId, Owner};
     use weft_core::projects::HeldWork;
     use weft_core::ReleaseHeld;
@@ -198,6 +232,30 @@ mod tests {
         let said = super::what_it_did(&answer);
         assert!(said.starts_with("turned on 'door'; 'inbox' of instance 'ada'; "), "{said}");
         assert!(said.ends_with("released, at half each trigger's limits"), "{said}");
+    }
+
+    /// Work a trigger the program no longer has still holds is named with
+    /// the command that drops it, on the install the person acts on.
+    #[test]
+    fn work_left_on_a_gone_trigger_is_named_with_what_drops_it() {
+        assert_eq!(super::gone_holding_note(&[], None), None);
+        let gone = [GoneHolding {
+            trigger: "old".into(),
+            owner: Owner::Instance(InstanceId::new("ada").unwrap()),
+            held: HeldWork { arrivals: 2, paused: 0 },
+        }];
+        let said = super::gone_holding_note(&gone, Some("prod")).unwrap();
+        assert!(said.contains("which is kept: 'old' of instance 'ada' (2 arrivals)"), "{said}");
+        assert!(said.ends_with("run `weft deactivate --trigger old --instance ada --held drop --on prod`"), "{said}");
+    }
+
+    /// A trigger deleted from the program and left on is named with what
+    /// takes it down.
+    #[test]
+    fn an_activate_names_the_gone_triggers_it_leaves_on() {
+        assert_eq!(super::gone_on_note(&[], None), None);
+        let said = super::gone_on_note(&[OwnerTriggers { owner: Owner::Shared, triggers: vec!["old".into()] }], Some("prod")).unwrap();
+        assert!(said.contains("still on") && said.contains("'old'") && said.ends_with("`weft resync --on prod` takes them down"), "{said}");
     }
 
     /// An activate that leaves triggers on behind the build it used says

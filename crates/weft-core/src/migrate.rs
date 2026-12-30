@@ -149,6 +149,16 @@ pub struct ConnectionPick {
     pub grant_id: uuid::Uuid,
 }
 
+/// Which connection the source install uses for every node of a project
+/// that needs a service: what to set again on the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectConnection {
+    pub project_id: uuid::Uuid,
+    pub service: String,
+    pub grant_id: uuid::Uuid,
+}
+
 /// What an export answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -161,6 +171,9 @@ pub struct ExportedConnections {
     /// The source's picks of the connections in the batch.
     #[serde(default)]
     pub picks: Vec<ConnectionPick>,
+    /// The source's connections of a whole project among them.
+    #[serde(default)]
+    pub project_connections: Vec<ProjectConnection>,
 }
 
 /// `POST /access/migrate/import` on the target: the sealed batch, and the

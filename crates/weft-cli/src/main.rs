@@ -647,7 +647,11 @@ enum Cmd {
     /// take) or cancelled (`--running cancel`), and only then back on the
     /// new version, which takes over from the old. A trigger
     /// that is off is never turned on: the answer names it with the `weft
-    /// activate` that would. Plain, it is the shared triggers;
+    /// activate` that would. A trigger the program no longer has goes down
+    /// for good, and while it still holds work the resync is refused unless
+    /// you pass `--held drop`. The triggers are set up on the new version
+    /// before anything goes down, so a setup that fails leaves everything
+    /// on (`--setup`). Plain, it is the shared triggers;
     /// `--instance <id>` (repeatable) names instances', `--all-instances`
     /// every instance's, `--all` the shared ones and every instance's (what
     /// the deploy workflow `weft ci add` writes runs), and `--trigger`
@@ -659,6 +663,24 @@ enum Cmd {
         take_down: TakeDownOpts,
         #[command(flatten)]
         scope: ScopeOpts,
+        /// When the triggers' setup runs on the new version: once before
+        /// anything goes down and again as they come back on (first, the
+        /// default), or only as they come back on (after: for a setup that
+        /// cannot work while the old version runs, like one that drops a
+        /// column it still reads). One that fails before anything goes down
+        /// ends the resync with nothing changed; one that fails as they
+        /// come back on is tried again, then leaves the triggers down. So
+        /// a setup has to be safe to repeat.
+        #[arg(long, value_name = "first|after")]
+        setup: Option<weft_core::deactivation::SetupOrder>,
+        /// Only check: build and register the program, then say whether
+        /// this resync would be refused (a connection not picked, a part
+        /// that does not compile, work held by a deleted trigger), touching
+        /// no trigger and no infra. It leaves out whether the infra runs and
+        /// what a setup does, so a deploy can run it before `weft infra
+        /// upgrade`.
+        #[arg(long, conflicts_with_all = ["resume", "setup"])]
+        check: bool,
         /// Take up again the resync this project holds (one that stopped
         /// with triggers down), where it stopped, with the answers and the
         /// build it began with: nothing is built and no new resync starts.
@@ -2330,13 +2352,16 @@ async fn run(cli: Cli, wanted: Result<weft_core::infra::Wanted, String>) -> anyh
         Cmd::CancelBuild { project } => {
             commands::cancel_build::run(ctx, project).await
         }
-        Cmd::Resync { take_down, scope, resume: false } => {
-            commands::resync::run(ctx, scope.try_into()?, take_down.into()).await
+        Cmd::Resync { take_down, scope, check: true, .. } => {
+            commands::resync::check(ctx, scope.try_into()?, take_down.into()).await
         }
-        Cmd::Resync { take_down, scope, resume: true } => {
+        Cmd::Resync { take_down, scope, setup, resume: false, .. } => {
+            commands::resync::run(ctx, scope.try_into()?, take_down.into(), setup.unwrap_or_default()).await
+        }
+        Cmd::Resync { take_down, scope, setup, resume: true, .. } => {
             let scope: weft_core::activation::ActivationScope = scope.try_into()?;
             let choice: weft_core::TakeDownChoice = take_down.into();
-            if scope != weft_core::activation::ActivationScope::default() || choice != weft_core::TakeDownChoice::default() {
+            if scope != weft_core::activation::ActivationScope::default() || choice != weft_core::TakeDownChoice::default() || setup.is_some() {
                 anyhow::bail!(
                     "--resume takes the resync up with the triggers, answers and build it began with; leave out every other flag"
                 );
@@ -2432,6 +2457,19 @@ async fn run(cli: Cli, wanted: Result<weft_core::infra::Wanted, String>) -> anyh
 #[cfg(test)]
 mod command_contract_tests {
     use super::*;
+
+    /// `weft resync --check` tries no setup and starts nothing, so it
+    /// refuses the flags that only a resync carried out reads, and takes
+    /// the ones that decide what would be refused.
+    #[test]
+    fn a_resync_check_takes_no_setup_order_and_resumes_nothing() {
+        use clap::Parser;
+        let parsed = Cli::try_parse_from(["weft", "resync", "--check", "--all", "--running", "wait", "--held", "drop"]).unwrap();
+        assert!(matches!(parsed.command, Cmd::Resync { check: true, .. }));
+        for refused in [vec!["weft", "resync", "--check", "--resume"], vec!["weft", "resync", "--check", "--setup", "after"]] {
+            assert!(Cli::try_parse_from(&refused).is_err(), "{refused:?}");
+        }
+    }
 
     /// `weft run --check` takes the flags that shape the run it checks,
     /// `--seed` and its bounds included; what writes or follows a run

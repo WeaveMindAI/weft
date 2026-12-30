@@ -114,7 +114,7 @@ impl ProgramCall {
                 call,
                 SettingsCall::FrontendsList
                     | SettingsCall::WorkersGet
-                    | SettingsCall::PicksList
+                    | SettingsCall::InstallPicksList
                     | SettingsCall::SignalTokensList
             ),
         }

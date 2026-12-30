@@ -252,15 +252,24 @@ pub trait ProjectStoreOps: Send + Sync {
     /// durable driver under `plan.driver` (`crate::task_kinds::resync`).
     /// The plan holds the transition until the task brought every trigger
     /// back ([`Self::end_resync`]), or a person gave it up
-    /// ([`Self::give_up_resync`]). Answers the task's id; `Ok(None)` =
-    /// lost: a build or another resync is under way, the build moved, or a
-    /// trigger is mid-flip.
+    /// ([`Self::give_up_resync`]). It takes the place of the plan of the
+    /// drive `over`, the last one the project held
+    /// ([`Self::last_resync`]), whose end the caller made sure is settled
+    /// (`crate::task_kinds::resync::settle_last`): nothing reads that plan
+    /// once it is replaced. Answers the task's id; `Ok(None)` = lost: a
+    /// build or another resync is under way, or one ended since `over`, the
+    /// build moved, or a trigger is mid-flip.
     async fn try_begin_resyncing(
         &self,
         id: uuid::Uuid,
+        over: Option<uuid::Uuid>,
         plan: &crate::task_kinds::resync::ResyncPlan,
         task: weft_task_wire::tasks::NewTask,
     ) -> anyhow::Result<Option<uuid::Uuid>>;
+
+    /// The last resync the project held, under way or ended. `None` when it
+    /// never held one.
+    async fn last_resync(&self, id: uuid::Uuid) -> anyhow::Result<Option<crate::task_kinds::resync::LastResync>>;
 
     /// The resync the project holds under way (`project.resync` while its
     /// transition is `resyncing`), and whether a task of its drive runs
@@ -300,6 +309,13 @@ pub trait ProjectStoreOps: Send + Sync {
     /// task again answers from it). `false` when that drive holds none.
     async fn end_resync(&self, id: uuid::Uuid, driver: uuid::Uuid) -> anyhow::Result<bool>;
 
+    /// End the project's resync before it took anything down, `plan` saying
+    /// why (`crate::task_kinds::resync::ResyncPlan::aborted`): the
+    /// transition lands at rest in the same statement, and the plan stays
+    /// as that drive's record, so a run of its task again fails with the
+    /// same words. `false` when that drive holds none.
+    async fn abort_resync(&self, id: uuid::Uuid, plan: &crate::task_kinds::resync::ResyncPlan) -> anyhow::Result<bool>;
+
     /// Give the project's resync under way up (a person's cancel), in one
     /// transaction: the triggers it took down and has not brought back are
     /// read off the activation rows (`crate::task_kinds::resync::left_down`)
@@ -311,6 +327,11 @@ pub trait ProjectStoreOps: Send + Sync {
     /// begins. Answers the plan as given up; `None` when no resync is
     /// under way.
     async fn give_up_resync(&self, id: uuid::Uuid) -> anyhow::Result<Option<crate::task_kinds::resync::ResyncPlan>>;
+
+    /// `driver`'s drive of the project's resync, once a person gave it up
+    /// ([`Self::give_up_resync`]), its doors less the ones someone decided
+    /// about since. `None` when that drive was not given up.
+    async fn given_up_drive(&self, id: uuid::Uuid, driver: uuid::Uuid) -> anyhow::Result<Option<crate::task_kinds::resync::ResyncPlan>>;
 
     /// Give up the project's resync under way whose plan no longer reads,
     /// in one transaction: read again under the row lock, a plan that does
@@ -542,7 +563,7 @@ impl PostgresProjectStore {
 
 /// The project's resync under way, its row locked for the rest of the
 /// caller's transaction; `None` when none is.
-async fn held_resync(conn: &impl Client, id: uuid::Uuid) -> anyhow::Result<Option<ResyncPlan>> {
+pub(crate) async fn held_resync(conn: &impl Client, id: uuid::Uuid) -> anyhow::Result<Option<ResyncPlan>> {
     let row: Option<(String, weft_core::stored::Version, Option<uuid::Uuid>)> = conn
         .opt(
             "SELECT resync, resync_version, resync_driver FROM project \
@@ -1473,6 +1494,7 @@ impl ProjectStoreOps for PostgresProjectStore {
     async fn try_begin_resyncing(
         &self,
         id: uuid::Uuid,
+        over: Option<uuid::Uuid>,
         plan: &crate::task_kinds::resync::ResyncPlan,
         task: weft_task_wire::tasks::NewTask,
     ) -> anyhow::Result<Option<uuid::Uuid>> {
@@ -1488,12 +1510,13 @@ impl ProjectStoreOps for PostgresProjectStore {
                AND ($5::text IS NULL OR running_binary_hash = $5) \
                AND ($6::text IS NULL OR running_definition_hash = $6) \
                AND ($7::text IS NULL OR running_infra_hash = $7) \
+               AND resync_driver IS NOT DISTINCT FROM $8::uuid \
                AND NOT EXISTS (SELECT 1 FROM trigger_activation a \
                                WHERE a.project_id = $1 AND a.status IN ('activating', 'deactivating'))",
             ResyncPlan::ROW
         );
         let entered = plan
-            .row_write(&tx, id, &sql, &[&plan.build.binary_hash, &plan.build.definition_hash, &plan.build.infra_hash])
+            .row_write(&tx, id, &sql, &[&plan.build.binary_hash, &plan.build.definition_hash, &plan.build.infra_hash, &over])
             .await?;
         if entered == 0 {
             return Ok(None);
@@ -1502,6 +1525,21 @@ impl ProjectStoreOps for PostgresProjectStore {
         tx.commit().await?;
         weft_task_store::announce::committed(&self.pool);
         Ok(Some(task))
+    }
+
+    async fn last_resync(&self, id: uuid::Uuid) -> anyhow::Result<Option<crate::task_kinds::resync::LastResync>> {
+        let row: Option<(String, weft_core::stored::Version, Option<uuid::Uuid>, bool)> = self
+            .pool
+            .opt(
+                "SELECT resync, resync_version, resync_driver, transition = 'resyncing' FROM project WHERE id = $1 AND resync IS NOT NULL",
+                &[&id],
+            )
+            .await?;
+        Ok(row.map(|(json, version, driver, under_way)| crate::task_kinds::resync::LastResync {
+            driver,
+            under_way,
+            plan: ResyncPlan::stored(id, json.as_str(), version, driver),
+        }))
     }
 
     async fn resync(&self, id: uuid::Uuid) -> anyhow::Result<Option<crate::task_kinds::resync::ResyncState>> {
@@ -1547,10 +1585,17 @@ impl ProjectStoreOps for PostgresProjectStore {
     }
 
     async fn write_resync(&self, id: uuid::Uuid, plan: &crate::task_kinds::resync::ResyncPlan) -> anyhow::Result<bool> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
         // Only the drive the plan names writes it.
-        let sql = format!("UPDATE project SET {} WHERE id = $1 AND transition = 'resyncing' AND resync_driver = $4", ResyncPlan::ROW);
-        let written = plan.row_write(&self.pool, id, &sql, &[]).await?;
-        Ok(written > 0)
+        let Some(held) = held_resync(&tx, id).await?.filter(|held| held.driver == plan.driver) else { return Ok(false) };
+        // The doors it shut are the row's own: a person's take-down since
+        // took its trigger's out (`crate::activation_store`).
+        let shut = if plan.nothing_down { held.shut } else { Vec::new() };
+        let sql = format!("UPDATE project SET {} WHERE id = $1", ResyncPlan::ROW);
+        ResyncPlan { shut, ..plan.clone() }.row_write(&tx, id, &sql, &[]).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn resume_resync(&self, id: uuid::Uuid, tenant: &str) -> anyhow::Result<Option<uuid::Uuid>> {
@@ -1596,6 +1641,17 @@ impl ProjectStoreOps for PostgresProjectStore {
         Ok(ended > 0)
     }
 
+    async fn abort_resync(&self, id: uuid::Uuid, plan: &crate::task_kinds::resync::ResyncPlan) -> anyhow::Result<bool> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        let Some(held) = held_resync(&tx, id).await?.filter(|held| held.driver == plan.driver) else { return Ok(false) };
+        crate::activation_store::put_doors_back_in(&tx, id, &held.shut).await?;
+        let sql = format!("UPDATE project SET transition = 'none', transition_heartbeat_unix = 0, {} WHERE id = $1", ResyncPlan::ROW);
+        ResyncPlan { shut: held.shut, ..plan.clone() }.row_write(&tx, id, &sql, &[]).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn give_up_resync(&self, id: uuid::Uuid) -> anyhow::Result<Option<crate::task_kinds::resync::ResyncPlan>> {
         let mut conn = self.pool.get().await?;
         let tx = conn.transaction().await?;
@@ -1604,6 +1660,9 @@ impl ProjectStoreOps for PostgresProjectStore {
         // activation it started is still landing counts as down: the
         // person's cancel ends that activation.
         let Some(mut plan) = held_resync(&tx, id).await? else { return Ok(None) };
+        // The doors it had shut to make sure nothing was held behind them
+        // open again: nothing of it went down yet.
+        crate::activation_store::put_doors_back_in(&tx, id, &plan.shut).await?;
         let rows = crate::activation_store::list_in(&tx, id).await?;
         plan.given_up = Some(crate::task_kinds::resync::GivenUp {
             at_unix: crate::lease::now_unix(),
@@ -1618,6 +1677,16 @@ impl ProjectStoreOps for PostgresProjectStore {
         tx.execute("SELECT pg_notify($1, $2)", &[&crate::task_kinds::resync::RESYNC_GIVEN_UP_CHANNEL, &id.to_string()]).await?;
         tx.commit().await?;
         Ok(Some(plan))
+    }
+
+    async fn given_up_drive(&self, id: uuid::Uuid, driver: uuid::Uuid) -> anyhow::Result<Option<crate::task_kinds::resync::ResyncPlan>> {
+        let row: Option<(String, weft_core::stored::Version)> = self
+            .pool
+            .opt("SELECT resync, resync_version FROM project WHERE id = $1 AND resync_driver = $2 AND resync IS NOT NULL", &[&id, &driver])
+            .await?;
+        let Some((json, version)) = row else { return Ok(None) };
+        let plan = ResyncPlan::stored(id, json.as_str(), version, Some(driver))?;
+        Ok(plan.given_up.is_some().then_some(plan))
     }
 
     async fn give_up_unreadable_resync(&self, id: uuid::Uuid) -> anyhow::Result<bool> {

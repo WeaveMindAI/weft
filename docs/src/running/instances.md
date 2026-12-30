@@ -340,8 +340,9 @@ weft deactivate --all-instances     # every instance's, not the program's own
 weft resync --all                   # the program's own and every instance's
 ```
 
-If a deploy should reach every customer, run `weft infra upgrade --all` and
-then `weft resync --all`. That is what the workflow from `weft ci add` does.
+If a deploy should reach every customer, run `weft resync --check --all`, then
+`weft infra upgrade --all`, then `weft resync --all`. That is what the workflow
+from `weft ci add` does.
 
 From your program:
 

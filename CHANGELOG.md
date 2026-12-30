@@ -4,6 +4,89 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What you need to do:**
+
+**If a trigger's setup must not run twice, use `weft resync --setup after`.** A
+resync now runs the setup of the triggers it moves once before it takes anything
+down, and again as they come back on. If the first one fails, nothing goes down
+and everything that was on stays on. If the one that brings them back fails, it
+is tried twice more, then the triggers stay down until you fix it and run `weft
+resync --resume`. So a setup has to be safe to repeat (`create table if not
+exists`), and a paid call in it is paid each time it runs. `--setup after` keeps
+what a resync did until now: the triggers go down first, and the setup runs only
+as they come back on. If a deploy script or a workflow of yours runs `weft
+resync`, decide which of the two it needs. For more, go and read
+[resync](docs/src/running/lifecycles.md#resync).
+
+**If a deploy resyncs after you deleted a trigger, look at what that trigger
+still holds.** `weft resync` now takes down the triggers your program no longer
+has, once every file compiles, with the same `--door`, `--held` and `--running`
+as the others. If one still holds arrivals or paused runs, the resync refuses
+before taking anything down and names it. Run `weft resync --held drop` if you
+want that work gone, or put the trigger back in the program if you want it to
+run.
+
+**If a project deploys with the workflow `weft ci add` wrote, run `weft ci add`
+again in it.** The workflow now runs `weft resync --check` before `weft infra
+upgrade`, so a deploy that would be refused over a deleted trigger stops while
+everything is still up. If you edited the file, add that line yourself, above
+the upgrade.
+
+**What breaks after this update:**
+
+**The picks of a project have a new shape.** If a node of yours calls
+`ctx.picks().list()`, or a script reads `GET /projects/{id}/picks`, what you read
+is now under `nodes`, beside `services` for the project's own connections. In a
+node, `list()?["slack"]` becomes `list()?.nodes["slack"]`.
+
+**A running program has to be resynced before it works with this update.** How a
+worker reads the connections picked on the install has changed, so an older one
+is refused, and the error tells you to run `weft resync`.
+
+**What is new:**
+
+**One connection for the whole project.** `weft connect --service slack` connects
+every node that needs Slack and has no connection of its own, including the ones
+you add later. A node you connect itself keeps its own. In the editor, it is
+**Use it for the whole project** under a node's connection. The picks you already
+made stay as they are. For more, go and read [one connection for the whole
+project](docs/src/build/connections.md#one-connection-for-the-whole-project).
+
+**A missing connection only stops the triggers that use it.** `weft activate` and
+`weft resync` used to check every node of the program. They now check the nodes
+that the triggers they turn on run, in their setup or when they fire.
+
+**`weft resync` says how many triggers it brought over**, and names the ones it
+took down because the program no longer has them.
+
+**`weft resync --check` says whether a resync would be refused.** It builds and
+registers the program, then checks it without touching a trigger or the infra:
+work held by a deleted trigger, a connection nobody picked, a part that does not
+compile. It does not look at whether the infra runs, so you can run it before an
+upgrade.
+
+**You can rename a trigger and keep its `path`.** Turning the new one on used to
+fail, even though the old one was gone from the program, and nothing said how to
+free the route. The error now comes before anything changes, and gives the
+command that takes the old trigger down: `weft deactivate --trigger <old name>`,
+or `weft resync`, which takes down every trigger the program no longer has. Once
+it is down, its route is free.
+
+**`weft activate` keeps the work held by a trigger you deleted.** It used to
+delete the arrivals such a trigger still held, without saying so. It now leaves
+them there and tells you which trigger holds what, and what to run. A deleted
+trigger that is still on stays on too, and the command names it, until you run
+`weft resync` or `weft deactivate --trigger <name>`.
+
+**You can cancel a resync from the editor while it tries the setup.** The Cancel
+button used to appear only once the triggers were coming back on.
+
+**`weft status` tells you what to do about a trigger you deleted.** It used to
+name `weft deactivate --trigger` even when the trigger was already off. It now
+says whether anything is left to take down, and which command does it.
+
 ## 2026-12-30 (0.2.300)
 
 **What you need to do:**

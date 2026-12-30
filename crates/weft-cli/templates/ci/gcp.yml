@@ -109,20 +109,31 @@ jobs:
           cargo build --release --locked -p weft-cli
           echo "$WEFT_REPO_ROOT/target/release" >> "$GITHUB_PATH"
 
-      # The program's infra first, then its triggers, the program's own and
-      # every instance's (`--all`). The upgrade builds, then replaces with this build
+      # A check first (it builds this version and registers it), while
+      # nothing running or on has been touched: a resync that would be
+      # refused whatever the infra (a trigger the program no longer has still
+      # holds work, a connection nobody picked, a part that does not compile)
+      # fails this step here, saying what to run. Then
+      # the program's infra, then its triggers, the program's own and
+      # every instance's (`--all`). The upgrade replaces with this build
       # only the infra already running, the triggers reading it held down
-      # meanwhile. The resync registers this version and brings onto it
+      # meanwhile. The resync brings onto this version
       # only the triggers that are on and behind it: taken down with what
       # arrives meanwhile held, their paused runs moved onto the new
       # build, and back on once the old version is done (this log names the
       # runs it waits for meanwhile, each time they change, and says every
-      # 30 seconds that it is still going). Neither turns
-      # anything on, so on a first deploy they leave the version ready for
+      # 30 seconds that it is still going). It first sets those triggers
+      # up on the new version, and takes nothing down if that fails; one
+      # the program no longer has goes down for good. A setup that reads the
+      # infra being upgraded cannot be tried before the upgrade: if it
+      # fails, the triggers reading that infra stay down until it is fixed
+      # and `weft activate --on <target>` is run. None of these turns on
+      # what is off, so on a first deploy they leave the version ready for
       # `weft infra start --on <target>` and `weft activate --on <target>`,
       # run once by hand; a trigger or infra someone took down stays down.
       - name: deploy the program
         run: |
+          weft resync --check --on ${{ vars.WEFT_TARGET }} --all --running "$RUNNING"
           weft infra upgrade --on ${{ vars.WEFT_TARGET }} --all --running "$RUNNING"
           weft resync --on ${{ vars.WEFT_TARGET }} --all --running "$RUNNING"
 

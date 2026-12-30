@@ -2426,6 +2426,14 @@ async fn only_a_publish_that_changes_the_connection_announces_it(pool: Pool) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     let project = PROJECT_1.to_string();
     assert!(heard.woken_before(deadline, |c, p| c == "weft_access" && p == project).await.unwrap(), "a pick names its project");
+    pool.execute(
+        "INSERT INTO install_service_pick (tenant_id, project_id, service, grant_id) VALUES ($1, $2, 'postgres', $3::text::uuid)",
+        &[&TENANT_A, &PROJECT_1, &published.connection_id],
+    )
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    assert!(heard.woken_before(deadline, |c, p| c == "weft_access" && p == project).await.unwrap(), "and so does the project's connection");
 }
 
 /// The shapes a published recipe may not have. Each one would later
@@ -2810,7 +2818,7 @@ async fn the_install_keeps_the_authors_picks(pool: Pool) {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("not one of your connections"), "an instance's is refused: {err}");
-    assert!(install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().is_empty(), "all or none");
+    assert!(install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().nodes.is_empty(), "all or none");
     let err = change_install_picks(&conn, TENANT_A, PROJECT_1, &[pick("post", mine.id, "slack")], &[]).await.unwrap_err();
     assert!(err.to_string().contains("is a 'fakestatic' one"), "{err}");
     assert!(change_install_picks(&conn, TENANT_B, PROJECT_1, &[pick("post", mine.id, "fakestatic")], &[]).await.is_err(),
@@ -2819,14 +2827,68 @@ async fn the_install_keeps_the_authors_picks(pool: Pool) {
     change_install_picks(&conn, TENANT_A, PROJECT_1, &[pick("post", mine.id, "fakestatic"), pick("one.post", mine.id, "fakestatic")], &[])
         .await
         .unwrap();
-    let picks = install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap();
+    let picks = install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().nodes;
     assert_eq!(picks["post"]["account"]["id"], serde_json::json!(mine.id));
     assert!(picks.contains_key("one.post"), "each place keeps its own pick");
     change_install_picks(&conn, TENANT_A, PROJECT_1, &[], &[("one.post".to_string(), "account".to_string())]).await.unwrap();
-    assert!(!install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().contains_key("one.post"));
+    assert!(!install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().nodes.contains_key("one.post"));
 
     delete_grant(&pool, TENANT_A, mine.id, weft_access_store::GrantOwnerScope::Author).await.unwrap();
-    assert!(install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().is_empty(), "the pick goes with its connection");
+    assert!(install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().nodes.is_empty(), "the pick goes with its connection");
+}
+
+/// The install keeps one connection per service for a whole project, held
+/// to the same rules as a node's pick: the author's own, of that service.
+/// It is told apart from the nodes' own picks, keeps its connection from
+/// being forgotten, is announced for the project, and goes with its
+/// connection or its project.
+#[weft_db_macros::test]
+async fn the_install_keeps_a_projects_connection_per_service(pool: Pool) {
+    use weft_access_store::{change_service_picks, forget_if_unused, forget_project_access, install_picks, ServicePickWrite};
+    use weft_core::instance::InstanceId;
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
+    let fake = FakeProvider::new();
+    let base = fake.serve().await;
+    let connect = |instance: Option<InstanceId>, token: &str| ConnectDirect {
+        paste: false,
+        way: None,
+        spec: static_spec(&base),
+        door: Door::Own,
+        registration: None,
+        values: [("token".to_string(), token.to_string())].into_iter().collect(),
+        label: None,
+        permissions: Vec::new(),
+        project_id: instance.as_ref().map(|_| PROJECT_1),
+        instance,
+    };
+    let mine = connect_direct(&pool, InstallKind::Local, TENANT_A, connect(None, "tok-mine")).await.expect("the author connects").grant;
+    let adas = connect_direct(&pool, InstallKind::Local, TENANT_A, connect(Some(InstanceId::new("ada").unwrap()), "tok-ada"))
+        .await
+        .expect("ada connects")
+        .grant;
+    let whole = |grant_id: uuid::Uuid, service: &str| [ServicePickWrite { service: service.into(), grant_id }];
+    let conn = pool.get().await.unwrap();
+    let err = change_service_picks(&conn, TENANT_A, PROJECT_1, &whole(adas.id, "fakestatic"), &[]).await.unwrap_err();
+    assert!(err.to_string().contains("not one of your connections"), "an instance's is refused: {err}");
+    let err = change_service_picks(&conn, TENANT_A, PROJECT_1, &whole(mine.id, "slack"), &[]).await.unwrap_err();
+    assert!(err.to_string().contains("is a 'fakestatic' one"), "{err}");
+
+    change_service_picks(&conn, TENANT_A, PROJECT_1, &whole(mine.id, "fakestatic"), &[]).await.unwrap();
+    change_service_picks(&conn, TENANT_A, PROJECT_1, &whole(mine.id, "fakestatic"), &[]).await.expect("set again");
+    let picks = install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap();
+    assert!(picks.nodes.is_empty(), "{picks:?}");
+    assert_eq!(picks.services["fakestatic"]["id"], serde_json::json!(mine.id));
+    assert!(install_picks(&pool, TENANT_A, uuid::Uuid::from_u128(0xbeef)).await.unwrap().services.is_empty(), "another project's is its own");
+    assert!(!forget_if_unused(&conn, TENANT_A, mine.id).await.unwrap(), "the project still uses it");
+
+    change_service_picks(&conn, TENANT_A, PROJECT_1, &[], &["fakestatic".to_string()]).await.unwrap();
+    assert!(install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().services.is_empty(), "cleared");
+    change_service_picks(&conn, TENANT_A, PROJECT_1, &whole(mine.id, "fakestatic"), &[]).await.unwrap();
+    forget_project_access(&conn, PROJECT_1).await.unwrap();
+    assert!(install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().services.is_empty(), "it goes with its project");
+    change_service_picks(&conn, TENANT_A, PROJECT_1, &whole(mine.id, "fakestatic"), &[]).await.unwrap();
+    delete_grant(&pool, TENANT_A, mine.id, weft_access_store::GrantOwnerScope::Author).await.unwrap();
+    assert!(install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().services.is_empty(), "and with its connection");
 }
 
 /// A connection the program door leaves unpicked is forgotten only when
@@ -3481,6 +3543,12 @@ async fn a_database_with_duplicate_exclusive_rows_folds_them_before_the_index(po
 
     // Every place that names a connection, each pointing at a row that goes.
     pool.execute(
+        "INSERT INTO install_service_pick (tenant_id, project_id, service, grant_id) VALUES ($1, $2, 'fakeoauth', $3)",
+        &[&TENANT_A, &PROJECT_1, &older],
+    )
+    .await
+    .unwrap();
+    pool.execute(
         "INSERT INTO install_pick (tenant_id, project_id, node, field, grant_id) VALUES ($1, $2, 'mail', 'access', $3)",
         &[&TENANT_A, &PROJECT_1, &older],
     )
@@ -3534,8 +3602,10 @@ async fn a_database_with_duplicate_exclusive_rows_folds_them_before_the_index(po
     assert_eq!(rows, vec![(newest, None, db::Json(json!(["a", "b", "c", "d"])))], "the newest kept, with every permission");
     let still: i64 = pool.scalar("SELECT count(*) FROM access_grant WHERE id = $1", &[&other]).await.unwrap();
     assert_eq!(still, 1, "another account's row is not touched");
-    let pick: uuid::Uuid = pool.scalar("SELECT grant_id FROM install_pick", &[]).await.unwrap();
-    assert_eq!(pick, newest);
+    for table in ["install_pick", "install_service_pick"] {
+        let pick: uuid::Uuid = pool.scalar(&format!("SELECT grant_id FROM {table}"), &[]).await.unwrap();
+        assert_eq!(pick, newest, "{table}");
+    }
     let (value_grant, JsonText(value)): (uuid::Uuid, JsonText<serde_json::Value>) =
         pool.one("SELECT grant_id, value FROM instance_value", &[]).await.unwrap();
     assert_eq!((value_grant, value["id"].clone()), (newest, json!(newest.to_string())));
@@ -3565,6 +3635,7 @@ async fn a_database_with_duplicate_exclusive_rows_folds_them_before_the_index(po
         for table in [
             "access_grant",
             "install_pick",
+            "install_service_pick",
             "instance_value",
             "access_connect",
             "access_picker",

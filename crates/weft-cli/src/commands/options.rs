@@ -155,12 +155,13 @@ pub async fn run(ctx: Ctx, node_name: &str, field: &str, search: Option<&str>) -
 /// access node wired into its Access input (followed through group
 /// boundaries, whose passthroughs share one port name on both sides).
 /// `None` when nothing is picked. The pick read is the install's at the
-/// access node's place in the same call as the node.
+/// access node's place in the same call as the node, else the project's
+/// connection to its service.
 fn traced_access<'a>(
     resolved: &'a ResolvedNode,
     access: &str,
     own_widget: bool,
-    picks: &weft_core::picks::Picks,
+    picks: &weft_core::picks::InstallPicks,
 ) -> Result<Option<(&'a AccessTarget, Uuid)>> {
     let source = if own_widget {
         resolved.node.clone()
@@ -208,8 +209,8 @@ fn traced_access<'a>(
                 .cloned()
                 .unwrap_or_else(|| target.spelling());
             let id = picks
-                .get(&place)
-                .and_then(|fields| fields.get(target.input()))
+                .own(&place, target.input())
+                .or_else(|| target.projects_in(picks))
                 .and_then(|handle| handle.get("id"))
                 .and_then(Value::as_str)
                 .and_then(|id| id.parse::<Uuid>().ok());

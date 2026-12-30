@@ -696,7 +696,8 @@ makes a key pair, your machine seals the connections to it, and only the
 cloud install opens them. Each connection keeps its id, so a program that
 names one finds it. The connections your nodes use are picked per install,
 so the command ends by printing the `weft connect --grant` lines to pick them
-on the cloud too. A connection that spends one of the install's own keys
+on the cloud too, for each node and for each service the whole project
+connects to. A connection that spends one of the install's own keys
 copies only when the cloud install holds that key. A copied sign-in (Google,
 Slack and the like) renews itself with a refresh token that both installs
 now hold. Most providers accept that, but one that replaces its token on
@@ -768,13 +769,19 @@ If you want a change to go live on a program that is already on, run these
 (`weft activate` would only turn on what is off):
 
 ```bash
+weft resync --check --on prod --all
 weft infra upgrade --on prod --all
 weft resync --on prod --all
 ```
 
-The upgrade puts the new build on the infrastructure that is running (with
-none, it does nothing), and the resync brings onto it every trigger that is
-on and behind. `--all` includes
+The check registers the new build, and stops you while every trigger and all the
+infrastructure are still as they were, for example if a trigger you deleted still
+holds work, or if a connection a trigger uses is missing. The upgrade puts the new build on the infrastructure
+that is running (with none, it does nothing), and the resync brings onto it
+every trigger that is on and behind. If a trigger's setup reads the
+infrastructure being upgraded, it can only be tried on the new one, so if that
+setup fails, the trigger is down until you fix it (for more, go and read
+[resync](lifecycles.md#resync)). `--all` includes
 every instance's (for those, go and read [programs with
 instances](instances.md)). By default nothing that arrives meanwhile is lost:
 the triggers' door holds what arrives and runs it on the new version once
@@ -884,7 +891,8 @@ install runs: first the one the install workflow stored in your install
 gets its own CLI without compiling it, then the one weft's release built
 (waiting for it while that release is still building), and it compiles the
 CLI only when neither has one. Then it deploys
-the program with `weft infra upgrade --all` then `weft resync --all`, then
+the program with `weft resync --check --all`, `weft infra upgrade --all` and
+`weft resync --all`, in that order, then
 builds `front/` with Docker and deploys it to the repository's service. If
 you run `weft ci add` again, it replaces the file only if you have not edited
 it; otherwise it stops and leaves your edits alone.
@@ -1053,8 +1061,10 @@ keeps asking until the install answers, and Ctrl+C stops it. If
   weft tells the holders the trigger is there; otherwise weft is starting
   one. If it stays that way, the holders' logs say why.
 - **A run on prod is refused with "has no ... connection picked on this
-  install"**: the node was connected on your machine, not on prod. Run the
-  `weft connect <node>` it names, with `--on prod`.
+  install"**: the node was connected on your machine, not on prod. Run one of
+  the two commands it names, with `--on prod`: `weft connect <node>` for that
+  node alone, or `weft connect --service <service>` for every node of the
+  project that needs it.
 - **An image build fails**: the error quotes the builder's log, with the
   `cargo` or `apt` line that failed. Fix what it names and deploy again;
   only what changed rebuilds.

@@ -416,7 +416,6 @@ fn or_warn<T>(what: &str, hash: Result<T>) -> Option<T> {
 /// each instance's copy.
 fn trigger_lines(entry: &weft_core::projects::TriggerEntry) -> Vec<String> {
     use weft_core::projects::{TriggerCopy, TriggerState};
-    let gone = if entry.gone { " (the program has it no more; `weft deactivate --trigger` takes it down)" } else { "" };
     let reads = match entry.depends_on.as_slice() {
         [] => String::new(),
         infra => format!("; reads {}", infra.join(", ")),
@@ -462,17 +461,39 @@ fn trigger_lines(entry: &weft_core::projects::TriggerEntry) -> Vec<String> {
     };
     let mut lines = Vec::new();
     match &entry.shared {
-        Some(copy) => lines.push(format!("{}: {}{reads}{gone}", entry.node, copy_words(copy))),
+        Some(copy) => lines.push(format!("{}: {}{reads}{}", entry.node, copy_words(copy), gone_words(entry, copy))),
         None => {
             let on = entry.copies.iter().filter(|c| c.state.is_on()).count();
-            lines.push(format!("{}: once per instance, {on} of {} on{reads}{gone}", entry.node, entry.copies.len()));
+            lines.push(format!("{}: once per instance, {on} of {} on{reads}", entry.node, entry.copies.len()));
         }
     }
     for copy in &entry.copies {
         let instance = copy.instance.as_ref().map(|i| i.as_str()).unwrap_or("-");
-        lines.push(format!("  instance {instance}: {}", copy_words(copy)));
+        lines.push(format!("  instance {instance}: {}{}", copy_words(copy), gone_words(entry, copy)));
     }
     lines
+}
+
+/// What `weft status` adds to a trigger the program no longer has: what
+/// takes down the one still on, or shuts the door of one that still holds
+/// what arrives, and what drops the work left on one that is off. Nothing
+/// for a trigger the program has.
+fn gone_words(entry: &weft_core::projects::TriggerEntry, copy: &weft_core::projects::TriggerCopy) -> String {
+    use weft_core::activation::ActivationMode;
+    if !entry.gone {
+        return String::new();
+    }
+    let instance = copy.instance.as_ref().map(|id| format!(" --instance {id}")).unwrap_or_default();
+    let next = if copy.state != weft_core::projects::TriggerState::Off {
+        format!("; once every file compiles, `weft resync{instance}` takes it down")
+    } else if !copy.held.is_empty() {
+        format!(" and it is off; `weft deactivate --trigger {}{instance} --held drop` drops what it holds", entry.node)
+    } else if matches!(copy.mode, ActivationMode::Down(weft_core::Door::Take | weft_core::Door::Hide)) {
+        format!(" and it is off; once every file compiles, `weft resync{instance}` shuts its door")
+    } else {
+        " and it is off, holding nothing".to_string()
+    };
+    format!(" (the program has it no more{next})")
 }
 
 /// "; 2 fires wait until ...", for fires waiting on something no clock
@@ -501,8 +522,8 @@ fn resync_line(resync: Option<&weft_core::projects::ResyncStanding>, now_unix: i
         return format!("stopped with triggers it took down still down: {}. Next: {}", stop.error, stop.then);
     }
     match resync.progress.waits_for.as_slice() {
-        [] => format!("under way (`{}` stops it as the triggers come back)", weft("cancel-activate")),
-        runs => format!("under way; {}", crate::progress::resync_wait_line(runs, now_unix, weft)),
+        [] if resync.progress.trying.is_none() => format!("under way (`{}` stops it as the triggers come back)", weft("cancel-activate")),
+        _ => format!("under way; {}", crate::progress::resync_wait_line(&resync.progress, now_unix, weft)),
     }
 }
 
@@ -561,10 +582,13 @@ mod tests {
         assert_eq!(line, "stopped with triggers it took down still down: the database was busy. Next: it goes on by itself shortly");
         let waiting = ResyncStanding {
             stopped: None,
-            progress: ResyncProgress { waits_for: vec![RunGoing { run_id: uuid::Uuid::nil(), since_unix: 40 }] },
+            progress: ResyncProgress { waits_for: vec![RunGoing { run_id: uuid::Uuid::nil(), since_unix: 40 }], trying: None },
         };
         let line = super::resync_line(Some(&waiting), 100, weft);
         assert!(line.starts_with("under way; the new version takes over once 1 run on the old one ends") && line.contains("(going 1m00s)"), "{line}");
+        let trying = ResyncStanding { stopped: None, progress: ResyncProgress { trying: Some(uuid::Uuid::nil()), ..Default::default() } };
+        let line = super::resync_line(Some(&trying), 100, weft);
+        assert!(line.starts_with("under way; setting the triggers up on the new version in run "), "{line}");
         assert_eq!(super::resync_line(None, 0, weft), "under way (`weft cancel-activate` stops it as the triggers come back)");
     }
 
@@ -594,6 +618,28 @@ mod tests {
         assert_eq!(lines[0], "inbox: once per instance, 1 of 2 on");
         assert!(lines[1].starts_with("  instance ada: on, behind the source"), "{lines:?}");
         assert_eq!(lines[2], "  instance bob: off");
+    }
+
+    /// A trigger the program no longer has says what is left to do about
+    /// it: a resync while it is on or its door is open, dropping what it
+    /// holds once it is off, and nothing once nothing of it is left.
+    #[test]
+    fn a_trigger_gone_from_the_program_says_what_is_left_to_do() {
+        use weft_core::Door;
+        let line = |copy: TriggerCopy| {
+            let entry = TriggerEntry { node: "old".into(), per_instance: false, gone: true, shared: Some(copy), copies: Vec::new(), depends_on: Vec::new() };
+            super::trigger_lines(&entry).remove(0)
+        };
+        let off = |door| copy(None, TriggerState::Off, ActivationMode::Down(door));
+        assert_eq!(
+            line(copy(None, TriggerState::On, ActivationMode::Active)),
+            "old: on (the program has it no more; once every file compiles, `weft resync` takes it down)"
+        );
+        assert!(line(off(Door::Take)).ends_with("(the program has it no more and it is off; once every file compiles, `weft resync` shuts its door)"));
+        assert!(line(TriggerCopy { held: HeldWork { arrivals: 1, paused: 0 }, ..off(Door::Take) })
+            .ends_with("it is off; `weft deactivate --trigger old --held drop` drops what it holds)"));
+        let done = line(off(Door::Refuse));
+        assert!(done.ends_with("(the program has it no more and it is off, holding nothing)"), "{done}");
     }
 
     /// A trigger that went on past a place it could no longer use says

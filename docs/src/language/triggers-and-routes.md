@@ -51,7 +51,11 @@ list._should_flow = schema.rows
 `schema` runs once, at `weft activate`, before either route listens, and if it
 fails the activation is cancelled. A request never runs it again.
 
-So after changing anything in front of a trigger, `weft resync`. Until then
+So after changing anything in front of a trigger, `weft resync`. It runs that
+part at least twice, once to check that it works before taking anything down and
+again as the trigger comes back on, so write it to be safe to repeat, like the
+`if not exists` above (for the rest, go and read
+[resync](../running/lifecycles.md#resync)). Until then
 `weft status` shows the trigger as behind, and your listener carries on with
 what it registered. weft tells you when a bake is stale:
 

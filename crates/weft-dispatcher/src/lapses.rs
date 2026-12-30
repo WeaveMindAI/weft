@@ -49,16 +49,17 @@ use anyhow::Context;
 use weft_task_store::db::{Client as _, Pool};
 use weft_task_store::drain::{DrainLoop, DrainStep};
 use weft_task_wire::wake::WakeOn;
-use weft_task_store::unanswered::{self, Callee};
+use weft_task_store::unanswered;
 
 use crate::state::DispatcherState;
 
 /// The loop's name, which the loops that book it name.
 pub const LAPSES: &str = "lapses";
 
-/// When a repair that keeps failing is tried again, in seconds after its
-/// first failure (the start of its stretch, `Callee::Repairs`): a couple
-/// of short retries, then none until a real event books a look.
+/// When a project's work that keeps failing is tried again
+/// ([`write_down`]: a repair, a signal the listener is told of again), in
+/// seconds after its first failure (the start of its stretch): a couple of
+/// short retries, then none until a real event has it looked at.
 pub const REPAIR_RETRIES: [i64; 2] = [5, 25];
 
 /// A repair of one project's work that failed, and why: written down for
@@ -100,7 +101,11 @@ async fn look(state: &DispatcherState) -> anyhow::Result<DrainStep> {
         weft_task_store::announce::committed(&state.pg_pool);
     }
     weft_task_store::worker_door::prune(&state.pg_pool, now).await?;
-    let retry = write_down(&state.pg_pool, failed).await?;
+    let mut by_project: std::collections::BTreeMap<uuid::Uuid, Vec<String>> = std::collections::BTreeMap::new();
+    for repair in failed {
+        by_project.entry(repair.project_id).or_default().push(repair.error);
+    }
+    let retry = write_down(&state.pg_pool, unanswered::PerProject::Repairs, by_project).await?;
     let lapse = earliest_lapse(&state.pg_pool, now).await?.map(|at| at + 1 - now);
     Ok(match [lapse, retry].into_iter().flatten().min() {
         Some(after) => DrainStep::RetryIn(Duration::from_secs(after.max(1).unsigned_abs())),
@@ -108,41 +113,41 @@ async fn look(state: &DispatcherState) -> anyhow::Result<DrainStep> {
     })
 }
 
-/// Write down what this look could not repair, by project, and clear what
-/// it repaired of every other project. Answers in how many seconds the
-/// failed repairs are next tried again ([`REPAIR_RETRIES`], counted from
-/// the start of each project's stretch of failures), `None` when none is
-/// still in its retries.
-async fn write_down(pool: &Pool, failed: Vec<RepairFailed>) -> anyhow::Result<Option<i64>> {
-    let mut by_project: std::collections::BTreeMap<uuid::Uuid, Vec<String>> = std::collections::BTreeMap::new();
-    for repair in failed {
-        by_project.entry(repair.project_id).or_default().push(repair.error);
-    }
+/// Write down what a look could not do of `work`, by project, and clear
+/// what it did of every other project. Answers in how many seconds what
+/// failed is next tried again ([`REPAIR_RETRIES`], counted from the start of
+/// each project's stretch of failures), `None` when none is still in its
+/// retries.
+pub(crate) async fn write_down(
+    pool: &Pool,
+    work: unanswered::PerProject,
+    by_project: std::collections::BTreeMap<uuid::Uuid, Vec<String>>,
+) -> anyhow::Result<Option<i64>> {
     let failing: Vec<uuid::Uuid> = by_project.keys().copied().collect();
-    unanswered::still_failing(pool, unanswered::PerProject::Repairs, &failing).await.context("clear the repairs that went through")?;
+    unanswered::still_failing(pool, work, &failing).await.context("clear what went through")?;
     let mut retry: Option<i64> = None;
     for (project, errors) in by_project {
         // A stretch not written down yet begins with this failure.
         let failing_for = unanswered::failing_for(pool, project)
             .await
-            .context("read how long a repair has been failing")?
+            .context("read how long it has been failing")?
             .into_iter()
-            .find(|failing| failing.what == unanswered::Failed::Repairs)
+            .find(|failing| failing.what == work.failed())
             .map_or(0, |stretch| (stretch.as_of_ms - stretch.since_ms) / 1000);
         let error = errors.join("; ");
         let written = match next_retry(failing_for) {
             Some(after) => {
                 retry = Some(retry.map_or(after, |sooner| sooner.min(after)));
-                unanswered::failed(pool, Callee::Repairs(project), None, &error).await
+                unanswered::failed(pool, work.callee(project), None, &error).await
             }
-            None => unanswered::gave_up(pool, Callee::Repairs(project), None, &error).await,
+            None => unanswered::gave_up(pool, work.callee(project), None, &error).await,
         };
-        written.context("write down a repair that failed")?.log();
+        written.context("write down what failed")?.log();
     }
     Ok(retry)
 }
 
-/// In how many seconds a repair failing for `failing_for` seconds is tried
+/// In how many seconds work failing for `failing_for` seconds is tried
 /// again ([`REPAIR_RETRIES`]), `None` once its retries are spent.
 fn next_retry(failing_for: i64) -> Option<i64> {
     REPAIR_RETRIES

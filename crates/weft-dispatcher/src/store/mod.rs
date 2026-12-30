@@ -710,6 +710,12 @@ pub const SIGNAL_SPEC_FILLS: &[weft_task_store::documents::Fill] = &[
 ];
 
 impl SignalRegistration {
+    /// The trigger this is the entry signal of; `None` for a run's wait.
+    pub fn entry_key(&self) -> Option<weft_core::activation::ActivationKey> {
+        let trigger = self.activation_trigger.clone().filter(|_| !self.is_resume)?;
+        Some(weft_core::activation::ActivationKey::new(trigger, weft_core::instance::Owner::from_instance(self.instance.clone())))
+    }
+
     /// The signal's spec, read off `spec_json`.
     pub fn spec(&self) -> anyhow::Result<weft_core::primitive::SignalSpec> {
         serde_json::from_str(&self.spec_json).map_err(|e| anyhow::anyhow!("signal {} spec: {e}", self.token))

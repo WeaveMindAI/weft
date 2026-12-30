@@ -744,7 +744,7 @@ copy instead of the shared one; `values()`, `connections()` and
 | `all_infra().cancel(instance)`, `.look()`, `.doors()`, `.logs(tail)`, `.command(id)` | What reaches every copy at once: `weft infra cancel`, `look`, `list-doors` and `logs`, and where an upgrade's command stands |
 | `trigger("receive").activate(held).await` | Turns one trigger on if it is off. While it was down it may have held work that arrived: `ReleaseHeld::Run` runs that work, at half the trigger's own limits so new arrivals still get through, and `ReleaseHeld::Drop` deletes it and cancels the runs paused on it |
 | `triggers().deactivate(take_down, stop_self).await` | Turns off every shared trigger of the program, or an instance's triggers with `.instance(id)` (chain it again for each further instance), or every instance's with `.all_instances()`, which you cannot combine with `.instance(..)`. If you want only some triggers, name them with `.only([..])`. It returns once they are down, without waiting for the runs they started, even with `Running::Wait` |
-| `triggers().bake()`, `.resync(take_down, &mut state)`, `.cancel_activate()` | `weft bake`, `weft resync` and `weft cancel-activate`. A resync returns once it has ended, and the run can pause between looks |
+| `triggers().bake()`, `.resync(take_down, &mut state)`, `.cancel_activate()` | `weft bake`, `weft resync` and `weft cancel-activate`. A resync returns once it has ended, and the run can pause between looks. If the setup can only work once the old version is down, chain `.setup(SetupOrder::After)` |
 | `status()`, `cancel_build()`, `remove(&mut state)` | `weft status`, `weft cancel-build` and `weft rm` |
 | `values().instance(id).get().await` | The instance's values for the program's `@instance_filled` fields, by node and field |
 | `values().instance(id).set(node, field, value).clear(node, field).apply().await` | Sets and clears values in one change, all or none, each checked against its field and its node's rules first. Any live trigger of the instance that reads one is set up again, and `apply` returns those triggers' names |
@@ -757,7 +757,7 @@ copy instead of the shared one; `values()`, `connections()` and
 | `tokens().mint_for_instance(id, expires_in).await` | An instance token, value shown once. Made again after a crash, from a state saved before it, it mints a fresh value for the same token, and the value handed out first stops working |
 | `tokens().instance(id).revoke().await` | Revokes an instance's tokens |
 | `tokens().list()`, `.revoke(id)` | `weft token ls` and `weft token revoke` |
-| `frontends()`, `workers()`, `picks()` | `weft frontend`, `weft workers` and the picks `weft connect` makes |
+| `frontends()`, `workers()`, `picks()` | `weft frontend`, `weft workers` and the picks `weft connect` makes: `picks().list()` gives each node's own under `nodes` and the project's connections under `services`, and `picks().set_service(service, connection).apply()` picks one for the whole project |
 
 `take_down` is a `TakeDownChoice` and `stop_self` a `StopSelf`. For what each
 one can say, with an example, go and read [taking something down from a

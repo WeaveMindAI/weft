@@ -86,16 +86,13 @@ pub fn activations_reached<'a>(reach: &InfraReach, activations: &'a [Activation]
     activations.iter().filter(|a| reach.reaches(&depends_on(a, cuts), a.key.instance())).collect()
 }
 
-/// The triggers on whose cut contains a copy `reach` names: what taking
-/// those copies down takes down with them, whoever takes them down (an
-/// infra verb, `crate::api::infra::triggers_reached`, or the health check,
+/// Of the triggers `on` (`crate::activation_store::ActivationStoreOps::list_on`),
+/// the ones whose cut contains a copy `reach` names: what taking those copies
+/// down takes down with them, whoever takes them down (an infra verb,
+/// `crate::api::infra::triggers_reached`, or the health check,
 /// `crate::lifecycle_claimer`).
-pub fn live_triggers_reached(reach: &InfraReach, activations: &[Activation], cuts: &TriggerCuts) -> Vec<weft_core::activation::ActivationKey> {
-    activations_reached(reach, activations, cuts)
-        .into_iter()
-        .filter(|a| a.lifecycle.status == crate::activation_store::ProjectStatus::Active)
-        .map(|a| a.key.clone())
-        .collect()
+pub fn live_triggers_reached(reach: &InfraReach, on: &[Activation], cuts: &TriggerCuts) -> Vec<weft_core::activation::ActivationKey> {
+    activations_reached(reach, on, cuts).into_iter().map(|a| a.key.clone()).collect()
 }
 
 /// One live run `reach` reaches.

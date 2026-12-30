@@ -130,8 +130,8 @@ set up. `weft status` shows it as ``on, behind the source (`weft resync` brings
 it up to date)``, and a resync moves only those. If a trigger's cut no longer
 works out in the source (it sits inside a loop that runs only in part), it
 shows as behind too while it is on. If you deleted a trigger from the source
-and it is still on, `weft status` says the program has it no more, with
-`weft deactivate --trigger <name>` to take it down.
+and it is still on, `weft status` and `weft activate` say the program has it no
+more, and the next `weft resync` takes it down.
 
 The infra a trigger depends on is what its runs reach plus any infra its
 setup reads an address from (infra it reads only through [baked
@@ -265,7 +265,7 @@ never hits this; with `--referenced`, using a node type the graph did not use
 before makes a new one:
 
 ```text
-one binary answers a project's routes, and these triggers are on another build than the registered one: 'door'. `weft resync --all` moves every trigger that is on to the new build; then run this again
+one binary answers a project's routes, and these triggers are on another build than the registered one: 'door'. `weft resync --all` moves every trigger that is on to the new build, and takes down the ones the program no longer has; then run this again
 ```
 
 A trigger that should come back by itself (taken down with its infra, or by
@@ -281,6 +281,94 @@ runs move onto the new build (with `--held keep`), the runs going on the old
 version finish or are cancelled (`--running`), and only then does it come back
 on the new version, which takes over from the old one. A trigger that is off
 is never turned on: the answer names it with the `weft activate` that would.
+At the end it says how many triggers it brought over.
+
+**If a trigger's setup may fail on the new version**, the resync finds out
+early. It first runs the setup of the triggers it is about to move while they
+are all still on, and if it fails, the resync ends there with nothing taken
+down:
+
+```text
+The resync sets the triggers up on the new build before it takes anything down, and that did not go through, so nothing was taken down and every trigger that was on still is. Fix that, then run `weft resync` again. If this setup can only work once the old version is down, run `weft resync --setup after`, which takes the triggers down first.
+```
+
+What that first setup did outside weft (a row it wrote, a call it paid for) is
+done, even when the resync ends there.
+
+The setup then runs again as the triggers come back on, because what it reads
+can have changed while the old version was finishing. That one can fail too,
+even though the first went through. The old version is down by then, so the
+resync tries again 5 seconds later, then 20 seconds after that, and each try
+runs the setup again. After the third failure it stops with those triggers
+down, and `weft resync --resume` takes it up again once you have fixed the
+cause.
+
+So write a setup that is safe to repeat (`create table if not exists`): a
+resync runs it at least twice, and a paid call in it is paid each time. If you
+want it to run once, or if it can only work once the old version is down (it
+drops a column the old version still reads, say), pass `--setup after`. It then
+runs only as the triggers come back on: once if it goes through, and again on
+each try if it does not.
+
+**If you deleted a trigger from the source**, the resync takes it down for
+good, with the same three answers. It does this only when every file compiles,
+since a file that does not could be the one the trigger is in. If that trigger
+still holds arrivals or paused runs, there is nothing left to run them, so the
+resync refuses before it takes anything down:
+
+```text
+the program no longer has these triggers, and they still hold work: 'old' (2 arrivals and 1 paused run). That work can only go through the trigger it came in on.
+```
+
+If you want that work gone, `weft resync --held drop` drops it, along with what
+every other trigger it takes down holds. To drop only this one's, run `weft
+deactivate --trigger old --held drop` first. If you want it to run, put the
+trigger back in the source.
+
+A run that trigger started can also pause, or an event can arrive, just after
+that check. So before anything else goes down, the resync shuts the deleted
+trigger's door, waits for the runs it started (or cancels them, with `--running
+cancel`), and looks again. If it holds something now, its door goes back to how
+it was and the resync ends with the same message. While it waits, a caller on
+that trigger's route is refused.
+
+`weft activate`, and a resync that names other triggers, leave that work where
+it is and tell you about it:
+
+```text
+the program no longer has these triggers, and they still hold work, which is kept: 'old' (2 arrivals). If you want it to run, put the trigger back in the program; if you want it gone, run `weft deactivate --trigger old --held drop`
+```
+
+**If you rename a trigger and keep its `path`**, say from `door` to `entry`, the
+old one keeps the route until you take it down. Run `weft resync`, which takes
+down every trigger the program no longer has, or `weft deactivate --trigger
+door` for that one alone. Then `weft activate --trigger entry` turns the new one
+on. If you activate first, nothing changes: the old trigger goes on answering on
+the route, and the error names it and the command to run. When the old trigger
+still holds work, that command carries `--held drop`, which drops the work.
+
+**If you want to know whether a resync would be refused**, `weft resync --check`
+builds and registers the program as any resync does, then answers without
+taking any trigger down, running any setup or touching the infra. The build
+stays the registered one, so `weft status` shows the triggers that are on as
+behind it until you resync. The check catches:
+
+- work held by a deleted trigger
+- a connection that a trigger uses and nobody picked
+- a part a trigger needs that does not compile
+- something a node needs that the machine does not have
+- a trigger left on another build
+- a trigger that could not come up on this install
+
+You can run it before `weft infra upgrade`, because it does not look at whether
+the infra runs or at what it has saved. That, and whether another build or
+change is under way, is what the resync still checks when you run it.
+
+**If the setup reads infra that you are upgrading**, nothing can try it before
+the upgrade, since it needs the new infra to be there. `weft infra upgrade`
+takes the triggers that read that infra down and turns them back on once it
+runs, and if their setup fails then, they stay down. Fix it, then run `weft
+activate`.
 
 A resync writes down its plan before it takes any trigger down, and carries
 it out on the install, so it goes on whatever happens to your terminal or to

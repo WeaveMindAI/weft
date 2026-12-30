@@ -480,8 +480,7 @@ pub struct TriggerEntry {
     /// it has no shared one.
     pub per_instance: bool,
     /// The program has it no more (an activation left from before the
-    /// source dropped it): nothing to stamp, and `weft deactivate
-    /// --trigger` takes it down.
+    /// source dropped it): nothing to stamp. `weft resync` takes it down.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gone: bool,
     /// The shared trigger's own activation; `None` for one that exists

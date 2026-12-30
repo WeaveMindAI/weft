@@ -8,7 +8,7 @@
 
 use anyhow::Context;
 use async_trait::async_trait;
-use weft_task_store::db::{self, Client, FromRow, Pool};
+use weft_task_store::db::{self, Client, FromRow, Pool, Transaction};
 
 use weft_core::RunId;
 
@@ -2350,6 +2350,27 @@ pub(crate) async fn entry_tokens(
     Ok(activation_signals(db, project_id, keys).await?.into_iter().filter(|signal| !signal.is_resume).map(|signal| signal.token).collect())
 }
 
+/// The activations of `project_id` that have an entry signal.
+pub(crate) async fn entry_keys(
+    db: &impl Client,
+    project_id: uuid::Uuid,
+) -> anyhow::Result<std::collections::BTreeSet<weft_core::activation::ActivationKey>> {
+    let rows: Vec<(String, Option<String>)> = db
+        .all(
+            "SELECT DISTINCT activation_trigger, instance_id FROM signal \
+             WHERE project_id = $1 AND NOT is_resume AND activation_trigger IS NOT NULL",
+            &[&project_id],
+        )
+        .await
+        .context("read which triggers have a signal")?;
+    rows.into_iter()
+        .map(|(trigger, instance)| {
+            let instance = instance.map(weft_core::instance::InstanceId::new).transpose().map_err(anyhow::Error::msg)?;
+            Ok(weft_core::activation::ActivationKey::new(trigger, weft_core::instance::Owner::from_instance(instance)))
+        })
+        .collect()
+}
+
 /// The work held on the activations `keys`: the arrivals queued on their
 /// entry signals (events, calls) and the runs their triggers fired that
 /// are paused on a wait (an answer queued for one goes with it). What a
@@ -2556,6 +2577,22 @@ pub(crate) async fn remove_entry_signals(
 pub(crate) async fn remove_signals(db: &impl Client, tokens: &[String]) -> anyhow::Result<Vec<SignalRegistration>> {
     let rows: Vec<SignalRow> =
         db.all(SIGNAL_DELETE_BY_TOKENS_RETURNING, &[&tokens]).await.context("remove signals: read a signal row")?;
+    rows.into_iter().map(row_to_signal).collect()
+}
+
+/// Delete the entry signals among `tokens` that hold no work, for the
+/// listener cleanup: one with an arrival waiting on it, or whose trigger
+/// fired a run that is paused, stays with what it holds, whatever a read
+/// before this said. The rows are locked first, in token order: a park
+/// takes the same lock (`weft_task_store::parked_fires::park`), so an
+/// arrival is either there by the time the delete looks, or finds the
+/// signal gone.
+pub async fn remove_entries_holding_nothing(db: &Transaction<'_>, tokens: &[String]) -> anyhow::Result<Vec<SignalRegistration>> {
+    db.execute("SELECT token FROM signal WHERE token = ANY($1) ORDER BY token FOR UPDATE", &[&tokens])
+        .await
+        .context("lock the entry signals to remove")?;
+    let rows: Vec<SignalRow> =
+        db.all(SIGNAL_DELETE_HOLDING_NOTHING_RETURNING, &[&tokens]).await.context("remove entry signals: read a signal row")?;
     rows.into_iter().map(row_to_signal).collect()
 }
 
@@ -2771,11 +2808,12 @@ macro_rules! governed_by_activations {
 const SIGNAL_SELECT_BY_ACTIVATIONS: &str =
     concat!("SELECT ", signal_columns!(""), " FROM signal WHERE ", governed_by_activations!());
 
-/// Every signal the listener kept after it was told to let go of it
-/// (`signal.let_go_failed`, `crate::listener::note_let_go`).
-pub(crate) async fn signals_kept_after_let_go(pool: &Pool) -> anyhow::Result<Vec<SignalRegistration>> {
+/// Every signal the listener kept after it was told to let go of it, or
+/// did not bring up again (`signal.let_go_failed`,
+/// `crate::listener::note_let_go`): of project `of`, or of every one.
+pub(crate) async fn signals_kept_after_let_go(pool: &Pool, of: Option<uuid::Uuid>) -> anyhow::Result<Vec<SignalRegistration>> {
     let rows: Vec<SignalRow> = pool
-        .all(concat!("SELECT ", signal_columns!(""), " FROM signal WHERE let_go_failed IS NOT NULL"), &[])
+        .all(concat!("SELECT ", signal_columns!(""), " FROM signal WHERE let_go_failed IS NOT NULL AND ($1::uuid IS NULL OR project_id = $1)"), &[&of])
         .await
         .context("signals kept after a let-go: read a signal row")?;
     rows.into_iter().map(row_to_signal).collect()
@@ -2861,6 +2899,14 @@ const SIGNAL_DELETE_REGISTRATION_RETURNING: &str =
     concat!("DELETE FROM signal WHERE token = $1 AND generation = $2 RETURNING ", signal_columns!(""));
 
 const SIGNAL_DELETE_BY_TOKENS_RETURNING: &str = signal_delete_returning!("token = ANY($1)");
+
+/// Never a row that holds work ([`held_on`]'s two counts, for one signal).
+const SIGNAL_DELETE_HOLDING_NOTHING_RETURNING: &str = signal_delete_returning!(
+    "token = ANY($1) AND NOT is_resume \
+     AND NOT EXISTS (SELECT 1 FROM parked_fire pf WHERE pf.token = signal.token) \
+     AND NOT EXISTS (SELECT 1 FROM run r WHERE r.project_id = signal.project_id AND r.state = 'parked' \
+         AND r.fired_by = signal.activation_trigger AND r.instance_id IS NOT DISTINCT FROM signal.instance_id)"
+);
 
 const SIGNAL_DELETE_RESUME_BY_RUN_IDS_RETURNING: &str = signal_delete_returning!("run_id = ANY($1) AND is_resume = TRUE");
 

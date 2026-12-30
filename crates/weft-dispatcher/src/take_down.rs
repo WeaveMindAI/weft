@@ -110,6 +110,9 @@ pub struct Taken {
     /// before: what a wait for their runs counts at the door
     /// (`crate::drain::Reaching`).
     pub tokens: Vec<String>,
+    /// Of `keys`, the triggers the program no longer has that nothing is
+    /// left of.
+    pub gone: Vec<ActivationKey>,
 }
 
 impl Taken {
@@ -120,11 +123,18 @@ impl Taken {
         self.runs += other.runs;
         self.commands.extend(other.commands);
         self.tokens.extend(other.tokens);
+        self.gone.extend(other.gone);
     }
 
     /// What a person reads of it, for `take_down`.
     pub fn report(&self, take_down: TakeDown) -> TakeDownReport {
-        TakeDownReport { take_down, triggers: weft_core::activation::by_owner(&self.keys), held: self.held, runs: self.runs }
+        TakeDownReport {
+            take_down,
+            triggers: weft_core::activation::by_owner(&self.keys),
+            held: self.held,
+            runs: self.runs,
+            gone: weft_core::activation::by_owner(&self.gone),
+        }
     }
 }
 
@@ -214,6 +224,20 @@ async fn fresh_places(state: &DispatcherState, project_id: uuid::Uuid, keys: &[A
     state.listener.fresh_places(&entries).await
 }
 
+/// Of `keys`, the triggers the registered program no longer has, with the
+/// definition that was read off: what a take-down for good frees the
+/// address of ([`SignalsGoing::Removed`]). `None` when it has them all, or
+/// while a part of it that does not compile may hide them.
+async fn removed_among(state: &DispatcherState, project_id: uuid::Uuid, keys: &[ActivationKey]) -> anyhow::Result<Option<(String, Vec<ActivationKey>)>> {
+    let Some(registered) = state.registered(project_id).await? else { return Ok(None) };
+    let Some(definition) = registered.definition_hash.clone() else { return Ok(None) };
+    if registered.program.hides_nodes() {
+        return Ok(None);
+    }
+    let removed: Vec<ActivationKey> = keys.iter().filter(|key| !crate::api::project::still_has(&registered.program, key)).cloned().collect();
+    Ok((!removed.is_empty()).then_some((definition, removed)))
+}
+
 /// Whether a take-down's door makes triggers listen again that did not
 /// (`before`, how they stood): one that refused, or whose window ended,
 /// was let go of by the listener, so a door that takes or hides from now
@@ -222,6 +246,15 @@ fn listens_again(before: &[&ActivationLifecycle], landing: &ActivationLifecycle,
     use weft_core::arrival::Arrival;
     landing.standing().arrival(now_unix) != Arrival::Refused
         && before.iter().any(|lifecycle| lifecycle.standing().arrival(now_unix) == Arrival::Refused)
+}
+
+/// Have the listener let go of the signals of `keys`, whose door refuses
+/// now while their rows stay. One it could not let go of is marked for the
+/// door-windows loop to tell it again.
+pub(crate) async fn let_go_behind(state: &DispatcherState, project_id: uuid::Uuid, keys: &[ActivationKey]) -> anyhow::Result<()> {
+    let kept = crate::store::postgres::activation_signals(&state.pg_pool, project_id, keys).await?;
+    let refused = crate::listener::let_go_of_stopped(&state.pg_pool, &state.listener, &kept).await?;
+    crate::listener::note_let_go(&state.pg_pool, &kept, &refused).await
 }
 
 /// Every run of the project that has not ended, with what a take-down
@@ -256,6 +289,11 @@ pub(crate) async fn live_runs(state: &DispatcherState, project_id: uuid::Uuid) -
 /// listens for ([`listens_again`]), and the runs the answers reach are
 /// cancelled ([`runs_to_cancel`]). Activations of which none has a row take nothing
 /// down: only an infra cause's commands are issued.
+///
+/// A trigger the program no longer has goes for good, unless the cause
+/// brings back what it takes down: its entry signal goes in the same write
+/// once it holds nothing, whoever asks, so another trigger can take its
+/// address.
 pub async fn take_down(
     state: &DispatcherState,
     project_id: uuid::Uuid,
@@ -313,33 +351,45 @@ pub async fn take_down(
     // made, so running out of rounds means its wakes never stop claiming.
     const ROUNDS: usize = 5;
     let takes_places = places_go(target, take_down, &cause);
+    let for_good = matches!(target, TakeDownTarget::Activations(_)) && !cause.brings_back();
     let mut round = 0;
-    let (keys, tokens, unlisten, held, commands, rows_stay) = loop {
+    let (keys, tokens, unlisten, held, commands, gone, rows_stay) = loop {
         round += 1;
+        let removed = match for_good {
+            true => removed_among(state, project_id, &keys).await.map_err(|e| internal("the triggers the program no longer has", e))?,
+            false => None,
+        };
         let places = match takes_places {
             true => fresh_places(state, project_id, &keys).await.map_err(|e| internal("the places the door takes", e))?,
             false => Vec::new(),
         };
         let signals = signals_going(target, take_down, asked_by, &places);
         let rows_stay = matches!(signals, SignalsGoing::Kept | SignalsGoing::Places(_));
+        let signals = match &removed {
+            Some((program, triggers)) => SignalsGoing::Removed { program, triggers, others: &signals },
+            None => signals,
+        };
         match state
             .activations
             .set_lifecycle_guarded(project_id, &keys, &landing, signals, Forget::of(take_down, &cause), cause, asker.resync())
             .await
             .map_err(|e| internal("set lifecycle", e))?
         {
-            LifecycleWrite::Applied { keys: taken, tokens, unlisten, held, commands, room } => {
+            LifecycleWrite::Applied { keys: taken, tokens, unlisten, held, commands, room, gone } => {
                 // Queues emptied behind a door that goes on taking: the
                 // sources that had found them full are asked for what
                 // they kept.
                 crate::parked_drain::Sources::of(state).ask_again(room).await;
-                break (taken, tokens, unlisten, held, commands, rows_stay);
+                break (taken, tokens, unlisten, held, commands, gone, rows_stay);
             }
             LifecycleWrite::StateMoved if round < ROUNDS => continue,
             LifecycleWrite::StateMoved => {
                 return Err(internal(
                     "set lifecycle",
-                    anyhow::anyhow!("the signals' state moved under each of {ROUNDS} take-downs in a row: their wakes keep claiming them"),
+                    anyhow::anyhow!(
+                        "the project moved under each of {ROUNDS} take-downs in a row (the signals' wakes keep claiming them, or builds keep \
+                         registering); nothing was taken down, so try again"
+                    ),
                 ))
             }
             LifecycleWrite::NotFound => return Ok(TakenDown::ProjectGone),
@@ -366,13 +416,7 @@ pub async fn take_down(
     // could not let go of is marked for the door-windows loop to tell it
     // again.
     if take_down.door == Door::Refuse && rows_stay && !keys.is_empty() {
-        let kept = crate::store::postgres::activation_signals(&state.pg_pool, project_id, &keys)
-            .await
-            .map_err(|e| internal("the signals to let go of", e))?;
-        let refused = crate::listener::let_go_of_stopped(&state.pg_pool, &state.listener, &kept)
-            .await
-            .map_err(|e| internal("let go of the signals", e))?;
-        crate::listener::note_let_go(&state.pg_pool, &kept, &refused).await.map_err(|e| internal("note the let-go", e))?;
+        let_go_behind(state, project_id, &keys).await.map_err(|e| internal("let go of the signals", e))?;
     }
     // A door that takes or hides from now on, over triggers the listener
     // let go of behind a door that refused: their signals come up again (a
@@ -398,7 +442,7 @@ pub async fn take_down(
     crate::front::let_go_if_idle(state, project_id).await.map_err(|e| internal("let the front go", e))?;
     state.events.publish(DispatcherEvent::ProjectDeactivated { project_id }).await;
     let going = affected.iter().filter(|run| !run.suspended).count() as u64;
-    Ok(TakenDown::Done(Taken { keys, held, runs: going, commands, tokens }))
+    Ok(TakenDown::Done(Taken { keys, held, runs: going, commands, tokens, gone }))
 }
 
 /// Why the runs a take-down cancels were cancelled, as their record says
@@ -570,6 +614,7 @@ mod tests {
             runs: 1,
             commands: Vec::new(),
             tokens: Vec::new(),
+            gone: Vec::new(),
         };
         let report = taken.report(TakeDown::DEFAULT);
         assert_eq!(report.triggers.len(), 2);

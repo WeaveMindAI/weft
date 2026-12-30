@@ -4,7 +4,9 @@
 //!
 //! A change is held to the program (`weft_core::picks::check_picks`) and
 //! to the store (the connection must be the author's own, of the field's
-//! service), then stored, all or none, before any trigger moves. Every
+//! service), then stored, all or none, before any trigger moves. A change
+//! of the project's connection to a service changes every node that uses
+//! it (`weft_core::picks::using_the_projects`). Every
 //! live trigger whose setup reads a changed pick, whoever owns it (the
 //! program's own trigger or an instance's copy: every run reads the
 //! install's picks), is then set up again on what is stored, each owner
@@ -24,7 +26,7 @@ use axum::http::StatusCode;
 use weft_core::activation::ActivationKey;
 use weft_core::instance::{Owner, ValueChanges};
 use weft_core::instance_door::ValuesChanged;
-use weft_core::picks::PickInput;
+use weft_core::picks::ChangePicks;
 use weft_task_store::db::Client;
 
 use crate::activation_store::{ClaimRefused, ProjectStatus};
@@ -34,16 +36,11 @@ use crate::state::DispatcherState;
 
 type ApiError = (StatusCode, String);
 
-/// Pick `set` and forget `clear` (node, field) for `project_id` on this
-/// install, all or none, re-arming the live triggers that read any of
-/// them (see the module docs).
-pub async fn change(
-    state: &DispatcherState,
-    project_id: uuid::Uuid,
-    set: &[PickInput],
-    clear: &[(String, String)],
-) -> Result<ValuesChanged, ApiError> {
-    let Some(checked) = check_change(state, project_id, set, clear).await? else {
+/// Make `request`'s change of `project_id`'s picks on this install, all or
+/// none, re-arming the live triggers that read any of them (see the
+/// module docs).
+pub async fn change(state: &DispatcherState, project_id: uuid::Uuid, request: &ChangePicks) -> Result<ValuesChanged, ApiError> {
+    let Some(checked) = check_change(state, project_id, request).await? else {
         return Ok(ValuesChanged::default());
     };
     let (_, live) = store(state, project_id, checked.project.as_deref(), checked.store(Replaced::Kept)).await?;
@@ -63,11 +60,10 @@ pub async fn change(
 pub(crate) async fn change_forgetting(
     state: &DispatcherState,
     project_id: uuid::Uuid,
-    set: &[PickInput],
-    clear: &[(String, String)],
+    request: &ChangePicks,
     made: Option<uuid::Uuid>,
 ) -> Result<ValuesChanged, ApiError> {
-    let checked = match check_change(state, project_id, set, clear).await {
+    let checked = match check_change(state, project_id, request).await {
         Ok(Some(checked)) => checked,
         Ok(None) => return Ok(ValuesChanged::default()),
         Err(refused) => return Err(forget_made(state, project_id, made, refused).await),
@@ -131,25 +127,40 @@ struct CheckedChange {
     tenant: String,
     /// The program the install last built (none before the first build).
     project: Option<std::sync::Arc<weft_core::ProjectDefinition>>,
+    writes: PicksWrite,
+    changes: ValueChanges,
+}
+
+/// What a change of picks writes, checked against the program.
+struct PicksWrite {
     writes: Vec<weft_access_store::PickWrite>,
     cleared: Vec<(String, String)>,
-    changes: ValueChanges,
+    service_writes: Vec<weft_access_store::ServicePickWrite>,
+    services_cleared: Vec<String>,
+}
+
+impl PicksWrite {
+    /// The services whose project-wide connection it changes.
+    fn services(&self) -> Vec<&str> {
+        self.service_writes.iter().map(|w| w.service.as_str()).chain(self.services_cleared.iter().map(String::as_str)).collect()
+    }
 }
 
 impl CheckedChange {
     fn store(&self, replaced: Replaced) -> Store<'_> {
-        Store::Change { tenant: &self.tenant, writes: &self.writes, cleared: &self.cleared, changes: &self.changes, replaced }
+        Store::Change {
+            tenant: &self.tenant,
+            writes: &self.writes,
+            changes: &self.changes,
+            project: self.project.as_deref(),
+            replaced,
+        }
     }
 }
 
-/// Hold `set` and `clear` to the program the install last built; `None`
-/// when they change nothing.
-async fn check_change(
-    state: &DispatcherState,
-    project_id: uuid::Uuid,
-    set: &[PickInput],
-    clear: &[(String, String)],
-) -> Result<Option<CheckedChange>, ApiError> {
+/// Hold `request` to the program the install last built; `None` when it
+/// changes nothing.
+async fn check_change(state: &DispatcherState, project_id: uuid::Uuid, request: &ChangePicks) -> Result<Option<CheckedChange>, ApiError> {
     let tenant = owning_tenant(state, project_id).await?;
     // Connecting often comes before the first build: then there is no
     // program to hold a pick to, and no trigger reading one.
@@ -163,13 +174,13 @@ async fn check_change(
         None => None,
     };
     let checked =
-        weft_core::picks::check_picks(project.as_deref(), set).map_err(|refusal| crate::api::project::refusal_error(&refusal))?;
+        weft_core::picks::check_picks(project.as_deref(), &request.set).map_err(|refusal| crate::api::project::refusal_error(&refusal))?;
     // A clear, like a pick, is held to the program where it has the place
     // (a place it no longer has can still be cleared of what was stored
     // for it). A place is named the way the program spells it, which is
     // how the pick was stored, so the name is the key as given.
     let mut cleared: Vec<(String, String)> = Vec::new();
-    for (place, field) in clear {
+    for weft_core::run_spec::InstanceFieldRef { node: place, field } in &request.clear {
         let node = project.as_deref().and_then(|project| match weft_core::project::places::named(project, place) {
             Ok(weft_core::project::places::Named::Node(at)) => project.nodes.iter().find(|n| n.id == at.id),
             _ => None,
@@ -193,10 +204,16 @@ async fn check_change(
     for c in &checked {
         changes.set.entry(c.node.clone()).or_default().insert(c.field.clone(), serde_json::Value::Null);
     }
-    if changes.is_empty() {
+    let service_writes = request
+        .set_services
+        .iter()
+        .map(|s| weft_access_store::ServicePickWrite { service: s.service.clone(), grant_id: s.connection })
+        .collect();
+    let writes = PicksWrite { writes, cleared, service_writes, services_cleared: request.clear_services.clone() };
+    if changes.is_empty() && writes.services().is_empty() {
         return Ok(None);
     }
-    Ok(Some(CheckedChange { tenant, project, writes, cleared, changes }))
+    Ok(Some(CheckedChange { tenant, project, writes, changes }))
 }
 
 /// Carry everything the install keeps at the place `request.from` (its
@@ -255,12 +272,13 @@ struct Wrote {
 
 /// One write of the install's picks, done under the project lock.
 enum Store<'a> {
-    /// `changes` names the fields the write touches.
+    /// `changes` names the fields the write touches itself; the ones of
+    /// `project` a service's connection reaches are read under the lock.
     Change {
         tenant: &'a str,
-        writes: &'a [weft_access_store::PickWrite],
-        cleared: &'a [(String, String)],
+        writes: &'a PicksWrite,
         changes: &'a ValueChanges,
+        project: Option<&'a weft_core::ProjectDefinition>,
         replaced: Replaced,
     },
     /// Held to `project` and to what is stored under the lock, so two
@@ -270,11 +288,22 @@ enum Store<'a> {
 
 impl Store<'_> {
     /// The fields this write touches, read under the project lock: a
-    /// move checks itself against what is stored now and touches every
-    /// field it carries to its new place.
+    /// project's connection to a service touches every field using it now,
+    /// and a move checks itself against what is stored now and touches
+    /// every field it carries to its new place.
     async fn changes(&self, db: &impl Client, project_id: uuid::Uuid) -> Result<ValueChanges, ApiError> {
         match self {
-            Store::Change { changes, .. } => Ok((*changes).clone()),
+            Store::Change { tenant, writes, changes, project, .. } => {
+                let mut changes = (*changes).clone();
+                let services = writes.services();
+                if let Some(project) = project.filter(|_| !services.is_empty()) {
+                    let picks = weft_access_store::install_picks(db, tenant, project_id).await.map_err(access_store_error)?;
+                    for (place, field) in weft_core::picks::using_the_projects(project, &picks, &services) {
+                        changes.set.entry(place).or_default().insert(field, serde_json::Value::Null);
+                    }
+                }
+                Ok(changes)
+            }
             Store::Move { tenant, request, project } => {
                 let stored = weft_access_store::stored_fields(db, tenant, project_id).await.map_err(access_store_error)?;
                 weft_core::picks::check_move(project, &stored, request).map_err(|why| (StatusCode::BAD_REQUEST, why))?;
@@ -331,7 +360,7 @@ async fn store(
             continue;
         }
         let wrote = match &store {
-            Store::Change { tenant, writes, cleared, replaced, .. } => {
+            Store::Change { tenant, writes: PicksWrite { writes, cleared, service_writes, services_cleared }, replaced, .. } => {
                 // What the touched fields held before, for a change that
                 // forgets what it leaves unused.
                 let before = match replaced {
@@ -343,6 +372,9 @@ async fn store(
                     }
                 };
                 weft_access_store::change_install_picks(&tx, tenant, project_id, writes, cleared)
+                    .await
+                    .map_err(access_store_error)?;
+                weft_access_store::change_service_picks(&tx, tenant, project_id, service_writes, services_cleared)
                     .await
                     .map_err(access_store_error)?;
                 let moved_off = before.into_iter().filter(|grant| !writes.iter().any(|w| w.grant_id == *grant)).collect();
@@ -380,37 +412,30 @@ async fn settle(state: &DispatcherState, project_id: uuid::Uuid, live: &[Activat
 }
 
 /// What an activation checks of the install's picks before any trigger
-/// moves (`weft_core::picks::activation_picks`): every connection the
-/// program needs picked here is picked, and nothing is left under a place
-/// the program moved away from. A 422 naming each gap and its fix.
+/// moves (`weft_core::picks::activation_picks`): every connection `runs`
+/// (what the triggers turned on run, [`crate::api::project::what_they_run`])
+/// need picked here is picked, and nothing they read is left under a place
+/// the program moved away from. A 422 naming each gap and its fix. `weft
+/// target export` runs the same check over the whole program on what
+/// [`kept`] answers.
 pub(crate) async fn require_activation_picks(
     state: &DispatcherState,
     project_id: uuid::Uuid,
     project: &weft_core::ProjectDefinition,
+    runs: &[weft_core::ProjectDefinition],
 ) -> Result<(), ApiError> {
-    activation_picks(state, project_id, project).await?.map_err(|refusal| crate::api::project::refusal_error(&refusal))
+    let runs: Vec<&weft_core::ProjectDefinition> = runs.iter().collect();
+    let weft_core::picks::Kept { picks, stored } = kept(state, project_id).await?;
+    weft_core::picks::activation_picks(project, &runs, &picks, &stored).map_err(|refusal| crate::api::project::refusal_error(&refusal))
 }
 
 /// What the install keeps for `project_id`'s connections: its picks, and
-/// every place it stores a pick or an instance's value at.
+/// every place it stores a node's pick or an instance's value at.
 pub(crate) async fn kept(state: &DispatcherState, project_id: uuid::Uuid) -> Result<weft_core::picks::Kept, ApiError> {
     let tenant = owning_tenant(state, project_id).await?;
     let picks = weft_access_store::install_picks(&state.pg_pool, &tenant, project_id).await.map_err(access_store_error)?;
     let stored = weft_access_store::stored_fields(&state.pg_pool, &tenant, project_id).await.map_err(access_store_error)?;
     Ok(weft_core::picks::Kept { picks, stored })
-}
-
-/// What activating `project` would say of the install's picks: nothing, or
-/// the refusal naming every gap. Activation refuses on it; `weft target
-/// export` runs the same check on what [`kept`] answers, so the two never
-/// disagree.
-pub(crate) async fn activation_picks(
-    state: &DispatcherState,
-    project_id: uuid::Uuid,
-    project: &weft_core::ProjectDefinition,
-) -> Result<Result<(), weft_core::run_spec::Refusal>, ApiError> {
-    let weft_core::picks::Kept { picks, stored } = kept(state, project_id).await?;
-    Ok(weft_core::picks::activation_picks(project, &picks, &stored))
 }
 
 /// Set up `live` again on the picks now stored, each owner once. An owner

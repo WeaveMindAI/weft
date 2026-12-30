@@ -62,8 +62,9 @@ pub enum ActionVerb {
 pub enum DrainOn {
     /// The runs reaching the infra an infra verb takes down.
     Infra,
-    /// The runs on the old version a resync replaces.
-    Resync,
+    /// The runs on the old version a resync replaces, and when it sets the
+    /// triggers up on the new one.
+    Resync(weft_core::deactivation::SetupOrder),
     /// The runs the triggers a deactivate takes down fired.
     Deactivate,
 }
@@ -72,7 +73,7 @@ impl DrainOn {
     fn as_str(self) -> &'static str {
         match self {
             DrainOn::Infra => "infra",
-            DrainOn::Resync => "resync",
+            DrainOn::Resync(_) => "resync",
             DrainOn::Deactivate => "deactivate",
         }
     }
@@ -374,12 +375,16 @@ impl Progress {
     /// ones fired by the triggers a deactivate takes down.
     pub fn drain_wait(&self, running: weft_core::Running, on: DrainOn) {
         if running == weft_core::Running::Wait {
-            self.emit(Phase::DrainWait, Some(serde_json::json!({ "on": on.as_str() })));
+            let mut detail = serde_json::json!({ "on": on.as_str() });
+            if let DrainOn::Resync(setup) = on {
+                detail["setup"] = serde_json::json!(setup);
+            }
+            self.emit(Phase::DrainWait, Some(detail));
         }
     }
 
-    /// Where a resync is (`waits_for`, as its task said it), `elapsed` into
-    /// following it: the owner's triggers it turns back on and what that
+    /// Where a resync is (as its task said it), `elapsed` into following
+    /// it: the setup run it tries with every trigger still on, the owner's triggers it turns back on and what that
     /// waits on, or the runs on the old version it waits for, each with
     /// its start, or none once every one named before has ended (a run a
     /// worker took and has not put on record yet is waited for unnamed, so
@@ -389,7 +394,8 @@ impl Progress {
         self.emit(
             Phase::DrainWait,
             Some(serde_json::json!({
-                "on": DrainOn::Resync.as_str(),
+                "on": "resync",
+                "trying": going.progress.trying,
                 "waitsFor": going.progress.waits_for,
                 "turningOn": going.turning_on,
                 "elapsedSeconds": elapsed.as_secs(),
@@ -513,7 +519,8 @@ impl Progress {
 /// rest are counted.
 const RUNS_NAMED: usize = 5;
 
-/// What a resync waits for, at `now_unix`, as one line: the runs going on
+/// What a resync waits for, at `now_unix`, as one line: the setup run it
+/// tries with every trigger still on, or the runs going on
 /// the old version (oldest first, each with how long it has been going)
 /// and the ways out, or, when none is named, that the triggers come back
 /// next: a run a worker took and has not put on record yet is waited for
@@ -521,7 +528,15 @@ const RUNS_NAMED: usize = 5;
 /// task names none while it takes the triggers down or brings them back,
 /// so an empty list never says which. `weft` spells a command for the
 /// install the person acts on.
-pub(crate) fn resync_wait_line(runs: &[weft_core::deactivation::RunGoing], now_unix: i64, weft: impl Fn(&str) -> String) -> String {
+pub(crate) fn resync_wait_line(progress: &weft_core::deactivation::ResyncProgress, now_unix: i64, weft: impl Fn(&str) -> String) -> String {
+    if let Some(run) = progress.trying {
+        return format!(
+            "setting the triggers up on the new version in run {run}, while they stay on; nothing goes down until it went through \
+             (`{}` gives the resync up)",
+            weft("cancel-activate")
+        );
+    }
+    let runs = &progress.waits_for;
     if runs.is_empty() {
         return format!("no run on the old version is named now; the triggers come back on the new version next (`{}` gives the resync up)", weft("cancel-activate"));
     }
@@ -627,14 +642,13 @@ fn human_line(ev: &Event<'_>, weft: &dyn Fn(&str) -> String) -> Option<String> {
         // Where a resync is, said each time it changes and again every so
         // often while it does not.
         Phase::DrainWait if ev.detail.and_then(|d| d.get("waitsFor")).is_some() => {
-            let runs: Vec<weft_core::deactivation::RunGoing> =
-                ev.detail.and_then(|d| d.get("waitsFor")).and_then(|runs| serde_json::from_value(runs.clone()).ok()).unwrap_or_default();
+            let progress: weft_core::deactivation::ResyncProgress = ev.detail.and_then(|d| serde_json::from_value(d.clone()).ok()).unwrap_or_default();
             let elapsed = ev.detail.and_then(|d| d.get("elapsedSeconds")).and_then(Value::as_u64).unwrap_or(0);
             let turning_on: Option<weft_core::infra::wire::ChangeProgress> =
                 ev.detail.and_then(|d| d.get("turningOn")).and_then(|on| serde_json::from_value(on.clone()).ok());
             let doing = match turning_on {
                 Some(on) => format!("turning the triggers back on {}", on.describe(on.as_of_unix)),
-                None => resync_wait_line(&runs, now_unix() as i64, weft),
+                None => resync_wait_line(&progress, now_unix() as i64, weft),
             };
             format!("  still resyncing (elapsed {}): {doing}", elapsed_text(elapsed))
         }
@@ -646,9 +660,13 @@ fn human_line(ev: &Event<'_>, weft: &dyn Fn(&str) -> String) -> Option<String> {
         }
         Phase::DrainWait => match ev.detail.as_ref().and_then(|d| d.get("on")).and_then(Value::as_str) {
             Some("resync") => format!(
-                "the triggers that are on and behind go down now, and the new version takes over once any run \
+                "the triggers that are on and behind {}, and the new version takes over once any run \
                  still going on the old one ends, however long it takes (`{}` ends one now, `{}` \
                  gives the resync up; Ctrl+C stops following, the resync goes on)",
+                match ev.detail.and_then(|d| d.get("setup")).and_then(Value::as_str) {
+                    Some("after") => "go down now",
+                    _ => "are set up on the new version first, while they stay on; then they go down",
+                },
                 weft("stop <run>"),
                 weft("cancel-activate")
             ),
@@ -829,7 +847,8 @@ mod tests {
     fn a_resync_says_which_runs_it_waits_for() {
         let run = |n: u128, since_unix| weft_core::deactivation::RunGoing { run_id: uuid::Uuid::from_u128(n), since_unix };
         let weft = |verb: &str| format!("weft {verb} --on cloud");
-        let line = super::resync_wait_line(&[run(1, 1000), run(2, 1180)], 1200, weft);
+        let waits = |waits_for: Vec<weft_core::deactivation::RunGoing>| weft_core::deactivation::ResyncProgress { waits_for, trying: None };
+        let line = super::resync_wait_line(&waits(vec![run(1, 1000), run(2, 1180)]), 1200, weft);
         assert_eq!(
             line,
             format!(
@@ -840,11 +859,11 @@ mod tests {
             )
         );
         let many: Vec<_> = (0..8).map(|n| run(n, 1200)).collect();
-        let line = super::resync_wait_line(&many, 1200, weft);
+        let line = super::resync_wait_line(&waits(many), 1200, weft);
         assert!(line.starts_with("the new version takes over once 8 runs") && line.contains("(going 0s), and 3 more;"), "{line}");
-        assert_eq!(super::resync_wait_line(&[run(1, 1300)], 1200, weft).matches("going 0s").count(), 1, "a clock behind the install's reads 0s");
+        assert_eq!(super::resync_wait_line(&waits(vec![run(1, 1300)]), 1200, weft).matches("going 0s").count(), 1, "a clock behind the install's reads 0s");
         assert_eq!(
-            super::resync_wait_line(&[], 1200, weft),
+            super::resync_wait_line(&waits(Vec::new()), 1200, weft),
             "no run on the old version is named now; the triggers come back on the new version next \
              (`weft cancel-activate --on cloud` gives the resync up)",
             "an empty list never says the old version is done: a run not on record yet is waited for unnamed"
@@ -876,7 +895,7 @@ mod tests {
     fn a_resync_says_where_it_is_when_it_changes_and_once_a_beat() {
         let secs = std::time::Duration::from_secs;
         let run = |n: u128| weft_core::deactivation::RunGoing { run_id: uuid::Uuid::from_u128(n), since_unix: 1000 };
-        let waiting = weft_core::deactivation::ResyncProgress { waits_for: vec![run(1)] };
+        let waiting = weft_core::deactivation::ResyncProgress { waits_for: vec![run(1)], trying: None };
         let none = weft_core::deactivation::ResyncProgress::default();
         let mut said = SaidLast::announced(none.clone(), secs(0));
         assert_eq!(said.hear(none.clone(), secs(25)), None, "the drain-wait line just said it");
@@ -895,6 +914,20 @@ mod tests {
             "  still resyncing (elapsed 5m30s): no run on the old version is named now; the triggers come back on the new \
              version next (`weft cancel-activate` gives the resync up)"
         );
+        // Trying the setup, it names the run and that nothing is down.
+        let run = uuid::Uuid::from_u128(7);
+        let detail = serde_json::json!({ "on": "resync", "trying": run, "waitsFor": [], "elapsedSeconds": 5, "turningOn": null });
+        let ev = super::Event { ts_unix: 0, verb: None, phase: super::Phase::DrainWait, detail: Some(&detail) };
+        let line = super::human_line(&ev, &weft).expect("where a resync is is said");
+        assert!(line.contains(&format!("in run {run}, while they stay on")) && line.contains("`weft cancel-activate`"), "{line}");
+        // What it says at the start goes by when the setup runs.
+        let start = |setup: &str| {
+            let detail = serde_json::json!({ "on": "resync", "setup": setup });
+            let ev = super::Event { ts_unix: 0, verb: None, phase: super::Phase::DrainWait, detail: Some(&detail) };
+            super::human_line(&ev, &weft).expect("a drain wait is said")
+        };
+        assert!(start("first").contains("set up on the new version first, while they stay on"));
+        assert!(start("after").contains("the triggers that are on and behind go down now"));
         // Turning an owner's triggers back on, it says for how long and
         // what that waits on.
         let detail = serde_json::json!({

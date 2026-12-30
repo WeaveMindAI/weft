@@ -367,7 +367,7 @@ fn run_facts_gate(
     let picks = if weft_core::picks::picked_places(program).is_empty() {
         Default::default()
     } else {
-        weft_core::picks::run_picks(program, &facts.picks).map_err(RunGate::Picks)?
+        weft_core::picks::run_picks(program, &facts.install_picks).map_err(RunGate::Picks)?
     };
     Ok(Ready { instance_values, picks })
 }

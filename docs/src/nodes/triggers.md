@@ -40,7 +40,9 @@ Two things to know about it.
 **Setup reaches out.** A trigger that waits for Slack messages registers a
 subscription with Slack right there. If that cannot be done, activation fails
 on the spot naming what is missing, rather than leaving a trigger that looks
-armed and is dead.
+armed and is dead. A `weft resync` runs setup at least twice, once to check it
+before anything goes down and again as the trigger comes back on, so anything
+your node does there has to be safe to repeat.
 
 **Your inputs are frozen at that moment.** Whatever they were is snapshotted
 alongside the registration and replayed onto `ctx.inputs` on every firing. The

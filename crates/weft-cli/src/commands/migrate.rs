@@ -215,13 +215,11 @@ async fn connections(ctx: &Ctx, source: &DispatcherClient, target: &DispatcherCl
             },
         })
         .collect();
-    let picks_to_set: Vec<_> = exported
-        .picks
-        .iter()
-        .filter(|p| lines.iter().any(|l| l.id == p.grant_id.to_string() && matches!(l.outcome, Outcome::Copied | Outcome::AlreadyThere)))
-        .collect();
+    let there = |grant: uuid::Uuid| lines.iter().any(|l| l.id == grant.to_string() && matches!(l.outcome, Outcome::Copied | Outcome::AlreadyThere));
+    let picks_to_set: Vec<_> = exported.picks.iter().filter(|p| there(p.grant_id)).collect();
+    let project_connections: Vec<_> = exported.project_connections.iter().filter(|p| there(p.grant_id)).collect();
     let missing = not_found(&request.selection, &lines);
-    if ctx.json_out(&serde_json::json!({ "connections": lines, "picks": picks_to_set, "notFound": missing }))? {
+    if ctx.json_out(&serde_json::json!({ "connections": lines, "picks": picks_to_set, "projectConnections": project_connections, "notFound": missing }))? {
         return Ok(());
     }
     for id in &missing {
@@ -256,6 +254,12 @@ async fn connections(ctx: &Ctx, source: &DispatcherClient, target: &DispatcherCl
             picks.to,
             picks.to
         );
+    }
+    if !project_connections.is_empty() {
+        println!("these projects use the copied connections here for a whole service; to do the same on {}, run in each project's folder:", picks.to);
+        for p in project_connections {
+            println!("  project {}: weft connect --service {} --grant {} --on {}", p.project_id, p.service, p.grant_id, picks.to);
+        }
     }
     if !picks_to_set.is_empty() {
         println!("these nodes use the copied connections here; to pick them on {} too, run in each project's folder:", picks.to);

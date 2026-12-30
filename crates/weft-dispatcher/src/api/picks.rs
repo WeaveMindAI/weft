@@ -21,7 +21,7 @@ pub async fn list(
     State(state): State<DispatcherState>,
     caller: CallerTenant,
     Path(id): Path<uuid::Uuid>,
-) -> Result<Json<weft_core::picks::Picks>, Refused> {
+) -> Result<Json<weft_core::picks::InstallPicks>, Refused> {
     Ok(Json(settings::picks_list(&state, &Actor::operator(caller.0), id).await?))
 }
 

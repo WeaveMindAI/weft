@@ -2728,6 +2728,20 @@ pub const DOOR_RUN_FACTS: BrokerCall = BrokerCall { path: "/v1/door/run_facts", 
 pub struct DoorRunFactsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<weft_core::instance::InstanceId>,
+    /// How the worker reads the install's picks. Always sent: a worker
+    /// built by an older weft, which knew only each node's own pick, sends
+    /// none and is refused naming `weft resync`.
+    pub picks_read: PicksRead,
+}
+
+/// How a worker reads the install's picks ([`DoorRunFactsRequest`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PicksRead {
+    /// Each node's own, then the project's connection per service
+    /// (`weft_core::picks::InstallPicks`).
+    #[default]
+    NodesAndServices,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2739,8 +2753,7 @@ pub struct DoorRunFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_values: Option<weft_core::instance::InstanceValues>,
     /// The connections this install picked for the project.
-    #[serde(default)]
-    pub picks: weft_core::picks::Picks,
+    pub install_picks: weft_core::picks::InstallPicks,
 }
 
 pub use weft_core::infra::run_gate::InfraCopyUp;
@@ -2977,6 +2990,19 @@ mod supervisor_protocol_tests {
         assert_eq!(first, json!({ "run_id": run_id, "after": null }));
         let old_record = serde_json::from_value::<RecordOfRequest>(json!({ "run_id": run_id })).unwrap_err();
         assert!(old_record.to_string().contains("missing field `after`"), "{old_record}");
+    }
+
+    /// A worker of an older weft knew only each node's own pick and would
+    /// find no connection in today's: its ask does not read, so the broker
+    /// refuses it naming the resync.
+    #[test]
+    fn an_older_ask_for_a_runs_facts_does_not_read() {
+        let ask = serde_json::to_value(DoorRunFactsRequest::default()).unwrap();
+        assert_eq!(ask, json!({ "picks_read": "nodes_and_services" }));
+        assert_eq!(serde_json::from_value::<DoorRunFactsRequest>(ask).unwrap().picks_read, PicksRead::NodesAndServices);
+        let old = serde_json::from_value::<DoorRunFactsRequest>(json!({ "instance": "ada" })).unwrap_err();
+        assert!(old.to_string().contains("missing field `picks_read`"), "{old}");
+        assert!(serde_json::from_value::<DoorRunFacts>(json!({ "infra": [], "picks": {} })).is_err(), "nor does an older answer");
     }
 
     /// A worker's memory goes out full with its note, or with room as

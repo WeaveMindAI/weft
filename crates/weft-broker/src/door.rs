@@ -262,8 +262,8 @@ async fn door_run_facts(
             Some(instance) => Some(weft_access_store::instance_values(&state.pool, tenant, project, instance).await?),
             None => None,
         };
-        let picks = weft_access_store::install_picks(&state.pool, tenant, project).await?;
-        anyhow::Ok(DoorRunFacts { infra, instance_values, picks })
+        let install_picks = weft_access_store::install_picks(&state.pool, tenant, project).await?;
+        anyhow::Ok(DoorRunFacts { infra, instance_values, install_picks })
     };
     Ok(Json(read.await.map_err(|e| unavailable_or_internal(e.context("read a run's facts")))?))
 }
