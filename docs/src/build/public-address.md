@@ -109,13 +109,12 @@ own. You need a Cloudflare account with that domain on it.
 
    The hostname is the bare `https://` address, with no port and no path.
 
-Once the tunnel is up, `weft daemon start` fetches the page at your address
-through it. If the service in step 2 is wrong, the start fails and says so,
+Once the tunnel is up, the setup fetches the page at your address
+through it. If the service in step 2 is wrong, the setup fails and says so,
 naming the value it expects.
 
-The install remembers that tunnel, so a later `weft daemon start` or `weft
-daemon restart` from a shell that sets neither variable opens the same one
-again. If you set both, they win, and the install remembers the new ones. To
+The install remembers that tunnel, so a later `./setup.sh` from a shell that
+sets neither variable opens the same one again. If you set both, they win, and the install remembers the new ones. To
 go back to a quick tunnel, run `./setup.sh --no-public-url`, then
 `./setup.sh --public-url` with neither variable set.
 
@@ -134,7 +133,7 @@ hands out, without the internet in between, give weft this machine's address
 on that network:
 
 ```bash
-WEFT_NETWORK_ADDRESS=192.168.1.20 weft daemon start
+WEFT_NETWORK_ADDRESS=192.168.1.20 ./setup.sh
 ```
 
 ```text
@@ -189,7 +188,7 @@ before the tunnel restarted still points at the old one. If the tunnel cannot sa
 moment, the link is refused:
 
 ```text
-the install's tunnel does not say its address right now; `weft daemon start` opens it again
+the install's tunnel does not say its address right now; `./setup.sh --public-url` opens it again
 ```
 
 ## When you do not need it

@@ -573,6 +573,70 @@ private network, so a project's code can reach another project's
 infrastructure there; keep projects you would not trust with each other on
 installs of their own.
 
+### Services on a private network
+
+If you join a private network to the install's (over a VPN, say), the
+connections you make and the triggers you write reach the services on it with
+nothing to set.
+
+If your program has [instances](instances.md), they sign in with their own
+accounts to any address you wrote: one in a service's recipe, one on a
+trigger's own fields, or infra the trigger is wired to.
+
+If an instance types a private address itself (the server of a self-hosted
+shop, say), weft refuses to call it unless you allow it. To allow one, list its
+host in `private_hosts` in `deploy/terraform/gcp/variables.tf`, spelled the way
+they type it, and run the install workflow again:
+
+```hcl
+default = ["idp.corp.example", "10.0.0.5:8443"]
+```
+
+If you need this and are not sure what to list, ask us on
+[Discord](https://discord.com/invite/FGwNu6mDkU) and tell us which service it is
+and how your network reaches it.
+
+A host with a port opens that port alone. Until the host is listed, the
+instance is told "weft did not call '...'" and to ask whoever runs the site,
+and the entry to add is in the install's log. Once it is listed, triggers that
+sign in through that connection work with nothing to reconnect. An install on
+your own machine has no such list: it calls private hosts for everybody.
+
+The list is for calls made with an instance's own connection. A trigger that
+signs in with your connection, or with none, reaches what you reach, even when
+an instance fills in its address.
+
+A few private addresses of yours need listing too, because weft cannot tell
+that you wrote them:
+
+- the server that gives an instance its token: a recipe's `tokenUrl`,
+  `afterExchange` or `refresh`, the `renewal` of one of its ways, a `mint_jwt`
+  exchange
+- the calls of a recipe's `events`
+- an address a recipe sets with a `base_url` step in its `auth`, when a trigger
+  or the list in a field's picker calls it
+- an address a trigger that signs in as an instance gets from another node's
+  output, or that is written in the code of a node of yours. If you write it on
+  the trigger's own field, nothing needs listing
+- a host of one word (`nas`) on such a trigger's field, when the port is not on
+  the node either. `nas:8080`, or the port on its own field, needs no listing
+- the call a node leaves for weft to make when its run ends without it
+  (`ctx.after_node`)
+
+If you update from weft 0.2.296 or older, two things made before the update do
+not say which addresses you wrote:
+
+- a run that was already waiting on a private address through an instance's
+  connection. List the host, or cancel the run with `weft stop <run>` and start
+  it again
+- a trigger that was built before the update. `weft maintenance off` builds the
+  projects it brings back again. If it says a project has nothing stored to
+  build again from, run `weft resync` in that project's folder
+
+weft never calls a link-local address (`169.254.0.0/16`, `fe80::/10`) or a
+cloud's metadata service to connect an account or to watch for a trigger, on
+any install, listed or not.
+
 ### Your own domain
 
 If you want the install, or one of your projects, at a name like
@@ -950,6 +1014,13 @@ waiting for it to start.
   minutes later, and after the third refusal it stops and leaves the
   message in `weft domain list`. Once you have fixed the cause, any `weft
   domain add` or `weft domain rm` tries again at once.
+- **A connection or a trigger fails with "weft did not call '...'"**: an
+  instance's connection leads to a private address you did not write. If you
+  want your instances to reach that service, add the entry the install's log
+  names ([services on a private
+  network](#services-on-a-private-network)). A link-local address or a
+  metadata service is never called, for you or for them, so listing one
+  changes nothing.
 - **weft does not start, and its log says the database session "cannot
   LISTEN"**: `WEFT_DATABASE_URL` goes through a pooler. Add a direct address
   of the same database as the `WEFT_DATABASE_LISTEN_URL` secret ([a

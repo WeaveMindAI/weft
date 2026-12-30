@@ -238,7 +238,10 @@
             },
             "concat": "v0:{timestamp}:{body}"
           },
-          "eventPath": "event"
+          "eventPath": "event",
+          "eventId": [
+            "event_id"
+          ]
         }
       },
       "reactions": {
@@ -307,7 +310,10 @@
             },
             "concat": "v0:{timestamp}:{body}"
           },
-          "eventPath": "event"
+          "eventPath": "event",
+          "eventId": [
+            "event_id"
+          ]
         }
       },
       "interactions": {
@@ -445,7 +451,10 @@
             },
             "concat": "v0:{timestamp}:{body}"
           },
-          "eventPath": "event"
+          "eventPath": "event",
+          "eventId": [
+            "event_id"
+          ]
         }
       }
     }

@@ -689,7 +689,17 @@ pub(crate) async fn forget_grant(client: &DispatcherClient, id: Uuid) -> Result<
 async fn picks_pointing_at(ctx: &Ctx, id: Uuid) -> Result<Vec<String>> {
     let unknowable = "cannot tell which nodes use this connection, so nothing was forgotten";
     let Some(project) = ctx.project_here().context(unknowable)? else { return Ok(Vec::new()) };
-    let stored = install_picks(&ctx.client()?,project.id()).await.context(unknowable)?;
+    project_picks_of(&ctx.client()?, project.id(), id).await.context(unknowable)
+}
+
+/// The places of `project_id` whose pick on this install is `id`. A
+/// project the install does not hold (never run, or removed) has no picks
+/// to lose; the marked route is what tells it from any other failure.
+async fn project_picks_of(client: &DispatcherClient, project_id: Uuid, id: Uuid) -> Result<Vec<String>> {
+    if client.get_json_if_found(&format!("/projects/{project_id}")).await?.is_none() {
+        return Ok(Vec::new());
+    }
+    let stored = install_picks(client, project_id).await?;
     let mut pointing = Vec::new();
     for (node, fields) in stored {
         for (field, handle) in &fields {
@@ -714,7 +724,8 @@ fn picked_handle(node: &str, field: &str, handle: &Value) -> Result<PickedHandle
 }
 
 /// Every pick this install keeps for `project_id`, by place and field.
-/// A project the install has never heard of has none.
+/// A project the install does not hold is an error: a caller declares it
+/// first, or asks whether it is there.
 pub(crate) async fn install_picks(client: &DispatcherClient, project_id: Uuid) -> Result<weft_core::picks::Picks> {
     let answer = client.get_json(&format!("/projects/{project_id}/picks")).await?;
     serde_json::from_value(answer).context("read the install's picks")
@@ -2701,5 +2712,35 @@ mod tests {
         assert_eq!(grant_title(&g, "Agent"), "\"mine\", signed in with subscription");
         g.way = Some(weft_core::access::spec::DEFAULT_WAY.into());
         assert_eq!(grant_title(&g, "Agent"), "\"mine\"", "a service with one way names no way");
+    }
+
+    /// A forget asks the install which of the project's nodes lose their
+    /// connection. A project it does not hold loses none; a 404 without the
+    /// marker (an install missing the route) stays an error.
+    #[tokio::test]
+    async fn a_project_the_install_does_not_hold_has_no_picks_to_lose() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+        let (held, gone, unmarked, id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let app = Router::new()
+            .route("/projects/{project}", get(move |axum::extract::Path(project): axum::extract::Path<Uuid>| async move {
+                match project {
+                    p if p == held => Json(serde_json::json!({})).into_response(),
+                    p if p == gone => (StatusCode::NOT_FOUND, [("x-weft-not-found", "project")], "no project").into_response(),
+                    _ => (StatusCode::NOT_FOUND, "no route").into_response(),
+                }
+            }))
+            .route("/projects/{project}/picks", get(move || async move {
+                Json(serde_json::json!({
+                    "mine": { "account": { "id": id.to_string() } },
+                    "other": { "account": { "id": Uuid::new_v4().to_string() } },
+                }))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = DispatcherClient::new(format!("http://{}", listener.local_addr().unwrap()), None);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        assert_eq!(project_picks_of(&client, held, id).await.unwrap(), vec!["mine".to_string()]);
+        assert!(project_picks_of(&client, gone, id).await.unwrap().is_empty());
+        assert!(project_picks_of(&client, unmarked, id).await.is_err());
     }
 }

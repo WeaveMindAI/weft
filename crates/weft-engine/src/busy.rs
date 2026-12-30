@@ -270,10 +270,10 @@ impl MemoryTold {
 
 /// Middleware: refuse a request that would start work while the worker's
 /// memory is nearly full (see the module doc). Every request a worker
-/// serves but its health check starts work: a run weft hands it, or a
-/// caller, which starts its run. The health check always answers.
+/// serves starts work: a run weft hands it, or a caller, which starts its
+/// run.
 pub async fn refuse_when_busy(State(guard): State<Arc<MemoryGuard>>, request: Request, next: Next) -> Response {
-    if request.uri().path() != "/_weft/healthz" && guard.is_full() {
+    if guard.is_full() {
         return busy();
     }
     next.run(request).await
@@ -292,8 +292,8 @@ mod tests {
     use super::*;
     use tower::ServiceExt as _;
 
-    /// A worker whose memory is nearly full turns new work away, and its
-    /// health check still answers; once it has room, it takes work again.
+    /// A worker whose memory is nearly full turns new work away; once it
+    /// has room, it takes work again.
     #[tokio::test]
     async fn work_is_turned_away_while_the_memory_is_nearly_full() {
         let guard = Arc::new(MemoryGuard::default());
@@ -301,7 +301,6 @@ mod tests {
         assert_eq!(guard.sample_now(Some(Memory { used: 960, limit: 1000 })), None, "still full: no second crossing");
         let app = axum::Router::new()
             .route("/_weft/fire", axum::routing::post(|| async { "started" }))
-            .route("/_weft/healthz", axum::routing::get(|| async { "ok" }))
             .layer(axum::middleware::from_fn_with_state(guard.clone(), refuse_when_busy));
         let call = |method: &str, path: &str| {
             axum::http::Request::builder().method(method).uri(path).body(axum::body::Body::empty()).unwrap()
@@ -309,8 +308,6 @@ mod tests {
         let refused = app.clone().oneshot(call("POST", "/_weft/fire")).await.unwrap();
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(refused.headers()[header::RETRY_AFTER], RETRY_AFTER_SECS.to_string().as_str());
-        let health = app.clone().oneshot(call("GET", "/_weft/healthz")).await.unwrap();
-        assert_eq!(health.status(), StatusCode::OK);
         assert_eq!(guard.sample_now(Some(Memory { used: 100, limit: 1000 })), Some(Crossing::Room), "back to room");
         assert_eq!(guard.sample_now(Some(Memory { used: 200, limit: 1000 })), None, "still room: no second crossing");
         assert_eq!(app.oneshot(call("POST", "/_weft/fire")).await.unwrap().status(), StatusCode::OK);

@@ -144,6 +144,19 @@ impl WorkerSettings {
     }
 }
 
+impl WorkerSettings {
+    /// The settings a project's workers run with: its own levers over
+    /// these, the install's. Refused, naming the lever, when together they
+    /// are a shape no platform could run. THE one resolution: whoever
+    /// needs what a project's workers run with (their target, how long
+    /// their door may wait) asks here.
+    pub fn for_project(&self, overrides: &WorkerOverrides) -> Result<WorkerSettings, String> {
+        let settings = self.with(overrides);
+        settings.validate()?;
+        Ok(settings)
+    }
+}
+
 /// What a project may set of [`WorkerSettings`] for itself: a lever
 /// replaces the install's setting ([`WorkerSettings::with`]) where a
 /// project sets it. Listed here once; the overrides struct, the lever

@@ -37,15 +37,38 @@ pub(crate) struct FakeDoors {
     fired: Mutex<Vec<weft_core::door_fire::DoorFire>>,
     /// The worker answers that this copy no longer holds the signal.
     not_held: AtomicBool,
+    /// The worker takes the event and its answer never arrives.
+    answer_lost: AtomicBool,
+    /// The event has to wait and its trigger's queue is full.
+    no_room: AtomicBool,
+    /// The worker cannot be reached.
+    out_of_reach: AtomicBool,
+    /// How many events it was offered, taken or not.
+    offered: std::sync::atomic::AtomicUsize,
+    /// How many events were told their trigger's queue is full. A test
+    /// that makes room waits for this: the task says it waits for room
+    /// from the moment it offers, before the worker answered.
+    refused: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
 impl weft_listener::fire_sink::WorkerDoors for FakeDoors {
     async fn fire(&self, _: uuid::Uuid, _: &str, fire: &weft_core::door_fire::DoorFire) -> anyhow::Result<weft_core::door_fire::Fired> {
+        self.offered.fetch_add(1, Ordering::SeqCst);
         if self.not_held.load(Ordering::SeqCst) {
             return Ok(weft_core::door_fire::Fired::NotHeld);
         }
+        if self.no_room.load(Ordering::SeqCst) {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Ok(weft_core::door_fire::Fired::QueueFull { reason: "its trigger is parked".into() });
+        }
+        if self.out_of_reach.load(Ordering::SeqCst) {
+            anyhow::bail!("the worker could not be reached");
+        }
         self.fired.lock().unwrap().push(fire.clone());
+        if self.answer_lost.load(Ordering::SeqCst) {
+            anyhow::bail!("the connection closed before the worker answered");
+        }
         Ok(weft_core::door_fire::Fired::Started { run_id: weft_core::door_fire::run_of_fire(fire.fire_id) })
     }
 }
@@ -61,6 +84,9 @@ struct Rows {
     /// The broker cannot be asked where a fire goes (answered 500), so no
     /// fire is handed over.
     fires_fail: AtomicBool,
+    /// An event whose worker could not be reached finds its trigger's
+    /// queue full; otherwise the queue cannot be written (answered 500).
+    queue_full: AtomicBool,
 }
 
 impl Rows {
@@ -89,7 +115,21 @@ async fn spawn_broker_with(rows: Arc<Rows>) -> String {
     let addr = listener.local_addr().unwrap();
     let held = rows.clone();
     let targets = rows.clone();
+    let queue = rows.clone();
+    let missed = rows.clone();
     let app = axum::Router::new()
+        .route(
+            "/v1/door/park_fire",
+            post(move || {
+                let rows = queue.clone();
+                async move {
+                    match rows.queue_full.load(Ordering::SeqCst) {
+                        true => Ok(axum::Json(json!("queue_full"))),
+                        false => Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+                    }
+                }
+            }),
+        )
         .route(
             "/v1/signal/fire_target",
             post(move || {
@@ -129,6 +169,18 @@ async fn spawn_broker_with(rows: Arc<Rows>) -> String {
                         return Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
                     }
                     Ok(axum::Json(json!({ "written": written })))
+                }
+            }),
+        )
+        .route(
+            "/v1/signal/missed",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let rows = missed.clone();
+                async move {
+                    if let Some(row) = rows.rows.lock().unwrap().get_mut(req["token"].as_str().unwrap()) {
+                        row["missed_why"] = req["why"].clone();
+                    }
+                    axum::Json(json!({}))
                 }
             }),
         );
@@ -424,6 +476,30 @@ async fn a_restart_fires_what_changed_while_nothing_watched() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A watch whose snapshot cannot be read never stops: it remembers what is
+/// in the folder now, fires for none of it, says what it may have missed,
+/// and fires for what changes after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_that_cannot_be_read_goes_on_from_now_and_says_so() {
+    let folder = temp();
+    std::fs::write(folder.join("there.pdf"), "a").unwrap();
+    let doors = Arc::new(FakeDoors::default());
+    let rows = Arc::new(Rows::default());
+    let state = listener_state(spawn_broker_with(rows.clone()).await, doors.clone(), Holders::OnThisMachine);
+    let token = format!("sig-{}", uuid::Uuid::new_v4().simple());
+    rows.put(row_of(&token, &watch_of(&folder), json!({ "files": "not a list of files" }), 4));
+
+    take(&state, &rows, &token, StartMode::Restore).await;
+    wait_until(|| rows.row(&token)["kind_state_seq"] == 5, "a snapshot that reads").await;
+    assert_eq!(snapshot_names(&rows.row(&token)), vec!["there.pdf"]);
+    let said = rows.row(&token)["missed_why"].as_str().unwrap_or_default().to_string();
+    assert!(said.contains("its folder cannot be read") && said.contains("goes on from what arrives from now"), "{said}");
+    assert!(payloads(&doors).is_empty(), "what was there fires nothing");
+    std::fs::write(folder.join("new.pdf"), "b").unwrap();
+    wait_until(|| payloads(&doors).len() == 1, "the file created after").await;
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// A restart fires only the events the trigger asked for, and the row
 /// still moves past the ones it did not, so they never fire later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -579,8 +655,10 @@ async fn a_registration_again_carries_the_snapshot_only_when_it_listened_to_the_
         assert_eq!(fresh.kind_state, json!({}), "{other:?}");
     }
 
-    let err = prepare(watch.clone(), prior(&watch, &json!({ "folder": 3 }), true)).await.unwrap_err();
-    assert!(format!("{err:#}").contains("malformed folder_watch state"), "{err:#}");
+    // A snapshot that cannot be read is left behind: activating again is
+    // the way out the stopped watch names, so it must work.
+    let fresh = prepare(watch.clone(), prior(&watch, &json!({ "folder": 3 }), true)).await.unwrap();
+    assert_eq!(fresh.kind_state, json!({}), "it starts from what is there now");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -621,6 +699,178 @@ async fn a_fire_that_was_not_handed_over_is_offered_again() {
     take(&state, &rows, &token, StartMode::Restore).await;
     wait_until(|| payloads(&doors).len() == 2, "the removal offered at the next start").await;
     assert_eq!(payloads(&doors)[1], json!({ "path": path, "event": "removed" }));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A hand-over that failed does not prove the event was not taken (here
+/// the worker took it and its answer was lost), so the change is offered
+/// again as the same event (the same fire id), at the folder's next look,
+/// whichever file brought that look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_whose_hand_over_failed_is_offered_again_as_the_same_event() {
+    let folder = temp();
+    let doors = Arc::new(FakeDoors::default());
+    let rows = Arc::new(Rows::default());
+    let state = listener_state(spawn_broker_with(rows.clone()).await, doors.clone(), Holders::OnThisMachine);
+    let token = format!("sig-{}", uuid::Uuid::new_v4().simple());
+    rows.put(row_of(&token, &watch_of(&folder), json!({}), 1));
+    take(&state, &rows, &token, StartMode::New).await;
+    let fired = || doors.fired.lock().unwrap().iter().map(|f| (f.payload["path"].as_str().unwrap().to_string(), f.fire_id)).collect::<Vec<_>>();
+    let path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+
+    doors.answer_lost.store(true, Ordering::SeqCst);
+    std::fs::write(folder.join("a.pdf"), "a").unwrap();
+    wait_until(|| fired().len() == 1, "the event taken, its answer lost").await;
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(rows.writes.load(Ordering::SeqCst), 1, "the row does not move past a change not known handed over");
+
+    doors.answer_lost.store(false, Ordering::SeqCst);
+    std::fs::write(folder.join("b.pdf"), "b").unwrap();
+    wait_until(|| fired().len() == 3, "a.pdf offered again with b.pdf").await;
+    let of = |name: &str| fired().into_iter().filter(|(at, _)| *at == path(name)).map(|(_, id)| id).collect::<Vec<_>>();
+    assert_eq!(of("a.pdf").len(), 2);
+    assert_eq!(of("a.pdf")[0], of("a.pdf")[1], "the same change is the same event, so its run is born once");
+    assert_ne!(of("a.pdf")[0], of("b.pdf")[0]);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A change that finds no room in its trigger's queue is not taken: the
+/// row does not move past it, and the folder's next look offers it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_finds_no_room_is_offered_again_at_the_next_look() {
+    let folder = temp();
+    let doors = Arc::new(FakeDoors::default());
+    let rows = Arc::new(Rows::default());
+    let state = listener_state(spawn_broker_with(rows.clone()).await, doors.clone(), Holders::OnThisMachine);
+    let token = format!("sig-{}", uuid::Uuid::new_v4().simple());
+    rows.put(row_of(&token, &watch_of(&folder), json!({}), 1));
+    take(&state, &rows, &token, StartMode::New).await;
+
+    doors.no_room.store(true, Ordering::SeqCst);
+    std::fs::write(folder.join("a.pdf"), "a").unwrap();
+    tokio::time::sleep(SETTLED).await;
+    assert!(payloads(&doors).is_empty(), "nothing was taken");
+    assert_eq!(rows.writes.load(Ordering::SeqCst), 1, "and the row did not move past it");
+
+    doors.no_room.store(false, Ordering::SeqCst);
+    std::fs::write(folder.join("b.pdf"), "b").unwrap();
+    wait_until(|| payloads(&doors).len() == 2, "both files, once there is room").await;
+    let mut paths: Vec<String> = payloads(&doors).iter().map(|p| p["path"].as_str().unwrap().to_string()).collect();
+    paths.sort();
+    assert_eq!(paths, [folder.join("a.pdf").to_string_lossy().into_owned(), folder.join("b.pdf").to_string_lossy().into_owned()]);
+    wait_until(|| rows.writes.load(Ordering::SeqCst) >= 2, "the write once they went").await;
+    let written = rows.writes.load(Ordering::SeqCst);
+
+    // The same when the worker is out of reach and the listener itself
+    // finds the queue full.
+    doors.out_of_reach.store(true, Ordering::SeqCst);
+    rows.queue_full.store(true, Ordering::SeqCst);
+    std::fs::write(folder.join("c.pdf"), "c").unwrap();
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(payloads(&doors).len(), 2, "nothing more was taken");
+    assert_eq!(rows.writes.load(Ordering::SeqCst), written, "and the row did not move past it");
+    doors.out_of_reach.store(false, Ordering::SeqCst);
+    std::fs::write(folder.join("d.pdf"), "d").unwrap();
+    wait_until(|| payloads(&doors).len() == 4, "c.pdf and d.pdf, once the worker is back").await;
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A change that found no room is offered again as soon as the task is
+/// told its trigger's queue has room, with no further change in the
+/// folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_that_found_no_room_is_offered_again_once_there_is_room() {
+    let folder = temp();
+    let doors = Arc::new(FakeDoors::default());
+    let rows = Arc::new(Rows::default());
+    let state = listener_state(spawn_broker_with(rows.clone()).await, doors.clone(), Holders::OnThisMachine);
+    let token = format!("sig-{}", uuid::Uuid::new_v4().simple());
+    rows.put(row_of(&token, &watch_of(&folder), json!({}), 1));
+    take(&state, &rows, &token, StartMode::New).await;
+
+    doors.no_room.store(true, Ordering::SeqCst);
+    std::fs::write(folder.join("a.pdf"), "a").unwrap();
+    let room = state.registry.get(&token).expect("held here").room.clone();
+    wait_until(|| doors.refused.load(Ordering::SeqCst) >= 1, "the change finds no room").await;
+    assert!(room.waits(), "the task says its source waits for room");
+    assert!(payloads(&doors).is_empty(), "nothing was taken");
+
+    doors.no_room.store(false, Ordering::SeqCst);
+    room.make();
+    wait_until(|| payloads(&doors).len() == 1, "a.pdf, with nothing else changed in the folder").await;
+    assert_eq!(payloads(&doors)[0]["path"], json!(folder.join("a.pdf").to_string_lossy()));
+    wait_until(|| !room.waits(), "and nothing waits for room any more").await;
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// With its trigger's queue full, a pass offers one change and stops: the
+/// files behind it wait for the next pass without being offered, so a
+/// full queue costs one refused offer a pass however many files wait.
+/// Once there is room, the pass that hands them all over writes the row
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_queue_ends_the_offers_of_a_pass_and_a_pass_writes_once() {
+    let folder = temp();
+    let doors = Arc::new(FakeDoors::default());
+    let rows = Arc::new(Rows::default());
+    let state = listener_state(spawn_broker_with(rows.clone()).await, doors.clone(), Holders::OnThisMachine);
+    let token = format!("sig-{}", uuid::Uuid::new_v4().simple());
+    rows.put(row_of(&token, &watch_of(&folder), json!({}), 1));
+    take(&state, &rows, &token, StartMode::New).await;
+    assert_eq!(rows.writes.load(Ordering::SeqCst), 1, "the first look wrote what was there");
+
+    doors.no_room.store(true, Ordering::SeqCst);
+    for name in ["a.pdf", "b.pdf", "c.pdf"] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(doors.offered.load(Ordering::SeqCst), 1, "the first change found no room, and the two behind it were not offered");
+
+    doors.no_room.store(false, Ordering::SeqCst);
+    std::fs::write(folder.join("d.pdf"), "d").unwrap();
+    wait_until(|| payloads(&doors).len() == 4, "the four files, once there is room").await;
+    tokio::time::sleep(SETTLED).await;
+    assert_eq!(doors.offered.load(Ordering::SeqCst), 5, "each offered once more, and taken");
+    assert_eq!(rows.writes.load(Ordering::SeqCst), 2, "one pass, one write of the row");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A watch stopped between a fire and the write of what it saw offers the
+/// change again at its next start as the same event (the same fire id, so
+/// the run it started is born once). A file moved out and back in, exactly
+/// as it was, is a new event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_offered_again_after_a_stop_is_the_same_event() {
+    let folder = temp();
+    let doors = Arc::new(FakeDoors::default());
+    let rows = Arc::new(Rows::default());
+    let state = listener_state(spawn_broker_with(rows.clone()).await, doors.clone(), Holders::OnThisMachine);
+    let token = format!("sig-{}", uuid::Uuid::new_v4().simple());
+    rows.put(row_of(&token, &watch_of(&folder), json!({}), 1));
+    take(&state, &rows, &token, StartMode::New).await;
+    let before = rows.row(&token);
+    let fire_ids = || doors.fired.lock().unwrap().iter().map(|f| f.fire_id).collect::<Vec<_>>();
+
+    std::fs::write(folder.join("a.pdf"), "a").unwrap();
+    wait_until(|| rows.writes.load(Ordering::SeqCst) == 2, "the fire and the write after it").await;
+    assert_eq!(fire_ids().len(), 1);
+
+    // The write never landed: the task stopped right after the fire.
+    stop(&state, &token).await;
+    rows.put(before);
+    take(&state, &rows, &token, StartMode::Restore).await;
+    wait_until(|| fire_ids().len() == 2, "the change offered again").await;
+    assert_eq!(fire_ids()[0], fire_ids()[1], "the same change is the same event");
+    wait_until(|| rows.writes.load(Ordering::SeqCst) == 3, "the write, this time").await;
+
+    let aside = folder.with_extension("aside.pdf");
+    std::fs::rename(folder.join("a.pdf"), &aside).unwrap();
+    wait_until(|| fire_ids().len() == 3, "the removal").await;
+    wait_until(|| rows.writes.load(Ordering::SeqCst) == 4, "the write after the removal").await;
+    std::fs::rename(&aside, folder.join("a.pdf")).unwrap();
+    wait_until(|| fire_ids().len() == 4, "the file back").await;
+    assert_eq!(payloads(&doors)[3], payloads(&doors)[0], "it came back exactly as it was");
+    assert_ne!(fire_ids()[3], fire_ids()[0], "and that is a new event");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

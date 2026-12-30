@@ -159,6 +159,13 @@ pub async fn run(ctx: Ctx) -> Result<()> {
         Some(weft_core::projects::ProjectAddress::Unavailable { why }) => println!("  address: unavailable: {why}"),
         None => {}
     }
+    for worker in &data.stuck_workers {
+        let [what, then @ ..] = worker.describe(|command| ctx.weft(command));
+        println!("  {what}");
+        for line in then {
+            println!("    {line}");
+        }
+    }
     // The transition axis: only worth a line while in flight.
     match data.transition {
         ProjectTransition::None => {}
@@ -450,7 +457,8 @@ fn trigger_lines(entry: &weft_core::projects::TriggerEntry) -> Vec<String> {
         let version = copy.version.as_deref().map(|v| format!(", version {}", super::versions::short(v))).unwrap_or_default();
         let waiting = copy.waiting.as_ref().map(waiting_words).unwrap_or_default();
         let dropped = copy.dropped.as_ref().map(|dropped| format!("; {}", dropped.describe())).unwrap_or_default();
-        format!("{state}{held_back}{held}{version}{waiting}{dropped}")
+        let missed = copy.missed.as_ref().map(|missed| format!("; {}", missed.describe())).unwrap_or_default();
+        format!("{state}{held_back}{held}{version}{waiting}{dropped}{missed}")
     };
     let mut lines = Vec::new();
     match &entry.shared {
@@ -523,7 +531,7 @@ mod tests {
     use weft_core::projects::{HeldWork, TriggerCopy, TriggerEntry, TriggerState};
 
     fn copy(instance: Option<&str>, state: TriggerState, mode: ActivationMode) -> TriggerCopy {
-        TriggerCopy { instance: instance.map(|i| InstanceId::new(i).unwrap()), state, mode, down_with: None, held_back: None, held: HeldWork::default(), waiting: None, version: None, progress: None, dropped: None }
+        TriggerCopy { instance: instance.map(|i| InstanceId::new(i).unwrap()), state, mode, down_with: None, held_back: None, held: HeldWork::default(), waiting: None, version: None, progress: None, dropped: None, missed: None }
     }
 
     /// An infra copy's line says whether it is behind the source, or an
@@ -586,6 +594,27 @@ mod tests {
         assert_eq!(lines[0], "inbox: once per instance, 1 of 2 on");
         assert!(lines[1].starts_with("  instance ada: on, behind the source"), "{lines:?}");
         assert_eq!(lines[2], "  instance bob: off");
+    }
+
+    /// A trigger that went on past a place it could no longer use says
+    /// so on its line, with the moment and why.
+    #[test]
+    fn a_trigger_that_may_have_missed_something_says_when_and_why() {
+        let inbox = TriggerEntry {
+            node: "inbox".into(),
+            per_instance: false,
+            gone: false,
+            shared: Some(TriggerCopy {
+                missed: Some(weft_core::projects::Missed { at_unix: 1_767_000_000, why: "the service numbers its items afresh".into() }),
+                ..copy(None, TriggerState::On, ActivationMode::Active)
+            }),
+            copies: Vec::new(),
+            depends_on: Vec::new(),
+        };
+        assert_eq!(
+            super::trigger_lines(&inbox),
+            ["inbox: on; may have missed events since 2025-12-29 09:20 UTC, and went on from there: the service numbers its items afresh"]
+        );
     }
 
     /// A trigger whose door dropped fires says how many, and why the last

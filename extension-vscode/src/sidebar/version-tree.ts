@@ -4,6 +4,7 @@
 // an editor process; the provider only draws it.
 
 import { specScopedTo, type RunSpec } from '../../../packages/weft-graph/src/run-spec';
+import { shortRunId } from '../../../packages/weft-graph/src/run-id';
 import type { RunSummary } from './runs';
 import { describeOutcome } from './outcome';
 
@@ -123,7 +124,7 @@ export function copyName(copy: WorkingCopy): string {
 
 /** Where a working copy's head is, as a sentence ends with it. */
 export function headPlace(copy: WorkingCopy): string {
-  if (copy.headVersion && copy.headRun) return `run ${shortId(copy.headRun)} on version ${shortId(copy.headVersion)}`;
+  if (copy.headVersion && copy.headRun) return `run ${shortRunId(copy.headRun)} on version ${shortId(copy.headVersion)}`;
   if (copy.headVersion) return `version ${shortId(copy.headVersion)}`;
   return 'no version yet';
 }
@@ -267,7 +268,7 @@ export function versionMarks(node: VersionTreeNode): string[] {
 export function runDescription(run: VersionRun, tree: TreeJson): string {
   const listing = run.listing;
   const parts = [describeOutcome(listing?.status ?? 'unknown', listing?.cancelCause, listing?.skippedNodes)];
-  if (run.seedRunId) parts.push(`seed ${shortId(run.seedRunId)} (${run.stale.length} stale)`);
+  if (run.seedRunId) parts.push(`seed ${shortRunId(run.seedRunId)} (${run.stale.length} stale)`);
   if (run.spec) parts.push(`spec ${run.spec.name}`);
   if (run.example) parts.push(`example ${run.example}`);
   if (thisCopy(tree).headRun === run.runId) parts.push('HEAD run');

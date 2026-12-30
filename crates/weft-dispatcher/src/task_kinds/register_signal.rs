@@ -462,6 +462,7 @@ impl RegisterSignalExecutor {
                         kind_state: prepared.kind_state,
                         kind_state_seq: prior_seq,
                         holds,
+                        wakes_for_room: prepared.wakes_for_room,
                         generation: 0,
                     })
                     .await?;

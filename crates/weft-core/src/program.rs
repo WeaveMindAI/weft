@@ -234,8 +234,9 @@ impl InfraCopy {
 // SYNC: WaitingFires <-> packages/weft-graph/src/protocol.ts WaitingFires, crates/weft-core/src/door_fire.rs UnclockedWait (on)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaitingFires {
+    /// The fire at the head of the queue, and the ones held up behind it.
     pub fires: u32,
-    /// What the fire parked or stopped last waits on.
+    /// What the fire at the head of the queue waits on.
     pub on: crate::door_fire::UnclockedWait,
     /// Why, as it was said: an instance's refusal names the field
     /// (`instance 'ada' at 'answer': 'key' is not filled`), a failure is

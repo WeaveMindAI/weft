@@ -1,7 +1,7 @@
 //! Which install a process belongs to, when one machine holds several.
 //!
-//! A machine normally holds one weft install: the one `weft daemon start`
-//! brings up. A NAMED install (a test cell, say) sits beside it with names
+//! A machine normally holds one weft install: the one `./setup.sh`
+//! sets up. A NAMED install (a test cell, say) sits beside it with names
 //! of its own for everything it creates on the machine or in a cloud
 //! project (its database, its worker and infra containers, its services),
 //! so the two never touch each other's. Every such name starts with
@@ -165,7 +165,7 @@ impl Install {
     }
 
     /// The file holding this install's secrets, one `NAME=value` per line:
-    /// written by `weft daemon start`, sourced by its runtime's unit.
+    /// written by `./setup.sh`, sourced by its runtime's unit.
     pub fn secrets_path(&self) -> std::path::PathBuf {
         secrets_file(&self.dir())
     }

@@ -32,7 +32,7 @@ use tracing::warn;
 use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::{PollEndpoint, Signal};
 
-use weft_core::signal::listener_protocol::{LastAnswer, ProcessOutcome, ProcessTarget};
+use weft_core::signal::listener_protocol::LastAnswer;
 use crate::registry::RegisteredSignal;
 
 use async_trait::async_trait;
@@ -75,23 +75,18 @@ impl KindHandler for PollEndpointHandler {
     fn source(&self, spec: &SignalSpec) -> Result<Option<Value>> {
         let poll: PollEndpoint = serde_json::from_value(spec.config.clone())
             .map_err(|e| anyhow::anyhow!("malformed poll_endpoint spec: {e}"))?;
-        Ok(Some(serde_json::json!({
-            "url": poll.url,
-            "method": poll.method,
-            "body": poll.body,
-            "format": poll.format,
-            "delta": poll.delta,
-            "connection": spec.access.as_ref().map(|access| &access.id),
-        })))
+        Ok(Some(feed_of(&poll, &spec.access)))
     }
 
     /// The cursor, so what the feed queued since is delivered rather than
     /// discarded by priming again (on an acknowledged-cursor feed like
     /// Telegram, priming again would tell the provider to drop it). The
     /// failure streak is the last registration's, and starts over.
+    ///
+    /// A cursor that cannot be read is not carried: the poll primes again,
+    /// from what the feed holds then ([`super::carried_or_fresh`]).
     fn carry(&self, _spec: &SignalSpec, prior: &Value) -> Result<Value> {
-        let prior = PollState::read(prior)?;
-        Ok(PollState { delta: prior.delta, ..PollState::default() }.to_value())
+        Ok(carried(prior))
     }
 
     fn check_resume(&self, spec: &SignalSpec) -> Result<()> {
@@ -119,7 +114,10 @@ impl KindHandler for PollEndpointHandler {
     fn next_wake(&self, spec: &SignalSpec, state: &Value, _from: WakeFrom, now_ms: i64) -> Result<Option<i64>> {
         let poll: PollEndpoint = serde_json::from_value(spec.config.clone())
             .map_err(|e| anyhow::anyhow!("malformed poll_endpoint spec: {e}"))?;
-        let state = PollState::read(state)?;
+        // A state that does not read names no moment of its own, so the
+        // poll comes at its usual one and decides what that means: a
+        // trigger starts over from now, a run's wait ends.
+        let state = PollState::read(state).unwrap_or_default();
         if state.resumed {
             return Ok(None);
         }
@@ -137,7 +135,7 @@ impl KindHandler for PollEndpointHandler {
         if woken.is_resume && poll.delta.is_some() {
             return Err(super::for_good(anyhow::anyhow!("a run waiting on a poll_endpoint cannot use delta mode")));
         }
-        poll_once(&poll, &spec.access, woken.stored, woken.is_resume, &ctx).await
+        poll_once(&poll, spec, woken.stored, woken.is_resume, woken.now_ms, &ctx).await
     }
 
     /// A poll's state rides from one wake to the next, and most polls
@@ -146,10 +144,10 @@ impl KindHandler for PollEndpointHandler {
         true
     }
 
-    fn process_entry(&self, _sig: &RegisteredSignal, payload: Value) -> ProcessOutcome {
-        // A poll result (raised by a wake via `ctx.fire`) routes to the
-        // entry trigger.
-        ProcessOutcome { value: payload, target: ProcessTarget::Entry }
+    /// An item that found no room stays after the cursor, so a poll made
+    /// as soon as there is room offers it again.
+    fn wakes_when_room_is_made(&self) -> bool {
+        true
     }
 
     /// A poll has no address either: what somebody wants to see is
@@ -192,6 +190,18 @@ impl KindHandler for PollEndpointHandler {
     fn render(&self, _token: &str, _sig: &RegisteredSignal) -> Result<Option<Value>> {
         Ok(None)
     }
+}
+
+/// The feed a poll reads, as [`KindHandler::source`] says it.
+fn feed_of(poll: &PollEndpoint, access: &Option<weft_core::primitive::AccessRef>) -> Value {
+    serde_json::json!({
+        "url": poll.url,
+        "method": poll.method,
+        "body": poll.body,
+        "format": poll.format,
+        "delta": poll.delta,
+        "connection": access.as_ref().map(|access| &access.id),
+    })
 }
 
 /// The first multiple of `interval_secs` (from the epoch) strictly after
@@ -253,8 +263,13 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl PollState {
+    /// The state on the row, with the items it says were taken
+    /// ([`Taken`]) checked too, so a state that reads here reads
+    /// everywhere.
     fn read(state: &Value) -> Result<Self> {
-        serde_json::from_value(state.clone()).map_err(|e| anyhow::anyhow!("malformed poll_endpoint state {state}: {e}"))
+        let read: Self = serde_json::from_value(state.clone()).map_err(|e| anyhow::anyhow!("malformed poll_endpoint state {state}: {e}"))?;
+        Taken::read(read.delta.as_ref())?;
+        Ok(read)
     }
 
     fn to_value(&self) -> Value {
@@ -291,7 +306,8 @@ fn worth_writing(before: &PollState, next: &PollState) -> bool {
 enum Stored {
     /// Written: the version the poll stands at.
     At(i64),
-    /// Another copy moved it first; its write and its next poll stand.
+    /// Another wake moved it first; its write stands, and the next poll
+    /// is set from the row (`super::set_next_after_losing`).
     Lost,
     /// The write could not be made (logged), so whether the row moved is
     /// unknown: the next poll reads the row instead of carrying the
@@ -330,14 +346,27 @@ async fn store(ctx: &SpawnCtx, seq: i64, next: &PollState) -> Stored {
 /// indistinguishable from a quiet feed.
 async fn poll_once(
     poll: &PollEndpoint,
-    access: &Option<weft_core::primitive::AccessRef>,
+    spec: &SignalSpec,
     stored: RowState,
     is_resume: bool,
+    now_ms: i64,
     ctx: &SpawnCtx,
 ) -> Result<Option<Woke>> {
     let RowState { state: kind_state, seq } = stored;
+    let access = &spec.access;
     let url = poll.url.as_str();
-    let before = PollState::read(&kind_state).map_err(super::for_good)?;
+    // A trigger's cursor that cannot be read never stops it: the poll
+    // primes again from what the feed holds now, firing nothing older, and
+    // says what it may have missed. A run's wait has no place to start
+    // over from: its state not reading ends it.
+    let (before, lost) = match PollState::read(&kind_state) {
+        Ok(before) => (before, false),
+        Err(e) if is_resume => return Err(super::for_good(e)),
+        Err(e) => {
+            ctx.fire.may_have_missed(&super::lost_place("its feed", &e)).await;
+            (PollState::default(), true)
+        }
+    };
     if before.resumed {
         // A wake that was already set when the answer went out.
         return Ok(Some(Woke { state: kind_state, seq: Some(seq) }));
@@ -372,7 +401,7 @@ async fn poll_once(
         // so: the poll gives up until it is registered again. Any other
         // failure to resolve it is a failed poll, counted like the
         // endpoint's own.
-        let client = match crate::listener_access::client_for(access, ctx).await {
+        let client = match crate::listener_access::client_for(access, &spec.written_hosts, url, ctx).await {
             Ok((c, _)) => c,
             Err(e) if crate::listener_access::answered_for_good(&e) => return Err(super::for_good(e)),
             Err(e) => break 'poll failed("connection resolve failed", format!("{e:#}")),
@@ -461,7 +490,7 @@ async fn poll_once(
                 pages += 1;
             }
         }
-        let (fires, idle_state) = match delta_advance(delta, &items, state.as_ref()) {
+        let (fires, idle_state) = match delta_advance(delta, &items, state.as_ref(), now_ms) {
             Ok(x) => x,
             Err(e) => break 'poll failed("delta poll skipped", e.to_string()),
         };
@@ -471,19 +500,29 @@ async fn poll_once(
         // acknowledges EXACTLY it, and the cursor advances to the last
         // item that actually delivered: a dropped enqueue stops the
         // batch, so its item (and everything after it) is re-offered next
-        // poll, while already-delivered items are never re-offered (a
-        // re-offer past a completed task would EXECUTE again; the enqueue
-        // dedup only collapses onto live task rows).
+        // poll, as is one that found no room in its trigger's queue.
+        // Items taken before the one that stopped it are not offered
+        // again, even when they share its cursor value ([`Taken`]). An
+        // item offered again all the same (this listener died between its
+        // fire and the write of the cursor, or two copies polled at the
+        // same cursor) fires under the same name ([`Names`]), so the run
+        // it started is recognized.
         let advanced = if fires.is_empty() {
             idle_state.or(state.clone())
         } else {
+            let feed = weft_core::project::hash::sha256_hex(feed_of(poll, access).to_string().as_bytes());
             let mut advanced = state.clone();
+            let mut names = Names::new(&feed, delta, state.as_ref());
             for (payload, state_after) in fires {
-                match ctx.fire.fire(payload, "poll_endpoint").await {
+                let name = names.of(&payload, &state_after);
+                match ctx.fire.fire_as(payload, "poll_endpoint", &name).await {
                     crate::event_context::FireOutcome::UnknownSignal => return Ok(gone(ctx)),
-                    // Not delivered (a transient failure): hold the cursor
-                    // so the item is re-offered.
-                    crate::event_context::FireOutcome::EnqueueFailed | crate::event_context::FireOutcome::NotHeld => break,
+                    // Not delivered (a transient failure, or no room in
+                    // the trigger's queue): hold the cursor so the next
+                    // poll offers the item again.
+                    crate::event_context::FireOutcome::EnqueueFailed
+                    | crate::event_context::FireOutcome::NoRoom
+                    | crate::event_context::FireOutcome::NotHeld => break,
                     crate::event_context::FireOutcome::Fired | crate::event_context::FireOutcome::Filtered => {
                         advanced = Some(state_after);
                     }
@@ -493,7 +532,9 @@ async fn poll_once(
         };
         PollState { delta: advanced, ..PollState::default() }
     };
-    let seq = match worth_writing(&before, &next) {
+    // After a cursor that could not be read, always: the row must hold a
+    // state that reads, or every poll would say the same again.
+    let seq = match lost || worth_writing(&before, &next) {
         true => match store(ctx, seq, &next).await {
             Stored::At(seq) => Some(seq),
             Stored::Lost => return Ok(None),
@@ -553,7 +594,7 @@ async fn fetch(
             }
             return Err(("non-success poll", status.to_string()));
         }
-        Err(e) => return Err(("poll request failed", e.to_string())),
+        Err(e) => return Err(("poll request failed", weft_core::access::client::send_error(e))),
     };
     resp.text().await.map_err(|e| ("poll body read failed", e.to_string()))
 }
@@ -765,28 +806,31 @@ fn delta_advance(
     delta: &weft_core::signal::PollDelta,
     items: &[Value],
     state: Option<&Value>,
+    now_ms: i64,
 ) -> anyhow::Result<DeltaAdvance> {
     match &delta.cursor_field {
         None => {
             let seen = state.and_then(|s| s.get("count")).and_then(Value::as_u64);
-            let idle = Some(serde_json::json!({ "count": items.len() }));
-            match seen {
-                None => Ok((Vec::new(), idle)),
-                Some(seen) => {
-                    let fires = items
-                        .iter()
-                        .enumerate()
-                        .skip(seen as usize)
-                        .map(|(i, item)| {
-                            (
-                                serde_json::json!({ "item": item, "index": i }),
-                                serde_json::json!({ "count": i + 1 }),
-                            )
-                        })
-                        .collect();
-                    Ok((fires, idle))
-                }
-            }
+            // A count starts over at `now_ms` (priming, a shrunken
+            // array): the rows counted from there are other rows than the
+            // ones that stood at those positions before, and `since` is
+            // what tells their events apart ([`Names`]).
+            let Some(seen) = seen.filter(|seen| *seen as usize <= items.len()) else {
+                return Ok((Vec::new(), Some(serde_json::json!({ "count": items.len(), "since": now_ms }))));
+            };
+            let since = state.and_then(|s| s.get("since")).cloned();
+            let counted = |count: usize| match &since {
+                Some(since) => serde_json::json!({ "count": count, "since": since }),
+                // A count kept from before `since` existed.
+                None => serde_json::json!({ "count": count }),
+            };
+            let fires = items
+                .iter()
+                .enumerate()
+                .skip(seen as usize)
+                .map(|(i, item)| (serde_json::json!({ "item": item, "index": i }), counted(i + 1)))
+                .collect();
+            Ok((fires, Some(counted(items.len()))))
         }
         Some(field) => {
             let mut keyed = Vec::with_capacity(items.len());
@@ -833,18 +877,161 @@ fn delta_advance(
                 .filter(|(_, (k, _))| cursor_cmp(k, &stored) == std::cmp::Ordering::Greater)
                 .collect();
             fresh.sort_by(|(_, (a, _)), (_, (b, _))| cursor_cmp(a, b));
-            let fires = fresh
-                .into_iter()
-                .map(|(_, (k, item))| {
-                    (
-                        serde_json::json!({ "item": item }),
-                        serde_json::json!({ "cursor": k }),
-                    )
-                })
-                .collect();
-            let idle = Some(serde_json::json!({ "cursor": stored }));
-            Ok((fires, idle))
+            // Items sharing a cursor value: the cursor moves onto that
+            // value only with the last of them (moved there by the first,
+            // it would pass over the others if one failed to fire). Until
+            // then the state keeps which of them were taken (`taken`), so
+            // a poll offers again only the ones that were not.
+            let before = Taken::read(state)?;
+            if let Some(mut left) = before.clone() {
+                fresh.retain(|(_, (k, item))| !left.took(k, item));
+            }
+            let equal = |a: &Value, b: &Value| cursor_cmp(a, b) == std::cmp::Ordering::Equal;
+            let mut fires = Vec::with_capacity(fresh.len());
+            // Where the cursor stands behind the value being offered, and
+            // which items of that value are taken once this one is.
+            let mut cursor = stored.clone();
+            let mut group: Option<Taken> = None;
+            for (i, (_, (k, item))) in fresh.iter().enumerate() {
+                let last_of_its_value = !fresh.get(i + 1).is_some_and(|(_, (next, _))| equal(next, k));
+                let after = match last_of_its_value {
+                    true => {
+                        cursor = k.clone();
+                        group = None;
+                        serde_json::json!({ "cursor": k })
+                    }
+                    false => {
+                        let mut taken = group
+                            .take()
+                            .or_else(|| before.clone().filter(|taken| equal(&taken.at, k)))
+                            .unwrap_or_else(|| Taken::at(k.clone()));
+                        taken.add(item);
+                        let after = serde_json::json!({ "cursor": cursor, "taken": taken.to_value() });
+                        group = Some(taken);
+                        after
+                    }
+                };
+                fires.push((serde_json::json!({ "item": item }), after));
+            }
+            Ok((fires, state.cloned()))
         }
+    }
+}
+
+/// The items sharing the cursor value `at` that were taken while another
+/// of them was not, so the cursor could not move onto that value: how
+/// many of each, by the hash of the whole item (two of them may be word
+/// for word the same). Kept in the state beside the cursor (`taken`); a
+/// state without it reads as none taken.
+#[derive(Debug, Clone, PartialEq)]
+struct Taken {
+    at: Value,
+    same: std::collections::BTreeMap<String, u64>,
+}
+
+impl Taken {
+    fn at(at: Value) -> Self {
+        Self { at, same: Default::default() }
+    }
+
+    fn read(state: Option<&Value>) -> anyhow::Result<Option<Self>> {
+        let Some(taken) = state.and_then(|s| s.get("taken")) else { return Ok(None) };
+        let unreadable = || anyhow::anyhow!("the poll's state keeps which items it took in a shape this weft cannot read: {taken}");
+        let at = taken.get("at").cloned().ok_or_else(unreadable)?;
+        let same = serde_json::from_value(taken.get("same").cloned().unwrap_or(Value::Null)).map_err(|_| unreadable())?;
+        Ok(Some(Self { at, same }))
+    }
+
+    fn to_value(&self) -> Value {
+        serde_json::json!({ "at": self.at, "same": self.same })
+    }
+
+    fn hash(item: &Value) -> String {
+        weft_core::project::hash::sha256_hex(item.to_string().as_bytes())
+    }
+
+    /// How many items the same as `item` were taken at cursor value `key`.
+    fn count(&self, key: &Value, item: &Value) -> u64 {
+        match cursor_cmp(key, &self.at) {
+            std::cmp::Ordering::Equal => self.same.get(&Self::hash(item)).copied().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn add(&mut self, item: &Value) {
+        *self.same.entry(Self::hash(item)).or_insert(0) += 1;
+    }
+
+    /// Whether `item` at `key` is one of the taken ones, counting it off:
+    /// of three the same with two taken, the third answers no.
+    fn took(&mut self, key: &Value, item: &Value) -> bool {
+        if cursor_cmp(key, &self.at) != std::cmp::Ordering::Equal {
+            return false;
+        }
+        match self.same.get_mut(&Self::hash(item)) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Names the events of one poll's new items, in the order they are
+/// offered: an item has the same name each time a poll offers it again,
+/// so the run it starts is born once ([`FireContext::fire_as`]). `feed`
+/// is the hash of the feed read ([`feed_of`]): the same token pointed at
+/// another feed names other events.
+///
+/// - A row of a growing array is its position in the count it belongs to
+///   (`since`).
+/// - An item of a set (`DeltaMode::Set`) is its id and nothing else: an
+///   id is one item, and what else the feed says of it may change from
+///   one request to the next (a link signed afresh each time).
+/// - An item above a cursor is its cursor value, a hash of the whole
+///   item, and which one it is among the items of this poll that are the
+///   same in both: two entries may share a value (written in the same
+///   second) and even be word for word the same, and they are that many
+///   events. The count goes on from the ones the state says were taken
+///   ([`Taken`]), which a poll does not offer again: of two the same with
+///   one taken, the one offered is the second.
+struct Names<'a> {
+    feed: &'a str,
+    delta: &'a weft_core::signal::PollDelta,
+    /// The items taken at the cursor value the state stands before.
+    taken: Option<Taken>,
+    /// How many items each cursor-mode name was given to, the taken ones
+    /// and this poll's.
+    same: std::collections::HashMap<String, u64>,
+}
+
+impl<'a> Names<'a> {
+    /// `state` is the poll's state before its items are offered.
+    fn new(feed: &'a str, delta: &'a weft_core::signal::PollDelta, state: Option<&Value>) -> Self {
+        // A state `delta_advance` could not read never gets this far.
+        let taken = Taken::read(state).ok().flatten();
+        Self { feed, delta, taken, same: std::collections::HashMap::new() }
+    }
+
+    fn of(&mut self, payload: &Value, state_after: &Value) -> String {
+        let (feed, item) = (self.feed, &payload["item"]);
+        let Some(field) = &self.delta.cursor_field else {
+            return format!("{feed}:row:{}:{}", state_after.get("since").unwrap_or(&Value::Null), payload["index"]);
+        };
+        let at = weft_core::access::spec::lookup_path(item, field);
+        let key = at.map(id_of).unwrap_or_default();
+        if self.delta.mode == weft_core::signal::DeltaMode::Set {
+            return format!("{feed}:item:{key}");
+        }
+        let name = format!("{feed}:item:{key}:{}", Taken::hash(item));
+        let already = match (&self.taken, at) {
+            (Some(taken), Some(at)) => taken.count(at, item),
+            _ => 0,
+        };
+        let nth = self.same.entry(name.clone()).or_insert(already);
+        *nth += 1;
+        format!("{name}:{}", *nth - 1)
     }
 }
 
@@ -949,16 +1136,40 @@ fn cursor_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
 
 inventory::submit!(&PollEndpointHandler as &dyn KindHandler);
 
+/// What a registration again starts from (`KindHandler::carry`).
+fn carried(prior: &Value) -> Value {
+    let kept = PollState::read(prior).map(|prior| PollState { delta: prior.delta, ..PollState::default() }.to_value());
+    super::carried_or_fresh(PollEndpoint::TAG, kept, PollState::default().to_value())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use weft_core::signal::PollDelta;
 
+    /// A registration again works whatever the row keeps: a cursor that
+    /// reads is carried, and a state or a `taken` that does not read is
+    /// left behind for a fresh start.
+    #[test]
+    fn a_place_that_cannot_be_read_never_refuses_the_registration_again() {
+        let fresh = PollState::default().to_value();
+        let good = json!({ "delta": { "cursor": 7, "taken": { "at": 8, "same": { "abc": 1 } } }, "consecutive_failures": 3 });
+        assert_eq!(carried(&good), json!({ "delta": { "cursor": 7, "taken": { "at": 8, "same": { "abc": 1 } } } }), "the cursor, without the failures");
+
+        for unreadable in [json!("not a state"), json!({ "delta": { "cursor": 7, "taken": { "same": {} } } }), json!({ "delta": { "taken": { "at": 8, "same": [1] } } })] {
+            PollState::read(&unreadable).expect_err("it does not read");
+            assert_eq!(carried(&unreadable), fresh, "{unreadable}");
+        }
+    }
+
     /// The delta step over one answer of the feed.
     fn advance(d: &PollDelta, response: &Value, state: Option<&Value>) -> anyhow::Result<DeltaAdvance> {
-        delta_advance(d, page_items(d, response)?, state)
+        delta_advance(d, page_items(d, response)?, state, NOW_MS)
     }
+
+    /// The moment the polls of these tests run at.
+    const NOW_MS: i64 = 1_700_000_000_000;
 
     fn positional() -> PollDelta {
         PollDelta {
@@ -1000,22 +1211,125 @@ mod tests {
         let (fires, s1) = advance(&d, &json!({ "values": [1, 2] }), None).unwrap();
         assert!(fires.is_empty());
         let s1 = s1.unwrap();
-        assert_eq!(s1, json!({ "count": 2 }));
+        assert_eq!(s1, json!({ "count": 2, "since": NOW_MS }));
 
-        let (fires, s2) = advance(&d, &json!({ "values": [1, 2, 3, 4] }), Some(&s1)).unwrap();
+        let (fires, s2) = delta_advance(&d, &[json!(1), json!(2), json!(3), json!(4)], Some(&s1), NOW_MS + 60_000).unwrap();
         assert_eq!(
             fires,
             vec![
-                (json!({ "item": 3, "index": 2 }), json!({ "count": 3 })),
-                (json!({ "item": 4, "index": 3 }), json!({ "count": 4 })),
+                (json!({ "item": 3, "index": 2 }), json!({ "count": 3, "since": NOW_MS })),
+                (json!({ "item": 4, "index": 3 }), json!({ "count": 4, "since": NOW_MS })),
             ]
         );
         let s2 = s2.unwrap();
-        assert_eq!(s2, json!({ "count": 4 }), "idle state = whole page acknowledged");
+        assert_eq!(s2, json!({ "count": 4, "since": NOW_MS }), "idle state = whole page acknowledged");
 
-        let (fires, s3) = advance(&d, &json!({ "values": [1] }), Some(&s2)).unwrap();
+        let (fires, s3) = delta_advance(&d, &[json!(1)], Some(&s2), NOW_MS + 120_000).unwrap();
         assert!(fires.is_empty());
-        assert_eq!(s3.unwrap(), json!({ "count": 1 }));
+        assert_eq!(s3.unwrap(), json!({ "count": 1, "since": NOW_MS + 120_000 }), "a shrunken array counts from now");
+
+        // A count kept from before `since` existed goes on as it is.
+        let (fires, idle) = advance(&d, &json!({ "values": [1, 2, 3] }), Some(&json!({ "count": 2 }))).unwrap();
+        assert_eq!(fires, vec![(json!({ "item": 3, "index": 2 }), json!({ "count": 3 }))]);
+        assert_eq!(idle.unwrap(), json!({ "count": 3 }));
+    }
+
+    /// An item a poll offers again has the name it had the first time,
+    /// whatever else the poll read; two items are two names, even when
+    /// they share their cursor value; and a row that takes the position
+    /// of a deleted one is another event.
+    /// Of the items sharing a cursor value, a poll offers again only the
+    /// ones not taken, each under the name it had; a state from before
+    /// `taken` was kept reads as none taken.
+    #[test]
+    fn of_items_sharing_a_cursor_value_only_the_ones_not_taken_come_back() {
+        let d = by_field("at");
+        let page = json!({ "items": [ { "at": "2", "says": "a" }, { "at": "2", "says": "b" }, { "at": "2", "says": "b" } ] });
+        let offered = |page: &Value, state: &Value| -> Vec<(Value, String, Value)> {
+            let (fires, _) = delta_advance(&d, page_items(&d, page).unwrap(), Some(state), NOW_MS).unwrap();
+            let mut names = Names::new("feed", &d, Some(state));
+            fires.into_iter().map(|(payload, after)| (payload["item"]["says"].clone(), names.of(&payload, &after), after)).collect()
+        };
+        let first = offered(&page, &json!({ "cursor": "1" }));
+        assert_eq!(first.len(), 3, "a state with no `taken` offers them all");
+
+        // `a` and the first `b` were taken, the second `b` was not.
+        let kept = first[1].2.clone();
+        assert_eq!(kept["cursor"], json!("1"), "the cursor waits behind the value: {kept}");
+        let again = offered(&page, &kept);
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!((&again[0].0, &again[0].1), (&first[2].0, &first[2].1), "the one not taken, under the name it had");
+        assert_eq!(again[0].2, json!({ "cursor": "2" }), "the last of them moves the cursor, and `taken` goes");
+
+        // Nothing new to offer: the state stays whole.
+        let only_a = json!({ "items": [ { "at": "2", "says": "a" } ] });
+        let (fires, idle) = delta_advance(&d, page_items(&d, &only_a).unwrap(), Some(&kept), NOW_MS).unwrap();
+        assert!(fires.is_empty());
+        assert_eq!(idle, Some(kept.clone()));
+
+        let unreadable = json!({ "cursor": "1", "taken": { "at": "2", "same": "x" } });
+        assert!(delta_advance(&d, page_items(&d, &page).unwrap(), Some(&unreadable), NOW_MS).is_err());
+    }
+
+    #[test]
+    fn an_item_offered_again_keeps_its_name() {
+        let names = |d: &PollDelta, page: &Value, state: &Value, now_ms: i64| -> Vec<String> {
+            let (fires, _) = delta_advance(d, page_items(d, page).unwrap(), Some(state), now_ms).unwrap();
+            let mut names = Names::new("feed", d, Some(state));
+            fires.iter().map(|(payload, after)| names.of(payload, after)).collect()
+        };
+
+        let d = by_field("at");
+        let state = json!({ "cursor": "1" });
+        let first = json!({ "items": [ { "at": "2", "says": "a" }, { "at": "2", "says": "b" } ] });
+        let again = json!({ "items": [ { "at": "3", "says": "c" }, { "at": "2", "says": "b" }, { "at": "2", "says": "a" } ] });
+        let (first, again) = (names(&d, &first, &state, NOW_MS), names(&d, &again, &state, NOW_MS + 60_000));
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[0], first[1], "two items sharing a cursor value are two events");
+        assert_eq!(again.len(), 3);
+        for name in &first {
+            assert!(again.contains(name), "{name} changed between two polls: {again:?}");
+        }
+
+        let d = by_set("id");
+        let state = json!({ "seen": ["m1"] });
+        let first = json!({ "items": [ { "id": "m2" }, { "id": "m1" } ] });
+        let again = json!({ "items": [ { "id": "m3" }, { "id": "m2" }, { "id": "m1" } ] });
+        let (first, again) = (names(&d, &first, &state, NOW_MS), names(&d, &again, &state, NOW_MS + 60_000));
+        assert_eq!(first.len(), 1);
+        assert_eq!(again.len(), 2);
+        assert!(again.contains(&first[0]), "{first:?} changed between two polls: {again:?}");
+        // What the feed says of an item beside its id may change at each
+        // request (a link signed afresh): it is the same event.
+        let signed = |link: &str| json!({ "items": [ { "id": "m2", "file": link }, { "id": "m1" } ] });
+        assert_eq!(names(&d, &signed("https://files.test/a?sig=1"), &state, NOW_MS), names(&d, &signed("https://files.test/a?sig=2"), &state, NOW_MS));
+
+        // Two entries that are word for word the same, under one cursor
+        // value, are two events, named alike each time the poll offers
+        // them; neither moves the cursor until both went, so one that
+        // failed to fire is offered again and not passed over.
+        let d = by_field("at");
+        let state = json!({ "cursor": "1" });
+        let twins = json!({ "items": [ { "at": "2", "says": "a" }, { "at": "2", "says": "a" }, { "at": "3", "says": "a" } ] });
+        let twice = names(&d, &twins, &state, NOW_MS);
+        assert_eq!(twice.len(), 3);
+        assert_ne!(twice[0], twice[1], "two identical entries are two events");
+        assert_eq!(twice, names(&d, &twins, &state, NOW_MS + 60_000), "and keep their names at the next poll");
+        let (fires, _) = delta_advance(&d, page_items(&d, &twins).unwrap(), Some(&state), NOW_MS).unwrap();
+        let cursors: Vec<&Value> = fires.iter().map(|(_, after)| &after["cursor"]).collect();
+        assert_eq!(cursors, [&json!("1"), &json!("2"), &json!("3")], "the first twin leaves the cursor behind them both");
+
+        let d = positional();
+        let grown = json!({ "values": [1, 2, 3] });
+        let counted = json!({ "count": 2, "since": NOW_MS });
+        assert_eq!(names(&d, &grown, &counted, NOW_MS + 1), names(&d, &grown, &counted, NOW_MS + 60_000));
+        // The array shrank to two rows and grew back: row 2 is a new row.
+        let recounted = json!({ "count": 2, "since": NOW_MS + 120_000 });
+        assert_ne!(names(&d, &grown, &counted, NOW_MS), names(&d, &grown, &recounted, NOW_MS));
+
+        // The same item read from another feed is another event.
+        let (fires, _) = delta_advance(&d, &[json!(1), json!(2), json!(3)], Some(&counted), NOW_MS).unwrap();
+        assert_ne!(Names::new("a", &d, None).of(&fires[0].0, &fires[0].1), Names::new("b", &d, None).of(&fires[0].0, &fires[0].1));
     }
 
     /// Field mode: strictly-above the stored cursor fires; the cursor

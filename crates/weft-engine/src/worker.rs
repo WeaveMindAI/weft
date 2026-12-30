@@ -42,7 +42,7 @@ use anyhow::{Context as _, Result};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 
 use weft_core::cancellation::CancellationFlag;
@@ -300,9 +300,9 @@ impl Worker {
         }
         self.stopping.cancel();
         let left = (cut.opened + cut.max_age).saturating_duration_since(tokio::time::Instant::now());
-        for (run_id, flag) in runs() {
+        for (run_id, driven) in runs() {
             if quiet.get(run_id).is_some_and(|how| !how.can_pause) {
-                Limit::LineCut { cut: cut.max_age, left }.end(flag, *run_id);
+                Limit::LineCut { cut: cut.max_age, left }.end(&driven.flag, *run_id);
             }
         }
         CutLook::Stopped
@@ -1231,12 +1231,10 @@ async fn fire_handler(State(state): State<ServerState>, headers: HeaderMap, Json
         .expect("a fire's answer builds")
 }
 
-/// Up, and how many runs it drives: what tells a platform that stops idle
-/// workers itself (a local install) that one with no call open is still at
-/// work.
-// SYNC: the health answer <-> crates/weft-platform-local/src/runner.rs (driving)
-async fn healthz(State(state): State<ServerState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "driving": state.worker.cancels.count() }))
+/// How many runs `worker` drives, and whether it is stopping: what weft
+/// hears when it asks a local worker how it is (`crate::ask_port`).
+fn at_work(worker: &Worker) -> (u64, bool) {
+    (worker.cancels.count() as u64, worker.stopping.is_cancelled())
 }
 
 // SYNC: the run call <-> weft_core::door_fire::RunDelivery, crates/weft-dispatcher/src/delivery.rs (run_on_worker)
@@ -1268,6 +1266,9 @@ pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config
     // The port first: a worker that cannot have it ends here, before it
     // takes anything on.
     let listener = crate::listen::bind(config.port).await?;
+    // A local project's front takes the project's own port once weft
+    // says so (`crate::front_port`).
+    let front_address = crate::front_port::FrontPort::address_from_env()?;
     let budget = crate::busy::Budget::of_cgroup();
     tracing::info!(target: "weft_engine::worker", ?budget, "this worker's memory budget");
     let memory = Arc::new(crate::busy::MemoryGuard::default());
@@ -1302,7 +1303,6 @@ pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config
     let own = Router::new()
         .route("/_weft/run/{run_id}", post(run_handler))
         .route("/_weft/fire", post(fire_handler))
-        .route("/_weft/healthz", get(healthz))
         .with_state(ServerState { worker: worker.clone(), weft_credential: WeftCredential::of(&config.secret) });
     let app = own.merge(crate::caller_conn::connection_router(crate::caller_conn::ConnServerState {
         door,
@@ -1325,12 +1325,17 @@ pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config
     stop_on_signal(&worker);
     keep_ahead_of_line_cut(&worker);
     let stopping = worker.stopping.clone();
-    crate::caller_conn::serve(
-        app.layer(axum::middleware::map_response(mark_worker_answer)),
-        listener,
-        async move { stopping.cancelled().await },
-    )
-    .await?;
+    let app = app.layer(axum::middleware::map_response(mark_worker_answer));
+    let front = front_address.map(|addr| crate::front_port::FrontPort::at(addr, app.clone(), worker.stopping.clone()));
+    // Open until this function returns: while the worker winds down, weft
+    // still hears that it is finishing its runs.
+    let answering = worker.clone();
+    let asked = crate::ask_port::Asked::new(Box::new(move || at_work(&answering)), front.clone());
+    let _asked = crate::ask_port::AskPort::open_from_env(&worker.clients.io, asked).await?;
+    crate::caller_conn::serve(app, listener, async move { stopping.cancelled().await }).await?;
+    if let Some(front) = &front {
+        front.drained().await;
+    }
     wind_down(&worker).await;
     Ok(())
 }
@@ -1397,10 +1402,12 @@ async fn overdue_after_grace(overdue: &tokio_util::sync::CancellationToken) {
 }
 
 /// Stop the worker once the platform says to. A run that cannot be
-/// suspended carries on until the platform ends the process.
+/// suspended carries on until the platform ends the process. Heard on the
+/// io thread, so a node that holds every other one does not keep the worker
+/// from being told.
 fn stop_on_signal(worker: &Worker) {
     let worker = worker.clone();
-    tokio::spawn(async move {
+    worker.clients.io.clone().spawn(async move {
         shutdown_signal().await;
         tracing::info!(target: "weft_engine::worker", "told to stop: every run that can be suspended is handed back once its running nodes end; the others carry on until the process goes");
         worker.stopping.cancel();
@@ -1756,10 +1763,14 @@ impl Worker {
         }
         let run_id = weft_core::door_fire::run_of_fire(fire.fire_id);
         // Taken now, in one step with the check: the same fire delivered
-        // twice at once starts one run.
-        let Some(registered) = self.cancels.claim(run_id) else {
-            return Ok((Fired::AlreadyBorn, None));
+        // twice at once starts one run. The second is told a run exists
+        // only when one does: the first may still park or fail.
+        let registered = match self.cancels.claim_arriving(run_id) {
+            Ok(registered) => registered,
+            Err(crate::line_watch::Claimed::Born) => return Ok((Fired::AlreadyBorn, None)),
+            Err(crate::line_watch::Claimed::Arriving) => return Ok((Fired::BeingTaken, None)),
         };
+        let born_mark = registered.born_mark();
         // An event waits for a run permit like a caller does; one that
         // waited as long as a caller may waits in its trigger's queue.
         let Ok(permit) = self.door.take_permit().await else {
@@ -1813,6 +1824,7 @@ impl Worker {
                 };
             }
         };
+        born_mark.born();
         // The run goes on its own, counted toward its entry until it ends.
         Ok((Fired::Started { run_id }, Some(self.drive_born(born, Some(slot)))))
     }
@@ -1836,8 +1848,8 @@ impl Worker {
         Ok(match parked {
             weft_broker_client::protocol::DoorParked::Parked => Fired::Parked { reason, on },
             weft_broker_client::protocol::DoorParked::QueueFull => {
-                tracing::warn!(target: "weft_engine::door", token = %fire.token, %reason, "a trigger's queue is full; a fire is dropped");
-                Fired::Dropped { reason: format!("{reason}, and the trigger's queue of waiting events is full") }
+                tracing::warn!(target: "weft_engine::door", token = %fire.token, %reason, "a fire had to wait and its trigger's queue is full; it is not taken");
+                Fired::QueueFull { reason }
             }
             weft_broker_client::protocol::DoorParked::Gone => Fired::Dropped { reason: "the trigger is gone".into() },
             weft_broker_client::protocol::DoorParked::TakesNoWork => Fired::Dropped { reason: "the trigger takes no work".into() },
@@ -2094,6 +2106,36 @@ mod tests {
         assert!(counts.iter().filter(|count| count.key != "dropped:t1").all(|count| count.reason.is_none()), "{counts:?}");
     }
 
+    /// A fire that has to wait while its trigger's queue is full is not
+    /// taken, and the worker says so: it is neither acknowledged as dealt
+    /// with nor counted as dropped, since whoever handed it over keeps it.
+    #[tokio::test]
+    async fn a_fire_that_must_wait_with_a_full_queue_is_answered_as_not_taken() {
+        let (worker, broker) = worker_firing(|broker, trigger| {
+            entry(trigger).standing.status = weft_core::projects::ProjectStatus::Inactive;
+            broker.queue_full.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let answer = fired(&worker, a_fire("t1")).await;
+        assert!(matches!(answer, weft_core::door_fire::Fired::QueueFull { .. }), "{answer:?}");
+        worker.door.tick(None, false).await.unwrap();
+        let ticks = broker.ticks.lock().unwrap();
+        let counts = &ticks.last().expect("a tick").counts;
+        assert!(counts.iter().all(|count| !count.key.starts_with("dropped:")), "{counts:?}");
+    }
+
+    /// The same event handed over while its first hand-over is still at
+    /// the door, with no run born yet, is told exactly that; once a run
+    /// stands behind it, that it is born.
+    #[tokio::test]
+    async fn an_event_handed_over_twice_is_called_born_only_once_a_run_is() {
+        let (worker, _) = worker_firing(|_, _| {});
+        let fire = a_fire("t1");
+        let first = worker.cancels.claim_arriving(weft_core::door_fire::run_of_fire(fire.fire_id)).expect("a fresh event");
+        assert_eq!(fired(&worker, fire.clone()).await, weft_core::door_fire::Fired::BeingTaken);
+        first.born_mark().born();
+        assert_eq!(fired(&worker, fire).await, weft_core::door_fire::Fired::AlreadyBorn);
+    }
+
     /// A fire for a trigger armed on another version of the program waits
     /// in the queue: the install hands it to the workers of that version.
     #[tokio::test]
@@ -2284,6 +2326,39 @@ mod tests {
         assert_eq!(woken.last().unwrap().vouch_until, None, "a run that moves: one lease length at a time again");
         assert!(!woken.last().unwrap().shortens, "which rings nothing: only a stop does");
         drop((waiting, quiet));
+    }
+
+    /// Weft hears how many runs a worker drives and that it was told to
+    /// stop, which is what keeps one finishing its runs from being taken
+    /// for idle. The word to stop is heard while nodes hold every thread
+    /// they run on.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_worker_told_to_stop_says_it_is_finishing_its_runs() {
+        let mut worker = worker_firing(|_, _| {}).0;
+        worker.clients.io = crate::context::io_runtime().unwrap();
+        let _run = worker.cancels.claim(uuid::Uuid::from_u128(1)).expect("a fresh run");
+        assert_eq!(at_work(&worker), (1, false));
+
+        // This test's one thread is the one the nodes run on: held from
+        // here to the end.
+        stop_on_signal(&worker);
+        let me = std::process::id().to_string();
+        let listening = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let caught = status.lines().find_map(|line| line.strip_prefix("SigCgt:")).unwrap().trim().to_string();
+            u64::from_str_radix(&caught, 16).unwrap() & (1 << (libc::SIGTERM - 1)) != 0
+        };
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let since = std::time::Instant::now();
+            while !what() {
+                assert!(since.elapsed() < std::time::Duration::from_secs(20), "the word to stop waited for the held thread");
+                std::thread::yield_now();
+            }
+        };
+        wait_for(&listening);
+        assert!(std::process::Command::new("kill").args(["-TERM", &me]).status().unwrap().success());
+        wait_for(&|| at_work(&worker) == (1, true));
     }
 
     /// A worker told to stop while its only run waits vouches for nothing

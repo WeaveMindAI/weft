@@ -369,8 +369,9 @@ pub trait Runner: Send + Sync {
 
     /// The address remembered for `target` is gone. A platform that
     /// remembers addresses to spare itself lookups forgets this one, so
-    /// the next `endpoint` asks the platform afresh. Platforms that
-    /// remember nothing ignore it.
+    /// the next `endpoint` asks the platform afresh; one that runs the
+    /// workers itself looks at the worker before the next call goes to
+    /// it. Platforms that remember nothing ignore it.
     fn forget_address(&self, target: &WorkerTarget) {
         let _ = target;
     }
@@ -379,11 +380,12 @@ pub trait Runner: Send + Sync {
     /// address, straight, with nothing of weft's in between: on a cloud,
     /// the project's service sends its traffic to `target`'s revision; on
     /// a machine, `target`'s worker publishes the project's `port` itself
-    /// and is kept running. Whatever served the address before stops (its
-    /// runs leave the way they do when the platform stops a worker), so a
-    /// caller arriving in that moment is refused and tries again.
-    /// Answers the address. A `port` another program holds is
-    /// [`PortTaken`], and nothing is started. Idempotent.
+    /// and is kept running. `target`'s worker is up before anything
+    /// moves; then whatever served the address before gives it up and
+    /// keeps its runs until they end, and it gets the address back if
+    /// `target` cannot take it. Answers the address, and never one
+    /// another version still holds: that is an error saying so. A `port`
+    /// a program that is not weft's holds is [`PortTaken`]. Idempotent.
     async fn front(&self, target: &WorkerTarget, port: Option<u16>) -> anyhow::Result<weft_core::projects::ProjectAddress>;
 
     /// `target` is what the project's workers run now: its image with the
@@ -416,6 +418,13 @@ pub trait Runner: Send + Sync {
     /// itself says is this install's (its label, its registry): what
     /// [`Runner::kill_workers`] removes, project by project.
     async fn held_workers(&self) -> anyhow::Result<Vec<HeldWorkers>>;
+
+    /// The project's workers whose nodes hold every thread and do not let
+    /// go, for `weft status` to say so. None on a platform that watches its
+    /// workers itself.
+    async fn stuck_workers(&self, _project: uuid::Uuid) -> anyhow::Result<Vec<weft_core::projects::StuckWorker>> {
+        Ok(Vec::new())
+    }
 
     /// Remove what the platform keeps for the project beside what runs
     /// (on a cloud, the account its workers and infra ran as).

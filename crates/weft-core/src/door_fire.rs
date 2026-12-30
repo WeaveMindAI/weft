@@ -85,6 +85,11 @@ pub enum Fired {
     Started { run_id: crate::RunId },
     /// Born already: the same event was handed over before.
     AlreadyBorn,
+    /// Another hand-over of the same event is at this worker's door now
+    /// and no run is born of it yet: it may still park or fail, so this
+    /// one says nothing of what became of the event. Whoever handed it
+    /// over keeps it and offers it again.
+    BeingTaken,
     /// Put in the trigger's queue (`parked_fire`) to run later, and
     /// what it waits on there ([`WaitsOn`]): the trigger is parked, its
     /// runs at once are all going, what the run reads is not ready, it is
@@ -96,9 +101,14 @@ pub enum Fired {
         #[serde(default)]
         on: WaitsOn,
     },
-    /// Not taken, and why: the trigger takes no work, the event is past
-    /// its per-minute limit, the signal is gone.
+    /// Not taken, and why: the trigger takes no work, the signal is gone.
+    /// Nothing brings the event back.
     Dropped { reason: String },
+    /// Not taken: the event had to wait (`reason`) and its trigger's
+    /// queue of waiting events is full. Whoever handed it over still has
+    /// it: a trigger that keeps its place stays at it and offers the
+    /// event again, a caller is told to come back.
+    QueueFull { reason: String },
     /// Not taken: the holder that picked the event up no longer holds the
     /// signal (another took it), which serves its own events.
     NotHeld,
@@ -275,6 +285,21 @@ where
     Ok(fired)
 }
 
+/// The id of the fire the event `name` makes of the signal `token`: the
+/// same each time that event is handed over, so the run it starts
+/// ([`run_of_fire`]) and its place in the trigger's queue are found again
+/// when whoever brings it brings it twice.
+pub fn fire_named(token: &str, name: &str) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+    /// Namespace of named events' ids: generated once and frozen.
+    const NAMED: uuid::Uuid = uuid::Uuid::from_u128(0x6f1d_2a77_93b4_4c0e_8a52_3e1f_9d0c_b7a4);
+    let mut h = Sha256::new();
+    h.update(token.as_bytes());
+    h.update(b"\0name\0");
+    h.update(name.as_bytes());
+    uuid::Uuid::new_v5(&NAMED, &h.finalize())
+}
+
 /// Namespace of the runs fires start: generated once and frozen.
 const FIRE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x9c4a_e6a4_0b3f_4e8e_a0f1_1d3d_9b2c_5a47);
 
@@ -304,8 +329,10 @@ mod wire_tests {
         for answer in [
             Fired::Started { run_id: uuid::Uuid::nil() },
             Fired::AlreadyBorn,
+            Fired::BeingTaken,
             Fired::Parked { reason: "parked".into(), on: WaitsOn::Instance },
             Fired::Dropped { reason: "gone".into() },
+            Fired::QueueFull { reason: "its trigger is parked".into() },
             Fired::NotHeld,
             Fired::Refused { reason: "too many".into(), retry_after_secs: 5 },
         ] {

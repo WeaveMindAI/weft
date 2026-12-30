@@ -11,7 +11,6 @@ use anyhow::Result;
 use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::{Form, Signal};
 
-use weft_core::signal::listener_protocol::{ProcessOutcome, ProcessTarget};
 use crate::registry::RegisteredSignal;
 
 use async_trait::async_trait;
@@ -39,17 +38,6 @@ impl KindHandler for FormHandler {
         })
     }
 
-
-    fn process_entry(
-        &self,
-        _sig: &RegisteredSignal,
-        payload: Value,
-    ) -> ProcessOutcome {
-        ProcessOutcome {
-            value: payload,
-            target: ProcessTarget::Entry,
-        }
-    }
 
     /// Nobody calls a form's address: the dispatcher hosts it and hands
     /// the link to whoever must answer. So what the node shows is what
@@ -164,6 +152,7 @@ mod tests {
                 auth_config: Value::Null,
             },
             serving: Default::default(),
+            room: Default::default(),
             gave_up: None,
         }
     }

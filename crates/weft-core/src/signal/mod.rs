@@ -87,7 +87,7 @@ pub use poll_endpoint::{CursorParam, DeltaMode, PageCursorIn, PollDelta, PollEnd
 #[cfg(feature = "runtime")]
 pub use socket_listen::{SocketFrame, SocketListen};
 #[cfg(feature = "runtime")]
-pub use stream_listen::{Framing, LengthCounts, ScriptStep, StreamListen, StreamReply};
+pub use stream_listen::{Framing, LengthCounts, ScriptStep, StreamListen, StreamPlace, StreamReply};
 #[cfg(feature = "runtime")]
 pub use live_connection::{
     Backpressure, DataType, ErrorMode, LiveConnectionConfig,
@@ -210,6 +210,7 @@ pub fn to_spec<K: Signal>(kind: K) -> SignalSpec {
         settings: crate::run_settings::RunSettings::default(),
         on_cancel: None,
         branch_of: None,
+        written_hosts: Vec::new(),
     }
 }
 

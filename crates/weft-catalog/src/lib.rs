@@ -352,6 +352,12 @@ pub trait SourceTree: Send + Sync {
     /// walk dedupes on it and refuses a symlink cycle by it
     /// (`guard_cycle`); the compiler names an included file by it.
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf>;
+
+    /// Whether `path` itself is a symlink. Only the disk has any: a
+    /// version's files and a map of them hold none.
+    fn is_link(&self, _path: &Path) -> bool {
+        false
+    }
 }
 
 /// What `path` is in `tree`, `None` when nothing is there: the one way a
@@ -401,6 +407,10 @@ impl SourceTree for DiskTree {
 
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
         fs::canonicalize(path)
+    }
+
+    fn is_link(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
     }
 }
 

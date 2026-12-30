@@ -1409,6 +1409,7 @@ mod tests {
             zone: "r-a".into(),
             network: "n".into(),
             subnet: "projects/p/regions/r/subnetworks/s".into(),
+            private_hosts: Vec::new(),
             artifact_registry: "a".into(),
             build_bucket: "b".into(),
             builder_service_account: "builder@p".into(),

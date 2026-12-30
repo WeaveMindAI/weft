@@ -21,6 +21,13 @@ changes, CI has not finished building the commit you just pulled, you passed
 `--debug` or `--from-source`, or the release has nothing for your kind of
 machine. The installer says which one it hit, then compiles what it could
 not download.
+
+Weft builds with the Rust version its checkout names (`rust-toolchain.toml`),
+which rustup downloads by itself the first time. When the runtime starts, it
+checks that `cargo` is there and is that version, and writes a warning in its
+log (`weft daemon logs`) if not. It still starts, because a project on the
+standard worker never compiles. A build that does need to compile is then
+refused, naming what is wrong and how to put it right.
 For which projects compile and which share the standard worker, go and read
 [the worker](../running/architecture.md#the-worker).
 
@@ -95,17 +102,28 @@ public address: closed
 is reachable from the internet, which is what you want until you need
 [a public address](../build/public-address.md).
 
-If it says `weft: unreachable at ...`, run `weft daemon logs` to see how the
-runtime's log ends (the line also names the log file), then run the install
-line again and read the last block it prints. If that block has scrolled away, every run writes the
+If it says `weft: unreachable at ...`, run `weft daemon start`. It starts the
+runtime as the installer left it and changes nothing, so it is safe to run
+whenever weft is down, after a crash say. If the runtime still does not come
+up, run `weft daemon logs` to see how its log ends (the line also names the
+log file), then run the install line again and read the last block it
+prints. If that block has scrolled away, every run writes the
 same thing to `~/.local/share/weft/setup-runs.log`.
 
-Two things that can go differently.
+Three things that can go differently.
 
 **If `weft` is not found**, the installer warned that its directory is not on
 your `PATH` and printed an `export PATH=...` line. Put that line in your
 shell's startup file (`~/.bashrc` for bash, `~/.zshrc` for zsh) and open a new
 terminal.
+
+**If the runtime refuses to start because it may not open enough files**, the
+machine caps how many files one program can have open, and a connection
+counts as one. When it starts, the runtime raises its own limit to 65536, or to the
+machine's cap when that is lower, and on Linux the service the installer
+writes asks for 65536 too. When the
+machine's own cap is lower than what the runtime needs, it stops and names
+the number it needs and the cap to raise (`ulimit -Hn` shows it).
 
 **If VS Code was closed, or `code` is not on your `PATH`**, the installer built
 the editor extension but could not install it, and printed the exact

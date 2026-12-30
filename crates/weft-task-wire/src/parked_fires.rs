@@ -11,7 +11,7 @@ use serde_json::Value;
 /// run (`crate::runs::run_payload`): the dispatcher's drain wakes on it,
 /// and the broker pushes the second down the line of the run's worker,
 /// which then reads the run's answers.
-// SYNC: PARKED_FIRE_CHANNEL <-> 'weft_parked_fire' in parked_fire_notify (GROUP below), weft_broker_client::line::LINE_CHANNELS, crates/weft-broker/src/line.rs (audience)
+// SYNC: PARKED_FIRE_CHANNEL <-> 'weft_parked_fire' in parked_fire_notify (weft_task_store::parked_fires::GROUP), weft_broker_client::line::LINE_CHANNELS, crates/weft-broker/src/line.rs (audience)
 pub const PARKED_FIRE_CHANNEL: &str = "weft_parked_fire";
 
 pub use weft_core::door_fire::{UnclockedWait, WaitsOn};
@@ -136,7 +136,7 @@ pub struct Waiting {
     /// over again (a drain retried after a crash, a park that raced its
     /// own start) is born once.
     pub fire_id: uuid::Uuid,
-    /// What the trigger wakes with, already processed by its kind.
+    /// What the trigger wakes with.
     pub payload: Value,
     /// Who sent it, for a trigger somebody outside calls
     /// (`weft_core::door_fire::DoorFire::caller`): what its per-caller
@@ -200,7 +200,8 @@ fn now_unix() -> i64 {
 
 /// An event that could not become a run now, as it waits: it waited for
 /// room `attempts` times before, and now waits on `on` for `reason`
-/// ([`Turn::next`]).
+/// ([`Turn::next`]). A wait no clock brings is said here and not written
+/// by the park (`weft_task_store::parked_fires::park`).
 pub fn waiting(fire_id: uuid::Uuid, payload: Value, caller: Option<String>, attempts: u32, on: WaitsOn, reason: &str) -> Waiting {
     let Turn { attempts, not_before, waits_for, failures } = Turn::next(attempts, 0, on, reason, now_unix());
     Waiting { fire_id, payload, caller, attempts, not_before, waits_for, failures, skipped: false }

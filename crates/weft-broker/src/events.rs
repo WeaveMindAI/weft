@@ -22,6 +22,8 @@ use serde_json::Value;
 
 use weft_core::access::events::{check_jwks_url, read_path, EventsSpec, Handshake, VerifyKind};
 use weft_core::access::spec::lookup_path;
+use weft_core::instance::InstanceId;
+use weft_core::outside::services::{for_owner, for_visitor, Outside};
 use weft_core::access::verify::{
     bearer_token, check_identity_claims, verify_push, IdentityClaims, SignedPush, VerifyError, VerifySecrets,
 };
@@ -477,6 +479,7 @@ async fn verify_and_route(
         lookup_path(&outer, &webhook.event_path).cloned().unwrap_or(Value::Null)
     };
     let named_event = topic.named_event(&event, &req.headers).map_err(|e| refused(&req.service, VerifyError::from(e)))?;
+    let event_id = webhook.event_id(&outer, &req.headers).map_err(|e| refused(&req.service, VerifyError::from(e)))?;
 
     // Routing follows the recipe's OWN declaration, never the
     // verification scheme: `routeBy` is the one switch (validation
@@ -499,6 +502,7 @@ async fn verify_and_route(
                 named_event,
                 targets: Vec::new(),
                 signal_token: Some(sub.signal_token),
+                event_id,
             }))
         }
         weft_core::access::events::RouteBy::Account => {
@@ -528,7 +532,7 @@ async fn verify_and_route(
                 .into_iter()
                 .map(|t| EventTargetWire { access_id: t.id.to_string(), tenant_id: t.tenant_id })
                 .collect();
-            Ok(Json(EventVerdict::Deliver { named_event, targets, signal_token: None }))
+            Ok(Json(EventVerdict::Deliver { named_event, targets, signal_token: None, event_id }))
         }
     }
 }
@@ -620,12 +624,13 @@ fn decoded_body(
 
 /// Visit a subscription-confirmation URL (the queue-relay handshake
 /// that hands a URL to GET). Refuses anything that is not https; the
-/// request itself carries nothing.
+/// request itself carries nothing. The push names the address, so it is
+/// called as a visitor's would be.
 async fn confirm_callback_url(url: &str) -> anyhow::Result<()> {
     if !url.starts_with("https://") {
         anyhow::bail!("a confirmation URL must be https, got '{url}'");
     }
-    let resp = weft_core::access::client::base_client().get(url).send().await?;
+    let resp = for_visitor().client().get(url).send().await?;
     if !resp.status().is_success() {
         anyhow::bail!("the confirmation URL answered {}", resp.status());
     }
@@ -682,8 +687,11 @@ const JWKS_REFETCH_FLOOR: Duration = Duration::from_secs(60);
 /// fails its own tokens after this, and holds nobody else's.
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The keys every identity-token check of this process reads.
-static JWKS: std::sync::LazyLock<JwksCache> = std::sync::LazyLock::new(|| JwksCache::new(JWKS_FETCH_TIMEOUT));
+/// The keys every identity-token check of this process reads, apart by
+/// whom they are fetched for: an address may answer one and not the
+/// other.
+static OWNERS_JWKS: std::sync::LazyLock<JwksCache> = std::sync::LazyLock::new(|| JwksCache::new(for_owner(), JWKS_FETCH_TIMEOUT));
+static VISITORS_JWKS: std::sync::LazyLock<JwksCache> = std::sync::LazyLock::new(|| JwksCache::new(for_visitor(), JWKS_FETCH_TIMEOUT));
 
 /// The issuers' published keys, kept per JWKS address, and fetched again
 /// as [`last_fetch_answers`] says.
@@ -695,6 +703,8 @@ static JWKS: std::sync::LazyLock<JwksCache> = std::sync::LazyLock::new(|| JwksCa
 /// answers stalls only the tokens that name it.
 struct JwksCache {
     by_url: std::sync::Mutex<HashMap<String, Arc<UrlKeys>>>,
+    /// Whom the keys are fetched for.
+    outside: &'static Outside,
     fetch_timeout: Duration,
 }
 
@@ -736,8 +746,8 @@ impl UrlKeys {
 impl JwksCache {
     /// A cache whose every fetch, start to finish, ends within
     /// `fetch_timeout`.
-    fn new(fetch_timeout: Duration) -> Self {
-        Self { by_url: Default::default(), fetch_timeout }
+    fn new(outside: &'static Outside, fetch_timeout: Duration) -> Self {
+        Self { by_url: Default::default(), outside, fetch_timeout }
     }
 
     /// The keys published at `url`, for a token naming the key `kid`.
@@ -758,13 +768,19 @@ impl JwksCache {
     }
 
     async fn fetch(&self, url: &str) -> Result<JwkSet, String> {
-        let failed = |e: reqwest::Error| format!("{:#}", anyhow::Error::from(e));
-        let resp = weft_core::access::client::base_client().get(url).timeout(self.fetch_timeout).send().await.map_err(failed)?;
+        let resp = self
+            .outside
+            .client()
+            .get(url)
+            .timeout(self.fetch_timeout)
+            .send()
+            .await
+            .map_err(|e| format!("{:#}", anyhow::Error::from(e)))?;
         let status = resp.status();
         if !status.is_success() {
             return Err(format!("{url} answered {status}"));
         }
-        resp.json::<JwkSet>().await.map_err(|e| format!("{url} answered no key set: {}", failed(e)))
+        resp.json::<JwkSet>().await.map_err(|e| format!("{url} answered no key set: {:#}", anyhow::Error::from(e)))
     }
 }
 
@@ -781,18 +797,20 @@ async fn verify_identity_token(
     let mut validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
     validation.set_audience(audiences);
     validation.set_issuer(issuers);
-    decode_jwt(token, &validation, jwks_url).await
+    decode_jwt(token, &validation, jwks_url, None).await
 }
 
 /// Decode and verify one JWT against the keys published at `jwks_url`
 /// (the key named by the token's `kid`), under `validation`. The one
 /// signature-plus-keys step both the push path (`verify_identity_token`)
 /// and the caller path (`caller_auth`) share; what each demands of the
-/// claims is theirs.
+/// claims is theirs. `connected_by` is the instance whose connection names
+/// the address, `None` when the owner's does.
 pub(crate) async fn decode_jwt<T: serde::de::DeserializeOwned>(
     token: &str,
     validation: &weft_jwt::Validation,
     jwks_url: &str,
+    connected_by: Option<&InstanceId>,
 ) -> Result<T, VerifyError> {
     // Checked here, on the address about to be fetched: a gated route's
     // comes off its connection's stored values, unknown until now.
@@ -802,7 +820,8 @@ pub(crate) async fn decode_jwt<T: serde::de::DeserializeOwned>(
     let kid = header
         .kid
         .ok_or_else(|| VerifyError::BadIdentityToken("no key id".into()))?;
-    let jwks = JWKS
+    let keys_of = if connected_by.is_some() { &VISITORS_JWKS } else { &OWNERS_JWKS };
+    let jwks = keys_of
         .keys(jwks_url, &kid)
         .await
         .map_err(|why| VerifyError::BadIdentityToken(format!("key fetch failed: {why}")))?;
@@ -887,7 +906,7 @@ mod tests {
         runs: 8,
         worker_threads: 4,
         async fn body() {
-            let cache = Arc::new(JwksCache::new(Duration::from_secs(2)));
+            let cache = Arc::new(JwksCache::new(for_owner(), Duration::from_secs(2)));
             let silent = silent_server().await;
             let answering = answering_server().await;
             let stalled: Vec<_> = (0..3)
@@ -931,7 +950,7 @@ mod tests {
     #[tokio::test]
     async fn a_failing_key_address_is_fetched_once_within_the_floor() {
         let (url, hits) = failing_server().await;
-        let cache = JwksCache::new(Duration::from_secs(5));
+        let cache = JwksCache::new(for_owner(), Duration::from_secs(5));
         for kid in ["k", "k", "other"] {
             let err = cache.keys(&url, kid).await.unwrap_err();
             assert!(err.contains("500"), "{err}");
@@ -939,12 +958,46 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// Signing keys and a push's confirmation address are fetched only
+    /// from addresses weft's services may call.
+    #[tokio::test]
+    async fn keys_and_confirmations_go_only_where_services_may_call() {
+        let url = "https://169.254.0.1/x";
+        let keys = JwksCache::new(for_owner(), Duration::from_secs(5)).keys(url, "k").await.unwrap_err();
+        let confirmed = format!("{:#}", confirm_callback_url(url).await.unwrap_err());
+        for why in [keys, confirmed] {
+            assert!(why.contains("weft did not call '169.254.0.1:443'"), "{why}");
+        }
+    }
+
+    /// On a cloud install, keys at a private address are fetched for the
+    /// owner's connection and not for an instance's, neither answering for
+    /// the other, and a push's confirmation address is a visitor's.
+    #[tokio::test]
+    async fn a_cloud_fetches_private_keys_for_its_owner_alone() {
+        weft_core::outside::services::set_rules(weft_core::outside::services::Rules::Cloud { private_hosts: Vec::new() });
+        // Nothing listens there: an address that is called says so.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("https://{}/jwks.json", closed.local_addr().unwrap());
+        // Unsigned: only its header is read before the keys are fetched.
+        let token = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.e30.AA";
+        let validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
+        let instance: InstanceId = "user-42".parse().unwrap();
+        for (connected_by, refused) in [(Some(&instance), true), (None, false), (Some(&instance), true)] {
+            let why = decode_jwt::<Value>(token, &validation, &url, connected_by).await.unwrap_err().to_string();
+            assert!(why.contains("key fetch failed"), "{why}");
+            assert_eq!(why.contains("weft did not call"), refused, "{why}");
+        }
+        assert!(format!("{:#}", confirm_callback_url(&url).await.unwrap_err()).contains("weft did not call"));
+    }
+
     /// Signing keys come over https only, checked on the address about
     /// to be fetched, before anything of the token is read.
     #[tokio::test]
     async fn an_http_key_address_is_refused_before_any_fetch() {
         let validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
-        let err = decode_jwt::<Value>("not.a.token", &validation, "http://issuer.example/jwks.json").await.unwrap_err();
+        let err = decode_jwt::<Value>("not.a.token", &validation, "http://issuer.example/jwks.json", None).await.unwrap_err();
         assert!(matches!(err, VerifyError::UnusableKeyAddress(_)), "{err}");
     }
 

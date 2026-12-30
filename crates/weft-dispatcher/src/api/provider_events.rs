@@ -17,11 +17,25 @@
 //! names a kind, and a new sort of push-fed trigger is listener code
 //! only.
 //!
-//! Delivery is at-least-once: the 200 goes out only after every
-//! matched fire is handed to the durable side, so a crash before the
-//! answer makes the provider retry and re-fire. The listener's filter
-//! pass and the fire handling itself are where a retried delivery is a
-//! no-op or a user-visible re-run; no content dedup runs here.
+//! Delivery is at-least-once: the 200 goes out only once every matched
+//! fire is with its trigger (a run, or a place in its queue), and a push
+//! some trigger could not take is answered 5xx so the provider sends it
+//! again. The triggers are offered the push all at once, so one that is
+//! slow or cannot take it holds back none of the others, and no worker is
+//! waited for past [`PUSH_ANSWER_WITHIN`] of the push arriving: an
+//! offer its worker has not settled by then puts the event in its
+//! trigger's queue and goes on from there
+//! (`crate::api::signal::fire_named_signal_by`). That bounds the workers,
+//! which are what takes long (one asleep takes many seconds to start).
+//! The steps around them are not bounded by it and take what they take,
+//! normally milliseconds: the broker's check of the
+//! push, the listener's match, each trigger's gate read, the queue write,
+//! and an answer to a waiting run. A push sent again is the same
+//! event: each fire is named after the push and its signal
+//! ([`push_name`]), so the triggers that took it the first time recognize
+//! it (a durable trigger starts no second run; a fast one only knows a
+//! run still going on the same copy of its worker) and only the ones that
+//! did not take it start one.
 
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -42,6 +56,64 @@ struct MatchedSignal {
     payload: Value,
 }
 
+/// How long after a push arrived the workers of the triggers it feeds
+/// are waited for at the longest, whatever they are doing (asleep,
+/// starting, busy): past it, an event not settled goes in its queue and
+/// the provider is answered. Providers give up on a push quickly and send
+/// it again (Slack after 3 seconds), and stop sending to an address that
+/// keeps answering late, so this stays under the shortest of them with
+/// room for the queue write and the way back. It counts from the arrival:
+/// the broker's check and the match come out of the same seconds, and if
+/// they alone pass it, every event goes in its queue at once. They are not
+/// cut short by it: a push whose check or match is slow is answered late,
+/// which a provider treats as a push to send again.
+const PUSH_ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// For how long two pushes that carry no id of their own and say exactly
+/// the same count as one event. A provider that sends a push again does
+/// it within minutes of a failed answer, so the first retries fall in the
+/// window; two pushes further apart that truly say the same are two
+/// events. The window is a fixed slice of the clock, so a retry that
+/// crosses its edge is a new event too.
+const SAME_PUSH_WINDOW_SECS: i64 = 300;
+
+/// The name of the event one push is, the same when the provider sends it
+/// again. With `event_id`, the provider's own id for it (the service's
+/// `eventId`), nothing else is read. Without one, the push is told by what
+/// it says (its body, and the named fields, which carry what it says in
+/// its headers), within [`SAME_PUSH_WINDOW_SECS`] of the clock `now`.
+fn push_name(service: &str, topic: &str, event_id: Option<&str>, body: &[u8], named_event: &Value, now: i64) -> String {
+    match event_id {
+        Some(id) => format!("push:{service}/{topic}:id:{id}"),
+        None => {
+            let mut says = body.to_vec();
+            says.push(0);
+            says.extend_from_slice(named_event.to_string().as_bytes());
+            let says = weft_core::project::hash::sha256_hex(&says);
+            format!("push:{service}/{topic}:says:{says}:{}", now.div_euclid(SAME_PUSH_WINDOW_SECS))
+        }
+    }
+}
+
+/// Offer a push to each signal it feeds, all of them at the same time,
+/// and answer the failures: none waits for another, and none is left out
+/// for what became of another.
+async fn offer_each<T, F, Fut>(matched: Vec<T>, offer: F) -> Vec<(StatusCode, String)>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = Result<(), (StatusCode, String)>>,
+{
+    futures::future::join_all(matched.into_iter().map(offer)).await.into_iter().filter_map(Result::err).collect()
+}
+
+/// What a provider is told of a push some of its triggers did not take:
+/// the first failure's status (they are all 5xx), and each one's reason.
+fn not_taken(matched: usize, failed: &[(StatusCode, String)]) -> Option<(StatusCode, String)> {
+    let (status, _) = failed.first()?;
+    let reasons: Vec<&str> = failed.iter().map(|(_, why)| why.as_str()).collect();
+    Some((*status, format!("{} of the {matched} triggers this event feeds did not take it ({}); send it again", failed.len(), reasons.join("; "))))
+}
+
 /// POST /events/{service}/{topic}: accept one provider push.
 pub async fn receive_event(
     State(state): State<DispatcherState>,
@@ -50,6 +122,7 @@ pub async fn receive_event(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let answer_by = tokio::time::Instant::now() + weft_core::time_scale::scaled(PUSH_ANSWER_WITHIN);
     // The path segments ride into SQL and log lines; hold them to the
     // service charset before anything else.
     if !weft_core::node::is_valid_provider_name(&service)
@@ -91,7 +164,7 @@ pub async fn receive_event(
             );
             StatusCode::OK.into_response()
         }
-        EventVerdict::Deliver { named_event, targets, signal_token } => {
+        EventVerdict::Deliver { named_event, targets, signal_token, event_id } => {
             let matched = match match_signals(
                 &state,
                 &service,
@@ -113,20 +186,23 @@ pub async fn receive_event(
                         .into_response();
                 }
             };
-            // The fires run BEFORE the 200: the provider is told
-            // "delivered" only once every matched fire is on the
-            // durable side (dispatched, or parked on its signal
-            // row). An infrastructure failure answers 5xx so the
-            // provider's retry redelivers; a lifecycle refusal (a
-            // wiped project's 410) is a final answer a retry cannot
-            // change, so it stays inside the 200.
-            for m in matched {
-                if let Err(status) = dispatch_one(&state, m).await {
-                    return (status, "event fire failed; retry expected".to_string())
-                        .into_response();
-                }
+            // The provider is told "delivered" only once every matched
+            // fire is on the durable side (a run, or a place in its
+            // trigger's queue), and by `answer_by` whatever the workers
+            // do. Every one is tried, at the same time: a trigger that
+            // cannot take the push (its queue is full) is no reason to
+            // keep it from the others. Any such failure answers
+            // 5xx, saying why, so the provider sends the push again; the
+            // triggers that took it recognize it by its name then. A
+            // lifecycle refusal (a wiped project's 410) is a final answer
+            // a retry cannot change, so it stays inside the 200.
+            let name = push_name(&service, &topic, event_id.as_deref(), &body, &named_event, crate::lease::now_unix());
+            let count = matched.len();
+            let failed = offer_each(matched, |m| dispatch_one(&state, m, &name, answer_by)).await;
+            match not_taken(count, &failed) {
+                Some(answer) => answer.into_response(),
+                None => StatusCode::OK.into_response(),
             }
-            StatusCode::OK.into_response()
         }
     }
 }
@@ -233,10 +309,13 @@ async fn match_signals(
 /// Push one fire through the shared lifecycle gate (park / refuse /
 /// dispatch). A lifecycle refusal (4xx: the project is wiped, the
 /// token gone) is a final answer, logged and absorbed; an
-/// infrastructure failure (5xx) bubbles as `Err` so the receive
-/// handler answers 5xx and the provider redelivers.
-async fn dispatch_one(state: &DispatcherState, m: MatchedSignal) -> Result<(), StatusCode> {
-    match crate::api::signal::fire_registered_signal(state, &m.token, m.payload).await {
+/// infrastructure failure (5xx) bubbles as `Err` with its reason, so the
+/// receive handler answers 5xx and the provider redelivers. The fire is
+/// the event `name` for this signal, under the same id each time the push
+/// comes.
+async fn dispatch_one(state: &DispatcherState, m: MatchedSignal, name: &str, answer_by: tokio::time::Instant) -> Result<(), (StatusCode, String)> {
+    let fire_id = weft_core::door_fire::fire_named(&m.token, name);
+    match crate::api::signal::fire_named_signal_by(state, &m.token, m.payload, fire_id, answer_by).await {
         Ok(status) => {
             tracing::debug!(
                 target: "weft_dispatcher::provider_events",
@@ -251,7 +330,7 @@ async fn dispatch_one(state: &DispatcherState, m: MatchedSignal) -> Result<(), S
                 token = %m.token, status = %status.as_u16(), %msg,
                 "event fire failed"
             );
-            Err(status)
+            Err((status, msg))
         }
         Err((status, msg)) => {
             tracing::warn!(
@@ -261,6 +340,94 @@ async fn dispatch_one(state: &DispatcherState, m: MatchedSignal) -> Result<(), S
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod push_identity {
+    use super::*;
+    use serde_json::json;
+
+    /// A push sent again is the same event for each signal it feeds, and
+    /// another event for every other signal; a push with an id of its own
+    /// is told by that id alone, and one without by what it says, for a
+    /// while.
+    #[test]
+    fn a_push_sent_again_makes_the_same_fire_of_each_signal() {
+        let fire = |token: &str, name: &str| weft_core::door_fire::fire_named(token, name);
+        let named = |id: Option<&str>, body: &[u8], now: i64| push_name("slack", "messages", id, body, &json!({ "text": "hi" }), now);
+        let now = 1_700_000_100;
+
+        // The provider's id: the body, its length and the hour do not matter.
+        let first = named(Some("Ev1"), b"{\"retry\":0}", now);
+        assert_eq!(first, named(Some("Ev1"), b"{\"retry\":1,\"reason\":\"timeout\"}", now + 86_400));
+        assert_ne!(first, named(Some("Ev2"), b"{\"retry\":0}", now));
+        assert_eq!(fire("sig-a", &first), fire("sig-a", &first));
+        assert_ne!(fire("sig-a", &first), fire("sig-b", &first), "each signal it feeds gets a fire of its own");
+        assert_ne!(first, push_name("slack", "reactions", Some("Ev1"), b"", &json!({}), now), "another topic's ids are its own");
+
+        // No id: the same words within the window are one event, and two
+        // events past it, or when anything they say differs.
+        let window = now - now.rem_euclid(SAME_PUSH_WINDOW_SECS);
+        let said = named(None, b"{\"a\":1}", window);
+        assert_eq!(said, named(None, b"{\"a\":1}", window + SAME_PUSH_WINDOW_SECS - 1));
+        assert_ne!(said, named(None, b"{\"a\":1}", window + SAME_PUSH_WINDOW_SECS), "the same words later are a new event");
+        assert_ne!(said, named(None, b"{\"a\":2}", window));
+        // A push that says everything in its headers has an empty body:
+        // the named fields tell two of them apart.
+        let headers_only = |number: u64| push_name("google", "drive_changes", None, b"", &json!({ "messageNumber": number }), window);
+        assert_ne!(headers_only(7), headers_only(8));
+    }
+
+    /// The triggers a push feeds are offered it at the same time: one
+    /// whose worker takes half a minute to say what became of it does not
+    /// make the ones offered after it wait, where each used to wait for
+    /// the one before.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_trigger_holds_back_none_of_the_others() {
+        let began = tokio::time::Instant::now();
+        let settled = std::sync::Mutex::new(Vec::new());
+        let failed = offer_each(vec![("slow", 30), ("fast", 0), ("later", 1)], |(token, secs)| {
+            let settled = &settled;
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                settled.lock().unwrap().push((token, began.elapsed().as_secs()));
+                Ok(())
+            }
+        })
+        .await;
+        assert!(failed.is_empty());
+        assert_eq!(*settled.lock().unwrap(), [("fast", 0), ("later", 1), ("slow", 30)], "each settles in its own time");
+    }
+
+    /// A trigger that cannot take a push keeps it from none of the
+    /// others: A, B and C are all offered it though B's queue is full.
+    #[tokio::test]
+    async fn a_trigger_that_cannot_take_a_push_holds_back_none_of_the_others() {
+        let offered = std::sync::Mutex::new(Vec::new());
+        let failed = offer_each(vec!["a", "b", "c"], |token| {
+            offered.lock().unwrap().push(token);
+            async move {
+                match token {
+                    "b" => Err((StatusCode::SERVICE_UNAVAILABLE, "b's queue is full".to_string())),
+                    _ => Ok(()),
+                }
+            }
+        })
+        .await;
+        assert_eq!(*offered.lock().unwrap(), ["a", "b", "c"]);
+        assert_eq!(failed, [(StatusCode::SERVICE_UNAVAILABLE, "b's queue is full".to_string())]);
+    }
+
+    /// The provider is answered with every reason a trigger did not take
+    /// its push, and 200 when they all did.
+    #[test]
+    fn a_push_not_taken_everywhere_says_by_how_many_and_why() {
+        assert_eq!(not_taken(3, &[]), None);
+        let full = (StatusCode::SERVICE_UNAVAILABLE, "the event was not taken: its trigger's queue of waiting events is full".to_string());
+        let (status, said) = not_taken(3, &[full]).unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(said.starts_with("1 of the 3 triggers this event feeds did not take it") && said.contains("queue of waiting events is full") && said.ends_with("send it again"), "{said}");
     }
 }
 

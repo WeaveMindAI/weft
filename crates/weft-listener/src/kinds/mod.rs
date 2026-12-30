@@ -20,23 +20,21 @@
 //! inventory at startup; no central match, no enum.
 //!
 //! Top-level helpers in this file (`prepare_signal`, `bring_up`,
-//! `process`, `wake`, etc.) look up the kind by tag and
+//! `wake`, etc.) look up the kind by tag and
 //! delegate. They never know about specific kinds.
 //!
 //! Conventions enforced by the dispatch helpers below:
-//!   - Fires a kind raises itself (a timer's tick, an SSE event) are
-//!     processed here, in the listener: `fire_sink` calls
-//!     [`process_in`], which runs an entry's event through the kind's
-//!     `process_entry`; the sink then hands it straight to its project's
-//!     worker door, or parks it in its trigger's queue when that worker
-//!     cannot be reached. Only an answer to a waiting run goes out as a
-//!     `FireSignal` task. The dispatcher calls `/process` for an event
-//!     that reaches it instead: a call at a public entry's own path or at
-//!     `/signal/{token}`, a provider's push at `/events/...`, a wait
-//!     woken by hand.
-//!   - Resume signals (`is_resume = true`) always route to
-//!     `ProcessTarget::Resume`; the kind's `process` impl is only
-//!     consulted for entry-mode (`is_resume = false`).
+//!   - A fire a kind raises itself (a timer's tick, an SSE event) goes
+//!     through `fire_sink`, which hands an entry's event straight to its
+//!     project's worker door, or parks it in its trigger's queue when
+//!     that worker cannot be reached. Only an answer to a waiting run
+//!     goes out as a `FireSignal` task. An event that reaches the
+//!     dispatcher instead (a call at `/signal/{token}`, a provider's push
+//!     at `/events/...`, a wait woken by hand) is routed there, from the
+//!     signal's row.
+//!   - What an event is comes from the signal's row alone: one of a
+//!     run's wait (`is_resume`) answers that run, any other starts a run.
+//!     No kind is asked.
 
 pub mod event_source;
 pub mod folder_watch;
@@ -62,7 +60,7 @@ use parking_lot::Mutex;
 
 use crate::config::ListenerConfig;
 use crate::event_context::FireContext;
-use weft_core::signal::listener_protocol::{MatchedPush, PriorRow, ProcessOutcome, ProcessTarget, PushEvent, StartMode};
+use weft_core::signal::listener_protocol::{MatchedPush, PriorRow, PushEvent, StartMode};
 use crate::registry::{RegisteredSignal, Registrations, ServingState, TaskGuard, Transport};
 
 /// Everything a kind's work on one signal runs with, bundled: the
@@ -86,6 +84,10 @@ pub struct SpawnCtx {
     /// Told each time the serving state changes, so a holder says it
     /// (`crate::hold`): the row is where another process reads it.
     pub said: Arc<tokio::sync::Notify>,
+    /// Where a task that holds a connection says its source waits for
+    /// room in its trigger's queue, and hears there is some
+    /// ([`crate::registry::RoomWait`]).
+    pub room: Arc<crate::registry::RoomWait>,
     /// The credentials this process connects with, as the broker last said.
     pub reach: Arc<crate::reach::Reach>,
     /// Where a kind that reads several signals' events off one connection
@@ -236,8 +238,11 @@ pub trait KindHandler: Send + Sync {
     /// moment through [`FireContext::claim_kind_state`] before acting (so
     /// of two copies woken for it, one acts), fires through `ctx.fire`,
     /// and answers the state it now stands at (for its next wake), or
-    /// `None` when another copy claimed this moment first: that copy set
-    /// the next wake from the state it wrote, so this one sets none.
+    /// `None` when another copy claimed this moment first, or the signal
+    /// is gone. The caller then reads the row and sets the next wake from
+    /// what it says ([`wake`]): the copy that won set one too, under the
+    /// same name, unless a wake already stood under that name carrying an
+    /// older row, and that one loses its claim in turn.
     async fn on_wake(&self, _spec: &SignalSpec, _woken: Woken, _ctx: SpawnCtx) -> Result<Option<Woke>> {
         anyhow::bail!("the '{}' kind does not wake", self.tag())
     }
@@ -335,15 +340,6 @@ pub trait KindHandler: Send + Sync {
         Ok(None)
     }
 
-    /// Decide how a fire's payload routes for an entry-mode signal.
-    /// `is_resume` signals never reach this method: top-level
-    /// `process` short-circuits to `ProcessTarget::Resume` first.
-    fn process_entry(
-        &self,
-        sig: &RegisteredSignal,
-        payload: Value,
-    ) -> ProcessOutcome;
-
     /// What this signal wakes with when a PERSON wakes it by hand
     /// (`weft wake`), instead of waiting for whatever it waits for.
     ///
@@ -360,6 +356,18 @@ pub trait KindHandler: Send + Sync {
     /// one without owning it by accident.
     fn wake_by_hand(&self) -> Option<Value> {
         None
+    }
+
+    /// Whether a signal of this kind that wakes ([`BetweenFires::Wakes`])
+    /// is woken at once when its trigger's queue, which had been full,
+    /// has room again ([`room_made`]). `true` only for a kind that keeps
+    /// its place in its source and offers again what found no room (a
+    /// polled feed): woken now, it asks for it without waiting for its
+    /// next moment. A kind whose event is gone once refused (a timer's
+    /// tick, a provider's push, which the provider sends again) has
+    /// nothing to ask for and stays as it is.
+    fn wakes_when_room_is_made(&self) -> bool {
+        false
     }
 
     /// Does this verified provider push address this signal, and what
@@ -477,6 +485,9 @@ pub struct Prepared {
     /// Whether the signal keeps a connection open between fires, so a
     /// holder holds it.
     pub holds: bool,
+    /// Whether, while no holder has it, it is woken when its queue that
+    /// had been full gets room ([`KindHandler::wakes_when_room_is_made`]).
+    pub wakes_for_room: bool,
 }
 
 /// Compute a new signal's row: its routing, its starting kind state, its
@@ -542,10 +553,11 @@ pub async fn prepare_signal(
         kind_state: Some(kind_state.clone()),
         routing: routing.clone(),
         serving: Arc::default(),
+        room: Arc::default(),
         gave_up: None,
     };
     let rendered = handler.render(&token, &signal)?;
-    Ok(Prepared { routing, kind_state, rendered, holds })
+    Ok(Prepared { routing, kind_state, rendered, holds, wakes_for_room: handler.wakes_when_room_is_made() })
 }
 
 /// Whether the signal `identity` could be registered and come up on this
@@ -667,6 +679,7 @@ pub async fn bring_up(state: &crate::ListenerState, row: weft_broker_client::pro
             // lost the row (to another holder, or to a registration that no
             // longer holds) delivers nothing from then on.
             ctx.fire = ctx.fire.held_by(state.config.replica.clone());
+            let room = ctx.room.clone();
             let stored = RowState { state: row.kind_state.clone(), seq: row.kind_state_seq };
             let Some(task) = handler.spawn_task(&spec, stored, ctx).await? else {
                 anyhow::bail!(
@@ -688,6 +701,7 @@ pub async fn bring_up(state: &crate::ListenerState, row: weft_broker_client::pro
                     kind_state: None,
                     routing,
                     serving,
+                    room,
                     gave_up: None,
                 },
             );
@@ -807,6 +821,7 @@ pub async fn unregister(
                 auth_config: Value::Null,
             },
             serving: Arc::default(),
+            room: Arc::default(),
             gave_up: None,
         };
         let broker = state.events_broker.clone();
@@ -1024,6 +1039,7 @@ fn spawn_ctx(
         fresh,
         serving,
         said: state.holding.changed.clone(),
+        room: Arc::default(),
         reach: state.reach.clone(),
         queues: state.queues.clone(),
     }
@@ -1192,6 +1208,33 @@ impl std::fmt::Display for ForGood {
 }
 
 impl std::error::Error for ForGood {}
+
+/// What a registration again starts from, for a kind that keeps a place
+/// ([`KindHandler::carry`]): the place `read` off the row it replaces, or
+/// `fresh` (what the kind starts from with nothing kept) when that place
+/// cannot be read, said in the log. A place that cannot be read never
+/// refuses the registration, and never stops a trigger that is running
+/// either ([`lost_place`]). What happened since the place was kept is
+/// then not told from what was there before, as at a first registration.
+pub(crate) fn carried_or_fresh(kind: &str, read: Result<Value>, fresh: Value) -> Value {
+    read.unwrap_or_else(|e| {
+        tracing::warn!(target: "weft_listener::kinds", %kind, error = %format!("{e:#}"), "the place this trigger kept cannot be read; it starts from where its source stands now");
+        fresh
+    })
+}
+
+/// What a trigger says it may have missed
+/// ([`crate::event_context::FireContext::may_have_missed`]) when the place
+/// it kept (in `source`: its stream, its feed, its folder) cannot be read.
+/// The rule for every kind that keeps a place: a place that means nothing
+/// any more never stops the trigger. It goes on from what the source holds
+/// now, hands on nothing older, and says so.
+pub(crate) fn lost_place(source: &str, e: &anyhow::Error) -> String {
+    format!(
+        "the place this trigger kept in {source} cannot be read ({e:#}), so what arrived since cannot be told from what \
+         was already handed on: it goes on from what arrives from now, and what arrived in between was not handed on"
+    )
+}
 
 /// `e`, marked as a wake's failure that delivering it again repeats
 /// ([`ForGood`]).
@@ -1363,7 +1406,10 @@ pub async fn wake(state: &crate::ListenerState, body: WakeBody) -> Result<Option
     let woken = Woken { aimed_at_ms, now_ms, stored: RowState { state: row.kind_state.clone(), seq: row.kind_state_seq }, is_resume: row.is_resume };
     let after = match handler.on_wake(&spec, woken, ctx).await {
         Ok(Some(after)) => after,
-        Ok(None) => return Ok(None),
+        Ok(None) => {
+            set_next_after_losing(state, handler, &spec, &row.token, row.generation, aimed_at_ms).await.map_err(|e| e.context(NextWakeNotSet))?;
+            return Ok(None);
+        }
         Err(e) if is_for_good(&e) => return never_handled(state, &row, e).await,
         Err(e) => return Err(e),
     };
@@ -1390,6 +1436,34 @@ async fn set_next_after_acting(
         return Ok(());
     }
     arm_next_wake(state, handler, spec, row, WakeFrom::Woken { aimed_at_ms }, done_at_ms, written).await
+}
+
+/// Set the wake after the one aimed at `aimed_at_ms`, whose kind did not
+/// act: another wake of registration `generation` moved the row first.
+/// That one set the next wake from what it wrote, and the set did nothing
+/// if a wake already stood under that name (a name is the signal's and
+/// the moment's, not the row's): one carrying an older row, which loses
+/// its claim when it goes off, exactly as this one did. So a wake that
+/// loses never trusts the winner's: it reads the row and sets the next
+/// one from it, which is that same wake when it is there and the missing
+/// one when it is not. A signal's wakes cannot stop this way. A row gone,
+/// registered again or given up sets nothing.
+async fn set_next_after_losing(
+    state: &crate::ListenerState,
+    handler: &'static dyn KindHandler,
+    spec: &SignalSpec,
+    token: &str,
+    generation: i64,
+    aimed_at_ms: i64,
+) -> Result<()> {
+    let Some(row) = state.signals.get_held(token).await?.filter(|row| row.generation == generation && row.held_failed.is_none()) else {
+        state.reach.forget(token, Registrations::UpTo(generation));
+        return Ok(());
+    };
+    if handler.between_fires(spec, &row.kind_state)? != BetweenFires::Wakes {
+        return Ok(());
+    }
+    arm_next_wake(state, handler, spec, &row, WakeFrom::Woken { aimed_at_ms }, now_unix_ms().max(aimed_at_ms), true).await
 }
 
 /// Whether a wake of a kind that acts on its carried row
@@ -1436,40 +1510,27 @@ fn now_unix_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Process one stateless fire. Resume signals route to the
-/// suspended run regardless of kind; entry signals delegate to
-/// the kind's `process_entry`. A signal with no held row drops the fire,
-/// saying why.
-pub async fn process(state: &crate::ListenerState, token: &str, payload: Value) -> Result<ProcessOutcome> {
-    process_in(&state.registry, &state.signals, token, payload).await
-}
-
-/// [`process`], from the registry and the signal rows themselves.
-pub async fn process_in(
-    registry: &crate::registry::Registry,
-    signals: &weft_broker_client::BrokerSignalClient,
-    token: &str,
-    payload: Value,
-) -> Result<ProcessOutcome> {
-    let Some(signal) = crate::registry::held_in(registry, signals, token).await? else {
-        return Ok(ProcessOutcome {
-            value: payload,
-            target: ProcessTarget::Drop { reason: Some("no signal is held under this token".into()) },
-        });
-    };
-
-    if signal.is_resume {
-        // The signal table holds no wait without its run (a check on the
-        // row), so a held one without it is a broken invariant.
-        let run_id = signal.run_id.ok_or_else(|| anyhow::anyhow!("the wait {token} names no run"))?;
-        return Ok(ProcessOutcome {
-            value: payload,
-            target: ProcessTarget::Resume { run_id },
-        });
+/// The queue of `token`'s trigger had been full and has room again. A
+/// signal that wakes, of a kind that offers again what found no room
+/// ([`KindHandler::wakes_when_room_is_made`]), gets one more wake, at
+/// now: handled like any other, it asks its source from the place it
+/// kept. The wake its schedule had already set stays, carrying the row
+/// as it was before this one: if this one moved the row, that one loses
+/// its claim at its moment and sets the next from the row
+/// ([`set_next_after_losing`]). Any other signal does nothing here: one a holder keeps
+/// connected is told through the holders' news (`crate::hold`), and a
+/// kind that keeps nothing has nothing to ask for. A signal gone,
+/// registered to be served another way, or given up, does nothing.
+pub async fn room_made(state: &crate::ListenerState, token: &str) -> Result<()> {
+    let Some(row) = state.signals.get_held(token).await?.filter(|row| row.held_failed.is_none()) else { return Ok(()) };
+    let spec: SignalSpec = serde_json::from_str(&row.spec_json).map_err(|e| anyhow::anyhow!("malformed spec_json: {e}"))?;
+    let handler = handler_or_err(&spec.kind)?;
+    if handler.between_fires(&spec, &row.kind_state)? != BetweenFires::Wakes || !handler.wakes_when_room_is_made() {
+        return Ok(());
     }
-
-    let handler = handler_or_err(&signal.spec.kind)?;
-    Ok(handler.process_entry(&signal, payload))
+    let now_ms = now_unix_ms();
+    let body = WakeBody { token: row.token.clone(), due_at_ms: now_ms, generation: Some(row.generation), set_again: 0, row: None, ended: false };
+    state.alarm.set(signal_wake(&row.token, row.generation, 0, now_ms, serde_json::to_value(body)?)).await
 }
 
 /// What a held signal wakes with when a person wakes it by hand.
@@ -1561,7 +1622,7 @@ pub async fn cancel_call(state: &crate::ListenerState, req: weft_core::signal::l
     // Nothing it fetched is kept (`UNREGISTERED`), so there is nothing to
     // forget after it: dropping what is kept under the token would only
     // drop a newer registration's.
-    send_cancel_call(&req.call, &req.access, &ctx).await
+    send_cancel_call(&req, &ctx).await
 }
 
 /// How long a last call may take before it counts as not having gone
@@ -1569,14 +1630,14 @@ pub async fn cancel_call(state: &crate::ListenerState, req: weft_core::signal::l
 const CANCEL_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn send_cancel_call(
-    call: &weft_core::signal::CancelCall,
-    access: &Option<weft_core::primitive::AccessRef>,
+    req: &weft_core::signal::listener_protocol::CancelCallRequest,
     ctx: &SpawnCtx,
 ) -> Result<()> {
     use anyhow::Context;
     use weft_core::signal::CancelMethod;
-    let (client, _) = crate::listener_access::client_for(access, ctx).await?;
+    let call = &req.call;
     let url = call.url.as_str();
+    let (client, _) = crate::listener_access::client_for(&req.access, &req.written_hosts, url, ctx).await?;
     let request = match call.method {
         CancelMethod::Post => client.post(url),
         CancelMethod::Put => client.put(url),
@@ -1873,6 +1934,7 @@ mod tests {
                 settings: Default::default(),
                 on_cancel: None,
                 branch_of: None,
+                written_hosts: Vec::new(),
             },
             node_id: "ask".into(),
             tenant_id: "t".into(),
@@ -1882,6 +1944,7 @@ mod tests {
             kind_state: None,
             routing: SignalRouting { surface, auth, auth_config },
             serving: Arc::new(Mutex::new(ServingState::default())),
+            room: Arc::default(),
             gave_up: None,
         }
     }
@@ -2101,6 +2164,7 @@ mod tests {
                 settings: Default::default(),
                 on_cancel: None,
                 branch_of: None,
+                written_hosts: Vec::new(),
             },
             node_id: "n1".into(),
             tenant_id: "t1".into(),
@@ -2114,6 +2178,7 @@ mod tests {
                 auth_config: Value::Null,
             },
             serving: Arc::new(Mutex::new(ServingState::default())),
+            room: Arc::default(),
             gave_up: None,
         }
     }

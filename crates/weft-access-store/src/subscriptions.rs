@@ -24,6 +24,7 @@ use weft_core::access::events::{
     SubscriptionCalls, EXPIRES_AT, MINTED_ID, MINTED_TOKEN, MINTED_VALUE_NAMES, RECEIVER_URL,
 };
 use weft_core::access::spec::{AnswerReader, ConnectCall};
+use weft_core::outside::services::{on_behalf_of, Outside};
 
 use crate::flows::{apply_captures, AnswerOf};
 use crate::resolve::resolve_event_source;
@@ -157,6 +158,7 @@ where
     Fut: std::future::Future<Output = anyhow::Result<Option<String>>>,
 {
     let source = resolve_event_source(pool, install, &req.tenant, crate::GrantUser::of(req.for_instance.as_ref()), req.access_id, &req.service, &[]).await?;
+    let outside = on_behalf_of(source.connected_by.as_ref());
     let Some((calls, planned)) = subscribe_plan(&source, req)? else {
         // The provider pushes without being asked (an app-level
         // events URL); nothing to keep alive.
@@ -194,7 +196,7 @@ where
         values.insert(MINTED_TOKEN.to_string(), minted_token.clone());
         values.insert(RECEIVER_URL.to_string(), receiver_url);
 
-        let resp = run_connect_call(&req.service, &calls.subscribe, &values).await?;
+        let resp = run_connect_call(outside, &req.service, &calls.subscribe, &values).await?;
         apply_captures(&calls.subscribe.captures, &resp, &mut values, AnswerOf::First)?;
         let expires_at = match calls.renew_margin_secs {
             None => None,
@@ -367,7 +369,7 @@ async fn stop_subscription(
         for (k, v) in &sub.captures {
             values.insert(k.clone(), v.clone());
         }
-        run_connect_call(&sub.service, unsub, &values).await?;
+        run_connect_call(on_behalf_of(source.connected_by.as_ref()), &sub.service, unsub, &values).await?;
     }
     delete_row(pool, &sub.id).await
 }
@@ -486,11 +488,12 @@ pub fn needs_renewal(
 /// reconnect, a provider not reached or not answering now is one to try
 /// again, and any other refusal is the caller's to read.
 pub async fn run_connect_call<A: AnswerReader>(
+    outside: &Outside,
     service: &str,
     call: &ConnectCall<A>,
     values: &BTreeMap<String, String>,
 ) -> anyhow::Result<Value> {
-    core_run_connect_call(call, values).await.map_err(|e| {
+    core_run_connect_call(outside, call, values).await.map_err(|e| {
         match e {
             ConnectCallError::Refused { kind, why } => crate::refusal(kind, why, |reason| {
                 if kind == RefusalKind::Auth {

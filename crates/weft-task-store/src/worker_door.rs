@@ -25,6 +25,34 @@ macro_rules! worker_alive {
     };
 }
 
+/// How far past its lease a worker is left alone before it is read as
+/// gone: a worker that missed a few ticks under load is not. The runs of
+/// a worker gone that long are let go of (`weft_dispatcher::worker_door`).
+pub fn lost_margin_secs() -> i64 {
+    weft_core::time_scale::scaled_secs(weft_task_wire::worker_door::WORKER_LEASE_SECS)
+}
+
+/// Worker `replica`'s process is gone, seen gone by whoever ran it (a
+/// local install, whose workers are its own processes): its lease reads as
+/// held by nobody from here on, with no margin to wait out, and the look at lapsed leases is rung, so its
+/// runs are let go of now. Left alone, the lease of a worker whose runs
+/// only waited holds until the earliest of those waits gives up, days
+/// away perhaps, with nobody left to take an answer. Nothing is written
+/// for one whose lease already ran out that long ago, or that has none.
+pub async fn process_gone(pool: &crate::db::Pool, replica: &str) -> anyhow::Result<()> {
+    use crate::db::Client as _;
+    pool.execute(
+        "WITH ended AS (
+             UPDATE worker_lease SET leased_until_unix = 0
+             WHERE replica = $1 AND leased_until_unix >= EXTRACT(EPOCH FROM NOW())::BIGINT - $2
+             RETURNING replica
+         ) SELECT pg_notify($3, replica) FROM ended",
+        &[&replica, &lost_margin_secs(), &LEASE_ALIVE_CHANNEL],
+    )
+    .await?;
+    Ok(())
+}
+
 /// The channel a worker's lease coming alive is announced on: its row
 /// made, or renewed after it had lapsed (a worker that went idle taking
 /// work again). Once per stretch of a worker's work, never per tick: the
@@ -34,7 +62,8 @@ macro_rules! worker_alive {
 /// alive only for a project with queued runs whose workers could not be
 /// reached, on a channel of its own, `worker_lease.alive_since` saying
 /// which runs it takes again.) It is also sent when a worker's tick shortens a lease it had
-/// vouched for (the look at lapsed leases was booked for the longer one);
+/// vouched for (the look at lapsed leases was booked for the longer one),
+/// and when a worker's process was seen gone ([`process_gone`]);
 /// and by the broker when a worker bore a run before its lease was ever
 /// written, which it learns from the record's answer
 /// (`weft_journal_store::record::Recorded::unwatched`, `weft_broker::notices`).

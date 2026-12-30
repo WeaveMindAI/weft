@@ -220,7 +220,7 @@ crashes or the machine restarts, the start that follows runs the version
 already applied.
 
 It gets `HOME` and the `PATH` weft's runtime was started with (the one your
-shell had at `weft daemon start`), so a program finds the person's own
+shell had at your last `./setup.sh`), so a program finds the person's own
 installs and logins the way it does when they run it by hand. When weft
 installed a need for it, that need's `bin` folders come first on that `PATH`. It also gets each of `USER`, `LOGNAME`, `SHELL`,
 `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR` and the `XDG_*` folder variables that

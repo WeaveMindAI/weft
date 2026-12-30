@@ -27,9 +27,16 @@ pub enum FireOutcome {
     /// The signal's own filter dropped it: a deliberate non-fire, so
     /// a cursor may advance past it.
     Filtered,
-    /// The enqueue failed (logged); the item was NOT delivered and a
-    /// cursor must not advance past it.
+    /// The hand-over failed (logged) and nothing says whether the event
+    /// was taken: a cursor must not advance past it, and it is offered
+    /// again under the same name, so one that was taken is born once.
     EnqueueFailed,
+    /// NOT taken: the event had to wait and its trigger's queue of
+    /// waiting events is full (logged). A kind that keeps a place stays
+    /// at it and offers the event again at its next look (its next poll,
+    /// what its source says next), never on a timer of its own; a kind
+    /// with no place to stay at has lost it.
+    NoRoom,
     /// This copy no longer holds the signal (HTTP 409): another holder
     /// took it, or it was registered again to be served another way. NOT
     /// delivered; whoever serves it now delivers its own events, and this
@@ -90,6 +97,19 @@ impl FireContext {
         }
     }
 
+    /// Say that this trigger may have missed something, and why: the place
+    /// it kept in its source means nothing any more, so it goes on from
+    /// what the source holds now. Said in the log and on the signal's row,
+    /// where `weft status` reads it with the moment. The trigger keeps
+    /// running, and it keeps running when the write fails too: the log
+    /// then holds the only word of it.
+    pub async fn may_have_missed(&self, why: &str) {
+        warn!(target: "weft_listener::event_context", token = %self.token, %why, "a trigger may have missed something; it goes on from what its source holds now");
+        if let Err(e) = self.sink.missed(&self.token, self.generation, why).await {
+            warn!(target: "weft_listener::event_context", token = %self.token, error = %format!("{e:#}"), "could not write on the signal's row that its trigger may have missed something; `weft status` will not say it");
+        }
+    }
+
     /// The same context, firing under the claim of the holder `replica`.
     pub fn held_by(self, replica: String) -> Self {
         Self { held_by: Some(replica), ..self }
@@ -145,12 +165,12 @@ impl FireContext {
         matches(&self.predicates, payload)
     }
 
-    /// [`Self::fire`] for an event its firer cannot wait on a worker for:
+    /// [`Self::fire_as`] for an event its firer cannot wait on a worker for:
     /// it goes straight into its trigger's queue, saying `why`, and the
     /// install hands it over when a worker has room
     /// (`crate::fire_sink::HandTo::Queue`).
-    pub async fn queue(&self, payload: Value, target: &str, why: &str) -> FireOutcome {
-        self.fire_filtered(None, payload, target, crate::fire_sink::FireIdentity::Payload, crate::fire_sink::HandTo::Queue { why }).await
+    pub async fn queue(&self, payload: Value, target: &str, name: &str, why: &str) -> FireOutcome {
+        self.fire_filtered(None, payload, target, crate::fire_sink::FireIdentity::Named(name), crate::fire_sink::HandTo::Queue { why }).await
     }
 
     async fn fire_keyed(&self, payload: Value, target: &str, identity: crate::fire_sink::FireIdentity<'_>) -> FireOutcome {
@@ -183,6 +203,7 @@ impl FireContext {
         };
         match self.sink.fire(&self.token, &self.tenant_id, self.held_by.as_deref(), payload, identity, to).await {
             Ok(crate::fire_sink::Delivered::Taken) => FireOutcome::Fired,
+            Ok(crate::fire_sink::Delivered::NoRoom) => FireOutcome::NoRoom,
             Ok(crate::fire_sink::Delivered::NotHeld) => not_held(),
             Err(e) if e
                 .downcast_ref::<weft_broker_client::BrokerRefused>()

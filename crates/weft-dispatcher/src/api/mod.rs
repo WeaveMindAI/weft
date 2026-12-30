@@ -277,6 +277,7 @@ fn core_routes(state: DispatcherState) -> Router<DispatcherState> {
         // the activation version, per-run bookkeeping, and prune.
         .route("/projects/{id}/versions", post(versions::checkpoint))
         .route("/projects/{id}/versions/runs", post(versions::run))
+        .route("/projects/{id}/seed/{reference}", get(versions::seed))
         .route("/projects/{id}/versions/runs/{run_id}", axum::routing::put(versions::update_run))
         .route("/projects/{id}/versions/tree", get(versions::tree))
         .route("/projects/{id}/versions/running", get(versions::running))
@@ -389,6 +390,7 @@ fn core_routes(state: DispatcherState) -> Router<DispatcherState> {
         .route("/storage/files/meta/{*key}", get(storage::file_meta))
         .route("/storage/files/download", post(storage::download))
         .route("/storage/usage", get(storage::usage))
+        .route("/storage/removals/retry", post(storage::retry_removals))
         // Asset publication (the pre-build sync): the same multipart contract
         // the worker uses, proxied to the broker's admin upload surface; part
         // URLs are caller-facing so bytes go straight to the bucket.
@@ -560,10 +562,10 @@ fn outside_caller_routes(state: DispatcherState) -> Router<DispatcherState> {
             post(provider_events::receive_event)
                 .layer(DefaultBodyLimit::max(PUBLIC_FIRE_BODY_LIMIT)),
         )
-        // Catch-all PublicEntry route: external HTTP fires land
-        // here when no more-specific route matches. Nothing is served
-        // here: a route's address called without `/connect` is told
-        // where the route is served, as a 404. Any other method is
+        // Catch-all: a POST no more specific route matches. Nothing is
+        // served here: a route's or a socket's address called without
+        // `/connect` is told where it is served, as a 404. Any other
+        // method is
         // answered 404, like a path nothing serves: this route matches
         // every path, so a 405 would tell a caller asking for an endpoint
         // the install does not have (a CLI asking an older weft) that it

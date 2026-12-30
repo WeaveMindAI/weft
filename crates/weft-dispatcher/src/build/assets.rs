@@ -207,7 +207,7 @@ impl weft_compiler::file_ref::TextSource for Reach<'_> {
     async fn url(&self, url: &str) -> Result<Vec<u8>, String> {
         // No limit beyond the connect one: the address is the person's,
         // part of a build they wait on and can stop.
-        weft_core::net::get_body(&self.state.http, url).await
+        weft_core::net::get_body(&weft_core::outside::services::for_owner().client(), url).await
     }
 
     async fn stored(&self, key: &str) -> Result<Vec<u8>, String> {

@@ -763,6 +763,15 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
             -- listener's `/prepare`): a holder holds it, and the number
             -- of holders is counted from these rows.
             holds BOOLEAN NOT NULL DEFAULT FALSE,
+            -- Whether, while no holder has it, the listener wakes it when
+            -- its queue that had been full gets room, to ask its source
+            -- for what it kept (its kind's answer, from the listener's
+            -- `/prepare`, as `holds` is). FALSE: nobody is called when
+            -- room is made, and a park refused for a full queue counts
+            -- nothing. TRUE on a row no registration has written since
+            -- the column came: the listener is called, and its kind
+            -- decides there.
+            wakes_for_room BOOLEAN NOT NULL DEFAULT TRUE,
             -- The holder holding its connection now (its replica id): a
             -- claim with no expiry, freed when the holder lets go or when
             -- its dead man's check goes off. NULL while nobody holds it. A
@@ -782,6 +791,34 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
             -- shown on its node; NULL while it is served. Cleared by a
             -- registration again (`LET_GO`) or by `set_holds`.
             held_failed TEXT,
+            -- When and why this trigger may have missed something: the
+            -- place it kept in its source stopped meaning anything (a
+            -- mailbox numbered afresh, a state that no longer reads), so
+            -- it went on from what the source holds now. Written by the
+            -- listener (`signal/missed`), shown on the trigger's line in
+            -- `weft status`; both NULL when nothing was. The trigger keeps
+            -- running. Cleared by a registration again (`LET_GO`).
+            missed_at_unix BIGINT,
+            missed_why TEXT,
+            -- How many events of this trigger found its queue full, ever:
+            -- each park refused for a full queue adds one
+            -- (`parked_fires::park`), and nothing takes any back. Past
+            -- `asked_upto`, the source is owed an ask: whatever takes
+            -- queued events away reads both in its own statement
+            -- (`parked_fires::remove_in`, `drop_held_arrivals`) and has
+            -- the source asked for what it kept (`crate::parked_drain`),
+            -- and until it was, whoever looks at the row anyway finds it
+            -- owed (a holder's look, the dispatcher's sweep). 0 on a
+            -- trigger that never met a full queue, which nothing then
+            -- writes or asks.
+            kept_back BIGINT NOT NULL DEFAULT 0,
+            -- The `kept_back` its source was last asked again at, written
+            -- where the source is really told (its holder's question
+            -- about room, `parked_fires::with_room`; the dispatcher once
+            -- the listener took its call) and never moved back, so an
+            -- asker slower than another takes nothing away from an event
+            -- refused in between.
+            asked_upto BIGINT NOT NULL DEFAULT 0,
             -- Why the listener did not let go of it once its trigger
             -- stopped taking work (its door refuses, or its window ended), so it is
             -- asked again (`crate::listener::note_let_go`); NULL once it
@@ -808,6 +845,10 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
         r#"CREATE INDEX IF NOT EXISTS idx_signal_access_id ON signal(access_id)
            WHERE access_id IS NOT NULL"#,
         r#"CREATE INDEX IF NOT EXISTS idx_signal_access_stale ON signal(token) WHERE access_stale"#,
+        // The signals whose source is owed an ask, which the sweep reads
+        // on every look (`crate::parked_drain::next_look`): none, on an
+        // install where no queue was ever full.
+        r#"CREATE INDEX IF NOT EXISTS idx_signal_room_owed ON signal(token) WHERE kept_back > asked_upto"#,
         // A connection was made again (a reconnect or a rotate bumps its
         // `reconnects`) or went: every signal acting as it that no holder
         // holds is marked, in the same transaction, for its registration
@@ -824,6 +865,13 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
         // went brings nothing back.
         r#"CREATE OR REPLACE FUNCTION signal_access_stale() RETURNS trigger AS $$
             BEGIN
+                -- The rows it writes, locked in token order first, the
+                -- order everything that locks several signals takes
+                -- them in.
+                PERFORM 1 FROM signal
+                 WHERE access_id = OLD.id::text
+                   AND ((NOT holds AND NOT access_stale) OR (holds AND held_failed IS NOT NULL))
+                 ORDER BY token FOR UPDATE;
                 UPDATE signal SET access_stale = TRUE
                  WHERE access_id = OLD.id::text AND NOT holds AND NOT access_stale;
                 IF TG_OP = 'UPDATE' THEN
@@ -1611,19 +1659,27 @@ impl RunStore for PostgresStore {
         Ok(RunPage { runs, total: total.max(0) as u64 })
     }
 
-    async fn run_ids_with_prefix(&self, tenant: &str, prefix: &str) -> anyhow::Result<Vec<RunId>> {
-        // `LIKE` on the text form with the prefix escaped: a prefix is hex
-        // and dashes, but the escape keeps a stray `%` or `_` from widening
-        // the match.
-        let pattern = format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        Ok(self
+    async fn runs_named(&self, tenant: &str, reference: &weft_core::run_id::RunRef, shown: usize) -> anyhow::Result<super::RunsNamed> {
+        // A reference is a range of ids, so this walks the table's key,
+        // newest id first (an id starts with its time), and stops one past
+        // what is counted: a short reference never counts and sorts weeks
+        // of runs.
+        let (first, last) = reference.bounds();
+        let rows: Vec<(RunId, i64, i64)> = self
             .pool
-            .scalars(
-                "SELECT run_id FROM run WHERE tenant_id = $1 AND kind = 'project' AND run_id::text LIKE $2 \
-                 ORDER BY started_at DESC LIMIT 2",
-                &[&tenant, &pattern],
+            .all(
+                "SELECT run_id, started_at, COUNT(*) OVER () FROM ( \
+                     SELECT run_id, started_at FROM run \
+                     WHERE run_id BETWEEN $2 AND $3 AND tenant_id = $1 AND kind = 'project' \
+                     ORDER BY run_id DESC LIMIT $5 \
+                 ) named ORDER BY started_at DESC, run_id DESC LIMIT $4",
+                &[&tenant, &first, &last, &(shown as i64), &(super::RUNS_NAMED_COUNTED as i64 + 1)],
             )
-            .await?)
+            .await?;
+        Ok(super::RunsNamed {
+            total: rows.first().map_or(0, |(_, _, total)| (*total).max(0) as u64),
+            newest: rows.into_iter().map(|(run_id, started, _)| (run_id, started.max(0) as u64)).collect(),
+        })
     }
 
     async fn run_summary(&self, run_id: RunId) -> anyhow::Result<Option<RunSummary>> {
@@ -2315,6 +2371,31 @@ pub async fn held_by_activation(
     Ok(held)
 }
 
+/// What each trigger of `project_id` says it may have missed, by
+/// activation, for the project's status: the latest word of the signals
+/// it listens through (`signal.missed_at_unix`, written by the listener).
+pub async fn missed_by_activation(
+    pool: &Pool,
+    project_id: uuid::Uuid,
+) -> anyhow::Result<std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::Missed>> {
+    let rows: Vec<(String, Option<String>, i64, String)> = pool
+        .all(
+            "SELECT DISTINCT ON (s.activation_trigger, s.instance_id) s.activation_trigger, s.instance_id, s.missed_at_unix, s.missed_why \
+             FROM signal s WHERE s.project_id = $1 AND s.activation_trigger IS NOT NULL AND s.missed_at_unix IS NOT NULL AND s.missed_why IS NOT NULL \
+             ORDER BY s.activation_trigger, s.instance_id, s.missed_at_unix DESC",
+            &[&project_id],
+        )
+        .await
+        .context("read what the project's triggers may have missed")?;
+    rows.into_iter()
+        .map(|(trigger, instance, at_unix, why)| {
+            let instance = instance.map(weft_core::instance::InstanceId::new).transpose().map_err(anyhow::Error::msg)?;
+            let key = weft_core::activation::ActivationKey::new(trigger, weft_core::instance::Owner::from_instance(instance));
+            Ok((key, weft_core::projects::Missed { at_unix, why }))
+        })
+        .collect()
+}
+
 /// Move the runs `runs` that are still paused onto `program` of the build
 /// `binary_hash` (`source_version` its source): each resumes on that
 /// build's workers, running that program from its own record, which a
@@ -2352,15 +2433,49 @@ pub async fn move_paused_runs(
 /// take-down dropping what is held while its door goes on taking. The
 /// signals stay, and so do the answers queued for the waits of the runs
 /// their triggers fired (a paused one's go as it is cancelled).
+///
+/// Answers how many it deleted, and the room that made in each queue
+/// whose source is owed an ask (`parked_fires::OWED_SQL`): the caller has
+/// those sources asked once its transaction is committed
+/// (`crate::parked_drain::Sources::ask_again`), since the door may go on
+/// taking and nothing else would tell them of the room.
+///
+/// The signals' rows are locked first, for the caller's transaction: a
+/// park counts an event it refuses under that lock
+/// (`parked_fires::park`), so one refusing at this moment is committed
+/// and read here, or waits and then finds the queue empty. Signal before
+/// queue, the order a signal's deletion takes them in
+/// (`parked_fire_drop_with_signal`), and the signals in token order, as
+/// a holder's look takes them.
 pub async fn drop_held_arrivals(
     db: &impl Client,
     project_id: uuid::Uuid,
     keys: &[weft_core::activation::ActivationKey],
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<DroppedArrivals> {
     let (triggers, instances) = crate::activation_store::key_arrays(keys);
-    db.execute(HELD_ARRIVALS_DELETE, &[&project_id, &triggers, &instances])
+    db.execute(HELD_ARRIVALS_SIGNALS_LOCK, &[&project_id, &triggers, &instances]).await.context("lock the signals whose held arrivals are dropped")?;
+    let queues: Vec<(String, i64, bool, bool, i64)> = db
+        .all(&HELD_ARRIVALS_DELETE, &[&project_id, &triggers, &instances])
         .await
-        .context("drop the arrivals held on the activations")
+        .context("drop the arrivals held on the activations")?;
+    let events = queues.iter().map(|(_, events, ..)| events.unsigned_abs()).sum();
+    let room = queues
+        .iter()
+        .filter_map(|(token, _, holds, wakes_for_room, kept_back)| {
+            crate::parked_drain::Room::made(token, crate::parked_drain::AskedBy::of(*holds, *wakes_for_room), *kept_back)
+        })
+        .collect();
+    Ok(DroppedArrivals { events, room })
+}
+
+/// What [`drop_held_arrivals`] took away.
+#[derive(Debug)]
+#[must_use = "the room made is the caller's to have the sources asked about, once committed"]
+pub struct DroppedArrivals {
+    /// How many arrivals were deleted.
+    pub events: u64,
+    /// The queues whose source is owed an ask.
+    pub room: Vec<crate::parked_drain::Room>,
 }
 
 /// Give each of `places`' rows its fresh kind state, each only while the
@@ -2378,8 +2493,9 @@ pub(crate) async fn write_fresh_places(db: &impl Client, places: &[crate::store:
     let states: Vec<db::JsonText<&serde_json::Value>> = places.iter().map(|p| db::JsonText(&p.kind_state)).collect();
     let written = db
         .execute(
-            "UPDATE signal s SET kind_state = p.kind_state, kind_state_seq = s.kind_state_seq + 1 \
-             FROM unnest($1::text[], $2::bigint[], $3::text[]) AS p(token, seq, kind_state) \
+            "WITH locked AS MATERIALIZED (SELECT token FROM signal WHERE token = ANY($1) ORDER BY token FOR UPDATE) \
+             UPDATE signal s SET kind_state = p.kind_state, kind_state_seq = s.kind_state_seq + 1 \
+             FROM unnest($1::text[], $2::bigint[], $3::text[]) AS p(token, seq, kind_state) JOIN locked l ON l.token = p.token \
              WHERE s.token = p.token AND s.kind_state_seq = p.seq",
             &[&tokens, &seqs, &states],
         )
@@ -2425,7 +2541,7 @@ macro_rules! signal_columns {
             $p, "auth_kind, ", $p, "auth_config, ", $p, "kind_state, ",
             $p, "kind_state_seq, ", $p, "program_json, ", $p, "program_json_version, ", $p, "spec_json_version, ",
             $p, "setup_run_id, ", $p, "source_version, ",
-            $p, "mount_methods, ", $p, "instance_id, ", $p, "activation_trigger, ", $p, "holds, ",
+            $p, "mount_methods, ", $p, "instance_id, ", $p, "activation_trigger, ", $p, "holds, ", $p, "wakes_for_room, ",
             $p, "generation"
         )
     };
@@ -2461,7 +2577,7 @@ const SIGNAL_SELECT_ENTRY_AT_PLACE: &str = concat!(
 /// parked fires are never among them.
 // SYNC: SIGNAL_REFRESHED_COLUMNS <-> SignalRefreshed::params (same order)
 //       <-> store/fake.rs `copy_refreshed`
-const SIGNAL_REFRESHED_COLUMNS: [&str; 18] = [
+const SIGNAL_REFRESHED_COLUMNS: [&str; 19] = [
     "spec_json",
     "spec_json_version",
     "program_json",
@@ -2480,6 +2596,7 @@ const SIGNAL_REFRESHED_COLUMNS: [&str; 18] = [
     "auth_config",
     "kind_state",
     "holds",
+    "wakes_for_room",
 ];
 
 /// A registration's [`SIGNAL_REFRESHED_COLUMNS`] values, with the ones
@@ -2510,7 +2627,7 @@ impl<'s> SignalRefreshed<'s> {
     }
 
     /// The values, in [`SIGNAL_REFRESHED_COLUMNS`] order.
-    fn params(&self) -> [db::Param<'_>; 18] {
+    fn params(&self) -> [db::Param<'_>; 19] {
         let sig = self.sig;
         [
             &sig.spec_json,
@@ -2531,6 +2648,7 @@ impl<'s> SignalRefreshed<'s> {
             &self.auth_config,
             &self.kind_state,
             &sig.holds,
+            &sig.wakes_for_room,
         ]
     }
 }
@@ -2563,10 +2681,11 @@ static SIGNAL_INSERT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
 /// claim goes, so the holder running the old row stops it at its next look
 /// (the release is news to the holders) and the row is claimed and brought
 /// up again as it now reads; a give-up, and a let-go the listener refused,
-/// are forgotten, so the new row is tried again; and the row becomes a new
-/// registration, which takes its connection's credentials afresh.
+/// are forgotten, so the new row is tried again, and so is what it said it
+/// may have missed; and the row becomes a new registration, which takes
+/// its connection's credentials afresh.
 const LET_GO: &str = "held_by = NULL, serving = NULL, held_failed = NULL, let_go_failed = NULL, access_stale = FALSE, \
-                      generation = nextval('signal_generation_seq')";
+                      missed_at_unix = NULL, missed_why = NULL, generation = nextval('signal_generation_seq')";
 
 /// `signal_restore`: the token ($1), the refreshed columns, then the
 /// version the row must still be at (it moves one past). Answers the
@@ -2578,18 +2697,32 @@ static SIGNAL_RESTORE: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
     format!("UPDATE signal SET {set}, kind_state_seq = ${seq}::bigint + 1, {LET_GO} WHERE token = $1 AND kind_state_seq = ${seq} RETURNING generation")
 });
 
-const SIGNAL_DELETE_BY_RUN_ID_RETURNING: &str =
-    concat!("DELETE FROM signal WHERE run_id = $1 RETURNING ", signal_columns!(""));
+/// Delete the signals `$which` (SQL over `signal`) holds true for, and
+/// answer their rows. Every statement that locks or writes several
+/// signal rows takes them in token order (a holder's look and its
+/// question about room, a release, a queue drop, a connection made
+/// again), so a delete of several locks its rows in that order before it
+/// deletes any: two of them never hold each other's rows crosswise. A
+/// signal's queue goes with it, after it (`parked_fire_drop_with_signal`).
+macro_rules! signal_delete_returning {
+    ($($which:tt)+) => {
+        concat!(
+            "WITH locked AS MATERIALIZED (SELECT token FROM signal WHERE ",
+            $($which)+,
+            " ORDER BY token FOR UPDATE) DELETE FROM signal WHERE token IN (SELECT token FROM locked) RETURNING ",
+            signal_columns!("")
+        )
+    };
+}
 
-const SIGNAL_DELETE_BY_PROJECT_RETURNING: &str =
-    concat!("DELETE FROM signal WHERE project_id = $1 RETURNING ", signal_columns!(""));
+const SIGNAL_DELETE_BY_RUN_ID_RETURNING: &str = signal_delete_returning!("run_id = $1");
 
-const SIGNAL_DELETE_BY_PROJECT_EXCEPT_RETURNING: &str = concat!(
-    // `$2` NULL keeps nothing back: `run_id IS DISTINCT FROM NULL` would
-    // spare every entry signal (their run is NULL too).
-    "DELETE FROM signal WHERE project_id = $1 AND ($2::uuid IS NULL OR run_id IS DISTINCT FROM $2) RETURNING ",
-    signal_columns!("")
-);
+const SIGNAL_DELETE_BY_PROJECT_RETURNING: &str = signal_delete_returning!("project_id = $1");
+
+// `$2` NULL keeps nothing back: `run_id IS DISTINCT FROM NULL` would
+// spare every entry signal (their run is NULL too).
+const SIGNAL_DELETE_BY_PROJECT_EXCEPT_RETURNING: &str =
+    signal_delete_returning!("project_id = $1 AND ($2::uuid IS NULL OR run_id IS DISTINCT FROM $2)");
 
 /// The signals a set of activations governs: project `$1`, the
 /// activations given as the parallel arrays `$2` (triggers) and `$3`
@@ -2656,11 +2789,29 @@ pub async fn access_taken_afresh(pool: &Pool, token: &str, generation: i64) -> a
     Ok(())
 }
 
-const SIGNAL_DELETE_ENTRIES_BY_ACTIVATIONS_RETURNING: &str =
-    concat!("DELETE FROM signal WHERE NOT is_resume AND ", governed_by_activations!(), " RETURNING ", signal_columns!(""));
+const SIGNAL_DELETE_ENTRIES_BY_ACTIVATIONS_RETURNING: &str = signal_delete_returning!("NOT is_resume AND ", governed_by_activations!());
 
-const HELD_ARRIVALS_DELETE: &str =
-    concat!("DELETE FROM parked_fire WHERE token IN (SELECT token FROM signal WHERE NOT is_resume AND ", governed_by_activations!(), ")");
+const HELD_ARRIVALS_SIGNALS_LOCK: &str =
+    concat!("SELECT 1 FROM signal WHERE NOT is_resume AND ", governed_by_activations!(), " ORDER BY token FOR UPDATE");
+
+/// The rows are locked in the queues' one order before any is deleted
+/// (`weft_task_store::parked_fires::release` says why). Per queue it
+/// emptied: its token, how many events went, and of its signal's row,
+/// which the caller locked before (`HELD_ARRIVALS_SIGNALS_LOCK`): who
+/// asks its source again and what the source is owed.
+// SYNC: the lock order <-> weft_task_store::parked_fires::QUEUE_ORDER
+static HELD_ARRIVALS_DELETE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "WITH locked AS (SELECT p.token, p.seq FROM parked_fire p \
+            WHERE p.token IN (SELECT token FROM signal WHERE NOT is_resume AND {governed}) \
+            ORDER BY p.token, p.seq FOR UPDATE), \
+         gone AS (DELETE FROM parked_fire d USING locked l WHERE d.token = l.token AND d.seq = l.seq RETURNING d.token) \
+         SELECT s.token, (SELECT count(*) FROM gone g WHERE g.token = s.token), s.holds, s.wakes_for_room, {owed} \
+         FROM signal s WHERE s.token IN (SELECT token FROM gone)",
+        governed = governed_by_activations!(),
+        owed = weft_task_store::parked_fires::OWED_SQL,
+    )
+});
 
 const HELD_ON_ACTIVATIONS: &str = concat!(
     "SELECT (SELECT COUNT(*) FROM parked_fire pf WHERE pf.token IN (SELECT token FROM signal WHERE NOT is_resume AND ",
@@ -2670,25 +2821,17 @@ const HELD_ON_ACTIVATIONS: &str = concat!(
         AND (r.fired_by, COALESCE(r.instance_id, '')) IN (SELECT * FROM unnest($2::text[], $3::text[])))::bigint"
 );
 
-const SIGNAL_DELETE_WAITS_OF_RUN_RETURNING: &str =
-    concat!("DELETE FROM signal WHERE token = ANY($1) AND is_resume AND run_id = $2 RETURNING ", signal_columns!(""));
+const SIGNAL_DELETE_WAITS_OF_RUN_RETURNING: &str = signal_delete_returning!("token = ANY($1) AND is_resume AND run_id = $2");
 
 /// One registration of a row, only while the row still is it.
 const SIGNAL_DELETE_REGISTRATION_RETURNING: &str =
     concat!("DELETE FROM signal WHERE token = $1 AND generation = $2 RETURNING ", signal_columns!(""));
 
-const SIGNAL_DELETE_BY_TOKENS_RETURNING: &str =
-    concat!("DELETE FROM signal WHERE token = ANY($1) RETURNING ", signal_columns!(""));
+const SIGNAL_DELETE_BY_TOKENS_RETURNING: &str = signal_delete_returning!("token = ANY($1)");
 
-const SIGNAL_DELETE_RESUME_BY_RUN_IDS_RETURNING: &str = concat!(
-    "DELETE FROM signal WHERE run_id = ANY($1) AND is_resume = TRUE RETURNING ",
-    signal_columns!("")
-);
+const SIGNAL_DELETE_RESUME_BY_RUN_IDS_RETURNING: &str = signal_delete_returning!("run_id = ANY($1) AND is_resume = TRUE");
 
-const SIGNAL_DELETE_RESUME_BY_TOKENS_RETURNING: &str = concat!(
-    "DELETE FROM signal WHERE token = ANY($1) AND is_resume = TRUE RETURNING ",
-    signal_columns!("")
-);
+const SIGNAL_DELETE_RESUME_BY_TOKENS_RETURNING: &str = signal_delete_returning!("token = ANY($1) AND is_resume = TRUE");
 
 const SIGNAL_LOCK_RESUME_BY_TOKEN: &str =
     concat!("SELECT ", signal_columns!(""), " FROM signal WHERE token = $1 AND is_resume FOR UPDATE");
@@ -2726,6 +2869,7 @@ pub(crate) struct SignalRow {
     pub(crate) kind_state: serde_json::Value,
     pub(crate) kind_state_seq: i64,
     pub(crate) holds: bool,
+    pub(crate) wakes_for_room: bool,
     pub(crate) generation: i64,
 }
 
@@ -2759,6 +2903,7 @@ impl FromRow for SignalRow {
             kind_state: row.try_get::<_, db::JsonText<serde_json::Value>>("kind_state")?.0,
             kind_state_seq: row.try_get("kind_state_seq")?,
             holds: row.try_get("holds")?,
+            wakes_for_room: row.try_get("wakes_for_room")?,
             generation: row.try_get("generation")?,
         })
     }
@@ -2829,6 +2974,7 @@ pub(crate) fn row_to_signal(row: SignalRow) -> anyhow::Result<SignalRegistration
         kind_state: row.kind_state,
         kind_state_seq: row.kind_state_seq,
         holds: row.holds,
+        wakes_for_room: row.wakes_for_room,
         generation: row.generation,
     })
 }

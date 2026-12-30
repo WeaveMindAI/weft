@@ -5,6 +5,7 @@
 //! `register_signal`) flow through the dispatcher's task queue (also via
 //! the broker).
 
+pub(crate) mod ask_port;
 pub(crate) mod caller_conn;
 pub(crate) mod busy;
 pub(crate) mod context;
@@ -13,6 +14,7 @@ pub(crate) mod end_calls;
 pub mod door;
 pub(crate) mod run_driver;
 pub(crate) mod fired_caller;
+pub(crate) mod front_port;
 pub(crate) mod held;
 pub(crate) mod held_waits;
 pub(crate) mod journal_writer;
@@ -43,7 +45,7 @@ pub mod test_runner;
 pub use context::EngineClients;
 pub use context::ProcessSettings;
 pub use journal_writer::WriterSettings;
-pub use weft_process::identity::mint_replica_id;
+pub use weft_process::worker::name as worker_name;
 pub use worker::{identity_from_env, serve, WorkerConfig, WeftCredential};
 pub use storage::{WorkerStorage, WorkerStorageOps};
 /// The worker binary's global allocator, which the generated `main`

@@ -221,7 +221,7 @@ impl RunStarting {
     /// What it is doing, in a person's words.
     pub fn describe(&self) -> String {
         match self {
-            RunStarting::ReadingSeed { seed } => format!("reading the results of seed run {}", &seed.to_string()[..8]),
+            RunStarting::ReadingSeed { seed } => format!("reading the results of seed run {}", crate::run_id::short(*seed)),
             RunStarting::CheckingFiles { files: 1 } => "checking the stored file a reused result names has not changed".into(),
             RunStarting::CheckingFiles { files } => format!("checking the {files} stored files reused results name have not changed"),
             RunStarting::WaitingForLock => {

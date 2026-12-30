@@ -2041,6 +2041,10 @@ pub struct SignalFireTarget {
     pub project_id: uuid::Uuid,
     /// It answers one waiting run: the install hands it the answer.
     pub is_resume: bool,
+    /// The run it answers, set exactly when `is_resume` (a check on the
+    /// signal's row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<weft_core::RunId>,
     /// Where the project's front answers (`project.api_address`), `None`
     /// while nothing of the project takes work there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2298,6 +2302,11 @@ pub struct SignalHoldResponse {
     /// is, a holder over the target hands over to it, at most this many
     /// ([`SignalHolderLoadRequest::spare_only`]).
     pub spare: Option<u32>,
+    /// A source of one of its signals is owed an ask: events found its
+    /// trigger's queue full, the queue has room, and nothing says the
+    /// source was asked again since. The holder asks about room
+    /// ([`SignalRoomRequest`]), which is what says so.
+    pub room_owed: bool,
 }
 
 /// A holder saying its load. Not safe twice: a second arrival of a
@@ -2406,6 +2415,51 @@ pub struct SignalGiveUpRequest {
     pub token: String,
     pub generation: i64,
     pub reason: String,
+}
+
+/// Saying a trigger may have missed something. Harmless twice: the second
+/// writes the same words, a moment later.
+pub const SIGNAL_MISSED: BrokerCall = BrokerCall { path: "/v1/signal/missed", twice: Twice::Harmless };
+
+/// Write down that a trigger may have missed something (`signal/missed`):
+/// the place it kept in its source stopped meaning anything, so it went on
+/// from what the source holds now, and what arrived in between was not
+/// handed on. Written with the moment and why (`signal.missed_at_unix`,
+/// `signal.missed_why`), fenced on the registration it is about
+/// (`generation`). The trigger keeps running: this stops nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalMissedRequest {
+    pub token: String,
+    pub generation: i64,
+    pub why: String,
+}
+
+/// Asking which queues have room. Twice asks the sources twice, which
+/// costs an offer the queue refuses or takes.
+pub const SIGNAL_ROOM: BrokerCall = BrokerCall { path: "/v1/signal/room", twice: Twice::Harmless };
+
+/// A holder heard that a trigger's queue, which had been full, has room
+/// again (`HolderNote::RoomMade`, which names no trigger), and asks which
+/// of its own connections whose source waits for room (`tokens`) have
+/// some now (`signal/room`). The same call writes every signal that
+/// holder holds whose source was owed an ask, and whose queue has room,
+/// as asked (`parked_fires::with_room`): the note is what tells a holder,
+/// and this question is what says it heard. So a holder asks when it
+/// hears the note, or when a look says one of its own is owed
+/// ([`SignalHoldResponse::room_owed`]), with or without one waiting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalRoomRequest {
+    /// The holder asking: only signals it holds are answered.
+    pub replica: String,
+    pub tokens: Vec<String>,
+}
+
+/// The signals whose source the holder asks again: the ones of
+/// [`SignalRoomRequest::tokens`] whose queue has room, and every one of
+/// its signals this call wrote as asked, named or not.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalRoomResponse {
+    pub tokens: Vec<String>,
 }
 
 /// What serving a subscription needs: the connection's resolved auth
@@ -2855,6 +2909,11 @@ pub enum EventVerdict {
         targets: Vec<EventTargetWire>,
         /// Matched by minted subscription id: exactly one signal.
         signal_token: Option<String>,
+        /// The provider's own id for this event, when its service
+        /// declares where a push carries one (`eventId`) and this push
+        /// does: the same on a push sent again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
     },
 }
 
@@ -3847,6 +3906,7 @@ mod supervisor_protocol_tests {
                 .collect(),
             provider_account: Some("T1".into()),
             expires_at_unix: None,
+            connected_by: Some("alice".parse().unwrap()),
         };
         let v = serde_json::to_value(&src).unwrap();
         assert_eq!(v["values"], json!({ "token": "xoxb-1" }));
@@ -3857,10 +3917,12 @@ mod supervisor_protocol_tests {
         assert_eq!(v["recipe_values"], json!({ "appToken": "xapp-1" }));
         assert_eq!(v["provider_account"], "T1");
         assert_eq!(v["events"]["messages"]["account"]["value"], "team");
+        assert_eq!(v["connected_by"], "alice");
         let back: ResolvedEventSource = serde_json::from_value(v).unwrap();
         assert_eq!(back.values["token"], "xoxb-1");
         assert!(back.events.contains_key("messages"));
         assert_eq!(back.provider_account.as_deref(), Some("T1"));
+        assert_eq!(back.connected_by, src.connected_by);
     }
 
     #[test]
@@ -3920,11 +3982,11 @@ mod supervisor_protocol_tests {
 
         let mut taken = make_row(SignalSurfaceKind::Internal, None, SignalAuthKind::None, None);
         taken.holds = true;
-        let resp = SignalHoldResponse { kept: vec!["a".into()], ended: vec!["c".into()], taken: vec![taken], load: Some(42), spare: Some(200) };
+        let resp = SignalHoldResponse { kept: vec!["a".into()], ended: vec!["c".into()], taken: vec![taken], load: Some(42), spare: Some(200), room_owed: true };
         let v = serde_json::to_value(&resp).unwrap();
         assert_eq!(
-            (&v["kept"], &v["ended"], &v["taken"][0]["holds"], &v["load"], &v["spare"]),
-            (&json!(["a"]), &json!(["c"]), &json!(true), &json!(42), &json!(200))
+            (&v["kept"], &v["ended"], &v["taken"][0]["holds"], &v["load"], &v["spare"], &v["room_owed"]),
+            (&json!(["a"]), &json!(["c"]), &json!(true), &json!(42), &json!(200), &json!(true))
         );
         let back: SignalHoldResponse = serde_json::from_value(v).unwrap();
         assert_eq!(
@@ -4022,6 +4084,7 @@ mod supervisor_protocol_tests {
             named_event: json!({ "text": "hi" }),
             targets: vec![EventTargetWire { access_id: "a-1".into(), tenant_id: "t".into() }],
             signal_token: Some("sig-1".into()),
+            event_id: Some("Ev1".into()),
         };
         let v = serde_json::to_value(&deliver).unwrap();
         assert_eq!(
@@ -4030,11 +4093,13 @@ mod supervisor_protocol_tests {
                 "kind": "deliver",
                 "named_event": { "text": "hi" },
                 "targets": [{ "access_id": "a-1", "tenant_id": "t" }],
-                "signal_token": "sig-1"
+                "signal_token": "sig-1",
+                "event_id": "Ev1"
             })
         );
         match serde_json::from_value::<EventVerdict>(v).unwrap() {
-            EventVerdict::Deliver { named_event, targets, signal_token } => {
+            EventVerdict::Deliver { named_event, targets, signal_token, event_id } => {
+                assert_eq!(event_id.as_deref(), Some("Ev1"));
                 assert_eq!(named_event["text"], "hi");
                 assert_eq!(targets.len(), 1);
                 assert_eq!(signal_token.as_deref(), Some("sig-1"));

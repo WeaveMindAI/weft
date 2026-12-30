@@ -178,6 +178,12 @@ impl InstallLayout {
         self.dir.join("infra-processes")
     }
 
+    /// Where its runtime asks `cargo` for its version as it starts
+    /// (`toolchain_check::at_start`): a folder holding weft's toolchain pin.
+    pub fn toolchain_check(&self) -> PathBuf {
+        self.dir.join("toolchain-check")
+    }
+
     /// The logs of its builds, one per artifact.
     pub fn build_logs(&self) -> PathBuf {
         self.dir.join("build-logs")

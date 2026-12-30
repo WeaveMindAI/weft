@@ -84,8 +84,8 @@ pub fn http_client() -> reqwest::ClientBuilder {
 /// The whole body of a GET of `url` (a text a program names: a prompt, a
 /// JSON shape, small by contract). An answer that is not a success is the
 /// error, naming the address and the status.
-pub async fn get_body(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
-    let resp = http.get(url).send().await.map_err(|e| format!("GET {url}: {e}"))?;
+pub async fn get_body(http: &reqwest_middleware::ClientWithMiddleware, url: &str) -> Result<Vec<u8>, String> {
+    let resp = http.get(url).send().await.map_err(|e| format!("GET {url}: {}", crate::access::client::send_error(e)))?;
     if !resp.status().is_success() {
         return Err(format!("GET {url} answered {}", resp.status()));
     }
@@ -123,6 +123,12 @@ async fn tls_dial(address: &str) -> Result<TlsStream<TcpStream>, String> {
     let tcp = TcpStream::connect(address)
         .await
         .map_err(|e| format!("connecting to {address}: {e}"))?;
+    tls_over(tcp, address).await
+}
+
+/// Wrap `tcp`, open to `address` (`host:port`), in TLS, verifying the
+/// peer against the system's trust roots (SNI from the host part).
+pub async fn tls_over(tcp: TcpStream, address: &str) -> Result<TlsStream<TcpStream>, String> {
     let host = address.rsplit_once(':').map(|(h, _)| h).unwrap_or(address).to_string();
     let server_name = rustls::pki_types::ServerName::try_from(host.clone())
         .map_err(|e| format!("'{host}' is not a valid TLS server name: {e}"))?;
@@ -323,6 +329,12 @@ pub trait EmptyBody {
 }
 
 impl EmptyBody for reqwest::RequestBuilder {
+    fn empty_body(self) -> Self {
+        self.header(reqwest::header::CONTENT_LENGTH, 0)
+    }
+}
+
+impl EmptyBody for reqwest_middleware::RequestBuilder {
     fn empty_body(self) -> Self {
         self.header(reqwest::header::CONTENT_LENGTH, 0)
     }

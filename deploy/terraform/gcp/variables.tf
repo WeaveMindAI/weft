@@ -249,6 +249,18 @@ variable "alert_after_minutes" {
   }
 }
 
+# SYNC: private_hosts <-> crates/weft-core/src/outside/services.rs (Refused::how_to_open names this file and this variable)
+variable "private_hosts" {
+  description = "The private hosts your programs' instances (your customers) may name in a connection, by the name or the address they type for each, with a port or without: [\"idp.corp.example\", \"10.0.0.5:8443\"]. Your own connections and triggers reach every private host with nothing listed, and so do the addresses you write for your instances; leave this empty unless a customer types the address of a service on a network joined to this install's (docs/src/running/cloud.md lists the few other cases)."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for host in var.private_hosts : can(regex("^(([A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*|\\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\\])(:([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)$", host))])
+    error_message = "private_hosts holds hosts, or a host and a port, with no scheme and no path, the port from 0 to 65535: \"idp.corp.example\", \"10.0.0.5:8443\"."
+  }
+}
+
 variable "alert_email" {
   description = "Where the alerts are emailed. The install workflow sets it from the repository secret WEFT_ALERT_EMAIL, or else to the first person (by address) holding the Owner role directly on the project, usually the Google account that made it. Needed when alerts_enabled is true."
   type        = string

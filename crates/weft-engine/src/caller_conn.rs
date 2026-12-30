@@ -1589,7 +1589,7 @@ const KEEPALIVE_SCHEDULE_SECS: u64 =
 /// stream itself belongs to hyper, and this only ever sets an option on
 /// it. Dropping this closes the duplicate, never the connection.
 #[derive(Clone)]
-struct CallerSocket {
+pub(crate) struct CallerSocket {
     socket: Option<std::sync::Arc<socket2::Socket>>,
     /// The address the connection came from.
     peer: std::net::IpAddr,
@@ -1608,11 +1608,21 @@ impl axum::extract::connect_info::Connected<
     fn connect_info(
         stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>,
     ) -> Self {
-        CallerSocket { socket: watch_for_a_vanished_caller(stream.io()), peer: stream.remote_addr().ip() }
+        CallerSocket::of(stream.io(), stream.remote_addr().ip())
     }
 }
 
 impl CallerSocket {
+    /// The connection `stream`, just accepted from `peer`.
+    pub(crate) fn of(stream: &tokio::net::TcpStream, peer: std::net::IpAddr) -> Self {
+        Self { socket: watch_for_a_vanished_caller(stream), peer }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer(&self) -> std::net::IpAddr {
+        self.peer
+    }
+
     /// Give this connection its own bound on how long the caller's
     /// machine may leave what we send unacknowledged. `0` means leave
     /// the machine's own default, which is about fifteen minutes.
@@ -1652,7 +1662,8 @@ fn bound_silence(socket: &socket2::Socket, secs: u64) {
 /// Serve the worker's router (its own endpoints and the connection
 /// server) on `listener` (plain HTTP/WS; TLS terminates in front of the
 /// worker, `crate::listen` says where it listens) until `shutdown`
-/// resolves.
+/// resolves. From then on it accepts nothing, and this returns once the
+/// calls already in hand ended.
 pub async fn serve(
     app: Router,
     listener: tokio::net::TcpListener,

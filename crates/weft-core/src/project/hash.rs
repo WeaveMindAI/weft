@@ -49,6 +49,10 @@ impl ProgramIdentity {
     /// trigger activated on (`trigger_activation.activation_program`).
     pub const STORED: crate::stored::Kind<ProgramIdentity> = crate::stored::Kind::new("program identity", &[]);
 
+    /// The key [`Self::binary_hash`] is stored under, for SQL that reads
+    /// it out of the stored document (the prune's "still in use" query).
+    pub const BINARY_HASH_KEY: &'static str = "binary_hash";
+
     /// One fixed-size name for this identity, for anything that keys on
     /// it (a table's primary key, a map). The identity itself carries one
     /// hash per compiled node type, so a full-catalog worker makes it
@@ -547,6 +551,13 @@ pub fn hex(bytes: &[u8]) -> String {
 mod slice_tests {
     use super::*;
     use crate::project::{ConfigFieldSpan, Span};
+
+    /// SQL reads the binary out of the stored document by this key.
+    #[test]
+    fn the_binary_hash_key_is_the_one_a_stored_identity_carries() {
+        let identity = ProgramIdentity { definition_hash: "graph".into(), binary_hash: "worker".into(), implementations: BTreeMap::new() };
+        assert_eq!(serde_json::to_value(&identity).unwrap()[ProgramIdentity::BINARY_HASH_KEY], "worker");
+    }
 
     #[test]
     fn a_program_identity_digest_is_fixed_size_and_moves_with_any_part() {

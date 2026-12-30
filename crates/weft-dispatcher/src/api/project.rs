@@ -39,6 +39,7 @@ pub use weft_core::run_spec::KickPlan as Kick;
 /// so under-reporting here deletes an image something still runs.
 /// `worker_hashes` are binary hashes (the tag of `<registry>/weft-worker:<hash>`):
 /// each project's `running_binary_hash` (what a fresh spawn would run),
+/// the one each trigger that is on fires (`trigger_activation.activation_program`),
 /// the `binary_hash` stamped on every pending/claimed task, and every live
 /// run's. `infra_refs` are full infra image refs, registry-qualified as the
 /// build registered them: every project's complete infra image-tag map
@@ -102,15 +103,22 @@ pub async fn referenced_images_query(
     scope: crate::build::prune::ImageScope<'_>,
 ) -> anyhow::Result<ReferencedImages> {
     // Every image something may still run: each project's current one,
-    // each run's that has not ended (a run waiting on a form or a timer
-    // resumes on the image it started on, however many times the project
-    // was rebuilt since), and each live worker's (it may be driving a run
-    // its door just bore, before anything of it is on record). `$1`
-    // narrows every arm to one binary hash; NULL keeps them all.
+    // the one each trigger that is on fires (it stays on the build it was
+    // switched on with while hand runs register newer ones, and its idle
+    // front holds no lease), each run's that has not ended (a run waiting
+    // on a form or a timer resumes on the image it started on, however
+    // many times the project was rebuilt since), and each live worker's
+    // (it may be driving a run its door just bore, before anything of it
+    // is on record). `$1` narrows every arm to one binary hash; NULL keeps
+    // them all.
     let query = format!(
         "SELECT DISTINCT running_binary_hash FROM project \
          WHERE running_binary_hash IS NOT NULL AND running_binary_hash <> '' \
            AND ($1::TEXT IS NULL OR running_binary_hash = $1) \
+         UNION \
+         SELECT DISTINCT activation_program->>'{binary_hash}' FROM trigger_activation \
+         WHERE activation_program IS NOT NULL \
+           AND ($1::TEXT IS NULL OR activation_program->>'{binary_hash}' = $1) \
          UNION \
          SELECT DISTINCT binary_hash FROM run \
          WHERE state <> 'ended' AND binary_hash IS NOT NULL \
@@ -120,6 +128,7 @@ pub async fn referenced_images_query(
          WHERE {alive} AND binary_hash IS NOT NULL \
            AND ($1::TEXT IS NULL OR binary_hash = $1)",
         alive = weft_task_store::worker_alive!("l"),
+        binary_hash = weft_core::project::hash::ProgramIdentity::BINARY_HASH_KEY,
     );
     let rows: Vec<(String,)> = if scope.covers_workers() {
         db.all(&query, &[&scope.worker_hash()]).await?
@@ -1329,17 +1338,19 @@ pub(crate) struct TriggerTraffic {
     pub held: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::HeldWork>,
     pub waiting: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::program::WaitingFires>,
     pub dropped: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::Dropped>,
+    pub missed: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::Missed>,
 }
 
 impl TriggerTraffic {
     /// The project's, as the status answer shows it.
     pub(crate) async fn of(pool: &weft_task_store::db::Pool, project_id: uuid::Uuid, now_unix: i64) -> anyhow::Result<Self> {
-        let (held, waiting, dropped) = tokio::try_join!(
+        let (held, waiting, dropped, missed) = tokio::try_join!(
             crate::store::postgres::held_by_activation(pool, project_id),
             crate::api::signal::waiting_fires(pool, project_id),
             crate::entry_limits::dropped(pool, project_id, now_unix),
+            crate::store::postgres::missed_by_activation(pool, project_id),
         )?;
-        Ok(Self { held, waiting, dropped })
+        Ok(Self { held, waiting, dropped, missed })
     }
 }
 
@@ -1382,6 +1393,7 @@ pub(crate) fn trigger_entries(
             weft_core::infra::wire::ChangeProgress { since_unix: activating.since_unix, as_of_unix: now_unix, waiting: Some(activating.step.waiting(run)) }
         }),
         dropped: traffic.dropped.get(&activation.key).cloned(),
+        missed: traffic.missed.get(&activation.key).cloned(),
     };
     let never_on = || TriggerCopy {
         instance: None,
@@ -1394,6 +1406,7 @@ pub(crate) fn trigger_entries(
         version: None,
         progress: None,
         dropped: None,
+        missed: None,
     };
     // Each trigger place by the way its activation is keyed, kept with the
     // place itself.
@@ -3548,8 +3561,12 @@ async fn drop_held(
         let mut conn = state.pg_pool.get().await.map_err(|e| conflict(e.to_string()))?;
         let tx = conn.transaction().await.map_err(|e| conflict(e.to_string()))?;
         hold_activation(&tx, project_id, activation).await.map_err(|e| conflict(e.to_string()))?;
-        crate::store::postgres::drop_held_arrivals(&tx, project_id, keys).await.map_err(|e| internal("drop the held arrivals", e))?;
+        let dropped =
+            crate::store::postgres::drop_held_arrivals(&tx, project_id, keys).await.map_err(|e| internal("drop the held arrivals", e))?;
         tx.commit().await.map_err(|e| internal("drop the held arrivals", e.into()))?;
+        // The queues are empty and the triggers come back on: a source
+        // that had found one full is asked for what it kept.
+        crate::parked_drain::Sources::of(state).ask_again(dropped.room).await;
         // A run started by hand and another trigger's runs are not this
         // activation's to touch.
         let target = crate::take_down::TakeDownTarget::Activations(keys.to_vec());

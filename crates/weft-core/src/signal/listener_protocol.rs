@@ -3,9 +3,10 @@
 //! Routing model:
 //! - dispatcher hosts every external-facing URL (webhooks, forms,
 //!   public form URLs). Incoming fires arrive at the dispatcher.
-//! - dispatcher relays each stateless fire to the listener's
-//!   `/process` endpoint, which returns a `ProcessOutcome` (value +
-//!   target) the dispatcher acts on.
+//! - dispatcher routes each of those from the signal's row, which it
+//!   has read: an event of a run's wait answers that run, any other
+//!   goes to the worker's door of its trigger's program. The listener
+//!   is not asked.
 //! - a registration is two calls: `/prepare` computes what the signal
 //!   row holds (routing, kind state, the consumer-facing payload) and
 //!   starts nothing; once the dispatcher has committed the row,
@@ -16,8 +17,8 @@
 //!   between fires is held by a holder (the listener's code where
 //!   something stays up), which claims its row. When an event the
 //!   listener raises itself fires (a timer's tick, an event on a held
-//!   connection), the listener routes it the way the dispatcher routes
-//!   a `/process` outcome: an entry's event straight to its project's
+//!   connection), the listener routes it the same way: an entry's event
+//!   straight to its project's
 //!   worker door, an answer to a waiting run as a `FireSignal` task
 //!   through the broker, which the dispatcher's task picker runs.
 
@@ -49,13 +50,10 @@ pub struct PrepareRequest {
     pub node_id: String,
     /// True iff this signal is a mid-run resume (HumanQuery
     /// awaiting form submission, etc) rather than an entry trigger.
-    /// The listener uses this to decide which `ProcessTarget`
-    /// discriminant to return at fire time. Without it, dual-use
-    /// kinds like Form can't tell resume from entry.
     #[serde(default)]
     pub is_resume: bool,
     /// Run of the suspended run to resume, present iff
-    /// `is_resume`. Echoed back into `ProcessTarget::Resume`.
+    /// `is_resume`.
     #[serde(default)]
     pub run_id: Option<crate::RunId>,
     /// Where the registration's kind_state starts from (see
@@ -159,6 +157,11 @@ pub struct PrepareResponse {
     /// on the row, where a holder claims it and the number of holders is
     /// counted from.
     pub holds: bool,
+    /// Whether, while no holder has it, the listener wakes this signal
+    /// when its queue that had been full gets room, to ask its source for
+    /// what it kept: its kind's answer. The dispatcher writes it on the
+    /// row and calls the listener's `/room` only for a signal that says so.
+    pub wakes_for_room: bool,
 }
 
 /// Body for `POST /fresh_places` on the listener: the entry signals whose
@@ -335,6 +338,10 @@ pub struct CancelCallRequest {
     /// The connection it is sent as; `None` sends it plain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<crate::primitive::AccessRef>,
+    /// The signal's [`SignalSpec::written_hosts`], for a wait's last call;
+    /// none for a call a node owed, whose record does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub written_hosts: Vec<crate::outside::HostEntry>,
 }
 
 /// What names the `index`th call the node `node_id` at `frames` of
@@ -370,12 +377,11 @@ pub struct UnregisterRequest {
     pub reused: bool,
 }
 
-/// Body sent by the dispatcher to listener `/process` on every
-/// stateless signal fire (webhook, form submission, etc).
+/// Body for `/room`: the trigger whose queue of waiting events had been
+/// full and has room again, so its kind asks its source for what it kept.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProcessRequest {
+pub struct RoomMadeRequest {
     pub token: String,
-    pub payload: Value,
 }
 
 /// Body for `/wake_by_hand`: which signal a person is waking.
@@ -438,76 +444,6 @@ pub struct MatchedPush {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchPushResponse {
     pub matched: Vec<MatchedPush>,
-}
-
-/// What a signal's kind made of one event, from the listener's
-/// `/process` (an event that reached the install's doors) or from the
-/// listener's own fires (a timer's tick, an event on a held connection).
-/// Two orthogonal facts in one shape:
-///
-///   - `value`: what the kind computed from the payload (most kinds
-///     echo it). Whoever acts on the outcome hands it on unchanged: as
-///     the fire's payload at an entry's worker door, or as the answer a
-///     waiting run receives.
-///
-///   - `target`: where the event goes. This is kind-unaware: every kind
-///     picks one of the same three targets, so new kinds land without
-///     touching the dispatcher's routing.
-///
-/// The dispatcher is pure transport (it reads `target` and acts); the
-/// listener is the kind-aware processor (it computes `value`). Both read
-/// `target` through [`ProcessTarget::for_signal`], so both refuse the same
-/// shapes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProcessOutcome {
-    pub value: Value,
-    pub target: ProcessTarget,
-}
-
-/// A kind's target that does not fit its signal: an answer to a waiting
-/// run made from an entry's event, or an entry's event made from a wait's
-/// answer. The signal row says which the signal is (`is_resume`), and the
-/// kind contradicted it, so the event goes nowhere.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum MisroutedEvent {
-    #[error("signal {token} is an entry, and its kind made an answer to a waiting run of its event")]
-    AnswerFromEntry { token: String },
-    #[error("signal {token} is a run's wait, and its kind made an entry's event of its answer")]
-    EntryFromWait { token: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ProcessTarget {
-    /// Answer the wait of a run: the install hands the value to its run
-    /// (`weft_dispatcher::api::signal::answer_run`). The wait is found by
-    /// its token; only the run is echoed here.
-    Resume { run_id: crate::RunId },
-    /// Start a fresh run as an entry trigger: the event goes to
-    /// the worker's door of the trigger's program (`weft_core::door_fire`),
-    /// which reads the trigger by token.
-    Entry,
-    /// Listener consumed the fire; dispatcher does nothing. Covers
-    /// Hold (multi-step protocol still in progress) AND NoOp
-    /// (duplicate fire, stateful kind misused). The optional `reason`
-    /// is for ops logging only; the dispatcher treats every Drop the
-    /// same.
-    Drop { reason: Option<String> },
-}
-
-impl ProcessTarget {
-    /// This target, checked against the signal it was made for: `token`'s
-    /// row says whether it is a run's wait (`is_resume`). A wait's event can
-    /// only answer its run and an entry's can only start one; either may be
-    /// dropped. The one place that decides it, for the dispatcher acting on
-    /// `/process` and the listener acting on its own fires alike.
-    pub fn for_signal(self, token: &str, is_resume: bool) -> Result<Self, MisroutedEvent> {
-        match (&self, is_resume) {
-            (Self::Resume { .. }, false) => Err(MisroutedEvent::AnswerFromEntry { token: token.to_string() }),
-            (Self::Entry, true) => Err(MisroutedEvent::EntryFromWait { token: token.to_string() }),
-            (Self::Resume { .. }, true) | (Self::Entry, false) | (Self::Drop { .. }, _) => Ok(self),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -594,6 +530,7 @@ mod tests {
             for_instance: None,
             call: crate::signal::CancelCall::delete("https://x/uploads/1").always(),
             access: Some(crate::primitive::AccessRef { id: "a1".into(), service: "fal".into(), required_values: Vec::new() }),
+            written_hosts: Vec::new(),
         };
         let wire = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -617,34 +554,5 @@ mod tests {
         assert_ne!(first, node_call_name(run, "upload", &Vec::new(), 1));
         assert_ne!(first, node_call_name(run, "other", &Vec::new(), 0));
         assert!(first.starts_with(&run.to_string()) && first.contains("upload"), "{first}");
-    }
-
-    /// `ProcessTarget` is serialized over the fire path; every variant
-    /// must keep its tag spelling (the dispatcher matches on them).
-    #[test]
-    fn process_target_round_trips() {
-        for target in [
-            ProcessTarget::Entry,
-            ProcessTarget::Resume { run_id: uuid::Uuid::nil() },
-            ProcessTarget::Drop { reason: Some("dup".into()) },
-        ] {
-            let json = serde_json::to_string(&target).unwrap();
-            let back: ProcessTarget = serde_json::from_str(&json).unwrap();
-            assert_eq!(format!("{back:?}"), format!("{target:?}"));
-        }
-    }
-
-    /// A wait's event only answers its run, an entry's only starts one,
-    /// and either may be dropped; the other two shapes are refused.
-    #[test]
-    fn a_target_must_fit_its_signal() {
-        let resume = || ProcessTarget::Resume { run_id: uuid::Uuid::nil() };
-        let drop = || ProcessTarget::Drop { reason: None };
-        assert!(matches!(resume().for_signal("t", true), Ok(ProcessTarget::Resume { .. })));
-        assert!(matches!(ProcessTarget::Entry.for_signal("t", false), Ok(ProcessTarget::Entry)));
-        assert!(matches!(drop().for_signal("t", true), Ok(ProcessTarget::Drop { .. })));
-        assert!(matches!(drop().for_signal("t", false), Ok(ProcessTarget::Drop { .. })));
-        assert_eq!(resume().for_signal("t", false).unwrap_err(), MisroutedEvent::AnswerFromEntry { token: "t".into() });
-        assert_eq!(ProcessTarget::Entry.for_signal("t", true).unwrap_err(), MisroutedEvent::EntryFromWait { token: "t".into() });
     }
 }

@@ -8,7 +8,8 @@
 //! idle list  [conn, conn, conn]          (newest last)
 //! take one   -> newest idle, still fresh and passing the check? else make one
 //! cap        -> at most `max` out at once, the rest wait (a cancel ends the wait)
-//! give back  -> when the lease drops: reset it, then idle again
+//! give back  -> when the lease drops while its body runs: reset it, then idle again
+//! let go     -> when the body was dropped or panicked with it in hand
 //! close      -> idle longer than `idle_close`? let go
 //! ```
 //!
@@ -228,17 +229,69 @@ impl<T: Send + 'static> Settings<'_, T> {
     }
 }
 
+thread_local! {
+    /// How many bodies this thread is inside a step of ([`whole`]).
+    static STEPPING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread is inside a step of a body run through [`whole`].
+fn a_body_is_stepping() -> bool {
+    STEPPING.with(|n| n.get() > 0)
+}
+
+/// One step of a body, for as long as it lasts, a panic included.
+struct Step;
+
+impl Step {
+    fn start() -> Self {
+        STEPPING.with(|n| n.set(n.get() + 1));
+        Step
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        STEPPING.with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// Run a node's body so that the pool can tell a lease the body dropped as
+/// it ran from one dropped with the body ([`Lease`]). Every body is run
+/// through here, by the engine and by the node test rig. It costs a
+/// counter moved up and down around each step.
+pub async fn whole<F: Future>(body: F) -> F::Output {
+    let mut body = std::pin::pin!(body);
+    std::future::poll_fn(|cx| {
+        let _step = Step::start();
+        body.as_mut().poll(cx)
+    })
+    .await
+}
+
 /// A setting as a refusal says it.
 fn said(setting: Option<impl std::fmt::Display>) -> String {
     setting.map_or("none".to_string(), |s| s.to_string())
 }
 
 /// An item of a pool, for one run's use ([`PoolAsk::take`]): it derefs to
-/// the item, and goes back to the pool when dropped (through the pool's
-/// reset, when it has one). Not when the run was cancelled with it in
-/// hand: whatever it was doing may still be under way on it (a statement
-/// running on a connection), so it is let go, which stops it. Nor after
-/// [`Self::discard`].
+/// the item, and goes back to the pool when the body that holds it drops
+/// it as it runs (through the pool's reset, when it has one): at the end
+/// of a block, or as the body returns.
+///
+/// It is let go instead whenever the body did not get that far, because
+/// whatever it was doing may still be under way on it (a statement
+/// running on a connection, an answer half read):
+///   - the body was dropped part way (its run was handed back to another
+///     worker), or it panicked;
+///   - the run was cancelled with it in hand;
+///   - the body called [`Self::discard`].
+///
+/// The first is decided by where the drop happens, with nothing for a
+/// body or the engine to say: an item goes back only when dropped inside
+/// a step of a body run through [`whole`], which is how the engine and
+/// the node test rig run every body. A body's future dropped from outside
+/// drops its lease outside any step, and so does one that panicked.
+/// Anything that runs a body without [`whole`] gets no item back at all.
 pub struct Lease<T: Send + 'static> {
     item: Option<T>,
     pool: Option<SharedHandle<Pool<T>>>,
@@ -274,7 +327,7 @@ impl<T: Send + 'static> std::ops::DerefMut for Lease<T> {
 impl<T: Send + 'static> Drop for Lease<T> {
     fn drop(&mut self) {
         let (Some(item), Some(pool)) = (self.item.take(), self.pool.take()) else { return };
-        if self.cancel.is_cancelled() {
+        if self.cancel.is_cancelled() || std::thread::panicking() || !a_body_is_stepping() {
             return;
         }
         let place = self.place.take();
@@ -297,6 +350,8 @@ impl<T: Send + 'static> Drop for Lease<T> {
 mod tests {
     use super::super::Shared;
     use super::*;
+    // Every test here runs as a body does ([`whole`]): a lease dropped
+    // outside one is let go.
     use crate::run::CancelCause;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -342,6 +397,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_item_given_back_is_reused_and_one_out_is_never_shared() {
+        whole(an_item_given_back_is_reused_and_one_out_is_never_shared_as_a_body()).await
+    }
+
+    async fn an_item_given_back_is_reused_and_one_out_is_never_shared_as_a_body() {
         let rig = Rig::new(Duration::from_secs(60));
         let a = rig.take(Settings::default()).await.unwrap();
         let b = rig.take(Settings::default()).await.unwrap();
@@ -353,29 +412,37 @@ mod tests {
         assert_eq!(rig.made.load(Ordering::SeqCst), 2);
     }
 
+    async fn a_take_past_the_cap_waits() {
+        let rig = Arc::new(Rig::new(Duration::from_secs(60)));
+        let first = rig.take(capped(1)).await.unwrap();
+        let waiting = tokio::time::timeout(Duration::from_millis(50), rig.take(capped(1))).await;
+        assert!(waiting.is_err(), "one place, taken");
+        let first_id = first.id;
+        let next = tokio::spawn({
+            let rig = rig.clone();
+            async move { rig.take(capped(1)).await.map(|lease| lease.id) }
+        });
+        drop(first);
+        let got = tokio::time::timeout(Duration::from_secs(5), next).await.expect("a place came free").unwrap().unwrap();
+        assert_eq!(got, first_id, "the one given back, not a new one");
+        assert_eq!(rig.made.load(Ordering::SeqCst), 1);
+    }
+
     crate::stress_test!(
         name: past_its_cap_a_take_waits_for_one_to_come_back,
         runs: 16,
         worker_threads: 4,
         async fn body() {
-            let rig = Arc::new(Rig::new(Duration::from_secs(60)));
-            let first = rig.take(capped(1)).await.unwrap();
-            let waiting = tokio::time::timeout(Duration::from_millis(50), rig.take(capped(1))).await;
-            assert!(waiting.is_err(), "one place, taken");
-            let first_id = first.id;
-            let next = tokio::spawn({
-                let rig = rig.clone();
-                async move { rig.take(capped(1)).await.map(|lease| lease.id) }
-            });
-            drop(first);
-            let got = tokio::time::timeout(Duration::from_secs(5), next).await.expect("a place came free").unwrap().unwrap();
-            assert_eq!(got, first_id, "the one given back, not a new one");
-            assert_eq!(rig.made.load(Ordering::SeqCst), 1);
+            whole(a_take_past_the_cap_waits()).await
         }
     );
 
     #[tokio::test]
     async fn an_idle_item_failing_its_check_is_let_go_and_a_new_one_made() {
+        whole(an_idle_item_failing_its_check_is_let_go_and_a_new_one_made_as_a_body()).await
+    }
+
+    async fn an_idle_item_failing_its_check_is_let_go_and_a_new_one_made_as_a_body() {
         let rig = Rig::new(Duration::from_secs(60));
         let mut lease = rig.take(Settings::default()).await.unwrap();
         lease.alive = false;
@@ -389,6 +456,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_item_idle_past_its_close_is_let_go() {
+        whole(an_item_idle_past_its_close_is_let_go_as_a_body()).await
+    }
+
+    async fn an_item_idle_past_its_close_is_let_go_as_a_body() {
         let rig = Rig::new(Duration::from_secs(600));
         let close = Duration::from_secs(5);
         let closing = || Settings { idle_close: Some(close), ..Settings::default() };
@@ -414,6 +485,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_reset_runs_before_an_item_is_idle_again_and_a_failed_one_lets_it_go() {
+        whole(a_reset_runs_before_an_item_is_idle_again_and_a_failed_one_lets_it_go_as_a_body()).await
+    }
+
+    async fn a_reset_runs_before_an_item_is_idle_again_and_a_failed_one_lets_it_go_as_a_body() {
         let rig = Rig::new(Duration::from_secs(60));
         let resets = Arc::new(AtomicUsize::new(0));
         let resetting = || {
@@ -439,8 +514,45 @@ mod tests {
         assert_eq!(next.id, 1, "the one whose reset failed was let go");
     }
 
+    /// A lease dropped with its body (the body's future dropped part
+    /// way, as a run handed back drops it) is let go; so is one a panic
+    /// drops. Only a body that drops it as it runs gives it back.
+    #[tokio::test]
+    async fn a_lease_dropped_with_its_body_or_by_a_panic_never_goes_back() {
+        let rig = Arc::new(Rig::new(Duration::from_secs(60)));
+        let holding = |rig: Arc<Rig>, then_panic: bool| async move {
+            let lease = rig.take(Settings::default()).await.unwrap();
+            tokio::task::yield_now().await;
+            if then_panic {
+                panic!("the body broke with {} in hand", lease.id);
+            }
+            std::future::pending::<()>().await;
+            drop(lease);
+        };
+        // Dropped part way: polled until it holds the lease, then dropped.
+        let mut cut = Box::pin(whole(holding(rig.clone(), false)));
+        for _ in 0..3 {
+            assert!(futures::poll!(&mut cut).is_pending());
+        }
+        drop(cut);
+        assert_eq!(rig.pool().await.idle_len(), 0, "dropped with its body: let go");
+
+        let panicked = tokio::spawn(whole(holding(rig.clone(), true))).await;
+        assert!(panicked.is_err_and(|e| e.is_panic()));
+        assert_eq!(rig.pool().await.idle_len(), 0, "dropped by a panic: let go");
+
+        whole(async { drop(rig.take(Settings::default()).await.unwrap()) }).await;
+        assert_eq!(rig.pool().await.idle_len(), 1, "dropped by a body as it runs: given back");
+        drop(rig.take(Settings::default()).await.unwrap());
+        assert_eq!(rig.pool().await.idle_len(), 0, "taken, and dropped outside any body: let go");
+    }
+
     #[tokio::test]
     async fn a_lease_dropped_under_a_cancel_or_discarded_never_goes_back() {
+        whole(a_lease_dropped_under_a_cancel_or_discarded_never_goes_back_as_a_body()).await
+    }
+
+    async fn a_lease_dropped_under_a_cancel_or_discarded_never_goes_back_as_a_body() {
         let rig = Rig::new(Duration::from_secs(60));
         rig.take(Settings::default()).await.unwrap().discard();
         let lease = rig.take(Settings::default()).await.unwrap();
@@ -469,6 +581,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_cap_of_none_or_another_than_held_is_refused() {
+        whole(a_cap_of_none_or_another_than_held_is_refused_as_a_body()).await
+    }
+
+    async fn a_cap_of_none_or_another_than_held_is_refused_as_a_body() {
         let rig = Rig::new(Duration::from_secs(60));
         assert!(matches!(rig.take(capped(0)).await, Err(WeftError::Config(_))));
         let _held = rig.take(capped(2)).await.unwrap();

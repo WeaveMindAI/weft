@@ -1,7 +1,7 @@
 //! The key an install seals its saved connections under, as text: its
 //! variable, and the one check of a value before anything uses it. The
 //! sealing itself is `weft_access_store::crypt`; the local install's
-//! start (`weft daemon start`) checks a key with the same function before
+//! setup (`weft daemon reconcile`) checks a key with the same function before
 //! it keeps it.
 
 use base64::engine::general_purpose::STANDARD as BASE64;

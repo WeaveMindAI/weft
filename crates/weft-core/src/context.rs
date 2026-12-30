@@ -886,9 +886,11 @@ impl RunContext {
     /// change, and `make` is handed it opened) or a name (`make` is handed
     /// nothing). A take past the cap waits for an item to come back, and
     /// the wait ends with the cancelled error if the run is cancelled. An
-    /// item the run still holds when it is cancelled is let go rather than
-    /// given back, since whatever it was doing may still be under way on
-    /// it. Never shared with another project, never held past the worker.
+    /// item the body still holds when it stops part way (the run is
+    /// cancelled or handed back to another worker, or the body panics) is
+    /// let go rather than given back, since whatever it was doing may
+    /// still be under way on it (`crate::shared::pool::Lease`). Never
+    /// shared with another project, never held past the worker.
     /// Taking an item counts as something done, as for [`Self::shared`];
     /// one that could not be made does not.
     pub fn pool<K, T, M>(&self, key: K, make: M) -> crate::shared::pool::PoolAsk<'_, K, T, M> {

@@ -25,6 +25,7 @@
 
 pub mod guard;
 pub mod log_file;
+pub mod open_files;
 pub mod platform;
 pub mod reset;
 pub mod role_waker;
@@ -151,6 +152,8 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
             config.roles.on_machine()
         }
     };
+    // Before any role is up: which addresses this process's services call.
+    weft_core::outside::services::set_rules(config.outside_rules().map_err(anyhow::Error::msg)?);
     let placement = only.map(|r| config.roles.of(r));
     // Whether the loops run once per tick (a role that scales to zero)
     // rather than for the life of the process.
@@ -206,6 +209,9 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
             Some(_) => weft_task_store::budget::Sharing::Copies(config.max_copies.clone()),
         };
         let pools = weft_task_store::budget::pools(&capacity, &sharing, &opens_database)?;
+        // Before any pool opens: a process short of files for them is
+        // refused here, by name, instead of failing calls later.
+        open_files::settle(pools.share)?;
         tracing::info!(
             target: "weft_runtime",
             max_connections = capacity.max_connections, share = pools.share, work = pools.work,
@@ -244,6 +250,7 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
             .context("write down whether the install alerts on its stuck failures")?;
         Some((url, pool))
     } else {
+        open_files::settle(0)?;
         None
     };
     let parts = platform::build(&config, pool.as_ref().map(|(_, p)| p)).await?;
@@ -647,8 +654,14 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
     }
     for (name, work) in parts.background {
         weft_dispatcher::app::spawn_supervised(name, async move {
+            let Err(e) = work.await;
+            tracing::error!(target: "weft_runtime", work = name, error = %format!("{e:#}"), "platform work stopped");
+        });
+    }
+    for (name, work) in parts.at_start {
+        tokio::spawn(async move {
             if let Err(e) = work.await {
-                tracing::error!(target: "weft_runtime", work = name, error = %format!("{e:#}"), "platform work stopped");
+                tracing::warn!(target: "weft_runtime", work = name, error = %format!("{e:#}"), "work done once at the start failed");
             }
         });
     }
@@ -800,5 +813,45 @@ async fn let_go_at_exit(
         if let Err(e) = news.close().await {
             tracing::warn!(target: "weft_runtime", error = %format!("{e:#}"), "could not let go of the holders' news; the platform drops it on its own later");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_core::outside::services::{for_owner, for_visitor};
+
+    /// A cloud role follows its install's rules for outside calls from
+    /// before anything of it is up: here it stops at the first thing it
+    /// needs, its database, with the rules already in force.
+    #[tokio::test]
+    async fn a_cloud_role_follows_its_installs_rules_before_it_is_up() {
+        std::env::remove_var("WEFT_DATABASE_URL");
+        let config: InstallConfig = serde_json::from_value(serde_json::json!({
+            "platform": {
+                "kind": "gcp", "name": "weft", "project": "p", "region": "r", "zone": "z", "network": "n", "subnet": "s",
+                "artifactRegistry": "a", "buildBucket": "b", "builderServiceAccount": "builder@p", "builderBaseImage": "base",
+                "tasksQueue": "q", "wakeAttempts": 20, "ticksQueue": "t", "newsTopic": "weft-news", "holdersTopic": "weft-holders",
+                "coreServiceAccount": "core@p", "holderPool": "projects/p/locations/r/workerPools/weft-holder",
+                "dispatcherService": "weft-role-dispatcher", "runtimeImage": "i", "deployerServiceAccount": "deployer@p",
+                "frontendServiceAccount": "frontend@p", "workloadIdentityProvider": "w", "infraNetworkTag": "it", "alerts": false
+            },
+            "publicUrl": "https://d.run.app",
+            "roles": { "dispatcher": "serverless", "broker": "serverless", "listener": "serverless", "supervisor": "serverless", "holder": "pool" },
+            "roleUrls": {
+                "dispatcher": "https://dispatcher.run.app/", "broker": "https://broker.run.app/",
+                "listener": "https://listener.run.app/", "supervisor": "https://supervisor.run.app/"
+            },
+            "maxCopies": { "dispatcher": 2, "broker": 4 },
+            "edge": { "trustedProxyHops": { "public": 0, "outside": 0, "domains": 0 }, "invalidTokensPerMinute": 30 },
+            "objectStore": { "kind": "gcs", "bucket": "weft" }
+        }))
+        .unwrap();
+        let stopped = serve(config, Some(CoreRole::Broker)).await.unwrap_err().to_string();
+        assert!(stopped.contains("WEFT_DATABASE_URL"), "{stopped}");
+
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        assert!(for_visitor().dial(&nobody).await.unwrap_err().to_string().starts_with("weft did not call"));
+        assert!(!for_owner().dial(&nobody).await.unwrap_err().to_string().starts_with("weft did not call"));
     }
 }

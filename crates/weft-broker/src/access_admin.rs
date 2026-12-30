@@ -338,12 +338,13 @@ async fn mint_app(
         ));
     };
     let payload = substitute_permissions(&mint.payload, &req.permissions);
-    let resp = weft_core::access::client::base_client()
+    let resp = weft_core::outside::services::for_owner()
+        .client()
         .post(&mint.url)
         .json(&payload)
         .send()
         .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("the app mint call failed: {e}")))?;
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("the app mint call failed: {}", weft_core::access::client::send_error(e))))?;
     let status = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -437,7 +438,8 @@ async fn lookup(
                 "a public list source must use https (got {url})"
             )));
         }
-        return weft_access_store::lookup(None, &inner.lookup, cursor, &url)
+        let outside = weft_core::outside::services::on_behalf_of(inner.for_instance.as_ref().map(|scope| &scope.instance));
+        return weft_access_store::lookup(outside, None, &inner.lookup, cursor, &url)
             .await
             .map(Json)
             .map_err(crate::handlers::store_err);
@@ -484,7 +486,7 @@ async fn lookup(
             }
         })?;
         let page =
-            weft_access_store::lookup(Some(&resolved), &inner.lookup, cursor, &grant.url).await;
+            weft_access_store::lookup(resolved.outside(), Some(&resolved), &inner.lookup, cursor, &grant.url).await;
         // Retire the design credential whatever the call's outcome, so
         // a source that mints short-lived credentials never leaks one
         // per lookup. Best effort; a static key's close is a no-op.
@@ -498,7 +500,7 @@ async fn lookup(
         }
         return page.map(Json).map_err(crate::handlers::store_err);
     }
-    weft_access_store::lookup(Some(&resolved), &inner.lookup, cursor, &url)
+    weft_access_store::lookup(resolved.outside(), Some(&resolved), &inner.lookup, cursor, &url)
         .await
         .map(Json)
         .map_err(crate::handlers::store_err)

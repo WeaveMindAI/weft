@@ -15,14 +15,14 @@
 //!                      process holds)
 //!   POST /unregister   drop a removed signal's held connection and
 //!                      what it arranged outside
-//!   POST /process      run kind-specific logic for one fire,
-//!                      return a `ProcessOutcome` (value + target)
-//!                      for the dispatcher to journal on
 //!   POST /match_push   which of the offered signals a verified
 //!                      provider push feeds, and with what payload
 //!   POST /wake_by_hand what one signal wakes with when a person
 //!                      wakes it instead of waiting, or nothing when
 //!                      its kind cannot be woken that way
+//!   POST /room         a trigger's queue that had been full has room:
+//!                      a kind that wakes and keeps its place in its
+//!                      source is woken now to ask for what it kept
 //!   POST /live         what one signal shows
 //!   POST /cancel_call  send the last call of a wait whose run was
 //!                      cancelled, to the service the run waited on
@@ -47,8 +47,8 @@ use serde_json::Value;
 use crate::kinds;
 use crate::ListenerState;
 use weft_core::signal::listener_protocol::{
-    CheckRefused, CheckRequest, CheckResponse, FreshPlace, FreshPlacesRequest, FreshPlacesResponse, LiveRequest, LiveResponse, MatchPushRequest, MatchPushResponse, ProcessOutcome, ProcessRequest,
-    PrepareRequest, PrepareResponse, StartRequest, UnregisterRequest, WakeByHandRequest, WakeByHandResponse,
+    CheckRefused, CheckRequest, CheckResponse, FreshPlace, FreshPlacesRequest, FreshPlacesResponse, LiveRequest, LiveResponse, MatchPushRequest, MatchPushResponse,
+    PrepareRequest, PrepareResponse, RoomMadeRequest, StartRequest, UnregisterRequest, WakeByHandRequest, WakeByHandResponse,
 };
 
 pub fn router(state: ListenerState) -> Router {
@@ -59,9 +59,9 @@ pub fn router(state: ListenerState) -> Router {
         .route("/fresh_places", post(fresh_places))
         .route("/start", post(start))
         .route("/unregister", post(unregister))
-        .route("/process", post(process))
         .route("/match_push", post(match_push))
         .route("/wake_by_hand", post(wake_by_hand))
+        .route("/room", post(room_made))
         .route("/live", post(live))
         .route("/cancel_call", post(cancel_call))
         .route("/signals", get(list_signals))
@@ -127,6 +127,7 @@ async fn prepare(
         kind_state: prepared.kind_state,
         rendered: prepared.rendered.unwrap_or(Value::Null),
         holds: prepared.holds,
+        wakes_for_room: prepared.wakes_for_room,
     }))
 }
 
@@ -260,14 +261,6 @@ async fn unregister(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn process(
-    State(state): State<ListenerState>,
-    Json(req): Json<ProcessRequest>,
-) -> Result<Json<ProcessOutcome>, (StatusCode, String)> {
-    let outcome = kinds::process(&state, &req.token, req.payload).await.map_err(internal)?;
-    Ok(Json(outcome))
-}
-
 /// Which of the offered signals a verified provider push feeds.
 ///
 /// The dispatcher has already done its half: taken the push at the
@@ -280,6 +273,13 @@ async fn match_push(
 ) -> Result<Json<MatchPushResponse>, (StatusCode, String)> {
     let matched = kinds::match_push(&state, &req.push, &req.tokens).await.map_err(internal)?;
     Ok(Json(MatchPushResponse { matched }))
+}
+
+/// A trigger's queue that had been full has room again
+/// ([`kinds::room_made`]).
+async fn room_made(State(state): State<ListenerState>, Json(req): Json<RoomMadeRequest>) -> Result<StatusCode, (StatusCode, String)> {
+    kinds::room_made(&state, &req.token).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// What a signal wakes with when a person wakes it by hand.

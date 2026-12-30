@@ -1336,8 +1336,8 @@ impl Fold {
             .filter(|p| p.run_id == self.snap.run_id && p.frames == *frames && p.status.is_pending()).collect();
         let kick = pending.is_empty().then(|| self.snap.kicked.get(&FiringLocation::new(node_id, frames.clone()))).flatten();
         let mut received = match kick {
-            Some(kick) => kicked_group(def, kick, frames, self.snap.run_id, &self.project, &self.program_idx, &self.snap.given).received,
-            None => firing_input(def, &pending, &wired_inputs(&self.project, &self.program_idx, node_id, frames), frames, &self.snap.given),
+            Some(kick) => kicked_group(def, kick, frames, self.snap.run_id, &self.project, &self.program_idx, &self.snap.given, weft_core::run::ready::Texts::Named).received,
+            None => firing_input(def, &pending, &wired_inputs(&self.project, &self.program_idx, node_id, frames), frames, &self.snap.given, weft_core::run::ready::Texts::Named),
         };
         // A trigger's fire hands it its setup's snapshot, never what the
         // run is given.
@@ -2692,6 +2692,24 @@ mod tests {
         let received = fold.firing_view_of("inner", &vec![]).expect("inner fired");
         let error = received.error().expect("a String on a Number port is a type error");
         assert!(error.contains("'in'"), "{error}");
+    }
+
+    /// A run read back from its record, with the program as the build
+    /// left it (an `@file` text is a content marker there, which only a
+    /// worker replaces): the port shows the marker, and the firing that
+    /// ran fine is not said to have a type error or a null input.
+    #[test]
+    fn a_firing_read_back_shows_an_at_file_port_as_its_marker() {
+        let (content, _) = weft_core::content::ContentRef::of_text("select 1", &serde_json::from_value(json!("String")).unwrap(), "sql/q.sql").unwrap();
+        let mut definition = project(vec![node("src", "T", &[("query", "String", true)], &[], &[], Value::Null, Value::Null)], vec![]).as_ref().clone();
+        definition.nodes[0].port_literals.insert("query".into(), content.to_value());
+        let mut fold = Fold::new(run_id(), Arc::new(definition));
+        for event in [started_run(), kicked("src"), started("src", vec![], 0)] {
+            assert!(!fold.apply(&event).rejected());
+        }
+        let received = fold.firing_view_of("src", &vec![]).expect("src fired");
+        assert_eq!(received.error(), None);
+        assert_eq!(*received.input["query"], content.to_value());
     }
 
     /// A seeded run whose reused gate source stands in for itself decides

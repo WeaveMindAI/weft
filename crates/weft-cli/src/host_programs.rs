@@ -25,7 +25,7 @@ pub(crate) async fn compile(
         CompileIn::Lane { .. } => "every compile lane of this machine is busy with other builds; waiting for one (WEFT_COMPILE_LANES sets how many)",
     };
     host_build::compile(
-        &weft_platform_local::MachineToolchain,
+        &weft_platform_local::MachineToolchain::from_env()?,
         &MachineLayout::here(),
         cache,
         &staged.build_context,

@@ -67,7 +67,11 @@ mod tests {
 
     #[test]
     fn a_note_reads_back_as_the_note_it_was_and_nothing_else_is_one() {
-        for (note, word) in [(HolderNote::HeldSetChanged, "held_set_changed"), (HolderNote::AccessChanged, "access_changed")] {
+        for (note, word) in [
+            (HolderNote::HeldSetChanged, "held_set_changed"),
+            (HolderNote::AccessChanged, "access_changed"),
+            (HolderNote::RoomMade, "room_made"),
+        ] {
             let message = &publish_body(note)["messages"][0];
             assert_eq!(message["attributes"]["note"], word, "the word a message carries");
             assert_eq!(note_in(message), Some(note));
