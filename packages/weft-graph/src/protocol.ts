@@ -789,6 +789,9 @@ export interface PlaceTypes {
   place: string[];
   inputs: Record<string, string>;
   outputs: Record<string, string>;
+  /// What the node sends on each output weft stores whole there, whose
+  /// port is typed `File`; absent when it stores none.
+  stored?: Record<string, string>;
   typeParams: TypeParamWire[];
 }
 
@@ -1070,6 +1073,10 @@ export interface OutputSpec {
   /// than its own.
   // SYNC: OutputSpec.narrowable <-> crates/weft-core/src/node.rs OutputSpec.narrowable
   narrowable?: true | string;
+  /// What weft does when a text or a list here is too heavy for a wire:
+  /// absent keeps the start, `keepEnd` the end, `never` fails the node.
+  // SYNC: OutputSpec.trim <-> crates/weft-core/src/node.rs OutputSpec.trim, crates/weft-core/src/storage/fit.rs Trim
+  trim?: 'keepEnd' | 'never';
 }
 
 /// The type a program's declaration on this output must fit in, or null
@@ -2849,6 +2856,12 @@ export type HostMessage =
   /// once). `inheritedFrom` as on `runCost`.
   // SYNC: execFileEdit <-> extension-vscode/src/runFollower.ts DispatcherEvent 'file_edited', crates/weft-core/src/live_event.rs FileEdited
   | { kind: 'execFileEdit'; nodeId: string; frames: Frame[]; inheritedFrom: string | null; edit: FileEditWire }
+  /// One output of a firing that came close to what a wire carries, or
+  /// was cut to fit it or left out: the mark on that output. The same row can arrive
+  /// via both the replay and the live stream; the reducer keeps one per
+  /// output of a firing.
+  // SYNC: execOutputWeight <-> extension-vscode/src/runFollower.ts DispatcherEvent 'output_weighed', crates/weft-core/src/live_event.rs OutputWeighed
+  | { kind: 'execOutputWeight'; nodeId: string; frames: Frame[]; port: string; weight: OutputWeightWire }
   /// One bus event (live or replay). Carries only what the bus layer
   /// recorded: join / left / message / closed keyed by `busId`.
   /// Routing to node inspector panels is a SEPARATE signal,
@@ -3178,6 +3191,19 @@ export type FileEditWire = {
   fromVersion: number | null;
   toVersion: number;
   diff: string;
+};
+
+// SYNC: OutputWeightWire <-> crates/weft-core/src/storage/fit.rs OutputWeight
+/// How heavy an output came out, in bytes of JSON, when it was close to
+/// what a wire carries or over it; `cut` when weft cut it: the bytes kept,
+/// from which end, how many items of how many for a list, and what the
+/// program may declare the output to get all of it (absent where nothing
+/// compiles). `leftOut` when nothing went on: no safe cut, and nothing in
+/// the run read it.
+export type OutputWeightWire = {
+  bytes: number;
+  cut?: { keptBytes: number; keptEnd: boolean; items?: { kept: number; of: number }; declare?: string };
+  leftOut?: boolean;
 };
 
 // SYNC: STORED_FILE_MARKER_TYPES <-> crates/weft-core/src/weft_type.rs FileKind

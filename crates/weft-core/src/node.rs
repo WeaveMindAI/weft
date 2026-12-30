@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::storage::fit::{OutputShape, Trim};
 use crate::weft_type::{WeftPrimitive, WeftType};
 
 // The `Node` trait is the RUNTIME node interface (it runs against the run
@@ -1287,28 +1288,133 @@ impl NodeMetadata {
     /// sentence "the port is declared X, ...". A type variable in the
     /// output is pinned by a declaration that fits it. A narrowable
     /// output takes anything that fits its bound. Every other output is
-    /// the node's contract and is only ever restated as it is: the node
-    /// emits what its type says, nothing narrower. The compiler's merge
-    /// and the node-test rig both ask here.
+    /// the node's contract and is restated as it is: the node emits what
+    /// its type says, nothing narrower. The one other thing a program may
+    /// write there is `File`, on an output whose value can be stored
+    /// ([`WeftType::storable_whole`]): the node sends what it always sends,
+    /// and weft stores it ([`DeclaredOutput::StoredWhole`]). A null is no
+    /// file, so an output that may be null is declared `File | Null` there
+    /// ([`WeftType::stored_whole_as`]). A `File` the node's own type or
+    /// bound takes is the node's to send, never weft's.
+    /// The compiler's merge and the node-test rig both ask here.
     // SYNC: output_declaration_fits <-> packages/weft-graph/src/webview/lib/projection/header-ports.ts declarationRule
-    pub fn output_declaration_fits(&self, port: &str, current: &WeftType, declared: &WeftType) -> Result<(), String> {
-        if current.contains_unresolved_leaf() {
-            return if WeftType::is_compatible(declared, current) {
-                Ok(())
-            } else {
-                Err(format!("which does not fit in its type {current}"))
-            };
-        }
-        match self.outputs.iter().find(|o| o.name == port).and_then(OutputSpec::narrowing_bound) {
-            Some(bound) if WeftType::fits_within(declared, bound) => Ok(()),
-            Some(bound) => Err(format!("which does not fit in {bound}, the widest type the program may declare there")),
-            None if declared == current => Ok(()),
-            None => Err(format!(
-                "but {} always gives it {current}: only an output its node marks narrowable takes \
-                 the type the program declares",
+    pub fn output_declaration_fits(&self, port: &str, current: &WeftType, declared: &WeftType) -> Result<DeclaredOutput, String> {
+        let spec = self.outputs.iter().find(|o| o.name == port);
+        let bound = spec.and_then(OutputSpec::narrowing_bound);
+        let refused = if current.contains_unresolved_leaf() {
+            if WeftType::is_compatible(declared, current) {
+                return Ok(DeclaredOutput::AsSent);
+            }
+            format!("which does not fit in its type {current}")
+        } else {
+            match bound {
+                Some(bound) if WeftType::fits_within(declared, bound) => return Ok(DeclaredOutput::AsSent),
+                Some(bound) => format!("which does not fit in {bound}, the widest type the program may declare there"),
+                None if declared == current => return Ok(DeclaredOutput::AsSent),
+                None => format!(
+                    "but {} always gives it {current}: only an output its node marks narrowable takes \
+                     the type the program declares",
+                    self.node_type
+                ),
+            }
+        };
+        let storable = current.storable_whole();
+        let baked = spec.is_some_and(|o| o.baked);
+        let a_file = [WeftType::file(), WeftType::file_or_null()].contains(declared);
+        match (a_file, storable, baked) {
+            (true, true, false) if *declared == current.stored_whole_as() => Ok(DeclaredOutput::StoredWhole),
+            (true, true, false) if current.contains_null() => Err(format!(
+                "but {} may give it null, and a null is never stored as a file: declare it `File | Null`, and wire it into an \
+                 input that takes both",
                 self.node_type
             )),
+            (true, true, false) => Err(format!("but {} never gives it null: declare it `File`", self.node_type)),
+            (true, true, true) => Err(format!(
+                "but {} makes it once, when its infra starts, and every run reads it back, while a stored file goes \
+                 with the run that made it: leave its type {current}",
+                self.node_type
+            )),
+            (true, false, _) => Err(format!(
+                "{refused}. Weft stores a text, a list, a dict or a record as a file, and {current} is none of these, \
+                 or holds a secret or a live handle: leave its type {current}"
+            )),
+            (false, true, false) => Err(format!(
+                "{refused}. `{}` is taken on it too: weft then stores the whole value as a file",
+                if current.contains_null() { "File | Null" } else { "File" }
+            )),
+            (false, ..) => Err(refused),
         }
+    }
+
+    /// What weft does with the output `port` of a node of this type, when
+    /// it is not the default: stored whole where the program declared
+    /// a file for weft to store (`declared`, on a port typed `current`), or
+    /// what its author says of cutting it.
+    pub fn output_shape(&self, port: &str, current: &WeftType, declared: Option<&WeftType>) -> Option<OutputShape> {
+        let stored = declared.is_some_and(|declared| self.output_declaration_fits(port, current, declared) == Ok(DeclaredOutput::StoredWhole));
+        if stored {
+            return Some(OutputShape::StoredWhole(current.clone()));
+        }
+        self.outputs.iter().find(|o| o.name == port).and_then(|o| o.trim).map(OutputShape::from)
+    }
+
+    /// [`Self::output_shape`] of an output the program ADDED: `File` stores
+    /// whatever the node sends there, and `File | Null` does too and lets a
+    /// null through, except on a node that types its added outputs itself
+    /// ([`Self::types_added_outputs`]).
+    // SYNC: added_output_shape <-> packages/weft-graph/src/webview/lib/projection/header-ports.ts declarationRule
+    pub fn added_output_shape(&self, declared: &WeftType) -> Option<OutputShape> {
+        if self.types_added_outputs() {
+            return None;
+        }
+        let sends = WeftType::added_file_output();
+        if *declared == WeftType::file() {
+            Some(OutputShape::StoredWhole(sends))
+        } else if *declared == WeftType::file_or_null() {
+            Some(OutputShape::StoredWhole(WeftType::union(vec![sends, WeftType::Primitive(WeftPrimitive::Null)])))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the node types the outputs a program adds itself: by the
+    /// input each is paired with, or as the text its path captures.
+    fn types_added_outputs(&self) -> bool {
+        self.features.pairs_added_ports || self.claims_route.as_ref().is_some_and(|c| c.captures_are_outputs)
+    }
+
+    /// What a program may declare on each of `outputs` to have weft store
+    /// it, for those whose type in the program does not tell: the ones it
+    /// may not store at all although their value could be a file (one made
+    /// when the infra starts, a bare type variable `File` would pin), and
+    /// the ones it narrowed, since what the node may send is what decides.
+    /// Each output comes with the type the node gives it, the type the
+    /// program holds for it, and whether the program added it.
+    pub fn file_declarations<'p>(
+        &self,
+        outputs: impl Iterator<Item = (&'p str, &'p WeftType, &'p WeftType, bool)>,
+    ) -> crate::storage::fit::FileDeclarations {
+        use crate::storage::fit::FileDeclaration;
+        outputs
+            .filter_map(|(port, current, declared, added)| {
+                let may_declare = if added {
+                    match self.types_added_outputs() {
+                        true => FileDeclaration::Refused,
+                        false => FileDeclaration::of(declared),
+                    }
+                } else {
+                    match self.output_declaration_fits(port, current, &current.stored_whole_as()) {
+                        Ok(DeclaredOutput::StoredWhole) => FileDeclaration::of(current),
+                        Ok(DeclaredOutput::AsSent) | Err(_) => FileDeclaration::Refused,
+                    }
+                };
+                // A variable is still to be resolved, and what it resolves
+                // to must not read as an answer.
+                let told = may_declare == FileDeclaration::of(declared)
+                    && !(may_declare == FileDeclaration::Refused && declared.contains_unresolved_leaf());
+                (port != ERROR_PORT && !told).then(|| (port.to_string(), may_declare))
+            })
+            .collect()
     }
 
     /// The type rules of a node's ports: a narrowable output's bound is a
@@ -1324,6 +1430,15 @@ impl NodeMetadata {
         }
         for output in &self.outputs {
             output.port_type.collect_type_vars(&mut used);
+            // What the program may narrow it to counts: `Json` holds a list.
+            let widest = output.narrowing_bound().unwrap_or(&output.port_type);
+            if output.trim.is_some() && !output.port_type.may_be_cut() && !widest.may_be_cut() {
+                return Err(format!(
+                    "output '{}' says how it is trimmed, and weft only ever trims a text or a list: a {} is never cut; \
+                     remove `trim`",
+                    output.name, output.port_type
+                ));
+            }
             match &output.narrowable {
                 None => {}
                 Some(narrowable) => {
@@ -3276,6 +3391,7 @@ fn error_output() -> OutputSpec {
         ),
         baked: false,
         narrowable: None,
+        trim: None,
     }
 }
 
@@ -4311,6 +4427,25 @@ pub struct OutputSpec {
     // SYNC: OutputSpec.narrowable <-> packages/weft-graph/src/protocol.ts OutputSpec.narrowable
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrowable: Option<Narrowable>,
+    /// What weft does when a text or a list on this output is too heavy
+    /// for a wire (100 KB). Left out, it keeps the start, which is right
+    /// for most. `keepEnd` keeps the end, for an output whose newest part
+    /// is last. `never` fails the node instead, for an output where a cut
+    /// loses something nobody could ask for again (a page: the next one
+    /// starts after what was cut) or breaks it.
+    // SYNC: OutputSpec.trim <-> packages/weft-graph/src/protocol.ts OutputSpec.trim
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<Trim>,
+}
+
+/// What a program's declaration on an output makes of it
+/// ([`NodeMetadata::output_declaration_fits`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredOutput {
+    /// The node sends a value of the declared type.
+    AsSent,
+    /// The node sends what it always sends, and weft stores it whole.
+    StoredWhole,
 }
 
 /// How far an output may be narrowed ([`OutputSpec::narrowable`]),
@@ -4913,6 +5048,12 @@ pub struct NodeOutput {
     /// One value per declared output port. Missing ports are treated
     /// as "no pulse emitted" (not "null pulse emitted").
     pub outputs: std::collections::HashMap<String, Value>,
+    /// The ports of `outputs` whose value is the file the node stored
+    /// itself, in place of the value weft would have ([`Self::set_stored`]).
+    pub stored: std::collections::BTreeSet<String>,
+    /// The outputs nothing reads whose value the node did not keep, each
+    /// with what it weighed ([`Self::leave_out`]).
+    pub left_out: std::collections::BTreeMap<String, u64>,
 }
 
 impl NodeOutput {
@@ -4926,6 +5067,28 @@ impl NodeOutput {
     /// build the value at the call site (`serde_json::json!` / `to_value`).
     pub fn set(mut self, port: impl Into<String>, value: impl Into<Value>) -> Self {
         self.outputs.insert(port.into(), value.into());
+        self
+    }
+
+    /// Set `port`, an output the program declared `File` for weft to store
+    /// ([`crate::RunContext::stores_whole`]), to the file the node stored
+    /// itself: for a value the node can stream into storage
+    /// ([`crate::StorageHandle::put_stream`]) without ever holding all of
+    /// it. Emitting it on any other output fails the node.
+    pub fn set_stored(mut self, port: impl Into<String>, file: impl Into<Value>) -> Self {
+        let port = port.into();
+        self.stored.insert(port.clone());
+        self.set(port, file)
+    }
+
+    /// Say that `port`'s value weighed `bytes`, too much for a wire, and
+    /// that the node did not keep it because nothing reads the output
+    /// ([`crate::RunContext::is_output_read`]): for a node that bounds what
+    /// it holds as it reads. The output closes, and weft says in the run's
+    /// log what it does of any value too heavy that nothing reads. On an
+    /// output something reads it fails the node.
+    pub fn leave_out(mut self, port: impl Into<String>, bytes: usize) -> Self {
+        self.left_out.insert(port.into(), bytes as u64);
         self
     }
 
@@ -5703,7 +5866,7 @@ mod input_semantics_tests {
         assert!(m.validate_semantics().unwrap_err().contains("remove them"));
         for taken in ["value", "_should_flow", ERROR_PORT] {
             let mut m = metadata_with(vec![]);
-            m.outputs.push(OutputSpec { name: "value".into(), port_type: WeftType::Primitive(WeftPrimitive::String), description: None, baked: false, narrowable: None });
+            m.outputs.push(OutputSpec { name: "value".into(), port_type: WeftType::Primitive(WeftPrimitive::String), description: None, baked: false, narrowable: None, trim: None });
             m.metadata_ports.push(port(taken, "String", Some(json!("x"))));
             assert!(m.validate_semantics().unwrap_err().contains("share one set of names"), "{taken}");
         }
@@ -5821,7 +5984,7 @@ mod input_semantics_tests {
     #[test]
     fn only_an_infra_nodes_output_may_be_baked() {
         let mut m = metadata_with(vec![]);
-        m.outputs.push(OutputSpec { name: "access".into(), port_type: WeftType::Access(None), description: None, baked: true, narrowable: None });
+        m.outputs.push(OutputSpec { name: "access".into(), port_type: WeftType::Access(None), description: None, baked: true, narrowable: None, trim: None });
         assert!(m.validate_semantics().unwrap_err().contains("only an infra node's outputs are"));
         m.requires_infra = true;
         m.validate_semantics().expect("an infra node bakes");
@@ -6004,6 +6167,7 @@ mod input_semantics_tests {
             description: None,
             baked: false,
             narrowable: None,
+            trim: None,
         };
         let mut plain = metadata_with(vec![]);
         plain.add_language_ports().unwrap();
@@ -6244,6 +6408,7 @@ mod input_semantics_tests {
             description: None,
             baked: false,
             narrowable: None,
+            trim: None,
         };
 
         publishing("postgres", vec![access_out(Some("postgres"))])
@@ -6629,6 +6794,7 @@ mod input_semantics_tests {
                 description: None,
                 baked: false,
                 narrowable: None,
+                trim: None,
             });
             m.display = Some(d);
             m
@@ -6685,7 +6851,7 @@ mod input_semantics_tests {
         // so: an Access output naming another service, or none, refuses.
         let with_output = |ty: WeftType| -> Result<(), String> {
             let mut m = with_service(WeftType::Access(Some("tg".into())));
-            m.outputs.push(OutputSpec { name: "access".into(), port_type: ty, description: None, baked: false, narrowable: None });
+            m.outputs.push(OutputSpec { name: "access".into(), port_type: ty, description: None, baked: false, narrowable: None, trim: None });
             m.validate_semantics()
         };
         with_output(WeftType::Access(Some("tg".into()))).expect("its own service");
@@ -7053,8 +7219,11 @@ mod input_semantics_tests {
             { "name": "value", "type": "T" },
         ], "inputs": [{ "name": "value", "type": "T" }] }));
         let json_dict = WeftType::JsonDict;
-        m.output_declaration_fits("response", &json_dict, &ty("{ verdict: String, score: Number }"))
-            .expect("a record fits JsonDict");
+        assert_eq!(
+            m.output_declaration_fits("response", &json_dict, &ty("{ verdict: String, score: Number }")),
+            Ok(DeclaredOutput::AsSent),
+            "a record fits JsonDict"
+        );
         let e = m.output_declaration_fits("response", &json_dict, &ty("String")).unwrap_err();
         assert!(e.contains("does not fit in JsonDict"), "{e}");
 
@@ -7068,6 +7237,113 @@ mod input_semantics_tests {
         m.output_declaration_fits("value", &ty("List[T]"), &ty("List[Image]")).expect("compatible with List[T]");
         let e = m.output_declaration_fits("value", &ty("List[T]"), &ty("Number")).unwrap_err();
         assert!(e.contains("does not fit in its type"), "{e}");
+    }
+
+    /// `File` is taken on any output whose value can be stored, and weft
+    /// stores it; one the node's own type or bound takes stays the node's.
+    #[test]
+    fn file_is_taken_on_an_output_that_can_be_stored() {
+        let m = metadata_json(json!({
+            "requiresInfra": true,
+            "outputs": [
+                { "name": "out", "type": "String" },
+                { "name": "body", "type": "String", "narrowable": "Json | File" },
+                { "name": "schema", "type": "String", "baked": true },
+                { "name": "rows", "type": "List[JsonDict]", "trim": "never" },
+            ],
+        }));
+        let file = WeftType::file();
+        for storable in ["String", "JsonDict", "List[Number]", "Dict[String, Number]", "{ a: Number }", "JsonDict | String", "List[T]"] {
+            assert_eq!(m.output_declaration_fits("out", &ty(storable), &file), Ok(DeclaredOutput::StoredWhole), "{storable}");
+            assert_eq!(m.output_shape("out", &ty(storable), Some(&file)), Some(OutputShape::StoredWhole(ty(storable))), "{storable}");
+        }
+        // A null is no file, so what may be null says so.
+        let nullable = ty("File | Null");
+        for storable in ["String | Null", "Json"] {
+            assert_eq!(m.output_declaration_fits("out", &ty(storable), &nullable), Ok(DeclaredOutput::StoredWhole), "{storable}");
+            assert_eq!(m.output_shape("out", &ty(storable), Some(&nullable)), Some(OutputShape::StoredWhole(ty(storable))), "{storable}");
+            let e = m.output_declaration_fits("out", &ty(storable), &file).unwrap_err();
+            assert!(e.contains("declare it `File | Null`"), "{e}");
+        }
+        assert!(m.output_declaration_fits("out", &ty("String"), &nullable).unwrap_err().contains("declare it `File`"));
+        for never in ["Number", "Boolean", "Image", "Secret[String]", "List[Secret[String]]", "{ key: Secret[String] }", "Bus", "Access", "Generator[String]"] {
+            let e = m.output_declaration_fits("out", &ty(never), &file).unwrap_err();
+            assert!(e.contains("Weft stores a text, a list, a dict or a record"), "{never}: {e}");
+            assert_eq!(m.output_shape("out", &ty(never), Some(&file)), None, "{never}");
+        }
+        assert_eq!(m.output_declaration_fits("body", &ty("String"), &file), Ok(DeclaredOutput::AsSent));
+        assert_eq!(m.output_shape("body", &ty("String"), Some(&file)), None);
+        let e = m.output_declaration_fits("schema", &ty("String"), &file).unwrap_err();
+        assert!(e.contains("goes with the run that made it"), "{e}");
+        // Another type on a storable output is refused naming `File`.
+        let e = m.output_declaration_fits("out", &ty("String"), &ty("Number")).unwrap_err();
+        assert!(e.contains("narrowable") && e.contains("`File` is taken on it too"), "{e}");
+        // Left as it is, the author's word holds.
+        assert_eq!(m.output_shape("rows", &ty("List[JsonDict]"), None), Some(OutputShape::Never));
+        assert_eq!(m.output_shape("rows", &ty("List[JsonDict]"), Some(&file)), Some(OutputShape::StoredWhole(ty("List[JsonDict]"))));
+        assert_eq!(m.output_shape("out", &ty("String"), None), None);
+    }
+
+    /// An added output declared `File` stores whatever the node sends,
+    /// except where the node types its added outputs itself.
+    #[test]
+    fn an_added_output_declared_file_is_stored() {
+        let plain = metadata_json(json!({ "features": { "canAddOutputPorts": true } }));
+        assert_eq!(plain.added_output_shape(&WeftType::file()), Some(OutputShape::StoredWhole(WeftType::added_file_output())));
+        assert_eq!(plain.added_output_shape(&ty("String")), None);
+        assert_eq!(plain.added_output_shape(&ty("Image")), None);
+        let Some(OutputShape::StoredWhole(sends)) = plain.added_output_shape(&ty("File | Null")) else { panic!("stored") };
+        assert!(sends.accepts_runtime_value(&json!(null)) && !WeftType::added_file_output().accepts_runtime_value(&json!(null)));
+        let mut pairs = plain.clone();
+        pairs.features.pairs_added_ports = true;
+        assert_eq!(pairs.added_output_shape(&WeftType::file()), None);
+    }
+
+    /// What may be declared is said for every output its type misleads on,
+    /// and for no other.
+    #[test]
+    fn what_a_type_does_not_tell_of_file_is_named() {
+        use crate::storage::fit::FileDeclaration;
+        let m = metadata_json(json!({
+            "requiresInfra": true,
+            "outputs": [
+                { "name": "plain", "type": "String" },
+                { "name": "count", "type": "Number" },
+                { "name": "body", "type": "String", "narrowable": "Json | File" },
+                { "name": "open", "type": "JsonDict", "narrowable": "Json" },
+                { "name": "maybe", "type": "Json", "narrowable": true },
+                { "name": "schema", "type": "String", "baked": true },
+                { "name": "value", "type": "T" },
+                { "name": "values", "type": "List[T]" },
+            ],
+        }));
+        let own = m.outputs.iter().map(|o| (o.name.as_str(), &o.port_type, &o.port_type, false));
+        let refused = |port: &str| (port.to_string(), FileDeclaration::Refused);
+        assert_eq!(m.file_declarations(own), [refused("body"), refused("schema"), refused("value")].into());
+        // Narrowed: what the node may send decides, never what was written.
+        let (dict, json, string) = (ty("JsonDict"), ty("Json"), ty("String"));
+        assert_eq!(
+            m.file_declarations([("open", &dict, &json, false), ("maybe", &json, &string, false)].into_iter()),
+            [("maybe".to_string(), FileDeclaration::FileOrNull), ("open".into(), FileDeclaration::File)].into()
+        );
+        assert!(m.file_declarations([("extra", &string, &string, true)].into_iter()).is_empty());
+        let mut pairs = m.clone();
+        pairs.features.pairs_added_ports = true;
+        assert_eq!(pairs.file_declarations([("extra", &string, &string, true)].into_iter()), [refused("extra")].into());
+    }
+
+    #[test]
+    fn trim_is_only_for_an_output_that_may_be_cut() {
+        let rules = |output: serde_json::Value| metadata_json(json!({ "outputs": [output] })).check_port_types();
+        for cut in ["String", "List[String]", "Json", "JsonDict | String"] {
+            rules(json!({ "name": "out", "type": cut, "trim": "keepEnd" })).unwrap_or_else(|e| panic!("{cut}: {e}"));
+        }
+        for never in ["JsonDict", "Number", "File"] {
+            let e = rules(json!({ "name": "out", "type": never, "trim": "never" })).unwrap_err();
+            assert!(e.contains("only ever trims a text or a list") && e.contains("remove `trim`"), "{never}: {e}");
+        }
+        // One the program may narrow to a list is one that may be cut.
+        rules(json!({ "name": "out", "type": "JsonDict", "narrowable": "Json", "trim": "never" })).expect("Json holds a list");
     }
 }
 

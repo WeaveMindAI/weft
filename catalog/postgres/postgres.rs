@@ -20,7 +20,8 @@
 //! a fixed-point decimal holds), refusing a value the column cannot
 //! hold rather than rounding it.
 
-use futures::TryStreamExt;
+use bytes::Bytes;
+use futures::{SinkExt, Stream, StreamExt, TryStreamExt};
 use serde_json::{json, Map, Value};
 
 /// A refusal from the server, as the error it is. A statement the
@@ -46,8 +47,9 @@ use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
 use tokio_postgres::{Config, GenericClient, Row};
 
 use weft::access::OpenedConnection;
-use weft::storage::{wire_weight, wire_weight_said, MAX_WIRE_VALUE_BYTES};
-use weft::{RunContext, WeftError, WeftResult};
+use weft::storage::{wire_weight, wire_weight_said, StorageScope, MAX_WIRE_VALUE_BYTES};
+use weft::error::NodeErrExt;
+use weft::{RunContext, StorageHandle, WeftError, WeftResult};
 
 /// Where and how to dial, read off the connection. Pure, so the
 /// vocabulary and every refusal are testable without a database.
@@ -343,9 +345,21 @@ pub struct Session {
     /// Whether a statement this run sent opens a transaction
     /// ([`opens_transaction`]), so the one it opened may still be open.
     may_hold_transaction: bool,
+    /// What this run does with the rows a statement answers ([`Keep`]).
+    keep: Keep,
 }
 
 impl Session {
+    /// Store every row a statement answers when the program declared
+    /// output `rows` `File`, and hold only what fits a wire otherwise, until
+    /// the pool hands the session to the next run.
+    pub fn answer_on_rows(&mut self, ctx: &RunContext) {
+        self.keep = match ctx.stores_whole("rows") {
+            true => Keep::Stored(ctx.storage(StorageScope::Run)),
+            false => Keep::OneWire,
+        };
+    }
+
     /// The client, for sending `statements`, noting whether any of them
     /// opens a transaction.
     fn sending<'a>(&mut self, statements: impl IntoIterator<Item = &'a str>) -> &mut tokio_postgres::Client {
@@ -359,25 +373,29 @@ impl Session {
     /// transaction `query_json` opens around a node's own write ends on
     /// every path (committed, or rolled back by the driver when dropped).
     pub async fn query_json(&mut self, sql: &str, names: &[String], params: &[Value], by: WrittenBy) -> WeftResult<Answered> {
-        query_json(self.sending([sql]), sql, names, params, by).await
+        let keep = self.keep.clone();
+        query_json(self.sending([sql]), sql, names, params, by, &keep).await
     }
 
     /// [`script_json`] on this client.
     pub async fn script_json(&mut self, head: &[String], last: &str) -> WeftResult<Answered> {
+        let keep = self.keep.clone();
         let client = self.sending(head.iter().map(String::as_str).chain([last]));
-        script_json(client, head, last).await
+        script_json(client, head, last, &keep).await
     }
 
     /// [`steps_json`] on this client.
     pub async fn steps_json(&mut self, steps: &[(Statement, Vec<Value>)]) -> WeftResult<Answered> {
+        let keep = self.keep.clone();
         let client = self.sending(steps.iter().map(|(s, _)| s.sql.as_str()));
-        steps_json(client, steps).await
+        steps_json(client, steps, &keep).await
     }
 
     /// [`placed_json`] on this client.
     pub async fn placed_json(&mut self, steps: &[(Placed, Vec<Value>)], commits: Commits) -> WeftResult<Answered> {
+        let keep = self.keep.clone();
         let client = self.sending(steps.iter().map(|(placed, _)| placed.statement.sql.as_str()));
-        placed_json(client, steps, commits).await
+        placed_json(client, steps, commits, &keep).await
     }
 
     /// Clear what the run left on the session, so the pool can hand it to
@@ -387,7 +405,7 @@ impl Session {
             return Err(weft::error::node_error("postgres: the connection closed"));
         }
         match tokio::time::timeout(CLEAR_WITHIN, clear_session(&self.client, self.may_hold_transaction)).await {
-            Ok(Ok(())) => Ok(Self { client: self.client, may_hold_transaction: false }),
+            Ok(Ok(())) => Ok(Self { client: self.client, may_hold_transaction: false, keep: Keep::OneWire }),
             Ok(Err(e)) => Err(weft::error::node_error(format!("postgres: its session could not be cleared: {e}"))),
             Err(_) => Err(weft::error::node_error(format!(
                 "postgres: its database did not answer within {}s while its session was cleared",
@@ -522,7 +540,7 @@ pub async fn connect(ctx: &RunContext, access: &weft::access::Access) -> WeftRes
                 tracing::warn!("postgres connection ended: {e}");
             }
         });
-        Ok::<_, WeftError>(Session { client, may_hold_transaction: false })
+        Ok::<_, WeftError>(Session { client, may_hold_transaction: false, keep: Keep::OneWire })
     })
     .max(MOST_AT_ONCE)
     .idle_close(IDLE_CLOSE)
@@ -1133,19 +1151,35 @@ impl Readable {
     }
 }
 
+/// What becomes of the rows a statement answers.
+#[derive(Clone)]
+pub enum Keep {
+    /// The leading ones that fit one wire together are held.
+    OneWire,
+    /// All of them go into one stored file as they are read: the program
+    /// declared `rows` `File`.
+    Stored(StorageHandle),
+}
+
 /// What a statement answered, held to what one wire carries: the rows
 /// are read off the server one at a time and only the leading ones that
 /// fit a wire together are kept, so a result of any size costs the
 /// worker at most one wire of memory. The rest are still counted and
-/// weighed, so whoever emits can say what was left out.
-#[derive(Debug, Default, PartialEq)]
+/// weighed, so whoever emits can say what was left out. A run that stores
+/// its rows ([`Keep::Stored`]) holds none of them here.
+#[derive(Debug, Default)]
 pub struct Answered {
     /// The leading rows that fit one wire together. A first row heavier
     /// than a wire on its own leaves none.
     pub rows: Vec<Value>,
+    /// The first row, whatever it weighs.
+    pub first: Option<Value>,
+    /// The stored file holding every row, for a run that stores them.
+    pub stored: Option<Value>,
     /// Every row the statement answered, kept or not.
     pub count: usize,
     /// What all of them weigh as one list on a wire, less its brackets.
+    /// Stored rows are not weighed.
     weight: usize,
 }
 
@@ -1157,16 +1191,25 @@ impl Answered {
         self.weight += wire_weight(&row) + usize::from(self.count > 0);
         let all_kept = self.rows.len() == self.count;
         self.count += 1;
+        if self.count == 1 {
+            self.first = Some(row.clone());
+        }
         if all_kept && self.weight + 2 <= MAX_WIRE_VALUE_BYTES {
             self.rows.push(row);
         }
     }
 
+    /// What every row weighs as one list, when `rows` does not hold them
+    /// all; `None` when it does, or when they are stored.
+    pub fn left_out(&self) -> Option<usize> {
+        (self.stored.is_none() && self.rows.len() < self.count).then_some(self.weight + 2)
+    }
+
     /// When rows were left out, what the whole result weighs, said the
     /// way every refusal over the limit says it; `None` when `rows` is
-    /// everything.
+    /// everything, or every row is stored.
     pub fn over_wire(&self) -> Option<String> {
-        (self.rows.len() < self.count).then(|| wire_weight_said(self.weight + 2))
+        self.left_out().map(wire_weight_said)
     }
 }
 
@@ -1503,6 +1546,7 @@ pub async fn query_json(
     names: &[String],
     params: &[Value],
     by: WrittenBy,
+    keep: &Keep,
 ) -> WeftResult<Answered> {
     let failed = |failed: Failed| match failed {
         Failed::Server(e) => refusal(
@@ -1516,15 +1560,19 @@ pub async fn query_json(
                 "postgres: read the row back: {e}. The write was rolled back, so nothing was written"
             )),
         },
+        Failed::Unstored(e) => match by {
+            WrittenBy::Author => unstored(e, "what the query changed stays changed", Ran::Stays),
+            WrittenBy::Node => unstored(e, "the write was rolled back, so nothing was written", Ran::RolledBack),
+        },
     };
     match by {
-        WrittenBy::Author => query_checked(&*client, sql, params).await.map_err(failed),
+        WrittenBy::Author => query_checked(&*client, sql, params, keep).await.map_err(failed),
         WrittenBy::Node => {
             let tx = client
                 .transaction()
                 .await
                 .map_err(|e| weft::error::node_error(format!("postgres: begin the write: {}", pg_detail(&e))))?;
-            let rows = query_checked(&tx, sql, params).await.map_err(failed)?;
+            let rows = query_checked(&tx, sql, params, keep).await.map_err(failed)?;
             // A deferred constraint is checked here, so a refusal stays
             // the database's answer the program can handle.
             tx.commit().await.map_err(|e| refusal(format!("postgres: commit the write: {}", pg_detail(&e)), &e))?;
@@ -1542,6 +1590,26 @@ enum Failed {
     Unreadable(Unreadable),
     /// It ran, and a value it answered could not be read.
     Cell(String),
+    /// It ran, and storing the rows it answered failed ([`Keep::Stored`]).
+    Unstored(WeftError),
+}
+
+/// What becomes of what the SQL did when its rows cannot be stored.
+#[derive(Clone, Copy, PartialEq)]
+enum Ran {
+    Stays,
+    RolledBack,
+}
+
+/// The failure to store a statement's rows, saying `after`, what became of
+/// what the SQL did. Where that stays done, the failure of the store says
+/// nothing of whether the statement may run again, so it is final.
+fn unstored(e: WeftError, after: &str, ran: Ran) -> WeftError {
+    let said = Err::<(), _>(e).node_err(format!("postgres: store the rows ({after})")).expect_err("it is an error");
+    match (said, ran) {
+        (WeftError::Temporary { message, .. }, Ran::Stays) => WeftError::NodeFailed(message),
+        (said, _) => said,
+    }
 }
 
 /// Prepare `sql`, refuse it when a column it answers cannot be read
@@ -1550,23 +1618,114 @@ enum Failed {
 /// over a column's type. Preparing is a step running the SQL text takes
 /// anyway, so the check costs no extra round trip.
 ///
-/// The rows are read as a stream and only what fits a wire is kept
+/// The rows are read as a stream and only what `keep` says is kept
 /// ([`Answered`]). The stream is read to its end even past that, so the
 /// statement always finishes on the server and what it wrote is the
-/// same whatever its answer weighs.
-async fn query_checked(client: &(impl GenericClient + Sync), sql: &str, params: &[Value]) -> Result<Answered, Failed> {
+/// same whatever its answer weighs. Rows the program has stored are in
+/// their file before this answers, so before any commit around it.
+async fn query_checked(client: &(impl GenericClient + Sync), sql: &str, params: &[Value], keep: &Keep) -> Result<Answered, Failed> {
     let statement = client.prepare(sql).await.map_err(Failed::Server)?;
     let readable =
         readable(statement.columns().iter().map(|c| (c.name(), c.type_()))).map_err(Failed::Unreadable)?;
     let boxed = params_of(params);
     let refs = boxed.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync));
     let rows = client.query_raw(&statement, refs).await.map_err(Failed::Server)?;
-    let mut rows = std::pin::pin!(rows);
-    let mut answered = Answered::default();
-    while let Some(row) = rows.try_next().await.map_err(Failed::Server)? {
-        answered.take(readable.row(&row).map_err(Failed::Cell)?);
+    let mut rows = std::pin::pin!(rows.map(|row| readable.row(&row.map_err(Failed::Server)?).map_err(Failed::Cell)));
+    match keep {
+        Keep::OneWire => {
+            let mut answered = Answered::default();
+            while let Some(row) = rows.try_next().await? {
+                answered.take(row);
+            }
+            Ok(answered)
+        }
+        Keep::Stored(storage) => store_rows(storage, rows).await,
     }
+}
+
+/// How much of the file is written at once ([`store_rows`]).
+const PIECE_BYTES: usize = 64 * 1024;
+
+/// Write `rows` into one stored file, a JSON list, as they arrive: the
+/// worker holds one piece at a time, whatever the rows weigh together. A
+/// row that fails stores nothing. When storing fails, the rest is still
+/// read, so the statement finishes as it does for rows nobody stores; if
+/// the statement itself then fails, that is the failure answered, since
+/// the server undid what it did.
+async fn store_rows(
+    storage: &StorageHandle,
+    rows: impl Stream<Item = Result<Value, Failed>> + Send,
+) -> Result<Answered, Failed> {
+    let (mut pieces, written) = futures::channel::mpsc::channel::<std::io::Result<Bytes>>(1);
+    let writing = async move {
+        let mut rows = std::pin::pin!(rows);
+        let mut answered = Answered::default();
+        let mut piece = vec![b'['];
+        // The store lets go of its end when it fails, and says why itself.
+        let mut stored = true;
+        loop {
+            let row = match rows.try_next().await {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(Failed::Cell(_)) if !stored => continue,
+                Err(why) => {
+                    let _ = pieces.send(Err(std::io::Error::other("the query failed before its last row"))).await;
+                    return Err(why);
+                }
+            };
+            answered.count += 1;
+            if stored {
+                if answered.count > 1 {
+                    piece.push(b',');
+                }
+                serde_json::to_writer(&mut piece, &row).expect("a JSON value always writes");
+                if piece.len() >= PIECE_BYTES {
+                    stored = pieces.send(Ok(std::mem::take(&mut piece).into())).await.is_ok();
+                }
+            }
+            if answered.first.is_none() {
+                answered.first = Some(row);
+            }
+        }
+        if stored {
+            piece.push(b']');
+            let _ = pieces.send(Ok(piece.into())).await;
+        }
+        Ok(answered)
+    };
+    let (answered, file) = futures::join!(writing, storage.put_stream(Box::pin(written), "application/json", "rows.json", None));
+    let mut answered = answered?;
+    answered.stored = Some(file.map_err(Failed::Unstored)?);
     Ok(answered)
+}
+
+/// A row that does not come, for a node's tests ([`store_rows_given`]).
+#[cfg(feature = "node-tests")]
+#[derive(Clone)]
+pub enum NoRow {
+    /// Its value cannot be read, for this reason.
+    Unread(String),
+    /// The statement failed on the server.
+    StatementFailed,
+}
+
+/// [`store_rows`] over rows handed in, for a node's tests.
+#[cfg(feature = "node-tests")]
+pub async fn store_rows_given(storage: &StorageHandle, rows: Vec<Result<Value, NoRow>>) -> WeftResult<Answered> {
+    let rows = futures::stream::iter(rows.into_iter().map(|row| {
+        row.map_err(|why| match why {
+            NoRow::Unread(why) => Failed::Cell(why),
+            // The driver makes its errors itself: any one of them stands
+            // for the server's.
+            NoRow::StatementFailed => Failed::Server("host".parse::<tokio_postgres::Config>().expect_err("a setting with no value")),
+        })
+    }));
+    store_rows(storage, rows).await.map_err(|failed| match failed {
+        Failed::Unstored(e) => unstored(e, "the transaction was rolled back", Ran::RolledBack),
+        Failed::Cell(why) => weft::error::node_error(why),
+        Failed::Server(_) => weft::error::node_error("the statement failed"),
+        Failed::Unreadable(_) => unreachable!("no statement was prepared"),
+    })
 }
 
 /// How one firing runs, decided from the query text alone, BEFORE
@@ -2134,6 +2293,7 @@ fn split(sql: &str) -> WeftResult<Option<PlaceholderSql>> {
 async fn steps_json(
     client: &mut tokio_postgres::Client,
     steps: &[(Statement, Vec<Value>)],
+    keep: &Keep,
 ) -> WeftResult<Answered> {
     let tx = client
         .transaction()
@@ -2154,13 +2314,14 @@ async fn steps_json(
         // Only the last statement's rows are answered, so only its
         // columns have to be ones a node can read.
         if index + 1 == steps.len() {
-            last = query_checked(&tx, &statement.sql, params).await.map_err(|f| match f {
+            last = query_checked(&tx, &statement.sql, params, keep).await.map_err(|f| match f {
                 Failed::Server(e) => failed(e),
                 Failed::Unreadable(column) => column.in_step(index + 1),
                 Failed::Cell(e) => weft::error::node_error(format!(
                     "postgres: statement {} of the script: read a cell: {e} (the transaction was rolled back)",
                     index + 1
                 )),
+                Failed::Unstored(e) => unstored(e, "the transaction was rolled back", Ran::RolledBack),
             })?;
         } else {
             let boxed = params_of(params);
@@ -2188,6 +2349,7 @@ async fn placed_json(
     client: &mut tokio_postgres::Client,
     steps: &[(Placed, Vec<Value>)],
     commits: Commits,
+    keep: &Keep,
 ) -> WeftResult<Answered> {
     match commits {
         Commits::AllOrNothing => {
@@ -2196,7 +2358,7 @@ async fn placed_json(
                 .transaction()
                 .await
                 .map_err(|e| weft::error::node_error(format!("postgres: begin the transaction: {}", pg_detail(&e))))?;
-            let last = run_placed(&tx, steps, after, false).await?;
+            let last = run_placed(&tx, steps, after, false, keep).await?;
             tx.commit().await.map_err(|e| {
                 refusal(format!("postgres: commit the files: {} (nothing any file did was kept)", pg_detail(&e)), &e)
             })?;
@@ -2204,7 +2366,7 @@ async fn placed_json(
         }
         Commits::PerStatement => {
             let after = "each statement commits by itself, so the ones before it stay as they ran";
-            run_placed(&*client, steps, after, true).await
+            run_placed(&*client, steps, after, true, keep).await
         }
     }
 }
@@ -2240,6 +2402,7 @@ async fn run_placed(
     steps: &[(Placed, Vec<Value>)],
     after: &str,
     simple: bool,
+    keep: &Keep,
 ) -> WeftResult<Answered> {
     let mut last = Answered::default();
     for (index, (placed, params)) in steps.iter().enumerate() {
@@ -2263,12 +2426,13 @@ async fn run_placed(
         // Only the last statement's rows are answered, so only its
         // columns have to be ones a node can read.
         if index + 1 == steps.len() {
-            last = query_checked(client, &statement.sql, params).await.map_err(|f| match f {
+            last = query_checked(client, &statement.sql, params, keep).await.map_err(|f| match f {
                 Failed::Server(e) => failed(e),
                 Failed::Unreadable(column) => column.placed(&placed.place(), after()),
                 Failed::Cell(e) => {
                     weft::error::node_error(format!("postgres: {}: read a cell: {e} ({})", placed.place(), after()))
                 }
+                Failed::Unstored(e) => unstored(e, after(), if simple { Ran::Stays } else { Ran::RolledBack }),
             })?;
         } else if simple && statement.names.is_empty() {
             client.batch_execute(statement.sql.as_str()).await.map_err(failed)?;
@@ -2297,11 +2461,12 @@ async fn script_json(
     client: &tokio_postgres::Client,
     head: &[String],
     last: &str,
+    keep: &Keep,
 ) -> WeftResult<Answered> {
     if !head.is_empty() {
         run_script_head(client, &head.join(";\n")).await?;
     }
-    query_checked(client, last, &[]).await.map_err(|f| match f {
+    query_checked(client, last, &[], keep).await.map_err(|f| match f {
         Failed::Server(e) => refusal(
             format!(
                 "postgres: the last statement of the script: {}. Its rows are the ones this \
@@ -2316,6 +2481,7 @@ async fn script_json(
         Failed::Cell(e) => weft::error::node_error(format!(
             "postgres: every statement of the script ran, and what the last one answered could not be read: {e}"
         )),
+        Failed::Unstored(e) => unstored(e, "every statement of the script ran", Ran::Stays),
     })
 }
 

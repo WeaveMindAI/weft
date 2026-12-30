@@ -1666,7 +1666,11 @@ async fn a_cancel_queues_the_last_call_of_each_wait_that_carries_one(pool: Pool)
     stranded.token = "tok-stranded".into();
     stranded.run_id = Some(cut);
     store.signal_insert(&stranded).await.expect("a wait registered after the cancel");
+    let heavy = weft_journal::record::Weighed { node_id: "fetch".into(), port: "body".into(), bytes: 300_000, cut: true, at_unix: 5 };
+    weft_journal_store::weights::note(&pool.get().await.unwrap(), id, &[heavy]).await.unwrap();
     projects.remove(id).await.unwrap().expect("the project was there");
+    let weights: i64 = pool.scalar("SELECT COUNT(*) FROM output_weight WHERE project_id = $1", &[&id]).await.unwrap();
+    assert_eq!(weights, 0, "what status says of its outputs goes with it");
     let kept: Vec<Option<String>> = pool.scalars("SELECT dedup_key FROM task WHERE kind = 'cancel_call' ORDER BY dedup_key", &[])
         .await
         .unwrap();
@@ -3754,6 +3758,7 @@ async fn a_project_being_removed_has_no_run_born(pool: Pool) {
                 }],
                 programs: Vec::new(),
                 events_version: weft_journal::stored::STORED_EVENTS.version(),
+                weighed: Vec::new(),
             };
             let batch = Batch { head, rows: vec![row.as_slice()] };
             let answers = weft_journal_store::record::record_batch(&pool.get().await.unwrap(), "w1", TENANT, "w1:0", &batch, &weft_access_store::seal_json).await.unwrap();

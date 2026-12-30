@@ -136,7 +136,8 @@ If what you are streaming broke off halfway, end with `fail` rather than
 always tells the caller, whatever the route's `whenChunkFails` says. The caller
 gets only `Something went wrong` and the run's id. Your `message` goes on the
 run's record, which you open with `weft logs <run id>`. For the exact status
-and body the caller receives, go and read [when a run ends before it
+and body the caller receives, and how a site puts its own sentence there, go
+and read [when a run ends before it
 answers](../language/triggers-and-routes.md#when-a-run-ends-before-it-answers).
 
 The head can only be sent once, and sending a body after the exchange ended is

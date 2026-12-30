@@ -10,7 +10,6 @@ use serde_json::Value;
 
 use weft::access::client::{get_json, url};
 use weft::node::NodeOutput;
-use weft::storage::over_wire;
 use weft::{Access, RunContext, Node, NodeManifest, WeftResult};
 
 use super::airtable::API;
@@ -49,8 +48,14 @@ impl Node for AirtableSearchRecordsNode {
         let Some(Value::Array(records)) = answer.get_mut("records").map(Value::take) else {
             weft::node_bail!("{what}: the answer carries no records array");
         };
-        if let Some(weight) = over_wire(&records) {
-            weft::node_bail!("{what}: this page weighs {weight}; lower `pageSize` so a page holds fewer");
+        // Not asked again smaller, as the Notion and Slack nodes do:
+        // Airtable does not say what a changed page size does to a walk
+        // its token is in the middle of.
+        if let Some(weight) = ctx.over_wire("records", &records) {
+            weft::node_bail!(
+                "{what}: this page weighs {weight}; lower `pageSize` so a page holds fewer, or declare `records` \
+                 `File` (`-> (records: File)`) to get the page whole as a stored file"
+            );
         }
         // Airtable sends `offset` only while there is a next page.
         let next = answer["offset"].as_str().filter(|t| !t.is_empty()).map(str::to_string);

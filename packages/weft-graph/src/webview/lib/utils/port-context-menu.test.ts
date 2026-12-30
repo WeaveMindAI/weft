@@ -25,6 +25,14 @@ const notes = (items: PortMenuItem[]) => items.filter((i) => i.note === true);
 const actions = (items: PortMenuItem[]) => items.filter((i) => i.note !== true);
 
 describe('buildPortMenuItems', () => {
+	it('an output fixed to its type is editable only when weft can store it as a File', () => {
+		const typeRow = (storable?: 'File') => build({ typeRule: { kind: 'fixed', type: 'String', ...(storable ? { storable } : {}) } }, { side: 'output' })
+			.find((i) => i.label.includes('Type: String'));
+		expect(typeRow()?.note).toBe(true);
+		expect(typeRow('File')?.editable?.hint).toBe('String, or `File` to store the whole value as a file');
+		expect(typeRow('File')?.editable?.check?.('File')).toBeNull();
+	});
+
 	it('a plain input offers the required toggle and the type editor, and no delete without an action', () => {
 		const items = build();
 		expect(labels(items)).toEqual(['☑ Make required', '✎ Type: String']);

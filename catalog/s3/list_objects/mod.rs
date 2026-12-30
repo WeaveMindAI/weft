@@ -12,7 +12,6 @@ use serde_json::{json, Value};
 
 use weft::access::client::{body_error, checked_send};
 use weft::node::NodeOutput;
-use weft::storage::wire_page;
 use weft::{Access, RunContext, Node, NodeErrExt, NodeManifest, WeftResult};
 
 #[derive(NodeManifest)]
@@ -49,7 +48,7 @@ impl Node for S3ListObjectsNode {
         // `keys` holds less of each object, so what fits `objects` fits
         // `keys` too. A key is at most 1024 bytes, which JSON escapes can
         // swell to about 6 KB, so no entry outweighs a wire on its own.
-        let page = wire_page(&listed, 0, usize::MAX).map_err(|i| {
+        let page = ctx.wire_page("objects", &listed, 0, usize::MAX).map_err(|i| {
             weft::node_error(format!("s3: listing entry {i} weighs more than a wire carries on its own"))
         })?;
         let has_more = truncated || page.end < listed.len();

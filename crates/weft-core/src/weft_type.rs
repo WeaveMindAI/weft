@@ -179,6 +179,9 @@ impl FileKind {
 /// gate (`validate_value`) must recognise it in every build.
 pub const GENERATOR_MARKER_KEY: &str = "__weft_generator__";
 
+/// The sentinel key of a bus's marker (`{"__weft_bus__": {"id": ...}}`).
+pub const BUS_MARKER_KEY: &str = "__weft_bus__";
+
 /// One resolved type declaration: the body a name expands to, and
 /// whether the name is NOMINAL (user-declared: the name is the contract,
 /// values wire only into the same name) or pure display sugar (the
@@ -1221,6 +1224,86 @@ impl WeftType {
         }
     }
 
+    /// Whether an output of this type may be declared `File`, for weft to
+    /// store whole what the node sends there: text, JSON, a list, a dict or
+    /// a record, or a union with one of those in it. Not one that is only a
+    /// number, a boolean or null (it always fits a wire) or a file already,
+    /// and not one holding a secret (it would be a marker no file can
+    /// reveal) or a live handle (a bus, a stream, an access, an infra
+    /// handle).
+    // SYNC: storable_whole <-> packages/weft-graph/src/webview/lib/types/index.ts storableWhole
+    pub fn storable_whole(&self) -> bool {
+        self.holds_only_data() && self.worth_storing()
+    }
+
+    fn worth_storing(&self) -> bool {
+        match self.structural() {
+            WeftType::Primitive(p) => *p == WeftPrimitive::String,
+            WeftType::Union(members) => members.iter().any(Self::worth_storing),
+            WeftType::JsonDict | WeftType::Json | WeftType::List(_) | WeftType::Dict(_) | WeftType::Record { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// No secret and no live handle anywhere in this type.
+    fn holds_only_data(&self) -> bool {
+        match self.structural() {
+            WeftType::List(inner) | WeftType::Dict(inner) => inner.holds_only_data(),
+            WeftType::Union(members) => members.iter().all(Self::holds_only_data),
+            WeftType::Record { fields, .. } => fields.iter().all(|f| f.ty.holds_only_data()),
+            WeftType::Bus | WeftType::Access(_) | WeftType::Infra | WeftType::Generator(_) | WeftType::Secret(_) => false,
+            _ => true,
+        }
+    }
+
+    /// Whether a value of this type may itself be a stored file: a file
+    /// type, or a union with one in it.
+    pub fn takes_a_file(&self) -> bool {
+        match self.structural() {
+            WeftType::Union(members) => members.iter().any(Self::takes_a_file),
+            other => other.is_file_valued(),
+        }
+    }
+
+    /// Whether a value of this type may be a text or a list, the two weft
+    /// cuts to fit a wire.
+    pub fn may_be_cut(&self) -> bool {
+        match self.structural() {
+            WeftType::Primitive(p) => *p == WeftPrimitive::String,
+            WeftType::Union(members) => members.iter().any(Self::may_be_cut),
+            WeftType::Json | WeftType::List(_) | WeftType::TypeVar(_) => true,
+            _ => false,
+        }
+    }
+
+    /// `File | Null`, what an output weft stores whole is declared when it
+    /// may be null ([`Self::stored_whole_as`]).
+    pub fn file_or_null() -> Self {
+        Self::union(vec![Self::file(), WeftType::Primitive(WeftPrimitive::Null)])
+    }
+
+    /// What a program declares on an output of this type for weft to store
+    /// what the node sends there: `File`, or `File | Null` where the value
+    /// may be null, which is sent as the null it is, so whoever reads the
+    /// output is told both.
+    // SYNC: stored_whole_as <-> packages/weft-graph/src/webview/lib/types/index.ts storedWholeAs
+    pub fn stored_whole_as(&self) -> Self {
+        if self.contains_null() { Self::file_or_null() } else { Self::file() }
+    }
+
+    /// What a node sends on an output the program ADDED and declared
+    /// `File`: any data, which weft stores whole, or a stored file, which
+    /// goes on as it is. Null is not in it, so a node that sends nothing
+    /// for a null keeps doing so; one declared `File | Null` takes it too.
+    pub fn added_file_output() -> Self {
+        let mut members: Vec<WeftType> =
+            [WeftPrimitive::String, WeftPrimitive::Number, WeftPrimitive::Boolean].map(WeftType::Primitive).into();
+        members.push(WeftType::list(WeftType::Json));
+        members.push(WeftType::JsonDict);
+        members.extend(Self::file_primitives().iter().map(|p| WeftType::Primitive(*p)));
+        Self::union(members)
+    }
+
     /// What a file control would offer for this type, when one makes
     /// sense: the file type it picks and writes, and whether it may hold
     /// several. `Image` is one image; `List[Audio]` is several audio
@@ -1733,7 +1816,7 @@ impl WeftType {
     fn detect_bus_type(
         obj: &serde_json::Map<String, serde_json::Value>,
     ) -> Option<&serde_json::Map<String, serde_json::Value>> {
-        obj.get("__weft_bus__")?.as_object()
+        obj.get(BUS_MARKER_KEY)?.as_object()
     }
 
     /// Public helper: extract the channel id from a Bus marker value. Returns
@@ -1790,7 +1873,7 @@ impl WeftType {
     /// the marker.
     #[cfg(feature = "runtime")]
     pub fn bus_marker(id: &str, mode: crate::stream_journal::JournalMode) -> serde_json::Value {
-        serde_json::json!({ "__weft_bus__": {
+        serde_json::json!({ BUS_MARKER_KEY: {
             "id": id,
             "mode": mode.as_wire_str(),
         } })

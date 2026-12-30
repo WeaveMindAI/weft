@@ -266,9 +266,10 @@ export function buildPortMenuItems(opts: BuildPortMenuOptions): PortMenuItem[] {
 	// Type edit. Click swaps the row in place for an `<input>`; Enter
 	// commits, Escape cancels, blur commits. We can't use the browser
 	// `prompt()` here because VS Code webviews block it. An output the
-	// node always gives its own type says so instead.
+	// node always gives its own type says so instead, unless weft can
+	// store it whole (`File`).
 	const rule: DeclarationRule = opts.typeRule ?? { kind: 'free' };
-	if (rule.kind === 'fixed') {
+	if (rule.kind === 'fixed' && !rule.storable) {
 		items.push({
 			label: `Type: ${port.portType} (this node always gives it this type)`,
 			note: true,
@@ -284,7 +285,7 @@ export function buildPortMenuItems(opts: BuildPortMenuOptions): PortMenuItem[] {
 					const trimmed = newValue.trim();
 					return trimmed && trimmed !== port.portType ? declarationProblem(rule, trimmed) : null;
 				},
-				...(rule.kind === 'fits' && rule.narrowable ? { hint: `Any type that fits in ${rule.bound}` } : {}),
+				...typeHint(rule),
 				onCommit: (newValue) => {
 					const trimmed = newValue.trim();
 					if (trimmed && trimmed !== port.portType) {
@@ -307,6 +308,16 @@ export function buildPortMenuItems(opts: BuildPortMenuOptions): PortMenuItem[] {
 	}
 
 	return items;
+}
+
+/** What the type editor says may be written there, when it is not
+ *  anything. */
+function typeHint(rule: DeclarationRule): { hint?: string } {
+	if (rule.kind === 'free') return {};
+	const file = `\`${rule.storable}\` to store the whole value as a file`;
+	if (rule.kind === 'fixed') return { hint: `${rule.type}, or ${file}` };
+	if (!rule.narrowable) return rule.storable ? { hint: `A type that fits in ${rule.bound}, or ${file}` } : {};
+	return { hint: `Any type that fits in ${rule.bound}${rule.storable ? `, or ${file}` : ''}` };
 }
 
 function humanRole(role: LoopPortRole): string {

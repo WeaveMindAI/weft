@@ -1,7 +1,7 @@
 {
   "type": "AirtableSearchRecords",
   "label": "Airtable: Search Records",
-  "description": "Read records from an Airtable table, optionally narrowed by a formula (`{Stage} = 'Lead'`) and a view. One call reads one page of at most `pageSize` records; to read the next, wire `nextPageToken` into the next call's `pageToken` while `hasMore` is true. A page over the 100 KB a wire carries fails the node, catchable by `_error`: lower `pageSize`.",
+  "description": "Read records from an Airtable table, optionally narrowed by a formula (`{Stage} = 'Lead'`) and a view. One call reads one page of at most `pageSize` records; to read the next, wire `nextPageToken` into the next call's `pageToken` while `hasMore` is true. A page over the 100 KB a wire carries fails the node, catchable by `_error`: lower `pageSize`, or declare `-> (records: File)` to get the page whole as a stored file.",
   "tags": [
     "airtable",
     "record",
@@ -115,6 +115,7 @@
     {
       "name": "records",
       "type": "List[JsonDict]",
+      "trim": "never",
       "narrowable": true,
       "description": "This page's matching records (id, createdTime, fields)."
     },

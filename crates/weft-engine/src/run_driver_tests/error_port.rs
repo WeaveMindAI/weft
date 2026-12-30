@@ -165,6 +165,33 @@
         );
     }
 
+    /// Fails with more text than a wire carries.
+    struct Wordy;
+    test_manifest!(Wordy, "Refused");
+    #[async_trait]
+    impl Node for Wordy {
+        async fn run(&self, _ctx: RunContext) -> WeftResult<()> {
+            Err(WeftError::NodeFailed("no ".repeat(100_000)))
+        }
+    }
+
+    /// A failure's text too heavy for a wire is cut, and says so like any
+    /// output: its weight on the record, and one line of log.
+    #[tokio::test]
+    async fn a_failure_too_long_for_a_wire_says_it_was_cut() {
+        let nodes = catalog(vec![("Refused", Box::new(Wordy)), ("Sink", Box::new(Sink))]);
+        let (outcome, events) = drive(project("Refused", true), nodes, &["node"]).await;
+        assert!(matches!(outcome, RunOutcome::Completed), "{outcome:?}");
+        assert!(error_value(&events).is_some_and(|text| text.len() < weft_core::storage::MAX_WIRE_VALUE_BYTES), "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(e, RunEvent::OutputWeighed { node_id, port, weight, .. }
+                if node_id == "node" && port == "_error" && weight.cut.is_some())),
+            "{events:?}"
+        );
+        let said = events.iter().filter(|e| matches!(e, RunEvent::LogLine { message, .. } if message.starts_with("output '_error' of 'node' weighed")));
+        assert_eq!(said.count(), 1, "{events:?}");
+    }
+
     /// Unwired, a caught failure nobody reads would be silent: the run
     /// fails instead.
     #[tokio::test]

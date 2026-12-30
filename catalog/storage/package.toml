@@ -7,6 +7,9 @@ name = "storage"
 # settings they share are read in one place, `lifetime.rs`. They use
 # only the language's own storage
 # capabilities on ctx (including put_from_url, which fetches a URL
-# straight into storage), so no extra HTTP/stream dependency is
-# needed here.
+# straight into storage), so no HTTP dependency is needed here;
+# `futures` reads a file's stream chunk by chunk (FileToText), and
+# `bytes` is what each chunk is.
 [dependencies]
+bytes = "1"
+futures = "0.3"

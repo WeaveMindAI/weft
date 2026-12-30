@@ -1,8 +1,8 @@
 //! InstanceCosts self-tests: the filters and the page reach the query,
 //! the totals come out as the query answered them (of every matching
 //! call, not only the page's) and on the first page only, a page that is
-//! not the last hands on its mark, records cut short with no `limit` written fail the node, and a
-//! bad `paidBy` or `run` is refused before anything is asked.
+//! not the last hands on its mark, records cut short with no `limit`
+//! written are said in the run's log, and a bad `paidBy` or `run` is refused before anything is asked.
 
 use serde_json::json;
 
@@ -19,7 +19,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("an_instance_with_no_costs_totals_zero", no_costs),
         NodeTest::fake("the_run_filter_reaches_the_query", run_filter),
         NodeTest::fake("a_run_that_is_no_run_id_is_refused", a_bad_run),
-        NodeTest::fake("records_cut_short_with_no_limit_fail_the_node", cut_short),
+        NodeTest::fake("records_cut_short_with_no_limit_are_said", cut_short),
     ]
 }
 
@@ -145,8 +145,8 @@ async fn a_bad_paid_by(rig: FakeRig) -> WeftResult<()> {
 }
 
 /// More calls match than one page holds and the program wrote no
-/// `limit`: a program reading `records` is told, since it would take the
-/// first page for all of them; one that only totals is answered.
+/// `limit`: a program reading `records` gets the newest, and the run's log
+/// says it did not get them all; one that only totals has everything.
 async fn cut_short(rig: FakeRig) -> WeftResult<()> {
     let run = "00000000-0000-0000-0000-000000000004";
     let answer = json!({
@@ -163,10 +163,11 @@ async fn cut_short(rig: FakeRig) -> WeftResult<()> {
     let reading = rig.fresh();
     reading.wire_output("records");
     reading.answer_program_call("weft.costs.list", answer.clone());
-    let err = reading.run(&InstanceCostsNode, json!({ "instance": "ada" })).await.failure()?;
-    for part in ["450 calls match", "`limit`", "`next`", "`after`", "`count`"] {
-        assert!(err.contains(part), "the refusal names {part}: {err}");
-    }
+    let outcome = reading.run(&InstanceCostsNode, json!({ "instance": "ada" })).await.ok()?;
+    assert_eq!((&outcome.outputs["totalUsd"], &outcome.outputs["count"]), (&json!(9.0), &json!(450)));
+    assert_eq!(outcome.outputs["records"].as_array().map(Vec::len), Some(1));
+    let said: Vec<String> = reading.logs().into_iter().map(|(_, line)| line).collect();
+    assert!(said.iter().any(|line| line.contains("450 calls match") && line.contains("`next`")), "{said:?}");
 
     // With `limit` written, a page is what the program asked for.
     let paging = rig.fresh();

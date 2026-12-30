@@ -262,6 +262,12 @@ fn validate_serveable(mime: &str, filename: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The identity a call names for the file it stores, with the worker
+/// process making the call.
+fn file_identity<'a>(label: Option<&'a str>, replica: Option<&'a str>) -> Option<crate::runtime_store::FileIdentity<'a>> {
+    label.map(|label| crate::runtime_store::FileIdentity { label, replica })
+}
+
 /// `POST /v1/storage/upload/begin`: start a multipart upload. The broker mints
 /// the key, gates the file count, charges a declared total against the byte
 /// quota (an over-cap size is rejected before any byte can land anywhere), and
@@ -286,6 +292,7 @@ async fn upload_begin(
         )));
     }
     validate_serveable(&req.mime_type, &req.filename)?;
+    let replica = crate::auth::replica_of(&headers);
     let begun = store
         .begin_upload(
             &caller,
@@ -296,7 +303,7 @@ async fn upload_begin(
                 keep: req.keep,
                 declared_size: req.declared_size,
                 content_hash: None,
-                identity: req.identity.as_deref(),
+                identity: file_identity(req.identity.as_deref(), replica.as_deref()),
                 slot: None,
                 imported: None,
             },
@@ -706,9 +713,11 @@ async fn copy_file(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let caller = worker_caller(&state, &headers).await?;
     let from = wall(&caller, &req.key)?;
+    let replica = crate::auth::replica_of(&headers);
+    let identity = file_identity(req.identity.as_deref(), replica.as_deref());
     let meta = state
         .runtime_store
-        .copy_file(&caller, &from, &req.scope, req.identity.as_deref(), req.keep, state.entitlements.as_ref())
+        .copy_file(&caller, &from, &req.scope, identity, req.keep, state.entitlements.as_ref())
         .await
         .map_err(map_err)?;
     Ok(Json(StoredFile::from(&meta).to_value()))

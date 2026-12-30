@@ -548,6 +548,22 @@
         });
         return;
       }
+      if (msg.kind === 'execOutputWeight') {
+        // One output that came close to what a wire carries, or was cut.
+        // An output sends once per firing, so the same row arriving twice
+        // (replay and live overlap) lands on the same key.
+        const framesKey = JSON.stringify(msg.frames);
+        const rows = runState.nodeFirings[msg.nodeId];
+        if (!rows?.some((r) => r.framesKey === framesKey)) {
+          console.warn('[weft] output weight for an unknown firing', msg);
+          return;
+        }
+        runState.nodeFirings = bareRecord(runState.nodeFirings, {
+          [msg.nodeId]: rows.map((r) =>
+            r.framesKey === framesKey ? { ...r, outputWeights: bareRecord(r.outputWeights, { [msg.port]: msg.weight }) } : r),
+        });
+        return;
+      }
       if (msg.kind === 'firingEvent') {
         const e = msg.event;
         const state = e.state;

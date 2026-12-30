@@ -1,0 +1,12 @@
+# Two outputs far too big for a wire. `whole` is declared `File`, so weft
+# stores all of it; `shortened` is a plain text, so its start is kept.
+
+make = ExecPython() -> (whole: File, shortened: String) {
+  code: "return {'whole': 'line of text\\n' * 40000, 'shortened': 'word ' * 60000}"
+}
+
+file = Debug
+file.data = make.whole
+
+text = Debug
+text.data = make.shortened

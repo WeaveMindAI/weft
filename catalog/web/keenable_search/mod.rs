@@ -35,7 +35,7 @@ impl Node for KeenableSearchNode {
 
         let keenable = Keenable::open(&ctx, account.as_ref()).await?;
         let (results, truncated) =
-            search(&keenable, &query, num_results, site.as_deref(), max_text_chars).await?;
+            search(&ctx, &keenable, &query, num_results, site.as_deref(), max_text_chars).await?;
         let count = results.len() as f64;
         ctx.pulse_downstream(
             NodeOutput::new()
@@ -50,6 +50,7 @@ impl Node for KeenableSearchNode {
 /// One search: the request, then the results shaped and fitted to a
 /// wire, with whether any result's text was cut on the way.
 pub async fn search(
+    ctx: &RunContext,
     keenable: &Keenable,
     query: &str,
     num_results: u64,
@@ -63,7 +64,7 @@ pub async fn search(
     // A page text of a script that takes several bytes a character
     // weighs more than its count of characters: the longest texts
     // are shortened further until the results fit a wire.
-    let cut = fit_texts(&mut results, "text").map_err(|fixed| {
+    let cut = fit_texts(ctx, "results", &mut results, "text").map_err(|fixed| {
         weft::node_error(format!(
             "the results weigh {} without any page text; lower `numResults`",
             weft::storage::wire_weight_said(fixed)

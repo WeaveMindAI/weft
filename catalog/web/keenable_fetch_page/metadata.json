@@ -30,7 +30,7 @@
         "step": 1
       },
       "label": "Max characters",
-      "description": "The most characters of markdown to keep; the rest of the page is cut off and `truncated` is true. Whatever you set, the markdown is also cut to fit the 100 KB a wire carries."
+      "description": "The most characters of markdown to keep; the rest of the page is cut off and `truncated` is true. Whatever you set, the markdown is also cut to fit the 100 KB a wire carries, unless the program declares it `File` (`-> (markdown: File)`): raise this then to get more of it."
     }
   ],
   "outputs": [

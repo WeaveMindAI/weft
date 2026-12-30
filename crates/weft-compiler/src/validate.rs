@@ -2008,6 +2008,27 @@ fn sealed_hint(source: &weft_core::weft_type::WeftType, target: &weft_core::weft
     })
 }
 
+/// What a type-mismatch adds when the wire carries a stored file where the
+/// target takes a value: the ways to get at what the file holds. One that
+/// can hold no text (an image, a sound) has none to offer.
+fn file_hint(source: &weft_core::weft_type::WeftType, target: &weft_core::weft_type::WeftType) -> Option<String> {
+    use weft_core::weft_type::WeftType;
+    if !source.is_file_valued() || !WeftType::is_compatible(&WeftType::primitive(weft_core::weft_type::WeftPrimitive::Blob), source) {
+        return None;
+    }
+    Some(if weft_core::node::accepts_text(target) {
+        "; the wire carries a stored file, not the text in it: read it with a FileToText node, or give it to an input \
+         that takes a File"
+            .to_string()
+    } else {
+        format!(
+            "; the wire carries a stored file, not the value in it: give it to an input that takes a File, or, if the \
+             program declared the output `File`, leave that out to send the value itself (at most {} KB)",
+            weft_core::storage::MAX_WIRE_VALUE_BYTES / 1024
+        )
+    })
+}
+
 /// secret-literal: a value written in the program claims to be a secret
 /// (the marker, at any depth). Only a node makes one at run time, and a
 /// marker written by hand would name a secret of another run.
@@ -2335,8 +2356,8 @@ fn check_type_compat(project: &ProjectDefinition, d: &mut Vec<Diagnostic>) {
             // When the pair is refused as a wire but the Cast table
             // accepts it (a JsonDict claiming a declared type, text
             // that would parse), name the door.
-            let cast_hint = if let Some(sealed) = sealed_hint(&src_type, tgt_port_type) {
-                sealed
+            let cast_hint = if let Some(hint) = sealed_hint(&src_type, tgt_port_type).or_else(|| file_hint(&src_type, tgt_port_type)) {
+                hint
             } else if weft_core::weft_type::WeftType::cast_allowed(&src_type, tgt_port_type).is_ok() {
                 "; wire it through a Cast node to convert and validate the value".to_string()
             } else {
@@ -2377,7 +2398,7 @@ fn check_type_compat(project: &ProjectDefinition, d: &mut Vec<Diagnostic>) {
             return;
         }
         if !weft_core::weft_type::WeftType::is_compatible(&from_type, &to.0) {
-            let hint = sealed_hint(&from_type, &to.0).unwrap_or_default();
+            let hint = sealed_hint(&from_type, &to.0).or_else(|| file_hint(&from_type, &to.0)).unwrap_or_default();
             push(d, &stretch, file, span, Severity::Error, "type-mismatch",
                 format!("cannot connect '{}: {from_type}' to '{}: {}'{hint}", from.1, to.1, to.0));
         }

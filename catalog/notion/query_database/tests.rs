@@ -1,9 +1,10 @@
 //! NotionQueryDatabase self-tests: the source resolution, and one page
 //! a call with Notion's cursor for the next, against canned answers.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
-use weft::{fixture_spec, FakeRig, LiveRig, NodeTest, WeftResult};
+use weft::node_test::{Answer, Route};
+use weft::{fixture_spec, FakeRig, LiveRig, NodeTest, WeftResult, WeftType};
 
 use crate::testing::{archive_page, unique_title, DATABASE_FIXTURE, DATABASE_LABEL};
 
@@ -13,7 +14,8 @@ pub fn tests() -> Vec<NodeTest> {
     vec![
         NodeTest::fake("resolves_the_source_and_reads_one_page", queries),
         NodeTest::fake("the_next_page_is_read_with_notions_cursor", next_page),
-        NodeTest::fake("a_page_heavier_than_a_wire_names_page_size", heavy_page),
+        NodeTest::fake("a_page_heavier_than_a_wire_is_read_again_smaller", heavy_page),
+        NodeTest::fake("a_row_heavier_than_a_wire_names_file", heavy_row),
         NodeTest::fake("several_sources_without_a_pick_refuses", ambiguous),
         NodeTest::live("one_real_filtered_query", "notion", live_query).with_fixture(
             fixture_spec(DATABASE_FIXTURE, DATABASE_LABEL.0, DATABASE_LABEL.1),
@@ -134,18 +136,60 @@ async fn next_page(rig: FakeRig) -> WeftResult<()> {
     Ok(())
 }
 
-/// Three rows of 40 KB weigh more than a wire: the page fails, naming
-/// the setting that makes pages lighter.
+/// Three rows of 40 KB weigh more than a wire: the page is asked for
+/// again, half of what it held, from the same cursor, and what goes on is
+/// that answer with its own next cursor. Nothing is skipped.
 async fn heavy_page(rig: FakeRig) -> WeftResult<()> {
     let db = "f".repeat(32);
     one_source(&rig, &db);
     let rows: Vec<_> = (0..3).map(|i| json!({ "id": format!("p{i}"), "note": "n".repeat(40 * 1024) })).collect();
-    rig.respond("POST", "/v1/data_sources/src-1/query", json!({ "results": rows, "next_cursor": "cur-2" }));
+    let route = || Route::new("POST", "/v1/data_sources/src-1/query");
+    rig.respond_in_order(
+        route(),
+        [
+            Answer::json(json!({ "results": rows, "next_cursor": "cur-4" })),
+            Answer::json(json!({ "results": rows[..1], "next_cursor": "cur-2" })),
+        ],
+    );
+    let outcome = rig
+        .run(
+            &NotionQueryDatabaseNode,
+            json!({ "account": rig.access("notion"), "database": db, "pageSize": 3, "pageToken": "cur-1" }),
+        )
+        .await
+        .ok()?;
+    assert_eq!(outcome.outputs["items"], json!(rows[..1]));
+    assert_eq!(outcome.outputs["nextPageToken"], json!("cur-2"));
+    let sent = rig.requests().last().and_then(|r| r.body.clone()).expect("query body");
+    assert_eq!(sent, json!({ "page_size": 1, "start_cursor": "cur-1" }));
+
+    // Stored whole, the page is read once, as big as it is.
+    let whole = rig.fresh();
+    one_source(&whole, &db);
+    whole.output_type("items", WeftType::file());
+    whole.respond("POST", "/v1/data_sources/src-1/query", json!({ "results": rows, "next_cursor": "cur-4" }));
+    let outcome = whole
+        .run(&NotionQueryDatabaseNode, json!({ "account": whole.access("notion"), "database": db, "pageSize": 3 }))
+        .await
+        .ok()?;
+    let file = weft::StoredFile::from_value(outcome.output("items")?)?;
+    assert_eq!(serde_json::from_slice::<Value>(&whole.stored_bytes(&file.key)?).expect("json"), json!(rows));
+    assert_eq!(outcome.outputs["nextPageToken"], json!("cur-4"));
+    Ok(())
+}
+
+/// One row over a wire on its own: no smaller page helps, so the way out
+/// is the file.
+async fn heavy_row(rig: FakeRig) -> WeftResult<()> {
+    let db = "a".repeat(32);
+    one_source(&rig, &db);
+    let row = json!({ "id": "p", "note": "n".repeat(120 * 1024) });
+    rig.respond("POST", "/v1/data_sources/src-1/query", json!({ "results": [row] }));
     let err = rig
         .run(&NotionQueryDatabaseNode, json!({ "account": rig.access("notion"), "database": db, "pageSize": 3 }))
         .await
         .failure()?;
-    assert!(err.contains("at most 100 KB") && err.contains("lower `pageSize`"), "{err}");
+    assert!(err.contains("at most 100 KB") && err.contains("`-> (items: File)`"), "{err}");
     Ok(())
 }
 

@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 use weft_core::RunId;
 
-use crate::record::{Born, Fate, StoredProgram, Written};
+use crate::record::{Born, Fate, StoredProgram, Weighed, Written};
 
 /// What a batch says besides its rows.
 // SYNC: BatchHead <-> crate::record::record_batch (what it binds)
@@ -31,6 +31,12 @@ pub struct BatchHead {
     /// The version its rows' events are written at
     /// (`crate::stored::STORED_EVENTS`): the worker's, which wrote them.
     pub events_version: weft_core::stored::Version,
+    /// The outputs that came out too heavy in runs that keep no record
+    /// (`crate::unrecorded`), one entry per output: what `weft status` hears
+    /// of them, since no row of theirs says it. Empty for nearly every
+    /// batch, and then not sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weighed: Vec<Weighed>,
 }
 
 /// One run's share of a batch.
@@ -143,6 +149,7 @@ mod tests {
                 .collect(),
             programs: Vec::new(),
             events_version: crate::stored::STORED_EVENTS.version(),
+            weighed: Vec::new(),
         }
     }
 

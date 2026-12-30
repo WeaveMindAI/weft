@@ -180,7 +180,7 @@ pub async fn verified_principal(state: &BrokerState, headers: &HeaderMap) -> Res
 }
 
 /// The replica a call comes from, when it named one.
-fn replica_of(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn replica_of(headers: &HeaderMap) -> Option<String> {
     headers.get(REPLICA_HEADER).and_then(|v| v.to_str().ok()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
 }
 

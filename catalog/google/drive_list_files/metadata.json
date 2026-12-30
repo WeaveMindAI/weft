@@ -1,7 +1,7 @@
 {
   "type": "GoogleDriveListFiles",
   "label": "Google Drive: List Files",
-  "description": "Lists the files a Google account can see (id, name, mime type), optionally filtered by a Drive query. One call reads one Drive page of at most `pageSize` files; to read the next, wire `nextPageToken` into the next call's `pageToken` while `hasMore` is true. A page over the 100 KB a wire carries fails the node, catchable by `_error`: lower `pageSize`.",
+  "description": "Lists the files a Google account can see (id, name, mime type), optionally filtered by a Drive query. One call reads one Drive page of at most `pageSize` files; to read the next, wire `nextPageToken` into the next call's `pageToken` while `hasMore` is true. A page over the 100 KB a wire carries fails the node, catchable by `_error`: lower `pageSize`, or declare `-> (files: File)` to get the page whole as a stored file.",
   "tags": [
     "google",
     "drive",
@@ -50,6 +50,7 @@
     {
       "name": "files",
       "type": "List[JsonDict]",
+      "trim": "never",
       "narrowable": true,
       "description": "This page's files, {id, name, mimeType} each."
     },

@@ -50,7 +50,7 @@ use weft_core::run_settings::{KeepFor, Keeping, RunSettings};
 use weft_core::RunId;
 use weft_core::secret::SecretId;
 use weft_journal::frame::{BatchAnswer, BatchHead, KeptSecret, RunHead};
-use weft_journal::record::{Born, Fate, StoredProgram, Written};
+use weft_journal::record::{Born, Fate, StoredProgram, Weighed, Written};
 use weft_journal::unrecorded::UnrecordedNote;
 use weft_journal::{BatchError, RunEvent, JournalClient, RecordClient};
 
@@ -129,12 +129,22 @@ const RESEND_FIRST: Duration = Duration::from_millis(100);
 const RESEND_LONGEST: Duration = Duration::from_secs(5);
 const RESEND_FOR: Duration = Duration::from_secs(60);
 
+/// How long before an output that came out too heavy in a run that keeps
+/// no record is told again, unless it is cut for the first time. Such a run
+/// writes nothing otherwise, so a page polling one all day must not keep
+/// the database busy only to say the same thing.
+const TELL_AGAIN_SECS: i64 = 3600;
+
 /// The process's writer lanes (see the module doc). Their tasks end once
 /// this is dropped and what was queued is written.
 pub struct WorkerJournal {
     lanes: Vec<Arc<Lane>>,
     record: Arc<dyn RecordClient>,
     budget: Arc<Budget>,
+    /// What was last told of each output that came out too heavy in a run
+    /// that keeps no record ([`TELL_AGAIN_SECS`]), by node and port. Touched
+    /// only when such an output comes.
+    told: Mutex<HashMap<(String, String), Weighed>>,
 }
 
 /// What a run's handle is made from: which run, how it is kept, and where
@@ -181,7 +191,7 @@ impl WorkerJournal {
         for lane in &lanes {
             io.spawn(lane_loop(lane.clone(), record.clone(), budget.clone(), settings.gather, settings.resend_for));
         }
-        Arc::new(Self { lanes, record, budget })
+        Arc::new(Self { lanes, record, budget, told: Mutex::new(HashMap::new()) })
     }
 
     /// The one handle a run writes its record through, every part of it
@@ -335,6 +345,13 @@ impl WorkerJournal {
         if events.iter().any(RunEvent::is_run_terminal) {
             run.poison.ending_handed();
         }
+        if matches!(state.holding, Holding::Unrecorded(_)) {
+            let heavy = self.to_tell(&events);
+            if !heavy.is_empty() {
+                queue.weighed.extend(heavy);
+                lane.wake.notify_one();
+            }
+        }
         let events = self.route(&mut state, events);
         let bytes = weight(&events);
         if bytes > taken {
@@ -343,6 +360,27 @@ impl WorkerJournal {
             self.budget.release(taken - bytes);
         }
         push(lane, &mut queue, &mut state, run, events, bytes);
+    }
+
+    /// The outputs `events`, of a run that keeps no record, say came out
+    /// too heavy, without those told a short while ago.
+    fn to_tell(&self, events: &[RunEvent]) -> Vec<Weighed> {
+        let heavy = Weighed::one_per_output(events.iter().filter_map(Weighed::of));
+        if heavy.is_empty() {
+            return heavy;
+        }
+        let mut told = self.told.lock().expect("record writer");
+        heavy
+            .into_iter()
+            .filter(|new| {
+                let at = (new.node_id.clone(), new.port.clone());
+                let due = told.get(&at).is_none_or(|had| (new.cut && !had.cut) || had.at_unix <= new.at_unix - TELL_AGAIN_SECS);
+                if due {
+                    told.insert(at, new.clone());
+                }
+                due
+            })
+            .collect()
     }
 
     /// What of `events` goes on the lane now, as `run`'s holding says: all
@@ -468,14 +506,23 @@ struct Lane {
 #[derive(Default)]
 struct LaneQueue {
     runs: VecDeque<Arc<RunLog>>,
+    /// The outputs that came out too heavy in runs that keep no record: the
+    /// next batch carries them, whatever runs it holds
+    /// ([`BatchHead::weighed`]).
+    weighed: Vec<Weighed>,
     in_flight: bool,
     closed: bool,
 }
 
 impl LaneQueue {
+    /// Nothing to send.
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty() && self.weighed.is_empty()
+    }
+
     /// Nothing queued, nothing on its way.
     fn idle(&self) -> bool {
-        self.runs.is_empty() && !self.in_flight
+        self.is_empty() && !self.in_flight
     }
 }
 
@@ -610,7 +657,7 @@ async fn lane_loop(lane: Arc<Lane>, record: Arc<dyn RecordClient>, budget: Arc<B
             woken.as_mut().enable();
             {
                 let queue = lane.queue.lock().expect("record writer");
-                if !queue.runs.is_empty() {
+                if !queue.is_empty() {
                     break;
                 }
                 if queue.closed {
@@ -634,12 +681,12 @@ async fn lane_loop(lane: Arc<Lane>, record: Arc<dyn RecordClient>, budget: Arc<B
                 }
             }
         }
-        let taken = take_batch(&lane, &budget);
-        if !taken.is_empty() {
+        let (taken, weighed) = take_batch(&lane, &budget);
+        if !(taken.is_empty() && weighed.is_empty()) {
             // One batch can hold a huge value (see the module doc).
             let ((body, head_runs, programs), taken) = weft_journal::on_blocking_pool({
                 let lane = lane.clone();
-                move || (frame(&lane, &taken), taken)
+                move || (frame(&lane, &taken, weighed), taken)
             })
             .await;
             let answer = send(record.as_ref(), body, resend_for).await;
@@ -658,7 +705,7 @@ async fn lane_loop(lane: Arc<Lane>, record: Arc<dyn RecordClient>, budget: Arc<B
         }
         let mut queue = lane.queue.lock().expect("record writer");
         queue.in_flight = false;
-        if queue.runs.is_empty() {
+        if queue.is_empty() {
             lane.idle.notify_waiters();
         }
     }
@@ -668,10 +715,12 @@ async fn lane_loop(lane: Arc<Lane>, record: Arc<dyn RecordClient>, budget: Arc<B
 /// others in the order they came, each run's events in order, under the
 /// caps. A run whose events do not all fit stays queued for the next one.
 /// A stopped run's events are dropped here: its record is behind, and
-/// rows after the gap would read as if there were none.
-fn take_batch(lane: &Lane, budget: &Budget) -> Vec<Taken> {
+/// rows after the gap would read as if there were none. Beside them, the
+/// outputs to tell of runs that keep no record.
+fn take_batch(lane: &Lane, budget: &Budget) -> (Vec<Taken>, Vec<Weighed>) {
     let mut queue = lane.queue.lock().expect("record writer");
     queue.in_flight = true;
+    let weighed = std::mem::take(&mut queue.weighed);
     let (waited, rest): (Vec<Arc<RunLog>>, Vec<Arc<RunLog>>) =
         queue.runs.drain(..).partition(|run| run.waited_on());
     let mut taken: Vec<Taken> = Vec::new();
@@ -719,7 +768,7 @@ fn take_batch(lane: &Lane, budget: &Budget) -> Vec<Taken> {
         }
         taken.push(Taken { run, events, first_seq, epoch, bytes: run_bytes, secrets });
     }
-    taken
+    (taken, weighed)
 }
 
 /// `taken` as one call's body, off every lock but the lane's set of
@@ -727,13 +776,14 @@ fn take_batch(lane: &Lane, budget: &Budget) -> Vec<Taken> {
 /// here, and what its row learns from them. Answers the body, how many
 /// runs it holds, and each birth on a cut not yet on record with the
 /// cut's hash (the program is on record once one of them went in).
-fn frame(lane: &Lane, taken: &[Taken]) -> (Vec<u8>, usize, Vec<(usize, String)>) {
+fn frame(lane: &Lane, taken: &[Taken], weighed: Vec<Weighed>) -> (Vec<u8>, usize, Vec<(usize, String)>) {
     let mut head = BatchHead {
         durable: false,
         lane: lane.index,
         runs: Vec::with_capacity(taken.len()),
         programs: Vec::new(),
         events_version: weft_journal::stored::STORED_EVENTS.version(),
+        weighed: Weighed::one_per_output(weighed.into_iter()),
     };
     let mut rows = Vec::with_capacity(taken.len());
     let mut births = Vec::new();
@@ -1127,6 +1177,7 @@ impl JournalClient for DriveJournal {
 mod tests {
     use super::*;
     use crate::test_record::FakeRecord;
+    use weft_core::storage::fit::{Cut, OutputWeight};
 
     fn started(run_id: RunId, node: &str) -> RunEvent {
         RunEvent::NodeStarted { run_id, node_id: node.into(), frames: Vec::new(), at_unix: 0 }
@@ -1545,6 +1596,39 @@ mod tests {
         drive.leave(Leaving::Ended).await.unwrap();
         writer.written().await;
         assert!(record.heads().is_empty());
+    }
+
+    /// An output of an unrecorded run that came out too heavy is told to
+    /// the install without making the run a row, once an hour whatever the
+    /// runs, and at once when it is cut for the first time.
+    #[tokio::test]
+    async fn an_unrecorded_runs_heavy_output_is_told_without_a_row() {
+        let record = Arc::new(FakeRecord::default());
+        let writer = writer(&record, WriterSettings::default());
+        let told = async |cut: bool, at_unix: u64| {
+            let (run, drive) = unrecorded(&writer);
+            drive.record_event(&born(run), Some("w")).await.unwrap();
+            let cut = cut.then_some(Cut { kept_bytes: 100_000, kept_end: false, items: None, declare: None });
+            let heavy = RunEvent::OutputWeighed {
+                run_id: run,
+                node_id: "rows".into(),
+                frames: Vec::new(),
+                port: "items".into(),
+                weight: OutputWeight { bytes: 200_000, cut, left_out: false },
+                at_unix,
+            };
+            drive.record_event(&heavy, Some("w")).await.unwrap();
+            drive.record_event(&completed(run), Some("w")).await.unwrap();
+            drive.leave(Leaving::Ended).await.unwrap();
+            writer.written().await;
+            assert!(record.events(run).is_empty(), "the run leaves nothing of itself");
+            record.heads().iter().map(|head| (head.runs.len(), head.weighed.len())).collect::<Vec<_>>()
+        };
+        assert_eq!(told(false, 1000).await, [(0, 1)]);
+        assert_eq!(told(false, 2000).await.len(), 1, "within the hour");
+        assert_eq!(told(true, 2000).await.len(), 2, "a first cut");
+        assert_eq!(told(true, 2000 + TELL_AGAIN_SECS as u64 - 1).await.len(), 2);
+        assert_eq!(told(true, 2000 + TELL_AGAIN_SECS as u64).await.len(), 3);
     }
 
     /// An unrecorded run that fails writes its birth and its failure, and

@@ -63,15 +63,15 @@ impl Node for PostgresInsertRowNode {
                 "the insert stored no row: the table has a rule or trigger that discarded it"
             );
         }
-        // The insert has committed, and only a row that fits a wire was
-        // kept to send.
-        let Some(row) = answered.rows.into_iter().next() else {
+        let row = answered.first.expect("a row was counted");
+        // The insert has committed, so this says so.
+        if let Some(weight) = ctx.over_wire("row", &row) {
             weft::node_bail!(
-                "the row was stored, and it is too heavy to come back on `row`: a wire carries at \
-                 most 100 KB. Do the write with Postgres: Query instead, returning only the \
-                 columns you need (`RETURNING id`)"
+                "the row was stored, and it is too heavy to come back on `row`: it weighs {weight}. \
+                 Declare it `File` (`-> (row: File)`) to get it as a stored file, or do the write \
+                 with Postgres: Query, returning only the columns you need (`RETURNING id`)"
             );
-        };
+        }
         ctx.pulse_downstream(NodeOutput::new().set("row", row)).await
     }
 }

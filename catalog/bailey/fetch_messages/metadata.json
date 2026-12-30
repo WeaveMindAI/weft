@@ -38,11 +38,13 @@
     {
       "name": "messages",
       "type": "List[JsonDict]",
+      "trim": "keepEnd",
       "narrowable": true
     },
     {
       "name": "count",
-      "type": "Number"
+      "type": "Number",
+      "description": "How many messages were fetched, counted before `messages` is cut to what a wire carries: when it is more than `messages` holds, the oldest were left off."
     }
   ]
 }

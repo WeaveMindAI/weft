@@ -37,6 +37,7 @@ use crate::frames::LoopFrames;
 use crate::node::{InputSpec, Node, NodeMetadata, NodeOutput};
 use crate::primitive::{AwaitEnd, SignalSpec};
 use crate::run::saved::{Counters, Positions, SavedState};
+use crate::storage::fit::{FileDeclarations, Fitted, Outlet, OutputShape};
 use crate::weft_type::WeftType;
 
 // ----- The test declaration ------------------------------------------
@@ -1165,6 +1166,8 @@ struct FakeState {
     /// Output ports the case wires downstream (`FakeRig::wire_output`),
     /// what the compiled graph supplies in production.
     wired_outputs: Mutex<HashSet<String>>,
+    /// Output ports the case says nothing reads (`FakeRig::unread_output`).
+    unread_outputs: Mutex<HashSet<String>>,
     /// What the rig's runs share (`ctx.shared`), the way a worker's runs
     /// do: one rig is one worker, and nothing goes idle while it lives.
     shared: Arc<crate::shared::Shared>,
@@ -1466,6 +1469,7 @@ impl FakeState {
             connection_permissions: Mutex::new(BTreeMap::new()),
             output_types: Mutex::new(HashMap::new()),
             wired_outputs: Mutex::new(HashSet::new()),
+            unread_outputs: Mutex::new(HashSet::new()),
             shared: crate::shared::Shared::new(std::time::Duration::MAX),
             input_types: Mutex::new(Vec::new()),
             buses: Mutex::new(HashMap::new()),
@@ -1798,6 +1802,14 @@ impl FakeRig {
     /// caught on `_error` wires that port first.
     pub fn wire_output(&self, port: &str) {
         self.state.wired_outputs.lock().unwrap().insert(port.to_string());
+    }
+
+    /// Say that nothing in the program reads output `port`. A value too
+    /// heavy for a wire, with no safe place to cut, is then left out and
+    /// the node goes on, as in a run. Every output counts as read unless
+    /// the case says so, so a node that sends too much is caught.
+    pub fn unread_output(&self, port: &str) {
+        self.state.unread_outputs.lock().unwrap().insert(port.to_string());
     }
 
     /// The port of a server on this machine that accepts every
@@ -2227,7 +2239,13 @@ impl FakeRig {
             &self.state.wired_outputs.lock().unwrap(),
         )?;
         let mut outputs = declared_output_map(manifest, &config);
-        declare_output_types(manifest, &config, &mut outputs, &self.state.output_types.lock().unwrap())?;
+        let treated = declare_output_types(
+            manifest,
+            &config,
+            &mut outputs,
+            &self.state.output_types.lock().unwrap(),
+            self.state.unread_outputs.lock().unwrap().clone(),
+        )?;
         // A body that saved, or that the rig crashed, is its firing run
         // again, in its run; any other `rig.run` is a new run.
         let run_id = kept.run_id.unwrap_or_else(crate::RunId::new_v4);
@@ -2242,7 +2260,7 @@ impl FakeRig {
                     }
                     .cancelled_by(self.state.cancellation.clone()),
                 ),
-                ..Capture::new(outputs, self.state.wired_outputs.lock().unwrap().clone())
+                ..Capture::new(outputs, treated, self.state.wired_outputs.lock().unwrap().clone())
             },
             declared_inputs: declared_input_map(manifest, &custom),
             wake,
@@ -2644,24 +2662,57 @@ fn declared_input_map(manifest: &NodeMetadata, custom: &[(String, WeftType)]) ->
 /// ([`NodeMetadata::output_declaration_fits`]; an added output needs a
 /// node that takes them, and on a node whose added outputs read its
 /// path's captures, a capture of the case's path typed as text), so a
-/// case cannot test a type no program could give the port. Both rigs go
-/// through it.
+/// case cannot test a type no program could give the port. An output
+/// declared `File` for weft to store keeps, in the map the body reads, the
+/// type the node sends, as in a program. Both rigs go through it.
 fn declare_output_types(
     manifest: &NodeMetadata,
     config: &Value,
     outputs: &mut HashMap<String, WeftType>,
     declared: &HashMap<String, WeftType>,
-) -> WeftResult<()> {
+    unread: HashSet<String>,
+) -> WeftResult<Treated> {
+    let own = outputs.iter().map(|(port, ty)| (port.as_str(), ty, declared.get(port).unwrap_or(ty), false));
+    let added = declared.iter().filter(|(port, _)| !outputs.contains_key(*port)).map(|(port, ty)| (port.as_str(), ty, ty, true));
+    let files = manifest.file_declarations(own.chain(added));
+    let mut shapes: BTreeMap<String, OutputShape> =
+        outputs.iter().filter_map(|(port, ty)| Some((port.clone(), manifest.output_shape(port, ty, None)?))).collect();
     for (port, ty) in declared {
         let fits = match outputs.get(port) {
-            Some(current) => manifest.output_declaration_fits(port, current, ty),
+            Some(current) => manifest.output_declaration_fits(port, current, ty).map(drop),
             None if manifest.features.can_add_output_ports => added_output_fits(manifest, config, port, ty),
             None => Err("but the node has no such output and takes no added ones".to_string()),
         };
         fits.map_err(|why| WeftError::NodeFailed(format!("the case declares output '{port}' as {ty}, {why}")))?;
-        outputs.insert(port.clone(), ty.clone());
+        let shape = match outputs.get(port) {
+            Some(current) => manifest.output_shape(port, current, Some(ty)),
+            None => manifest.added_output_shape(ty),
+        };
+        let sends = match &shape {
+            Some(OutputShape::StoredWhole(sends)) => sends.clone(),
+            _ => ty.clone(),
+        };
+        outputs.insert(port.clone(), sends);
+        shapes.extend(shape.map(|shape| (port.clone(), shape)));
     }
-    Ok(())
+    Ok(Treated { shapes, files, unread })
+}
+
+/// What weft does with the outputs of the node under test, beside sending
+/// them as they are.
+struct Treated {
+    /// Those not treated the default way.
+    shapes: BTreeMap<String, OutputShape>,
+    /// What a program may declare on those whose type does not tell.
+    files: FileDeclarations,
+    /// The outputs the case says nothing reads.
+    unread: HashSet<String>,
+}
+
+impl Treated {
+    fn is_read(&self, port: &str) -> bool {
+        !self.unread.contains(port)
+    }
 }
 
 /// An added output, held to the node's rule for its added ports: on a
@@ -2731,7 +2782,10 @@ fn test_context(
 /// so a fake-passing node can't double-emit in production), and the
 /// recorded values.
 struct Capture {
+    /// What the node sends on each output (what it reads as the output's
+    /// type), and what weft does with it.
     declared: HashMap<String, WeftType>,
+    treated: Treated,
     /// The output ports the case wired downstream.
     wired: HashSet<String>,
     /// The body's side of every bus it is a member of: its names leave
@@ -2745,34 +2799,37 @@ struct Capture {
     /// `outcome.output(port)` read.
     stream_outputs: Mutex<HashMap<String, Vec<Value>>>,
     closed_ports: Mutex<Vec<String>>,
+    /// The outputs sent and left out: too heavy, and nothing reads them.
+    left_out: Mutex<HashSet<String>>,
 }
 
 impl Capture {
-    fn new(declared: HashMap<String, WeftType>, wired: HashSet<String>) -> Self {
+    fn new(declared: HashMap<String, WeftType>, treated: Treated, wired: HashSet<String>) -> Self {
         Self {
             declared,
+            treated,
             wired,
             buses: Arc::default(),
             outputs: Mutex::new(Default::default()),
             stream_outputs: Mutex::new(HashMap::new()),
             closed_ports: Mutex::new(Vec::new()),
+            left_out: Mutex::new(HashSet::new()),
         }
     }
 
     // `pulse_downstream` and `yield_downstream` capture identically:
     // the harness consumes every yield instantly, so a delivered yield
     // resolves at once and a plain one has nothing left un-taken.
-    fn pulse(&self, output: NodeOutput) -> WeftResult<()> {
-        let mut recorded = self.outputs.lock().unwrap();
-        let mut streams = self.stream_outputs.lock().unwrap();
-        let closed = self.closed_ports.lock().unwrap();
-        // Gate order mirrors production's `pulse_downstream`: all
-        // ports declared, then the wire cap and the runtime output-type
-        // check, then the
-        // one-emission-per-port claim (generator ports accept repeats,
-        // but never past a close), so a multi-fault emission errors on
-        // the same gate here and there.
-        for port in output.outputs.keys() {
+    //
+    // Gate order mirrors production's `pulse_downstream`: all ports
+    // declared, then the runtime output-type check and the fit to a wire
+    // (`crate::storage::fit`), then the one-emission-per-port claim
+    // (generator ports accept repeats, but never past a close), so a
+    // multi-fault emission errors on the same gate here and there. What
+    // weft cuts or stores, it cuts or stores here too, through `handle`,
+    // the rig's own.
+    async fn pulse(&self, handle: &dyn ContextHandle, output: NodeOutput) -> WeftResult<()> {
+        for port in output.outputs.keys().chain(output.left_out.keys()) {
             if !self.declared.contains_key(port) {
                 return Err(WeftError::NodeFailed(format!(
                     "the node emitted on undeclared output port '{port}'; declare it in \
@@ -2786,14 +2843,18 @@ impl Capture {
         // error can try the port again with something else, and
         // whatever the firing already sent stays sent. Generator ports
         // check each ITEM against the element type, again as
-        // production does. Before the type, per port, the wire's own
-        // limit, with the very refusal the engine gives, so a node test
-        // catches a value no wire would carry.
+        // production does. Then the wire's own limit, with the very cut or
+        // refusal the engine gives.
         // An open record drops the keys it does not declare, as there.
-        let mut conformed = NodeOutput::new();
+        let mut fitted = Vec::new();
         for (port, value) in output.outputs {
-            crate::storage::check_wire_value(NODE_UNDER_TEST_ID, &port, &value)
-                .map_err(WeftError::NodeFailed)?;
+            if output.stored.contains(&port) {
+                let file = crate::storage::fit::stored_by_node(NODE_UNDER_TEST_ID, &port, self.treated.shapes.get(&port), value)
+                    .map_err(WeftError::NodeFailed)?;
+                fitted.push((port, Fitted::Send(file, None)));
+                continue;
+            }
+            let stream = self.declared[&port].as_generator().is_some();
             let declared = self.declared[&port].port_value_type();
             let value = declared.conform_value(value).map_err(|why| {
                 WeftError::NodeFailed(format!(
@@ -2802,12 +2863,59 @@ impl Capture {
                      still open, so this emission can be retried with a value that fits"
                 ))
             })?;
-            conformed.outputs.insert(port, value);
+            let outlet = Outlet {
+                node: NODE_UNDER_TEST_ID,
+                port: &port,
+                emits: declared,
+                shape: self.treated.shapes.get(&port),
+                stream,
+                read: self.treated.is_read(&port),
+                declarations: &self.treated.files,
+            };
+            let made = crate::storage::fit::fit_output(outlet, value).map_err(WeftError::NodeFailed)?;
+            fitted.push((port, made));
         }
-        let output = conformed;
-        for port in output.outputs.keys() {
+        for (port, bytes) in output.left_out {
+            let weight = crate::storage::fit::left_out_by_node(NODE_UNDER_TEST_ID, &port, self.treated.is_read(&port), bytes)
+                .map_err(WeftError::NodeFailed)?;
+            fitted.push((port, Fitted::LeftOut(weight)));
+        }
+        self.claimable(fitted.iter().map(|(port, _)| port))?;
+        let mut output = NodeOutput::new();
+        let mut cuts = Vec::new();
+        let mut left_out = Vec::new();
+        for (port, made) in fitted {
+            let value = match made {
+                Fitted::Send(value, weight) => {
+                    cuts.extend(weight.and_then(|weight| weight.said(NODE_UNDER_TEST_ID, &port)));
+                    value
+                }
+                Fitted::Store(whole) => crate::storage::fit::store_whole(handle, &node_under_test(), &port, whole).await?,
+                Fitted::LeftOut(weight) => {
+                    cuts.extend(weight.said(NODE_UNDER_TEST_ID, &port));
+                    left_out.push(port);
+                    continue;
+                }
+            };
+            output.outputs.insert(port, value);
+        }
+        self.record(output)?;
+        // Claimed once every store landed, as the engine does: a send whose
+        // store failed can be made again whole.
+        self.left_out.lock().unwrap().extend(left_out);
+        for cut in cuts {
+            handle.log(LogLevel::Warn, cut).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the body may still send on each of `ports`.
+    fn claimable<'p>(&self, ports: impl Iterator<Item = &'p String>) -> WeftResult<()> {
+        let recorded = self.outputs.lock().unwrap();
+        let closed = self.closed_ports.lock().unwrap();
+        for port in ports {
             let is_generator = self.declared[port].as_generator().is_some();
-            if closed.iter().any(|p| p == port) {
+            if closed.iter().any(|p| p == port) || (!is_generator && self.left_out.lock().unwrap().contains(port)) {
                 return Err(WeftError::NodeFailed(if is_generator {
                     format!("the node yielded on stream port '{port}' after closing it")
                 } else {
@@ -2824,6 +2932,15 @@ impl Capture {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn record(&self, output: NodeOutput) -> WeftResult<()> {
+        // Asked again: a file stored in between gave another emission of
+        // the same body time to take the port.
+        self.claimable(output.outputs.keys())?;
+        let mut recorded = self.outputs.lock().unwrap();
+        let mut streams = self.stream_outputs.lock().unwrap();
         // No buffer-overrun check here, on purpose: production's cap
         // (`check_generator_buffer_cap`) counts UN-TAKEN items, and in
         // a node test the harness is the consumer and takes every
@@ -3497,12 +3614,20 @@ impl ContextHandle for TestHandle {
         &self.capture.declared
     }
 
+    fn stores_whole(&self, port: &str) -> bool {
+        matches!(self.capture.treated.shapes.get(port), Some(OutputShape::StoredWhole(_)))
+    }
+
     fn declared_input_ports(&self) -> &HashMap<String, WeftType> {
         &self.declared_inputs
     }
 
     fn wired_output_ports(&self) -> &HashSet<String> {
         &self.capture.wired
+    }
+
+    fn is_output_read(&self, port: &str) -> bool {
+        self.capture.treated.is_read(port)
     }
 
     fn leave_buses(&self, end: crate::bus::StreamEnd) {
@@ -3516,7 +3641,7 @@ impl ContextHandle for TestHandle {
         // consumer and takes every yield instantly, so a delivery-
         // waiting emission resolves immediately and a plain one leaves
         // nothing un-taken.
-        self.capture.pulse(output)
+        self.capture.pulse(self, output).await
     }
 
     fn set_max_buffered_items(&self, port: &str, items: usize) -> WeftResult<()> {
@@ -3593,15 +3718,16 @@ impl ContextHandle for TestHandle {
         keep: Option<crate::storage::KeepTtl>,
         _declared_size: Option<u64>,
     ) -> WeftResult<Value> {
-        let bytes = crate::storage::collect_stream(data)
-            .await
-            .map_err(|e| WeftError::NodeFailed(format!("fake storage put: {e}")))?;
+        // Refused before a byte is read, as the store refuses it.
         let scope = self.state.resolve_scope(scope)?;
         if keep.is_some() && scope == crate::storage::StorageScope::Asset {
             return Err(WeftError::NodeFailed(
                 "an asset's lifetime follows the source that references it; it takes no keep".into(),
             ));
         }
+        let bytes = crate::storage::collect_stream(data)
+            .await
+            .map_err(|e| WeftError::NodeFailed(format!("fake storage put: {e}")))?;
         if let Some(stored) = identity.and_then(|identity| self.state.identified(&scope, identity)) {
             return Ok(stored);
         }
@@ -3661,14 +3787,25 @@ impl ContextHandle for TestHandle {
         key: &str,
         range: Option<crate::storage::ByteRange>,
     ) -> WeftResult<(crate::storage::StoredFileMeta, crate::storage::ByteStream)> {
-        if range.is_some() {
-            return Err(unsupported("range reads"));
-        }
         let store = self.state.storage.lock().unwrap();
         let entry = store.get(key).ok_or_else(|| {
             crate::storage::file_gone(&crate::storage::gone_message(key))
         })?;
-        Ok((entry.meta.clone(), crate::storage::bytes_stream(entry.bytes.clone())))
+        let bytes = match range {
+            None => entry.bytes.clone(),
+            Some(range) => {
+                let len = entry.bytes.len() as u64;
+                if range.start >= len {
+                    return Err(WeftError::NodeFailed(format!(
+                        "fake storage: the range starts at byte {}, and '{key}' holds {len} bytes",
+                        range.start
+                    )));
+                }
+                let end = range.end.map_or(len, |end| len.min(end)).max(range.start);
+                entry.bytes.slice(range.start as usize..end as usize)
+            }
+        };
+        Ok((entry.meta.clone(), crate::storage::bytes_stream(bytes)))
     }
 
     async fn storage_get_url(
@@ -4197,6 +4334,8 @@ pub struct LiveRig {
     fixtures: std::collections::BTreeMap<String, String>,
     /// Output ports the case wires downstream, as [`FakeRig::wire_output`].
     wired_outputs: Mutex<HashSet<String>>,
+    /// Output ports nothing reads, as [`FakeRig::unread_output`].
+    unread_outputs: Mutex<HashSet<String>>,
     /// Created input ports the case declared, as [`FakeRig::input_type`].
     input_types: Mutex<Vec<(String, WeftType)>>,
     /// Output port types the case declared, as [`FakeRig::output_type`].
@@ -4213,6 +4352,7 @@ impl LiveRig {
             accesses: accesses.into_iter().map(|access| (access.service().to_string(), access)).collect(),
             fixtures,
             wired_outputs: Mutex::new(HashSet::new()),
+            unread_outputs: Mutex::new(HashSet::new()),
             input_types: Mutex::new(Vec::new()),
             output_types: Mutex::new(HashMap::new()),
             bus_seeds: AtomicU64::new(0),
@@ -4231,6 +4371,12 @@ impl LiveRig {
     /// [`FakeRig::wire_output`] does on the fake tier.
     pub fn wire_output(&self, port: &str) {
         self.wired_outputs.lock().unwrap().insert(port.to_string());
+    }
+
+    /// Say that nothing in the program reads output `port`, as
+    /// [`FakeRig::unread_output`] does on the fake tier.
+    pub fn unread_output(&self, port: &str) {
+        self.unread_outputs.lock().unwrap().insert(port.to_string());
     }
 
     /// Declare a created input port with its type for the runs that
@@ -4406,9 +4552,19 @@ impl LiveRig {
             }
         };
         let mut outputs_by_name = declared_output_map(manifest, &config);
-        if let Err(e) = declare_output_types(manifest, &config, &mut outputs_by_name, &self.output_types.lock().unwrap()) {
-            return RigOutcome { result: Err(e), outputs: Default::default(), closed_ports: Vec::new(), infra_spec: None, run_id: None };
-        }
+        let declared = declare_output_types(
+            manifest,
+            &config,
+            &mut outputs_by_name,
+            &self.output_types.lock().unwrap(),
+            self.unread_outputs.lock().unwrap().clone(),
+        );
+        let treated = match declared {
+            Ok(treated) => treated,
+            Err(e) => {
+                return RigOutcome { result: Err(e), outputs: Default::default(), closed_ports: Vec::new(), infra_spec: None, run_id: None }
+            }
+        };
         let inner = match (self.factory)(HandleRole::NodeUnderTest { node_type: &manifest.node_type }, outputs_by_name.clone()) {
             Ok(handle) => handle,
             Err(e) => {
@@ -4419,6 +4575,7 @@ impl LiveRig {
             inner,
             capture: Capture::new(
                 outputs_by_name,
+                treated,
                 self.wired_outputs.lock().unwrap().clone(),
             ),
             declared_inputs: declared_input_map(manifest, &custom),
@@ -4575,12 +4732,20 @@ impl ContextHandle for CapturingHandle {
         &self.capture.declared
     }
 
+    fn stores_whole(&self, port: &str) -> bool {
+        matches!(self.capture.treated.shapes.get(port), Some(OutputShape::StoredWhole(_)))
+    }
+
     fn declared_input_ports(&self) -> &HashMap<String, WeftType> {
         &self.declared_inputs
     }
 
     fn wired_output_ports(&self) -> &HashSet<String> {
         &self.capture.wired
+    }
+
+    fn is_output_read(&self, port: &str) -> bool {
+        self.capture.treated.is_read(port)
     }
 
     fn leave_buses(&self, end: crate::bus::StreamEnd) {
@@ -4591,7 +4756,7 @@ impl ContextHandle for CapturingHandle {
     async fn pulse_downstream(&self, output: NodeOutput, _delivery: crate::context::Delivery) -> WeftResult<()> {
         // Same stance as the fake handle: the harness takes every
         // yield instantly, so a delivery wait resolves immediately.
-        self.capture.pulse(output)
+        self.capture.pulse(self, output).await
     }
 
     fn set_max_buffered_items(&self, port: &str, items: usize) -> WeftResult<()> {
@@ -5016,6 +5181,108 @@ mod tests {
             .result
             .expect_err("a video, then asked for as an image");
         assert!(refused.to_string().contains("not the Image"), "{refused}");
+    }
+
+    /// Sends `text` on `text` and on the added `report`, and what it reads
+    /// of its own limits on `said`.
+    struct Writes;
+
+    impl crate::node::NodeManifest for Writes {
+        fn manifest(&self) -> &'static NodeMetadata {
+            static MANIFEST: std::sync::OnceLock<NodeMetadata> = std::sync::OnceLock::new();
+            MANIFEST.get_or_init(|| {
+                serde_json::from_value(json!({
+                    "type": "Writes",
+                    "label": "Writes",
+                    "description": "test-only node",
+                    "inputs": [{ "name": "text", "type": "String" }],
+                    "outputs": [{ "name": "text", "type": "String" }, { "name": "said", "type": "JsonDict" }],
+                    "features": { "canAddOutputPorts": true }
+                }))
+                .expect("the manifest")
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Node for Writes {
+        async fn run(&self, ctx: RunContext) -> WeftResult<()> {
+            let text: String = ctx.inputs.get("text")?;
+            let (kept, cut) = ctx.cap_text("text", &text, 200_000);
+            let items = vec![json!(text.as_str()[..text.len() / 2]); 4];
+            let said = json!({
+                "kept": kept.len(), "cut": cut, "over": ctx.over_wire("text", kept).is_some(),
+                "page": ctx.wire_page("text", &items, 1, 2).unwrap().len(),
+            });
+            let mut out = NodeOutput::new().set("text", kept).set("said", said);
+            if ctx.declared_output("report").is_some() {
+                out = out.set("report", json!({ "text": text }));
+            }
+            ctx.pulse_downstream(out).await
+        }
+    }
+
+    /// The rig cuts and stores as a run does: a text too big is cut and
+    /// the ctx's helpers say so; declared `File`, it is all there, the
+    /// helpers bound nothing but the node's own setting, and an added
+    /// output takes an object no wire could carry.
+    #[tokio::test]
+    async fn the_rig_cuts_and_stores_outputs_as_a_run_does() {
+        let text = "é".repeat(80_000);
+        let rig = FakeRig::new();
+        let out = rig.run(&Writes, json!({ "text": text })).await.ok().expect("it is cut").outputs;
+        let kept = out["text"].as_str().unwrap();
+        assert_eq!(kept.len(), crate::storage::MAX_WIRE_VALUE_BYTES - 2);
+        assert!(text.starts_with(kept));
+        assert_eq!(out["said"], json!({ "kept": 160_000, "cut": true, "over": true, "page": 1 }));
+
+        rig.output_type("text", WeftType::file());
+        rig.output_type("report", WeftType::file());
+        let out = rig.run(&Writes, json!({ "text": text })).await.ok().expect("it is stored").outputs;
+        let read = |port: &str| rig.stored_bytes(&crate::storage::StoredFile::from_value(&out[port]).expect("a stored file").key).unwrap();
+        assert_eq!(read("text"), text.as_bytes());
+        assert_eq!(read("report"), serde_json::to_vec(&json!({ "text": text })).unwrap());
+        assert_eq!(out["said"], json!({ "kept": 160_000, "cut": false, "over": false, "page": 2 }));
+
+        // Not declared `File`, the same object has no cut and says so.
+        let rig = FakeRig::new();
+        rig.output_type("report", WeftType::JsonDict);
+        let why = rig.run(&Writes, json!({ "text": text })).await.result.expect_err("an object is never cut").to_string();
+        assert!(why.contains("`-> (report: File)`"), "{why}");
+
+        // Nothing reading it, it is left out and the node goes on.
+        rig.unread_output("report");
+        let out = rig.run(&Writes, json!({ "text": text })).await.ok().expect("nothing reads it").outputs;
+        assert!(!out.contains_key("report") && out.contains_key("said"), "{:?}", out.keys());
+        // A text nothing reads is still cut, and never too much for the node.
+        rig.unread_output("text");
+        let out = rig.run(&Writes, json!({ "text": text })).await.ok().expect("nothing reads it").outputs;
+        assert_eq!(out["said"], json!({ "kept": 160_000, "cut": true, "over": false, "page": 1 }));
+    }
+
+    /// Leaves `report` out by itself, as a node that did not keep it.
+    struct LeavesOut;
+    impl crate::node::NodeManifest for LeavesOut {
+        fn manifest(&self) -> &'static NodeMetadata {
+            Writes.manifest()
+        }
+    }
+    #[async_trait::async_trait]
+    impl Node for LeavesOut {
+        async fn run(&self, ctx: RunContext) -> WeftResult<()> {
+            ctx.pulse_downstream(NodeOutput::new().leave_out("report", 200_000)).await
+        }
+    }
+
+    /// A node says it did not keep a value only where nothing reads it.
+    #[tokio::test]
+    async fn an_output_left_out_by_its_node_is_one_nothing_reads() {
+        let rig = FakeRig::new();
+        rig.output_type("report", WeftType::JsonDict);
+        let why = rig.run(&LeavesOut, json!({ "text": "" })).await.result.expect_err("report is read").to_string();
+        assert!(why.contains("'report'") && why.contains("something reads it"), "{why}");
+        rig.unread_output("report");
+        assert!(rig.run(&LeavesOut, json!({ "text": "" })).await.ok().expect("it is left out").outputs.is_empty());
     }
 
     /// The happy path: canned route answers, request recorded with its

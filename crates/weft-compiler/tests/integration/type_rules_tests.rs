@@ -463,6 +463,173 @@ fn a_narrowable_output_takes_a_fitting_type_and_a_fixed_one_only_its_own() {
     assert!(enrich_errors.iter().any(|e| e.contains("always gives it String")), "{enrich_errors:?}");
 }
 
+/// The loop `docs/src/running/files.md` shows for reading a stored text a
+/// part at a time builds.
+#[test]
+fn a_big_file_is_read_a_part_at_a_time_in_a_loop() {
+    let (_, enrich_errors, diagnostics) = check(
+        r#"
+web = FirecrawlAccess
+page = FetchPage -> (markdown: File) { url: "https://example.com/long" }
+page.account = web.access
+parts = Loop(file: File, at: Number) -> (at: Number, sizes: List[Number | Null]) {
+  carry: ["at"]
+  part = FileToText
+  part.file = self.file
+  part.startByte = self.at
+  count = ExecPython(text: String) -> (size: Number) { code: "return {'size': len(text)}" }
+  count.text = part.text
+  last = Not
+  last.value = part.hasMore
+  self.sizes = count.size
+  self.at = part.nextByte
+  self.done = last.value
+}
+parts.file = page.markdown
+parts.at = 0
+"#,
+    );
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    assert!(codes(&diagnostics).is_empty(), "{diagnostics:?}");
+}
+
+/// An output declared `File` whose own type can be stored: the port is a
+/// `File`, and the node carries what it sends, typed, for weft to store.
+/// One no file can stand for is refused, saying what is stored.
+#[test]
+fn an_output_declared_file_is_stored_whole() {
+    use weft_core::storage::fit::OutputShape;
+    let shapes = |project: &weft_core::ProjectDefinition, id: &str| {
+        project.nodes.iter().find(|n| n.id == id).expect("the node").output_shapes.clone()
+    };
+    let (project, enrich_errors, _) = check(
+        r#"
+t = Text -> (value: File) { value: "hi" }
+py = ExecPython() -> (rows: File, plain: String) { code: "return {}" }
+r = Route -> (body: File) { path: "up", method: "POST", dataType: "bytes", auth: "none" }
+"#,
+    );
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    assert_eq!(output_type(&project, "t", "value"), WeftType::file());
+    assert_eq!(shapes(&project, "t"), [("value".to_string(), OutputShape::StoredWhole(ty("String")))].into());
+    assert_eq!(output_type(&project, "py", "rows"), WeftType::file());
+    assert_eq!(shapes(&project, "py"), [("rows".to_string(), OutputShape::StoredWhole(WeftType::added_file_output()))].into());
+    // The route's own type takes a file, so its `File` is the caller's and
+    // weft stores nothing: what is left is what its author says of cutting.
+    assert_eq!(shapes(&project, "r"), [("body".to_string(), OutputShape::Never)].into());
+
+    // An output its node lets the program narrow is stored too, when a
+    // file is none of the types it may be narrowed to.
+    let (project, enrich_errors, _) = check("h = HttpRequest -> (body: File) { url: \"https://example.com\" }\n");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    assert!(matches!(shapes(&project, "h").get("body"), Some(OutputShape::StoredWhole(_))), "{:?}", shapes(&project, "h"));
+
+    // A live handle, and a value that always fits a wire.
+    for refused in ["n = Range -> (values: File) { to: 3 }\n", "h = HttpRequest -> (status: File) { url: \"https://example.com\" }\n"] {
+        let (project, enrich_errors, _) = check(refused);
+        assert!(enrich_errors.iter().any(|e| e.contains("Weft stores a text, a list, a dict or a record")), "{enrich_errors:?}");
+        assert!(project.nodes[0].output_shapes.is_empty() || !project.nodes[0].output_shapes.values().any(|s| matches!(s, OutputShape::StoredWhole(_))));
+    }
+}
+
+/// What an output declared `File` sends is known only once the wires tell
+/// it: the type weft holds the node to is the one they told, and one that
+/// turns out to hold a secret is refused like one typed so.
+#[test]
+fn an_output_stored_whole_is_typed_by_what_is_wired() {
+    use weft_core::storage::fit::OutputShape;
+    // The item's type told by the wire alone, and by the header.
+    for declared in ["", "(a: ITEM)"] {
+        let listed = |item: &str| {
+            check(&format!(
+                "src = ExecPython() -> (it: {item}) {{ code: \"return {{}}\" }}\nl = List{} -> (list: File)\nl.a = src.it\n",
+                declared.replace("ITEM", item)
+            ))
+        };
+        let (project, enrich_errors, _) = listed("String");
+        assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+        let list = project.nodes.iter().find(|n| n.id == "l").expect("the node");
+        assert_eq!(output_type(&project, "l", "list"), WeftType::file());
+        assert_eq!(list.output_shapes.get("list"), Some(&OutputShape::StoredWhole(ty("List[String]"))));
+
+        let (_, enrich_errors, _) = listed("Secret[String]");
+        assert!(enrich_errors.iter().any(|e| e.contains("declared `File`") && e.contains("secret or a live handle")), "{enrich_errors:?}");
+    }
+}
+
+/// Added inputs declared with one type name it for the node's outputs;
+/// ones that differ name none, and the output's own declaration stands.
+#[test]
+fn added_inputs_of_one_type_type_the_output() {
+    let list = |source: &str| {
+        let (project, enrich_errors, _) = check(source);
+        assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+        output_type(&project, "l", "list")
+    };
+    assert_eq!(list("l = List(a: String, b: String) { a: \"x\", b: \"y\" }\n"), ty("List[String]"));
+    assert_eq!(list("l = List(a: String, b: Number) { a: \"x\", b: 1 }\n"), ty("List[T]"));
+    assert_eq!(list("l = List(a: String, b: Number) -> (list: List[Json]) { a: \"x\", b: 1 }\n"), ty("List[Json]"));
+    assert_eq!(list("l = List(a: String) { a: \"x\" }\n"), ty("List[String]"));
+}
+
+/// One added input with no type of its own and the declared ones name
+/// nothing, so they refuse nothing that fits beside them. One its wire made
+/// takes the node's `T`, which the wire tells; one the header names has a
+/// type to itself, and what reads the output tells `T`.
+#[test]
+fn an_added_input_with_no_type_leaves_the_output_to_the_wires() {
+    for (node, output, wired, named) in [("List", "list", "List[String | Null]", "List[T]"), ("FirstInOrder", "value", "String | Null", "T")] {
+        for (header, expected) in [("(a: String)", wired), ("(a: String, b)", named)] {
+            let source = format!(
+                "src = ExecPython() -> (maybe: String | Null) {{ code: \"return {{}}\" }}\nl = {node}{header} {{ a: \"x\" }}\nl.b = src.maybe\n"
+            );
+            let (project, enrich_errors, d) = check(&source);
+            assert!(enrich_errors.is_empty(), "{source}: {enrich_errors:?}");
+            assert!(!d.iter().any(|d| d.code.as_deref() == Some("type-mismatch")), "{source}: {d:?}");
+            assert_eq!(output_type(&project, "l", output), ty(expected), "{source}");
+        }
+    }
+}
+
+/// A null is never stored as a file, so an output that may send one says so
+/// in what it is declared: what reads it takes `File | Null`.
+#[test]
+fn an_output_that_may_be_null_is_declared_file_or_null() {
+    let feed = |declared: &str| check(&format!("f = RssFeed -> (summary: {declared}) {{ feedUrl: \"https://example.com/feed\" }}\n"));
+    let (project, enrich_errors, _) = feed("File | Null");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    assert_eq!(output_type(&project, "f", "summary"), ty("File | Null"));
+    let (_, enrich_errors, _) = feed("File");
+    assert!(enrich_errors.iter().any(|e| e.contains("File | Null")), "{enrich_errors:?}");
+}
+
+/// A stored file wired where its text or value is wanted: refused, naming
+/// both ways out.
+#[test]
+fn a_stored_file_into_a_text_input_names_the_way_out() {
+    let (_, _, d) = check("t = Text -> (value: File) { value: \"hi\" }\nu = Text\nu.value = t.value\n");
+    let message = message_of(&d, "type-mismatch");
+    assert!(message.contains("FileToText") && message.contains("an input that takes a File"), "{message}");
+    let (_, _, d) = check(
+        r#"
+src = ExecPython() -> (rows: File) { code: "return {}" }
+use = ExecPython(rows: List[Json]) { code: "return {}" }
+use.rows = src.rows
+"#,
+    );
+    let message = message_of(&d, "type-mismatch");
+    assert!(message.contains("leave that out") && !message.contains("FileToText"), "{message}");
+    // An image holds no text, so there is no such way out.
+    let (_, _, d) = check(
+        r#"
+src = ExecPython() -> (photo: Image) { code: "return {}" }
+use = ExecPython(photo: String) { code: "return {}" }
+use.photo = src.photo
+"#,
+    );
+    assert!(!message_of(&d, "type-mismatch").contains("FileToText"), "{d:?}");
+}
+
 /// The body's type follows the route's `dataType`, checked at compile
 /// time by the route's own rules.
 #[test]

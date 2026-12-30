@@ -18,6 +18,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("with_an_account_it_searches_the_keyed_route", keyed_search),
         NodeTest::fake("texts_heavier_than_their_characters_are_cut_to_fit", heavy_texts),
         NodeTest::fake("a_text_cut_at_the_cap_says_truncated", capped_text),
+        NodeTest::fake("truncated_is_said_whoever_reads_the_results", heavy_texts_nobody_reads),
         NodeTest::fake("a_refusal_fails_with_keenables_words", refusal),
         NodeTest::live("one_real_keyless_search", "keenable", live_keyless_search),
         NodeTest::live("one_real_keyed_search", "keenable", live_keyed_search),
@@ -121,6 +122,18 @@ async fn heavy_texts(rig: FakeRig) -> WeftResult<()> {
         let chars = r["text"].as_str().expect("text").chars().count();
         assert!(chars > 3000 && chars < 4000, "each text is shortened evenly, not dropped: {chars}");
     }
+    Ok(())
+}
+
+/// `truncated` says the texts were shortened to a program that reads it
+/// and not `results`.
+async fn heavy_texts_nobody_reads(rig: FakeRig) -> WeftResult<()> {
+    let results: Vec<_> =
+        (0..10).map(|i| json!({ "title": "r", "url": format!("https://ex.com/{i}"), "snippet": "日".repeat(4000) })).collect();
+    rig.respond("POST", "/v1/search/public", json!({ "results": results }));
+    rig.unread_output("results");
+    let outcome = rig.run(&KeenableSearchNode, json!({ "query": "q" })).await.ok()?;
+    assert_eq!(outcome.outputs["truncated"], json!(true));
     Ok(())
 }
 

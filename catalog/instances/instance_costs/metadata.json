@@ -54,7 +54,7 @@
     {
       "name": "limit",
       "type": "Number",
-      "description": "How many records `records` holds at most, 1 to 200. It does not change `totalUsd`, `unpricedCalls` and `count`, which cover every matching call. Left unset, `records` holds every matching call, and the node fails when there are more than 200 of them and `records` is wired: set `limit` and read page by page with `after`.",
+      "description": "How many records `records` holds at most, 1 to 200. It does not change `totalUsd`, `unpricedCalls` and `count`, which cover every matching call. Left unset, `records` holds the newest 200, and the run's log says so when there are more.",
       "widget": {
         "kind": "number",
         "min": 1,
@@ -72,7 +72,8 @@
     {
       "name": "records",
       "type": "List[{ run: String, instance?: String, node: String, service: String, model?: String, amountUsd: Number | Null, paidBy: String, atUnix: Number }]",
-      "description": "One entry per priced call, oldest run first, at most `limit` of them: `{ run, instance, node, service, model?, amountUsd, paidBy, atUnix }`. `amountUsd` is null when the service's price could not be measured."
+      "trim": "never",
+      "description": "One entry per priced call, the newest run's last call first, at most `limit` of them: `{ run, instance, node, service, model?, amountUsd, paidBy, atUnix }`. `amountUsd` is null when the service's price could not be measured."
     },
     {
       "name": "totalUsd",
@@ -92,7 +93,7 @@
     {
       "name": "next",
       "type": "{ startedAt: Number, run: String, seq: Number, idx: Number } | Null",
-      "description": "Where the page after this one starts, to wire into `after`. Null when `records` reached the last matching call. A call booked by a run the pages are already past is in none of them."
+      "description": "Where the page of older calls after this one starts, to wire into `after`. Null when `records` reached the oldest matching call. A call booked while you read, by a run newer than the page you are on, is in none of the pages after it."
     }
   ],
   "validate": [

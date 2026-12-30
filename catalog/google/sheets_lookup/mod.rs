@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use weft::node::NodeOutput;
-use weft::storage::wire_page;
 use weft::{Access, RunContext, Node, NodeManifest, WeftResult};
 
 use super::sheets::{heavy_row, read_cells, row_object, tab_title};
@@ -60,7 +59,7 @@ impl Node for GoogleSheetsLookupNode {
         }
 
         let found = !rows.is_empty();
-        let page = wire_page(&rows, offset, max_rows).map_err(|i| heavy_row(&rows[i], &row_numbers[i]))?;
+        let page = ctx.wire_page("rows", &rows, offset, max_rows).map_err(|i| heavy_row(&rows[i], &row_numbers[i]))?;
         let next = page.end;
         ctx.pulse_downstream(
             NodeOutput::new()

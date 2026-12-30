@@ -185,12 +185,20 @@ impl ContextHandle for PureHandle {
         self.inner.declared_output_ports()
     }
 
+    fn stores_whole(&self, port: &str) -> bool {
+        self.inner.stores_whole(port)
+    }
+
     fn declared_input_ports(&self) -> &HashMap<String, WeftType> {
         self.inner.declared_input_ports()
     }
 
     fn wired_output_ports(&self) -> &std::collections::HashSet<String> {
         self.inner.wired_output_ports()
+    }
+
+    fn is_output_read(&self, port: &str) -> bool {
+        self.inner.is_output_read(port)
     }
 
     fn leave_buses(&self, end: crate::bus::StreamEnd) {

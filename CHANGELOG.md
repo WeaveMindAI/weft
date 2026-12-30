@@ -4,6 +4,95 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What you need to do:**
+
+**If a program pages through `InstanceCosts` records, or a node of yours calls
+`ctx.costs()`, the newest records now come first.** They used to come oldest
+first. A program that kept an `after` from before the update starts over without
+it.
+
+**If a build now says a `List` does not fit what it is wired to, look at the
+types its inputs declare.** When all of them declare the same one, as in
+`List(a: String, b: String)`, the list is a `List[String]`, and the build refuses
+to wire it into a `List[Number]`. If you want another type, declare it:
+`List(a: String, b: String) -> (list: List[Json])`. If one of the inputs declares
+no type, or they differ, nothing changes: the wires decide as before. The same
+goes for the `value` of `FirstInOrder`.
+
+**What is new:**
+
+**A big output no longer fails its node.** A wire carries at most 100 KB, and an
+output over that used to fail the node. Now a text or a list is cut and the run
+goes on. The run's log says how much was cut, the output is marked `cut` in the
+graph, and `weft status` lists it, along with the outputs that came close. A run
+with `recorded: false` has no log, so `weft status` is where you see its cuts.
+
+**If you want all of a big output, declare it `File`:**
+
+```weft
+web = FirecrawlAccess
+page = FetchPage -> (markdown: File) { url: "https://example.com/long", maxChars: 10000000 }
+page.account = web.access
+```
+
+weft stores the whole value the node sends as a file, and the wire carries the
+file. A size setting of the node itself, like `maxChars` here, still cuts, so
+raise it too. It works on
+any output that holds a text, a list or an object, and on the ones you add
+(`ExecPython() -> (rows: File)`). An output that can be null is declared
+`File | Null`, and a null stays a null. For more, go and read [getting a big output
+whole](docs/src/language/types.md#getting-a-big-output-whole).
+
+**Some big outputs still fail, and the message now tells you to declare
+`File`**: an object, a list whose first item alone is over the limit, and the
+outputs where a cut would lose something (a page of Airtable records, Notion
+rows, calendar events, a query's rows, the lists of `ListInstances` and
+`ListInstanceInfra`, a rerank's documents and scores, the cells of a new sheet
+row).
+
+**An output nothing reads never fails its node for being too big.** The run goes
+on without it, and its log says so. If you later wire that output and run again
+from that run's results, the node runs again to make it. An output wired to its
+group's output counts as read, even when nothing reads the group's.
+
+**The bytes a server sent come out untouched from `HttpRequest`** when you
+declare `body` as `File`, under the server's own type and file name.
+
+**Rows and texts declared `File` can be bigger than the worker's memory.**
+`PostgresExecuteQuery`, `PostgresUpdateRows` and `FileToText` write the file as
+they read. When the SQL runs in a transaction, the file is stored before
+the commit, so if storing it fails, nothing in your database changed.
+
+**`FileToText` reads a file of any size, a part at a time.** A file with more
+than 100 KB of text used to fail it. Now `text` is the first part, `hasMore`
+says there is more, and `nextByte` goes into the next call's `startByte`. Set
+`keep: "end"` for the end of the file. For the loop, go and read [reading a big
+text a part at a
+time](docs/src/running/files.md#reading-a-big-text-a-part-at-a-time).
+
+**A page of Notion rows or Slack messages that is too big is read again with
+fewer**, instead of failing.
+
+**`InstanceCosts` no longer fails when there are too many records for one
+wire.** With no `limit`, `records` holds the newest 200, the run's log
+says how many are left out, and the totals still cover every call.
+
+**Your site can word a failed run itself.** When a run fails before it answered,
+a page got `Something went wrong` and the run's id. Give `weftPassThrough` a
+`failureMessage` and the page gets your sentence instead, with the same status
+and the same run id. If it has not returned after 10 seconds, the page gets
+weft's own sentence. An answer that had already started streaming, and a socket,
+do not go through that: there the page calls `failedRunIn` on what it read. To
+get both, run `weft connect-lib` again in your site. For how, go and read [when a
+run fails](packages/weft-connect/README.md#when-a-run-fails).
+
+**If you write nodes**, an output can say what to do when it is too big: `"trim":
+"keepEnd"` keeps its end, `"trim": "never"` fails the node instead of cutting.
+Without it, the start is kept. For more, go and read
+[outputs](docs/src/nodes/metadata.md#outputs).
+
 ## 2026-12-30 (0.2.301)
 
 **What you need to do:**

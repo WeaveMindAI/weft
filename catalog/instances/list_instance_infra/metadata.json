@@ -21,11 +21,13 @@
     {
       "name": "copies",
       "type": "List[JsonDict]",
+      "trim": "never",
       "description": "One entry per copy: `{ node, instance?, status, failure? }`. `instance` is absent on the shared copy; `status` as in InstanceInfraStatus (never `none`); `failure` says why it failed."
     },
     {
       "name": "instances",
       "type": "List[String]",
+      "trim": "never",
       "description": "The instances that have a copy, whatever its state."
     }
   ],

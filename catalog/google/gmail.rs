@@ -215,11 +215,11 @@ async fn part_bytes(
 /// A fetched message, decomposed for node outputs.
 pub struct ReadMessage {
     pub msg: Value,
-    /// The text body, cut at the node's `maxBodyChars` and to what a
-    /// wire carries.
+    /// The text body, cut at the node's `maxBodyChars`.
     pub body: String,
     pub body_is_html: bool,
-    /// Whether `body` was cut.
+    /// Whether what goes on is less than the whole body: cut here, or by
+    /// weft to fit a wire.
     pub body_truncated: bool,
     /// Stored-file values, one per attachment (empty when not asked).
     pub files: Vec<Value>,
@@ -249,10 +249,10 @@ impl ReadMessage {
 }
 
 /// Fetch one message (format=full) and decompose it: the best text
-/// body, cut at `max_body_chars` characters and to what one wire
-/// carries (an HTML newsletter alone can weigh more), and (optionally)
-/// every attachment pulled into run storage. Shared by the get node and
-/// the new-email trigger so the two emit identical shapes.
+/// body, cut at `max_body_chars` characters (weft cuts it further when
+/// it is still too heavy for a wire), and (optionally) every attachment
+/// pulled into run storage. Shared by the get node and the new-email
+/// trigger so the two emit identical shapes.
 pub async fn read_message(
     ctx: &weft::RunContext,
     http: &weft::reqwest_middleware::ClientWithMiddleware,
@@ -273,7 +273,7 @@ pub async fn read_message(
             // No bytes at all is Gmail's shape for an empty part.
             let bytes = part_bytes(http, id, leaf, "the message body").await?.unwrap_or_default();
             let text = String::from_utf8_lossy(&bytes);
-            let (kept, cut) = weft::storage::cap_text(&text, max_body_chars);
+            let (kept, cut) = ctx.cap_text("body", &text, max_body_chars);
             (kept.to_string(), is_html, cut)
         }
         None => (String::new(), false, false),

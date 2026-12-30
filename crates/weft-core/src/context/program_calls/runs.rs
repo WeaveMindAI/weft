@@ -84,7 +84,7 @@ impl CostQuery<'_> {
         self
     }
 
-    /// The first `limit` of them (1 to [`MAX_COSTS_PAGE`]), oldest run
+    /// The first `limit` of them (1 to [`MAX_COSTS_PAGE`]), newest run
     /// first. The first page also says how many match in all and what
     /// they all add up to ([`CostPage::totals`]). While records are left,
     /// the page says where the next one starts (`next`).

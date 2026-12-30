@@ -189,6 +189,7 @@
     {
       "name": "body",
       "type": "JsonDict",
+      "trim": "never",
       "narrowable": "JsonDict | Json | File",
       "description": "The request body, held to the type declared here: a record, `JsonDict` or `Json` for `json`, `String` for `text`, a file kind for `bytes`. A body that does not fit is answered 400 naming the field. Closed when the request carries no body (a GET)."
     }

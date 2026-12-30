@@ -44,7 +44,7 @@ use serde_json::Value;
 
 use weft::{Access, RunContext, Node, NodeManifest, NodeOutput, WeftResult};
 
-use super::postgres::{connect, plan, plan_files, ports_read, Commits, Placed, Plan, Statement, WrittenBy};
+use super::postgres::{Answered, connect, plan, plan_files, ports_read, Commits, Placed, Plan, Statement, WrittenBy};
 
 #[derive(NodeManifest)]
 pub struct PostgresExecuteQueryNode;
@@ -99,6 +99,7 @@ impl Node for PostgresExecuteQueryNode {
         };
 
         let mut client = connect(&ctx, &account).await?;
+        client.answer_on_rows(&ctx);
         let answered = match plan {
             Plan::Query { sql, names } => client.query_json(&sql, &names, &bind(&names), WrittenBy::Author).await?,
             Plan::Script { head, last } => client.script_json(&head, &last).await?,
@@ -108,7 +109,7 @@ impl Node for PostgresExecuteQueryNode {
                 client.steps_json(&bound).await?
             }
         };
-        answer_within_a_wire(&ctx, answered).await
+        emit(&ctx, answered).await
     }
 }
 
@@ -149,43 +150,47 @@ async fn run_files(ctx: &RunContext, account: &Access, files: &[String]) -> Weft
         })
         .collect();
     let mut client = connect(ctx, account).await?;
+    client.answer_on_rows(ctx);
     let answered = client.placed_json(&bound, commits).await?;
-    answer_within_a_wire(ctx, answered).await
+    emit(ctx, answered).await
 }
 
-/// Emit what a run answered, or fail it when its rows weigh more than a
-/// wire carries. A wire carries at most 100 KB, and the SQL is where the
-/// bound goes: said here, before the emission, with the fix. Only the
-/// rows that fit were ever kept (`Answered`).
-async fn answer_within_a_wire(ctx: &RunContext, answered: super::postgres::Answered) -> WeftResult<()> {
-    if let Some(weight) = answered.over_wire() {
+/// Emit what a run answered: `count` always, `rows` every row (`[]` for
+/// none, or the stored file holding them when the program declared it
+/// `File`), and `row` the first one ([`answer`]).
+///
+/// A wire carries at most 100 KB, and the SQL is where the bound goes, so
+/// rows that weigh more fail the node here, with the fix. Only the rows
+/// that fit were ever held (`Answered`). Rows nothing reads fail nothing:
+/// they are left out.
+pub async fn emit(ctx: &RunContext, answered: Answered) -> WeftResult<()> {
+    if let Some(weight) = answered.over_wire().filter(|_| ctx.is_output_read("rows")) {
         weft::node_bail!(
             "the query answered {} rows weighing {weight}. Add a `LIMIT` and read the rest a page \
              at a time (`OFFSET`, or `WHERE id > $after` with the last id of the page before), \
-             or select only the columns you need. Anything the statement wrote stays written",
+             select only the columns you need, or declare `rows` `File` (`-> (rows: File)`) to get \
+             them all as a stored file. Anything the statement wrote stays written",
             answered.count
         );
     }
-    emit(ctx, answered.rows).await
-}
-
-/// Send one answered result ([`answer`]), reading off the program's
-/// declaration of `row` whether it takes `null`.
-pub async fn emit(ctx: &RunContext, rows: Vec<Value>) -> WeftResult<()> {
     let row_admits_null = ctx.output_type("row")?.contains_null();
-    ctx.pulse_downstream(answer(rows, row_admits_null)).await
+    ctx.pulse_downstream(answer(answered, row_admits_null)).await
 }
 
-/// What one answered result emits: `rows` (`[]` for none) and `count`
-/// always, and `row` the first row. With no rows, `row` carries `null`
+/// What one answered result emits. With no rows, `row` carries `null`
 /// when the program typed it to admit null, and is left out otherwise,
 /// which closes it.
-pub fn answer(rows: Vec<Value>, row_admits_null: bool) -> NodeOutput {
-    let mut output = NodeOutput::new().set("count", rows.len() as f64);
-    match rows.first() {
-        Some(first) => output = output.set("row", first.clone()),
+pub fn answer(answered: Answered, row_admits_null: bool) -> NodeOutput {
+    let left_out = answered.left_out();
+    let mut output = NodeOutput::new().set("count", answered.count as f64);
+    match answered.first {
+        Some(first) => output = output.set("row", first),
         None if row_admits_null => output = output.set("row", Value::Null),
         None => {}
     }
-    output.set("rows", Value::Array(rows))
+    match (answered.stored, left_out) {
+        (Some(file), _) => output.set_stored("rows", file),
+        (None, Some(weight)) => output.leave_out("rows", weight),
+        (None, None) => output.set("rows", Value::Array(answered.rows)),
+    }
 }

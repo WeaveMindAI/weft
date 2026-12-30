@@ -129,6 +129,7 @@ async fn fold_seed(state: &DispatcherState, project: uuid::Uuid, run_id: RunId) 
             handed: original.given.inputs.get(&place).cloned().unwrap_or_default(),
             gates: weft_core::seeding::gates_handed_around(&original.given, graph, &place),
             emitted_live_handle: live_nodes.contains(&place),
+            left_out: source.left_out(&place),
             fire: original.kicked.iter().find(|(location, kick)| Located::at(&location.node_id, &location.frames) == place && kick.firing)
                 .map(|(_, kick)| kick.payload.clone().unwrap_or(Value::Null)),
             outputs: weft_core::seeding::sent_ports(declaration, &place, &histories[&origin]),

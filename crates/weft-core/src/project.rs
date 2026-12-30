@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::frames::{Located, LoopFrames};
 use crate::node::Accepts;
+use crate::storage::fit::OutputShape;
 use crate::weft_type::WeftType;
 
 /// The canonical form of a program and the digests over it.
@@ -988,6 +989,20 @@ pub struct NodeDefinition {
     /// other node.
     #[serde(default, rename = "bakedOutputs", skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub baked_outputs: std::collections::BTreeSet<String>,
+    /// What weft does with an output it does not treat the default way
+    /// (`crate::storage::fit`): stored whole because the program declared
+    /// it `File`, kept by its end, or never cut. Worked out at enrich time
+    /// from the program's header and the node's metadata. The output's port
+    /// is typed `File` where it is stored, and the type the node itself
+    /// sends is here.
+    #[serde(default, rename = "outputShapes", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub output_shapes: std::collections::BTreeMap<String, OutputShape>,
+    /// What a program may declare on those of this node's outputs whose
+    /// type here does not tell it (`crate::node::NodeMetadata::file_declarations`),
+    /// worked out at enrich time, so no message about a heavy output offers
+    /// what does not compile ([`Self::file_declaration`]).
+    #[serde(default, rename = "fileDeclarations", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub file_declarations: crate::storage::fit::FileDeclarations,
     /// The named lists this node declares for other nodes' rules
     /// (`crate::node::NodeMetadata::lists`), mirrored at enrich time, so
     /// a rule of a node this one is wired into reads them off the program
@@ -1294,6 +1309,26 @@ impl NodeDefinition {
         })
     }
 
+    /// What the program may declare on output `port` to have weft store all
+    /// of it as a file, `None` where nothing it could write compiles.
+    pub fn file_declaration(&self, port: &str) -> Option<&'static str> {
+        let output = self.outputs.iter().find(|output| output.name == port)?;
+        crate::storage::fit::file_declaration(port, &output.port_type, &self.file_declarations)
+    }
+
+    /// What weft does with this node's outputs at the place `path` reaches:
+    /// [`Self::output_shapes`], each output stored whole typed as the node
+    /// sends it there.
+    pub fn output_shapes_at<S: AsRef<str>>(&self, path: &[S]) -> std::collections::BTreeMap<String, OutputShape> {
+        let mut shapes = self.output_shapes.clone();
+        if let Some(place) = self.place_of(path) {
+            for (port, sent) in &self.place_types[place].stored {
+                shapes.insert(port.clone(), OutputShape::StoredWhole(sent.clone()));
+            }
+        }
+        shapes
+    }
+
     /// The node's header span, or a default (zero) span when it has none
     /// (synthetic nodes carry no header). The single home for "point a
     /// diagnostic at this node's header line", so every diagnostic site uses
@@ -1506,6 +1541,10 @@ pub struct PlaceTypes {
     pub place: Vec<String>,
     pub inputs: std::collections::BTreeMap<String, WeftType>,
     pub outputs: std::collections::BTreeMap<String, WeftType>,
+    /// What the node sends there on each output weft stores whole, whose
+    /// port is typed `File`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub stored: std::collections::BTreeMap<String, WeftType>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_params: Vec<crate::weft_type::TypeParam>,
 }
@@ -2675,7 +2714,7 @@ mod trigger_dependency_tests {
             file_refs: Default::default(),
             include_path: None,
             include_contents: None,
-            fires_with: Default::default(), baked_outputs: Default::default(), lists: Default::default(),
+            fires_with: Default::default(), baked_outputs: Default::default(), output_shapes: Default::default(), file_declarations: Default::default(), lists: Default::default(),
             source_file: None,
         }
     }
@@ -2999,7 +3038,7 @@ mod project_wire_tests {
             features: Default::default(),
             requires_infra: false, per_instance: None, per_instance_paths: Default::default(),
             images: vec![],
-            fires_with: Default::default(), baked_outputs: Default::default(), lists: Default::default(),
+            fires_with: Default::default(), baked_outputs: Default::default(), output_shapes: Default::default(), file_declarations: Default::default(), lists: Default::default(),
             published_service: None,
             connection_service: None,
             instance_rules: None,
@@ -3140,7 +3179,7 @@ mod project_wire_tests {
             per_instance: None,
             per_instance_paths: Default::default(),
             images: vec![],
-            fires_with: Default::default(), baked_outputs: Default::default(), lists: Default::default(),
+            fires_with: Default::default(), baked_outputs: Default::default(), output_shapes: Default::default(), file_declarations: Default::default(), lists: Default::default(),
             published_service: None,
             connection_service: None,
             instance_rules: None,

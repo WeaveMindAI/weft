@@ -410,6 +410,21 @@ pub enum DispatcherEvent<V = ValueRef> {
         edit: crate::storage::FileEdit,
         at_unix: u64,
     },
+    /// An output of a firing came close to what a wire carries, or was cut
+    /// to fit it (the journal's `OutputWeighed`): the graph marks that
+    /// output. `inherited_from` as on [`Self::CostReported`].
+    OutputWeighed {
+        run_id: RunId,
+        // SYNC: OutputWeighed <-> extension-vscode/src/runFollower.ts DispatcherEvent output_weighed, packages/weft-graph/src/protocol.ts execOutputWeight
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inherited_from: Option<RunId>,
+        project_id: uuid::Uuid,
+        node_id: String,
+        frames: LoopFrames,
+        port: String,
+        weight: crate::storage::fit::OutputWeight,
+        at_unix: u64,
+    },
     TriggerUrlChanged { project_id: uuid::Uuid, node_id: String, url: String },
     ProjectRegistered { project_id: uuid::Uuid, name: String },
     ProjectActivated { project_id: uuid::Uuid },
@@ -693,6 +708,9 @@ impl<V> DispatcherEvent<V> {
             Self::FileEdited { run_id, inherited_from, project_id, node_id, frames, edit, at_unix } => {
                 DispatcherEvent::FileEdited { run_id, inherited_from, project_id, node_id, frames, edit, at_unix }
             }
+            Self::OutputWeighed { run_id, inherited_from, project_id, node_id, frames, port, weight, at_unix } => {
+                DispatcherEvent::OutputWeighed { run_id, inherited_from, project_id, node_id, frames, port, weight, at_unix }
+            }
             Self::TriggerUrlChanged { project_id, node_id, url } => DispatcherEvent::TriggerUrlChanged { project_id, node_id, url },
             Self::ProjectRegistered { project_id, name } => DispatcherEvent::ProjectRegistered { project_id, name },
             Self::ProjectActivated { project_id } => DispatcherEvent::ProjectActivated { project_id },
@@ -748,6 +766,7 @@ impl<V> DispatcherEvent<V> {
             | Self::LoopTerminated { project_id, .. }
             | Self::CostReported { project_id, .. }
             | Self::FileEdited { project_id, .. }
+            | Self::OutputWeighed { project_id, .. }
             | Self::TriggerUrlChanged { project_id, .. }
             | Self::ProjectRegistered { project_id, .. }
             | Self::ProjectActivated { project_id }
@@ -791,7 +810,9 @@ impl<V> DispatcherEvent<V> {
             | Self::NodeCompleted { node, frames, .. }
             | Self::NodeFailed { node, frames, .. }
             | Self::NodeSkipped { node, frames, .. } => Some((node, frames.clone())),
-            Self::CostReported { node_id, frames, .. } | Self::FileEdited { node_id, frames, .. } => Some((node_id, frames.clone())),
+            Self::CostReported { node_id, frames, .. }
+            | Self::FileEdited { node_id, frames, .. }
+            | Self::OutputWeighed { node_id, frames, .. } => Some((node_id, frames.clone())),
             Self::ScopeDecided { scope, frames, .. } => Some((scope, frames.clone())),
             Self::LoopInstantiated { group_id, parent_frames, .. } | Self::LoopTerminated { group_id, parent_frames, .. } => {
                 Some((group_id, parent_frames.clone()))
@@ -867,6 +888,7 @@ impl<V> DispatcherEvent<V> {
             | Self::LoopTerminated { run_id, .. }
             | Self::CostReported { run_id, .. }
             | Self::FileEdited { run_id, .. }
+            | Self::OutputWeighed { run_id, .. }
             | Self::BusJoined { run_id, .. }
             | Self::BusLeft { run_id, .. }
             | Self::BusWindow { run_id, .. }

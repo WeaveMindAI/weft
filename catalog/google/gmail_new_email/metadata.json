@@ -52,7 +52,7 @@
         "step": 1
       },
       "label": "Max body characters",
-      "description": "The most characters of the body to keep; the rest is cut off and `bodyTruncated` is true. Whatever you set, the body is also cut to fit the 100 KB a wire carries."
+      "description": "The most characters of the body to keep; the rest is cut off and `bodyTruncated` is true. Whatever you set, the body is also cut to fit the 100 KB a wire carries, unless the program declares it `File` (`-> (body: File)`): raise this then to get more of it."
     }
   ],
   "outputs": [

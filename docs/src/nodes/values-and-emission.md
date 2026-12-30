@@ -108,25 +108,70 @@ keys](custom-types.md#records-that-take-extra-keys)). A refused call sends nothi
 code handles the `Err` instead of returning it with `?`, it can emit on that
 port again with something else.
 
-**A value over 100 KB fails the call**, naming the port. The weight is the
-value written as JSON, checked on what you emit, so a node one hop later
-cannot trim it for you. There are two ways out, and the refusal names both:
-put the data in [storage](storage.md) and send the stored file, whose value
-weighs a few hundred bytes whatever the file holds, or send less. Sending less
-means sending one page of it along with where the next page starts, or cutting
-it short and saying so in another output.
+### When a value is too big for a wire
 
-If you want to bound a value yourself, `weft::storage` measures it the way the
-wire does, against `MAX_WIRE_VALUE_BYTES`:
+A wire carries at most 100 KB, counted on the value written as JSON. You do not
+have to check for it. If what you emit is bigger, weft does one of three things:
+
+- **A text or a list is cut.** A text keeps its start, up to a whole character,
+  and a list its first items, each one whole. The run goes on, and its log says
+  so: `output 'markdown' of 'page' weighed 340 KB, more than a wire carries, so
+  only its first 100 KB went on. Declare it `File` (`-> (markdown: File)`) to
+  get all of it as a stored file`. The graph marks the output, and `weft status`
+  lists it.
+- **Anything else fails the call**, naming the port: an object, a list whose
+  first item alone is over 100 KB, or an item of a stream. There is no place to
+  cut those without breaking them.
+- **An output the program declared `File` is stored whole**, whatever it
+  weighs, and the wire carries the stored file. Text is stored as `<port>.txt`,
+  anything else as `<port>.json`, in the run's files. Your node emits the same
+  value as always. A null stays a null and is never stored.
+
+**If nothing in the program reads the output, being too big never fails your
+node.** A text or a list is still cut. Anything else is left out: the run goes
+on, its log says so, and its record holds nothing for that output. So a program
+that reads only `row` of a query is not stopped by the size of `rows`.
+
+If the start is the wrong part to keep, or a cut would lose something nobody
+could ask for again, say so with [`trim`](metadata.md#outputs) in your metadata.
+A page of a list is the usual case: the next page starts after what was cut, so
+nobody would ever see it.
+
+A value holding a secret, a bus, a stream, a connection or an infra node's
+handle is never stored: on an output declared `File` it fails the call, and the
+message says to send that part on an output of its own.
+
+If your node has a limit of its own, like a `maxChars` setting, or an output
+that says the value is not all there, ask the ctx rather than measuring against
+100 KB yourself. These know when the program declared the output `File`, and
+then the wire's limit does not count:
 
 | You want | Call |
 |---|---|
-| What a value weighs on a wire | `wire_weight(&value)` |
-| The longest start of a text that weighs at most `budget`, never splitting a character | `cut_to_weight(text, budget)` |
-| A text cut to `max_chars` characters, then to what one port carries, and whether anything was cut | `cap_text(text, max_chars)` |
+| A text cut to `max` characters, and whether what goes on is less than all of it | `ctx.cap_text("markdown", text, max)` |
+| The page of a list that fits: at most `max` items from `offset` | `ctx.wire_page("rows", &items, offset, max)` |
+| Whether a value is too big for that output, and what it weighs | `ctx.over_wire("rows", &value)` |
+| Whether the program declared that output `File` | `ctx.stores_whole("rows")` |
+| Whether anything reads that output | `ctx.is_output_read("rows")` |
 
 `FetchPage` uses `cap_text` this way: a `maxChars` input, and a `truncated`
 output that tells the program the page was cut.
+
+If your node can write a big value piece by piece, you can keep it out of the
+worker's memory. When `ctx.stores_whole` says yes, store it yourself and hand
+over the file:
+
+```rust
+if ctx.stores_whole("text") {
+    let file = ctx.storage(StorageScope::Run).put_stream(stream, "text/plain", "all.txt", None).await?;
+    return ctx.pulse_downstream(NodeOutput::new().set_stored("text", file)).await;
+}
+```
+
+If your node stops holding a value once it is over the limit, and
+`ctx.is_output_read` says nothing reads the output, call
+`.leave_out("rows", bytes)` with what it weighed. weft then says so in the run's
+log, as it does for any value it leaves out.
 
 ## Waiting for the value to be taken
 

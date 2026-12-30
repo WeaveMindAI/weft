@@ -213,6 +213,10 @@ pub struct ProjectStatusResponse {
     /// or two, so an author sees a limit acting. Empty when none did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limited: Vec<LimitedEntry>,
+    /// The outputs that came close to what a wire carries in the last
+    /// month, or were cut to fit it, newest first. Empty when none did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heavy_outputs: Vec<HeavyOutput>,
     /// How many runs each trigger started in the last minute or two, and
     /// how many of those failed: the one trace a run kept unrecorded
     /// leaves when it goes well. Empty when no trigger started one.
@@ -415,6 +419,52 @@ pub struct LimitedEntry {
     /// calls per minute`, `this entry's runs at once`.
     pub limit: String,
     pub refused: u64,
+}
+
+/// One output that came close to what a wire carries, or was cut to fit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeavyOutput {
+    /// The output's node, as the program spells it.
+    pub node: String,
+    pub port: String,
+    /// What the node sent, in bytes of JSON.
+    pub bytes: u64,
+    /// Whether it was cut, or only came close.
+    pub cut: bool,
+    /// The last time, in seconds.
+    pub at_unix: i64,
+    /// What the program may declare the output to have weft store all of
+    /// it (`crate::storage::fit::file_declaration`). Absent where nothing
+    /// it could write compiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declare: Option<String>,
+}
+
+/// How long ago `then` was at `now`, both in seconds, the way the CLI says
+/// it. A clock behind the one that wrote `then` reads as just now.
+pub fn ago(then: i64, now: i64) -> String {
+    match now.saturating_sub(then).max(0) {
+        secs if secs < 120 => format!("{secs}s ago"),
+        secs if secs < 2 * 3600 => format!("{} min ago", secs / 60),
+        secs if secs < 2 * 86400 => format!("{} h ago", secs / 3600),
+        secs => format!("{} days ago", secs / 86400),
+    }
+}
+
+impl HeavyOutput {
+    /// The line `weft status` prints, at `now`.
+    pub fn describe(&self, now: i64) -> String {
+        let limit = crate::storage::MAX_WIRE_VALUE_BYTES / 1024;
+        let weighed = format!("{}.{}: {} KB", self.node, self.port, self.bytes.div_ceil(1024));
+        let ago = ago(self.at_unix, now);
+        if self.cut {
+            let way_out = crate::storage::fit::whole_way_out(&self.port, self.declare.as_deref());
+            format!("{weighed}, cut to the {limit} KB a wire carries, {ago}. {way_out}")
+        } else {
+            format!("{weighed} of the {limit} KB a wire carries, {ago}")
+        }
+    }
 }
 
 /// One instance's copy of an infra node in the status answer.
@@ -877,6 +927,21 @@ mod tests {
     use super::*;
 
     crate::wire_enum_roundtrip_tests!(ProjectStatus, ProjectTransition);
+
+    #[test]
+    fn a_heavy_output_says_its_size_when_and_the_way_out() {
+        let near = HeavyOutput { node: "notes.fetch".into(), port: "markdown".into(), bytes: 90 * 1024, cut: false, at_unix: 1_000, declare: Some("File".into()) };
+        assert_eq!(near.describe(1_030), "notes.fetch.markdown: 90 KB of the 100 KB a wire carries, 30s ago");
+        let cut = HeavyOutput { bytes: 300 * 1024, cut: true, ..near };
+        assert_eq!(
+            cut.describe(1_000 + 3 * 3600),
+            "notes.fetch.markdown: 300 KB, cut to the 100 KB a wire carries, 3 h ago. Declare it `File` (`-> (markdown: File)`) to get all of it as a stored file"
+        );
+        assert!(cut.describe(1_000 + 3 * 86400).contains(", 3 days ago"));
+        assert!(cut.describe(900).contains(", 0s ago"), "a clock behind the worker's");
+        let baked = HeavyOutput { declare: None, ..cut }.describe(1_000);
+        assert!(!baked.contains("Declare it") && baked.contains("Have the node send less"), "{baked}");
+    }
 
     /// A trigger turning on says since when and what it waits on, in the
     /// editor's spelling; one that is not turning on says nothing of it.

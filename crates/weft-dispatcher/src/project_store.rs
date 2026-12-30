@@ -1364,6 +1364,7 @@ impl ProjectStoreOps for PostgresProjectStore {
         crate::infra_owner::release_project(&tx, id).await?;
         tx.execute("DELETE FROM trigger_setup WHERE project_id = $1", &[&id]).await?;
         tx.execute("DELETE FROM trigger_bake WHERE project_id = $1", &[&id]).await?;
+        weft_journal_store::weights::forget_project(&tx, id).await?;
         // The version tree goes with the project (its runs cascade):
         // versions left behind kept naming stored files for a project
         // that no longer existed, and the same id registered again

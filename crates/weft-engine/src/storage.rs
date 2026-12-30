@@ -673,8 +673,9 @@ impl WorkerStorageOps for WorkerStorage {
         // sees the bytes.
         // `resume` is not read here: it can only come back for a
         // CONTENT-ADDRESSED key (an asset, where two callers can hold the
-        // same bytes), and a node's upload is run-scoped under a
-        // freshly minted id, so nothing can already be part way up under it.
+        // same bytes). A node's upload is run-scoped under a freshly
+        // minted id, and one this run's last worker left part way up is
+        // begun again from its first byte, under a new id.
         let UploadBeginResponse { key, part_size, already_stored, resume: _ } = self
             .post_json(
                 "/v1/storage/upload/begin",
@@ -896,6 +897,8 @@ mod fake {
         contents: Mutex<BTreeMap<String, bytes::Bytes>>,
         content_reads: Mutex<Vec<String>>,
         contents_down: Mutex<bool>,
+        /// Why the next put fails, when it does ([`Self::fail_next_put`]).
+        next_put_fails: Mutex<Option<String>>,
         /// Monotonic id counter: the broker mints collision-free keys, so the
         /// fake must too. Deriving the id from `files.len()` reused a freed id
         /// after a delete (delete `f2`, next put reuses `f2`), which could
@@ -918,6 +921,7 @@ mod fake {
                 contents: Mutex::new(BTreeMap::new()),
                 content_reads: Mutex::new(Vec::new()),
                 contents_down: Mutex::new(false),
+                next_put_fails: Mutex::new(None),
                 next_id: Mutex::new(0),
             })
         }
@@ -935,6 +939,17 @@ mod fake {
         /// reached does, or answer again.
         pub fn contents_down(&self, down: bool) {
             *self.contents_down.lock() = down;
+        }
+
+        /// Make the next put, and only it, fail saying `why`.
+        pub fn fail_next_put(&self, why: &str) {
+            *self.next_put_fails.lock() = Some(why.to_string());
+        }
+
+        /// Every file stored so far, in the order it was: its name and its
+        /// bytes.
+        pub fn stored(&self) -> Vec<(String, bytes::Bytes)> {
+            self.files.lock().values().map(|(meta, bytes)| (meta.filename.clone(), bytes.clone())).collect()
         }
 
         /// Every content key read so far, in order.
@@ -964,6 +979,9 @@ mod fake {
             _declared_size: Option<u64>,
             data: ByteStream,
         ) -> WeftResult<Value> {
+            if let Some(why) = self.next_put_fails.lock().take() {
+                return Err(WeftError::NodeFailed(why));
+            }
             // An identified put the scope already holds answers the
             // stored file, as the broker does; nothing is written.
             let identity_key = identity.map(|i| (format!("{scope:?}"), i.to_string()));

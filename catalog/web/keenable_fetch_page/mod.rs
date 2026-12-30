@@ -41,7 +41,7 @@ impl Node for KeenableFetchPageNode {
         let max_chars: usize = ctx.inputs.get("maxChars")?;
 
         let keenable = Keenable::open(&ctx, account.as_ref()).await?;
-        let page = fetch(&keenable, &url, max_chars).await?;
+        let page = fetch(&ctx, &keenable, &url, max_chars).await?;
         ctx.pulse_downstream(
             NodeOutput::new()
                 .set("markdown", page.markdown)
@@ -53,7 +53,7 @@ impl Node for KeenableFetchPageNode {
 }
 
 /// One fetch: the request, then the page read out of the answer.
-pub async fn fetch(keenable: &Keenable, url: &str, max_chars: usize) -> WeftResult<FetchedPage> {
+pub async fn fetch(ctx: &RunContext, keenable: &Keenable, url: &str, max_chars: usize) -> WeftResult<FetchedPage> {
     let answer = keenable
         .get("fetch", &[("url", url)], "keenable: fetch the page")
         .await?;
@@ -63,7 +63,7 @@ pub async fn fetch(keenable: &Keenable, url: &str, max_chars: usize) -> WeftResu
         .get("content")
         .and_then(Value::as_str)
         .node_err("keenable: the fetch succeeded but its answer carries no content")?;
-    let (markdown, truncated) = weft::storage::cap_text(markdown, max_chars);
+    let (markdown, truncated) = ctx.cap_text("markdown", markdown, max_chars);
     // A title is genuinely optional (many pages have none).
     let title = answer.get("title").and_then(Value::as_str).unwrap_or_default().to_string();
     Ok(FetchedPage { markdown: markdown.to_string(), truncated, title })

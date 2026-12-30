@@ -37,6 +37,7 @@ import type {
   CredentialOwner,
   CorruptionSite,
   FileEditWire,
+  OutputWeightWire,
   RunPhase,
   ValueRef,
   HostMessage,
@@ -159,6 +160,10 @@ export type DispatcherEvent = { eventId: string } & (
   // versions and a readable diff, for the inspector's "Files edited" card.
   // SYNC: file_edited <-> crates/weft-core/src/live_event.rs FileEdited, packages/weft-graph/src/protocol.ts execFileEdit
   | { kind: 'file_edited'; runId: string; inheritedFrom?: string; projectId: string; nodeId: string; frames: Frame[]; edit: FileEditWire; atUnix: number }
+  // An output of a firing came close to what a wire carries, or was cut to
+  // fit it, for the mark on that output.
+  // SYNC: output_weighed <-> crates/weft-core/src/live_event.rs OutputWeighed, packages/weft-graph/src/protocol.ts execOutputWeight
+  | { kind: 'output_weighed'; runId: string; inheritedFrom?: string; projectId: string; nodeId: string; frames: Frame[]; port: string; weight: OutputWeightWire; atUnix: number }
   // Bus events: live + replay. The inspector renders one IRC-style
   // log per node per bus. `busId` is the channel's uuid (matches
   // the uuid embedded in the bus marker JSON that flows on pulses);
@@ -835,6 +840,9 @@ export class RunFollower implements vscode.Disposable {
           inheritedFrom: e.inheritedFrom ?? null,
           edit: e.edit,
         });
+        break;
+      case 'output_weighed':
+        this.post({ kind: 'execOutputWeight', nodeId: e.nodeId, frames: e.frames, port: e.port, weight: e.weight });
         break;
       case 'cost_reported':
         // One metered call's cost record: fold it onto the firing's row

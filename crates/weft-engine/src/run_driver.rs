@@ -68,6 +68,7 @@ use weft_core::run::saved::SavedState;
 use weft_core::project::ProgramIndex;
 use weft_core::pulse::{PulseStatus, PulseTable};
 use weft_core::cancellation::CancellationFlag;
+use weft_core::weft_type::{WeftPrimitive, WeftType};
 use weft_core::{RunId, RunContext, NodeCatalog, ProjectDefinition};
 
 use weft_journal::{RunEvent, JournalClient};
@@ -2336,8 +2337,8 @@ async fn drive(
                     place_of(project, &loc),
                 )
             });
-            let sent_before_pause = match resuming {
-                Some(record) => fold.sent_before_pause(record)?,
+            let (sent_before_pause, left_out_before_pause) = match resuming {
+                Some(record) => (fold.sent_before_pause(record)?, fold.live()?.firing_left_out(&record.node_id, &record.frames)),
                 None => Default::default(),
             };
             let is_resume = resuming.is_some();
@@ -2718,12 +2719,15 @@ async fn drive(
             .with_resume(resume)
             .with_feeds(stream_rt.feeds_of(&loc))
             .with_sent_before_pause(sent_before_pause)
+            .with_left_out_before_pause(left_out_before_pause)
             .with_emit_channel(task_tx.clone())
             .with_caller_connection(caller.cloned())
             .with_per_instance(per_instance)
             .with_run_instance(instance.cloned())
             .with_declared_infra(declared_infra.clone())
             .with_baked_outputs(node_def.baked_outputs.clone())
+            .with_output_shapes(node_def.output_shapes_at(&weft_core::frames::call_path(&group.frames)))
+            .with_file_declarations(node_def.file_declarations.clone())
             .with_settings(settings);
             if let Some(policy) = retry {
                 runner = runner.with_retry(policy, &node_def.features, &failed_before);
@@ -4352,7 +4356,24 @@ async fn catch_into_error_port(
             .await;
         return true;
     }
-    let bag: OutputBag = std::iter::once((port.to_string(), Arc::new(serde_json::Value::String(message)))).collect();
+    // A failure's text is cut to fit a wire like any other output, and its
+    // cut is on the record like any other's.
+    let call_path: Vec<String> = weft_core::frames::call_path(frames).into_iter().map(str::to_string).collect();
+    let place = weft_core::project::address_of(project, node_id, &call_path);
+    let outlet = weft_core::storage::fit::Outlet {
+        node: &place,
+        port,
+        emits: &WeftType::Primitive(WeftPrimitive::String),
+        shape: None,
+        stream: false,
+        read: true,
+        declarations: &Default::default(),
+    };
+    let (message, weight) = match weft_core::storage::fit::fit_output(outlet, serde_json::Value::String(message)) {
+        Ok(weft_core::storage::fit::Fitted::Send(message, weight)) => (message, weight),
+        other => unreachable!("a text always fits once it is cut: {other:?}"),
+    };
+    let bag: OutputBag = std::iter::once((port.to_string(), Arc::new(message))).collect();
     let emission_id = body_emission(node_id, frames);
     let mut emissions = Vec::new();
     if let Err(e) = postprocess_output(
@@ -4388,6 +4409,11 @@ async fn catch_into_error_port(
     )
     .await;
     ship_port_emissions(journal, replica, run_id, emission_id, node_id, frames, &bag).await;
+    if let Some(weight) = weight {
+        let said = weight.said(&place, port).map(|message| (message, None));
+        let firing = FiringLocation::new(node_id.to_string(), frames.clone());
+        crate::context::record_weight(journal, replica, run_id, &firing, port.to_string(), weight, said).await;
+    }
     let mut mentioned = mentioned.clone();
     mentioned.insert(port.to_string());
     if let Some(record) = firing_at_mut(firings, node_id, run_id, frames) {

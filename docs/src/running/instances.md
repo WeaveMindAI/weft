@@ -483,9 +483,10 @@ let dollars = spent.totals.map_or(0.0, |totals| totals.usd);
 ```
 
 `list(limit)` answers one page of the records (`spent.costs`, 1 to 200 of
-them, oldest run first). To read the page after it, pass its `next` to
+them, newest run first). To read the page after it, pass its `next` to
 `.after(mark)`; `next` is `None` on the last page. The pages go run by run, so a
-call booked while you read, by a run you are already past, is in none of them.
+call booked while you read, by a run newer than the page you are on, is in none
+of the pages after it.
 
 If you want the sum, you need no other page: the first one carries `totals`,
 which cover every matching record. `usd` adds up the amounts weft could measure,

@@ -3,7 +3,8 @@
 //! the node's own input ports (as in PostgresExecuteQuery), and emit
 //! the changed rows (RETURNING *): how many changed, and as many of
 //! them as fit the 100 KB a wire carries, never failing once the update
-//! has committed.
+//! has committed. A program that declares `rows` `File` gets every one,
+//! stored before the update commits.
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -100,6 +101,7 @@ impl Node for PostgresUpdateRowsNode {
         params.extend(obj.values().cloned());
 
         let mut client = connect(&ctx, &account).await?;
+        client.answer_on_rows(&ctx);
         // The node writes this SQL, so a column it could not read back is
         // refused before any row is changed, with no cast to suggest, and
         // a changed value it could not read back undoes the update.
@@ -107,15 +109,13 @@ impl Node for PostgresUpdateRowsNode {
         // The update has committed by now, so nothing past this point
         // may fail it: `count` is every changed row, and `rows` the
         // leading ones that fit the 100 KB a wire carries (the only
-        // ones ever kept), with `truncated` saying when some were left
-        // out.
-        let truncated = answered.over_wire().is_some();
-        ctx.pulse_downstream(
-            NodeOutput::new()
-                .set("rows", Value::Array(answered.rows))
-                .set("count", answered.count as f64)
-                .set("truncated", truncated),
-        )
-        .await
+        // ones ever held), with `truncated` saying when some were left
+        // out, or the file holding every one.
+        let out = NodeOutput::new().set("count", answered.count as f64).set("truncated", answered.left_out().is_some());
+        let out = match answered.stored {
+            Some(file) => out.set_stored("rows", file),
+            None => out.set("rows", Value::Array(answered.rows)),
+        };
+        ctx.pulse_downstream(out).await
     }
 }

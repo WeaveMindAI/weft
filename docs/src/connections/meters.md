@@ -99,12 +99,12 @@ Three of its outputs cover every matching call: `totalUsd`, the sum;
 many calls there are. `totalUsd` adds up only the known prices, so it is the
 whole cost only when `unpricedCalls` is `0`.
 
-`records` has one entry per call, 200 of them at most. If more calls match and
-you wired `records`, the node fails rather than hand you part of them as if it
-were all. To read them page by page, set `limit` (1 to 200) and wire `next`
-into the `after` of the read that follows. `next` is null on the last page, and
-a null `after` reads the first page again, so stop there. The three totals come
-with the first page only.
+`records` has one entry per call, newest first, 200 of them at most. If you want
+the older ones too, wire `next` into the `after` of the read that follows, and
+set `limit` (1 to 200) if you want smaller pages. `next` is null on the last
+page, and a null `after` reads the first page again, so stop there. The three
+totals come with the first page only. If more calls match and you wired
+`records` without setting `limit`, the run's log says how many you did not get.
 
 If a loop carries the mark from page to page, the first turn has no mark yet, so
 write `after` with a `?` in the node's header:

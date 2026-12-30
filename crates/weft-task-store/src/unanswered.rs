@@ -584,8 +584,9 @@ fn workers_through_sql(project_expr: &str, last_ms_expr: &str) -> String {
 
 /// The columns of the journal's `run` table (`weft_dispatcher`'s group)
 /// a project's workers' failures are judged by ([`delivery_failed_sql`],
-/// [`workers_through_sql`]), for a test whose schema has no journal: every
-/// write of a failure reads them.
+/// [`workers_through_sql`]), and the claim an upload's run is driven under
+/// (`weft_broker::runtime_store`), for a test whose schema has no journal:
+/// every write of a failure, and every identified upload, reads them.
 // SYNC: these columns <-> crates/weft-dispatcher/src/store/postgres.rs (run)
 // Built in every build, hidden: the database tests of the crates above
 // this one call it too, and a test-only switch here would rebuild them all.
@@ -593,7 +594,8 @@ fn workers_through_sql(project_expr: &str, last_ms_expr: &str) -> String {
 pub async fn judged_run_columns(pool: &Pool) -> Result<()> {
     pool.batch_execute(
         "CREATE TABLE run (run_id UUID PRIMARY KEY, project_id UUID NOT NULL, state TEXT NOT NULL, started_at BIGINT NOT NULL, \
-         busy_since BIGINT, refusals SMALLINT NOT NULL DEFAULT 0, unreached SMALLINT NOT NULL DEFAULT 0)",
+         busy_since BIGINT, refusals SMALLINT NOT NULL DEFAULT 0, unreached SMALLINT NOT NULL DEFAULT 0, \
+         owner TEXT, epoch INTEGER NOT NULL DEFAULT 1)",
     )
     .await?;
     Ok(())

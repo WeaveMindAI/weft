@@ -2002,7 +2002,7 @@ pub(crate) mod tests {
             group_boundary: None,
             requires_infra: false, per_instance: None, per_instance_paths: Default::default(),
             images: Vec::new(),
-            fires_with: Default::default(), baked_outputs: Default::default(), lists: Default::default(),
+            fires_with: Default::default(), baked_outputs: Default::default(), output_shapes: Default::default(), file_declarations: Default::default(), lists: Default::default(),
             published_service: None,
             connection_service: None,
             instance_rules: None,

@@ -22,7 +22,6 @@ use serde_json::Value;
 use weft::access::client::{body_error, checked_send, url};
 use weft::node::NodeOutput;
 use weft::reqwest_middleware::ClientWithMiddleware;
-use weft::storage::wire_page;
 use weft::{Access, RunContext, Node, NodeErrExt, NodeManifest, WeftResult};
 
 use super::sheets::{heavy_row, read_cells, rows_from_cells, tab_title};
@@ -60,7 +59,7 @@ impl Node for GoogleSheetsReadNode {
             .await
             .node_err("google sheets: build the tab's rows")?;
         let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
-        let page = wire_page(rows, offset, max_rows)
+        let page = ctx.wire_page("rows", rows, offset, max_rows)
             .map_err(|i| heavy_row(&rows[i], i + 1 + usize::from(has_header)))?;
         let next = page.end;
         ctx.pulse_downstream(

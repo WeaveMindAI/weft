@@ -97,6 +97,12 @@ pub struct NodeFiring {
     /// Explicit output closures, including generator ends already delivered.
     #[serde(default)]
     pub closed_output_ports: HashSet<String>,
+    /// The outputs it sent that went nowhere: too heavy for a wire, and
+    /// nothing in the run read them (`RunEvent::OutputWeighed`). The fold
+    /// alone fills it: a seeded run that reads one now runs the node
+    /// again, and a body resumed after a pause does not say it twice.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub left_out_ports: BTreeSet<String>,
     /// How many items the firing yielded on its stream outputs
     /// ([`Self::count_stream_item`]): a body run again after a pause
     /// or a crash yields the ones below it again as nothing new.
@@ -159,6 +165,7 @@ impl NodeFiring {
             logs: Vec::new(),
             mentioned_ports: HashSet::new(),
             closed_output_ports: HashSet::new(),
+            left_out_ports: BTreeSet::new(),
             stream_items: 0,
             run_id,
             frames,

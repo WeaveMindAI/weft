@@ -1,7 +1,7 @@
 {
   "type": "GoogleCalendarListEvents",
   "label": "Google Calendar: List Events",
-  "description": "Lists a calendar's events in a time window, recurring events expanded to instances and ordered by start, optionally filtered by a search term. One call reads one Google page of at most `maxResults` events; to read them all, wire `nextPageToken` into the next call's `pageToken` while `hasMore` is true. A page over the 100 KB a wire carries fails the node, catchable by `_error`: lower `maxResults`.",
+  "description": "Lists a calendar's events in a time window, recurring events expanded to instances and ordered by start, optionally filtered by a search term. One call reads one Google page of at most `maxResults` events; to read them all, wire `nextPageToken` into the next call's `pageToken` while `hasMore` is true. A page over the 100 KB a wire carries fails the node, catchable by `_error`: lower `maxResults`, or declare `-> (events: File)` to get the page whole as a stored file.",
   "tags": [
     "google",
     "calendar"
@@ -78,6 +78,7 @@
     {
       "name": "events",
       "type": "List[{ id: String, summary: String | Null, start: String | Null, end: String | Null, location: String | Null, description: String | Null, link: String }]",
+      "trim": "never",
       "description": "This page's events, ordered by start. Each event: id, summary, start, end, location, description, link."
     },
     {

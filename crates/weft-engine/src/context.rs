@@ -33,6 +33,7 @@ use weft_core::error::{WeftError, WeftResult};
 use weft_core::node::NodeOutput;
 use weft_core::primitive::{AwaitEnd, RecordedWait, SignalSpec};
 use weft_core::run::saved::{Counters, Positions, SavedState};
+use weft_core::storage::fit::{FileDeclarations, Fitted, Outlet, OutputShape, OutputWeight, WholeValue};
 use weft_core::weft_type::WeftType;
 use weft_core::RunId;
 
@@ -1773,6 +1774,44 @@ pub async fn record_from_replica(journal: &dyn JournalClient, event: RunEvent, r
     }
 }
 
+/// Put how heavy output `port` of `firing` came out on its run's record,
+/// and what there is to say of it (its text, and its place among what the
+/// firing did) in the run's log.
+pub(crate) async fn record_weight(
+    journal: &dyn JournalClient,
+    replica: &str,
+    run_id: RunId,
+    firing: &FiringLocation,
+    port: String,
+    weight: OutputWeight,
+    said: Option<(String, Option<u64>)>,
+) {
+    let at_unix_ms = crate::now_unix_ms();
+    if let Some((message, seq)) = said {
+        tracing::warn!(target: "weft_engine::node", %run_id, "{message}");
+        let line = RunEvent::LogLine {
+            run_id,
+            node_id: firing.node_id.clone(),
+            frames: firing.frames.clone(),
+            level: "warn".to_string(),
+            message,
+            at_unix_ms: Some(at_unix_ms),
+            seq,
+            at_unix: at_unix_ms / 1000,
+        };
+        record_from_replica(journal, line, replica).await;
+    }
+    let weighed = RunEvent::OutputWeighed {
+        run_id,
+        node_id: firing.node_id.clone(),
+        frames: firing.frames.clone(),
+        port,
+        weight,
+        at_unix: at_unix_ms / 1000,
+    };
+    record_from_replica(journal, weighed, replica).await;
+}
+
 /// What a firing sent before it paused, per output port: the value it
 /// emitted there, or `None` for a port it closed.
 pub type SentBeforePause = HashMap<String, Option<Arc<Value>>>;
@@ -1794,6 +1833,9 @@ struct PortClaims {
     /// these again sends nothing, the first value standing (see
     /// [`RunnerHandle::with_sent_before_pause`]).
     sent_before_pause: SentBeforePause,
+    /// The outputs the firing sent that went nowhere, before it paused
+    /// and since: each is on the run's record once.
+    left_out: std::collections::BTreeSet<String>,
     /// The stream outputs the firing closed before it paused.
     streams_closed_before: HashSet<String>,
     /// How many emissions yielded on a stream output so far: the
@@ -1865,6 +1907,10 @@ pub struct RunnerHandle {
     /// body emitted on them this firing: what an infra setup saves.
     baked_outputs: std::collections::BTreeSet<String>,
     baked_emitted: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// See [`Self::with_output_shapes`].
+    output_shapes: std::collections::BTreeMap<String, OutputShape>,
+    /// See [`Self::with_file_declarations`].
+    file_declarations: FileDeclarations,
     /// The infra nodes whose infra setup made a connection this firing
     /// opened (`ResolveConnectionResponse::published_by`): what a failure
     /// of the firing names the way out for.
@@ -2185,6 +2231,8 @@ impl RunnerHandle {
             declared_infra: Arc::new(weft_core::project::DeclaredInfra::default()),
             buses: Arc::new(weft_core::bus::FiringBuses::default().cancelled_by(cancellation.clone())),
             baked_outputs: Default::default(),
+            output_shapes: Default::default(),
+            file_declarations: Default::default(),
             baked_emitted: Default::default(),
             infra_made: Default::default(),
             place,
@@ -2426,6 +2474,27 @@ impl RunnerHandle {
         self
     }
 
+    /// What weft does with this node's outputs it does not treat the
+    /// default way (`NodeDefinition::output_shapes`). One it stores whole
+    /// reads, to the node, as the type the node sends there.
+    pub fn with_output_shapes(mut self, shapes: std::collections::BTreeMap<String, OutputShape>) -> Self {
+        for (port, shape) in &shapes {
+            if let OutputShape::StoredWhole(sends) = shape {
+                Arc::make_mut(&mut self.declared_outputs).insert(port.clone(), sends.clone());
+            }
+        }
+        self.output_shapes = shapes;
+        self
+    }
+
+    /// What the program may declare on the outputs whose type does not
+    /// tell (`NodeDefinition::file_declarations`), for the messages about
+    /// one that is too heavy.
+    pub fn with_file_declarations(mut self, declarations: FileDeclarations) -> Self {
+        self.file_declarations = declarations;
+        self
+    }
+
     /// What the firing emitted on its baked outputs: in this run of the
     /// body, and before it paused (the value downstream received, which
     /// the body run again never sends again).
@@ -2607,7 +2676,7 @@ impl RunnerHandle {
                     claims.stream_items > claims.items_on_record
                         || (claims.ended_streams.contains(port) && !claims.streams_closed_before.contains(port))
                 } else {
-                    !claims.sent_before_pause.contains_key(port)
+                    !claims.sent_before_pause.contains_key(port) && !claims.left_out.contains(port)
                 }
             });
             if new_output {
@@ -2774,6 +2843,14 @@ impl RunnerHandle {
         self
     }
 
+    /// The outputs the firing being resumed sent before it paused that went
+    /// nowhere: the body run again that sends them again says it no second
+    /// time.
+    pub fn with_left_out_before_pause(self, left_out: std::collections::BTreeSet<String>) -> Self {
+        self.lock_port_claims().left_out = left_out;
+        self
+    }
+
     /// The body returned (ended or paused): from here on an emission, a
     /// wait or a save through this handle (from a task the body spawned
     /// with a clone of its ctx) is refused, because the firing it would
@@ -2850,6 +2927,16 @@ impl RunnerHandle {
     /// clean "this attempt failed" instead of a partial mention that
     /// would poison later legitimate emissions.
     fn claim(&self, claims: &mut PortClaims, ports: &[String]) -> WeftResult<()> {
+        self.check_claimable(claims, ports)?;
+        for port_name in ports {
+            claims.mentioned.insert(port_name.clone());
+        }
+        Ok(())
+    }
+
+    /// The refusal [`Self::claim`] would give for any of `ports`, with
+    /// nothing recorded.
+    fn check_claimable(&self, claims: &PortClaims, ports: &[String]) -> WeftResult<()> {
         for port_name in ports {
             if claims.ended_streams.contains(port_name) || claims.streams_closed_before.contains(port_name) {
                 return Err(WeftError::NodeFailed(format!(
@@ -2867,9 +2954,6 @@ impl RunnerHandle {
                     self.place, port_name
                 )));
             }
-        }
-        for port_name in ports {
-            claims.mentioned.insert(port_name.clone());
         }
         Ok(())
     }
@@ -2890,6 +2974,10 @@ impl RunnerHandle {
                     return Err(self.outlived(&format!("emitted on '{}'", ports.join("', '"))));
                 }
                 self.claim(&mut claims, &ports)?;
+                // Sent now, whatever an earlier try left out of it.
+                for port in ports.iter().filter(|port| !self.is_generator_output(port)) {
+                    claims.left_out.remove(port);
+                }
                 // A stream item numbered below what the record holds was
                 // yielded before a pause: it stands, and this yield sends
                 // nothing, waiting (when asked) for that item's take.
@@ -2958,6 +3046,80 @@ impl RunnerHandle {
         };
         self.send_emission(id, kind, delivery)?;
         Ok(true)
+    }
+
+    /// Store each of `whole`, what this call sends on the outputs the
+    /// program declared `File`, and put the stored files in `kept` to go
+    /// out with the rest. Nothing is stored for a call the claim would
+    /// refuse (a port touched twice, a body that returned): the file would
+    /// be one no wire ever carried. A port the firing sent before it paused
+    /// sends nothing again, so nothing is stored for it either; it stays in
+    /// the call, for the claim to count it. `left_out` is what the call
+    /// sends that goes nowhere, which the port rule holds as well.
+    async fn store_whole_outputs(
+        &self,
+        kept: &mut NodeOutput,
+        whole: Vec<(String, WholeValue)>,
+        left_out: &[(String, OutputWeight)],
+    ) -> WeftResult<()> {
+        let ports: Vec<String> =
+            kept.outputs.keys().chain(whole.iter().map(|(port, _)| port)).chain(left_out.iter().map(|(port, _)| port)).cloned().collect();
+        let sent_already: HashSet<String> = {
+            let claims = self.lock_port_claims();
+            if claims.done() {
+                return Err(self.outlived(&format!("emitted on '{}'", ports.join("', '"))));
+            }
+            self.check_claimable(&claims, &ports)?;
+            whole.iter().map(|(port, _)| port).filter(|port| claims.sent_before_pause.contains_key(*port)).cloned().collect()
+        };
+        let firing = self.firing_location();
+        for (port, value) in whole {
+            let stored = if sent_already.contains(&port) {
+                Value::Null
+            } else {
+                weft_core::storage::fit::store_whole(self, &firing, &port, value).await?
+            };
+            kept.outputs.insert(port, stored);
+        }
+        Ok(())
+    }
+
+    /// Claim the outputs this call leaves out, as if they had gone: each is
+    /// sent at most once in a firing, and never by a body that returned.
+    /// Called once everything else the call sends (`kept`) is ready to go:
+    /// a call the claim would refuse for any of its ports claims none.
+    /// Answers the ones the run's record does not say yet: a body run again
+    /// after a pause leaves out what it left out before it.
+    fn claim_left_out(&self, kept: &NodeOutput, mut left_out: Vec<(String, OutputWeight)>) -> WeftResult<Vec<(String, OutputWeight)>> {
+        if left_out.is_empty() {
+            return Ok(left_out);
+        }
+        let ports: Vec<String> = left_out.iter().map(|(port, _)| port.clone()).collect();
+        let sent: Vec<String> = kept.outputs.keys().cloned().collect();
+        let mut claims = self.lock_port_claims();
+        if claims.done() {
+            return Err(self.outlived(&format!("emitted on '{}'", ports.join("', '"))));
+        }
+        self.check_claimable(&claims, &sent)?;
+        self.claim(&mut claims, &ports)?;
+        left_out.retain(|(port, _)| claims.left_out.insert(port.clone()));
+        Ok(left_out)
+    }
+
+    /// Put on the run's record how heavy the outputs that went out came
+    /// out, for those close to the limit or over it: the mark the graph
+    /// shows on the output, what `weft status` counts, and, for one that was
+    /// cut or left out, a line in the run's log. An output that is neither
+    /// never gets here.
+    async fn record_weights(&self, weighed: Vec<(String, OutputWeight)>) {
+        for (port, weight) in weighed {
+            // A port sent before a pause sent nothing now.
+            if self.lock_port_claims().sent_before_pause.contains_key(&port) {
+                continue;
+            }
+            let said = weight.said(&self.place, &port).map(|message| (message, Some(u64::from(self.next_side_effect_index()))));
+            record_weight(self.record.journal.as_ref(), &self.worker_replica, self.run_id, &self.firing_location(), port, weight, said).await;
+        }
     }
 
     fn lock_port_claims(&self) -> std::sync::MutexGuard<'_, PortClaims> {
@@ -4154,12 +4316,20 @@ impl ContextHandle for RunnerHandle {
         &self.declared_outputs
     }
 
+    fn stores_whole(&self, port: &str) -> bool {
+        matches!(self.output_shapes.get(port), Some(OutputShape::StoredWhole(_)))
+    }
+
     fn declared_input_ports(&self) -> &HashMap<String, WeftType> {
         &self.declared_inputs
     }
 
     fn wired_output_ports(&self) -> &std::collections::HashSet<String> {
         &self.wired_outputs
+    }
+
+    fn is_output_read(&self, port: &str) -> bool {
+        self.wired_outputs.contains(port) || self.baked_outputs.contains(port)
     }
 
     fn leave_buses(&self, end: weft_core::bus::StreamEnd) {
@@ -4178,7 +4348,7 @@ impl ContextHandle for RunnerHandle {
     /// dispatched / the item pulled), failing loudly when that can never
     /// happen.
     async fn pulse_downstream(&self, output: NodeOutput, delivery: weft_core::context::Delivery) -> WeftResult<()> {
-        let ports: Vec<String> = output.outputs.keys().cloned().collect();
+        let ports: Vec<String> = output.outputs.keys().chain(output.left_out.keys()).cloned().collect();
         self.check_declared_outputs(&ports)?;
 
         // Runtime output-type check, classification FIRST with no
@@ -4202,22 +4372,31 @@ impl ContextHandle for RunnerHandle {
         // A GENERATOR port (asked via `as_generator`, so a nominal
         // alias behaves identically) checks each emission against the
         // ELEMENT type.
+        //
+        // What the type accepted is then made to fit a wire
+        // (`weft_core::storage::fit`): a text or a list too heavy is cut,
+        // an output declared `File` is stored, below, once every port of
+        // the call is known to pass.
         let mut kept = NodeOutput::new();
-        for (port, value) in output.outputs {
-            // A wire carries values, never bytes: a value over the cap
-            // fails the call outright, naming where the bytes belong.
-            weft_core::storage::check_wire_value(&self.place, &port, &value)
+        let mut whole = Vec::new();
+        let mut weighed = Vec::new();
+        let mut left_out = Vec::new();
+        for (port, bytes) in output.left_out {
+            let weight = weft_core::storage::fit::left_out_by_node(&self.place, &port, self.is_output_read(&port), bytes)
                 .map_err(WeftError::NodeFailed)?;
-            let (declared, what) = match self.declared_outputs.get(&port) {
-                Some(declared) => match declared.as_generator() {
-                    Some(element) => (element, "yielded a value on stream port"),
-                    None => (declared, "emitted a value on port"),
-                },
-                None => {
-                    kept.outputs.insert(port, value);
-                    continue;
-                }
-            };
+            left_out.push((port, weight));
+        }
+        for (port, value) in output.outputs {
+            if output.stored.contains(&port) {
+                let file = weft_core::storage::fit::stored_by_node(&self.place, &port, self.output_shapes.get(&port), value)
+                    .map_err(WeftError::NodeFailed)?;
+                kept.outputs.insert(port, file);
+                continue;
+            }
+            let declared = &self.declared_outputs[&port];
+            let stream = declared.as_generator().is_some();
+            let what = if stream { "yielded a value on stream port" } else { "emitted a value on port" };
+            let declared = declared.port_value_type();
             // An open record drops the keys it does not declare here, so
             // what flows on carries only what the port says it holds.
             let value = declared.conform_value(value).map_err(|why| {
@@ -4227,14 +4406,42 @@ impl ContextHandle for RunnerHandle {
                     self.place,
                 ))
             })?;
-            kept.outputs.insert(port, value);
+            let outlet = Outlet {
+                node: &self.place,
+                port: &port,
+                emits: declared,
+                shape: self.output_shapes.get(&port),
+                stream,
+                read: self.is_output_read(&port),
+                declarations: &self.file_declarations,
+            };
+            let fitted = weft_core::storage::fit::fit_output(outlet, value).map_err(WeftError::NodeFailed)?;
+            match fitted {
+                Fitted::Send(value, weight) => {
+                    weighed.extend(weight.map(|weight| (port.clone(), weight)));
+                    kept.outputs.insert(port, value);
+                }
+                Fitted::Store(value) => whole.push((port, value)),
+                Fitted::LeftOut(weight) => left_out.push((port, weight)),
+            }
         }
+        // Storing comes first: a call that fails there has claimed no port,
+        // so the node can send all of it again.
+        if !whole.is_empty() {
+            self.store_whole_outputs(&mut kept, whole, &left_out).await?;
+        }
+        let all_left_out = kept.outputs.is_empty() && !left_out.is_empty();
+        let mut left_out = self.claim_left_out(&kept, left_out)?;
 
         // The call is now known to proceed: claim every touched port
         // (the one-emission-per-port rule) and send.
         let weft_core::context::Delivery::Taken { pausable } = delivery else {
-            if !kept.outputs.is_empty() {
-                self.claim_and_send(EmitKind::Values(kept), None)?;
+            if kept.outputs.is_empty() || !self.claim_and_send(EmitKind::Values(kept), None)? {
+                weighed.clear();
+            }
+            weighed.append(&mut left_out);
+            if !weighed.is_empty() {
+                self.record_weights(weighed).await;
             }
             return Ok(());
         };
@@ -4242,6 +4449,11 @@ impl ContextHandle for RunnerHandle {
         // emitted (an empty output). The caller's contract is "block
         // until this was taken"; reporting success over a handoff that
         // never happened would be a silent no-op, so fail loud instead.
+        if all_left_out {
+            // What was left out is taken by nobody, whenever that is.
+            self.record_weights(left_out).await;
+            return Ok(());
+        }
         if kept.outputs.is_empty() {
             return Err(WeftError::NodeFailed(format!(
                 "node '{}' called yield_downstream but nothing was emitted (the output \
@@ -4252,7 +4464,15 @@ impl ContextHandle for RunnerHandle {
         let gate = DeliveryGate::new();
         // An ordinary port sent before a pause carries nothing again, and
         // its delivery is that earlier emission's, behind the body.
-        if !self.claim_and_send(EmitKind::Values(kept), Some(gate.clone()))? {
+        let sent = self.claim_and_send(EmitKind::Values(kept), Some(gate.clone()))?;
+        if !sent {
+            weighed.clear();
+        }
+        weighed.append(&mut left_out);
+        if !weighed.is_empty() {
+            self.record_weights(weighed).await;
+        }
+        if !sent {
             return Ok(());
         }
         let liveness = Arc::downgrade(&self.waits) as std::sync::Weak<dyn WaitLiveness>;

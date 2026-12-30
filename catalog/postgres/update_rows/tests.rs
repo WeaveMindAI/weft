@@ -125,5 +125,6 @@ fn capped() -> WeftResult<()> {
     let huge = answered(vec![json!({ "note": "x".repeat(MAX_WIRE_VALUE_BYTES) })]);
     assert_eq!((huge.rows.len(), huge.count), (0, 1), "a row no wire carries is left out");
     assert!(huge.over_wire().is_some(), "and said so");
+    assert!(huge.first.is_some(), "the first row is there whatever it weighs, for the output that sends it alone");
     Ok(())
 }

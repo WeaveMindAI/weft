@@ -1,7 +1,7 @@
 {
   "type": "SlackGetThread",
   "label": "Slack: Get Thread",
-  "description": "Reads a Slack thread, parent first then its replies, addressed by channel + the parent's ts. With `pageSize` left empty it reads the whole thread, and fails (catchable by `_error`) when the thread weighs more than the 100 KB a wire carries or runs past 10000 messages. For a thread that long, set `pageSize`: one call then reads one page of at most that many messages, and you read the next by wiring `nextPageToken` into the next call's `pageToken` while `hasMore` is true.",
+  "description": "Reads a Slack thread, parent first then its replies, addressed by channel + the parent's ts. With `pageSize` left empty it reads the whole thread, and fails (catchable by `_error`) when the thread weighs more than the 100 KB a wire carries or runs past 10000 messages. For a thread that long, set `pageSize`: one call then reads one page of at most that many messages, and you read the next by wiring `nextPageToken` into the next call's `pageToken` while `hasMore` is true. Declare `-> (messages: File)` to get a thread or a page heavier than a wire whole, as a stored file.",
   "tags": [
     "slack",
     "message",
@@ -69,7 +69,7 @@
         "step": 1
       },
       "label": "Page size",
-      "description": "Empty reads the whole thread at once. Set, one call reads one page of at most this many messages (Slack may send fewer, and holds an app outside its Marketplace created after May 29, 2025 to 15). A page that weighs more than the 100 KB a wire carries fails the node: lower this."
+      "description": "Empty reads the whole thread at once. Set, one call reads one page of at most this many messages (Slack may send fewer, and holds an app outside its Marketplace created after May 29, 2025 to 15). A page that weighs more than the 100 KB a wire carries is read again with fewer."
     },
     {
       "name": "pageToken",
@@ -82,6 +82,7 @@
     {
       "name": "messages",
       "type": "List[JsonDict]",
+      "trim": "never",
       "narrowable": true,
       "description": "The thread's messages, or this page's when `pageSize` is set, as Slack returns them: text, user, ts, reactions, ..."
     },

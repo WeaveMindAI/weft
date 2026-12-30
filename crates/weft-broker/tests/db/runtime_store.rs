@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use weft_broker::entitlement::{Entitlement, EntitlementSource};
 use weft_broker::runtime_store::{
-    charged_bytes_for, BeginUpload, RuntimeStore, RuntimeStoreError, UploadSpec,
+    charged_bytes_for, BeginUpload, FileIdentity, RuntimeStore, RuntimeStoreError, UploadSpec,
     CLAIM_LEASE_SECS, DEFAULT_KEEP_TTL_SECS, DEFAULT_PART_SIZE_BYTES, PART_LINK_SECS,
 };
 use weft_core::storage::key::CallerAuth;
@@ -44,6 +44,11 @@ fn worker(tenant: &str, project: &str, run_id: Option<&str>) -> CallerAuth {
         run_id: run_id.map(String::from),
         instance: None,
     }
+}
+
+/// What an identified put names, stored by the worker process `wrk-1`.
+fn from_source(label: &str) -> FileIdentity<'_> {
+    FileIdentity { label, replica: Some("wrk-1") }
 }
 
 /// A test entitlement source: fixed caps, and (to exercise the account-wide
@@ -287,7 +292,7 @@ async fn an_identified_put_stores_one_file_per_scope(pool: Pool) {
         keep: None,
         declared_size: Some(5),
         content_hash: None,
-        identity,
+        identity: identity.map(from_source),
         slot: None,
         imported: None,
     };
@@ -322,11 +327,178 @@ async fn an_identified_put_stores_one_file_per_scope(pool: Pool) {
     ));
 
     // The asset scope is addressed by content, never by identity.
-    let asset = UploadSpec { scope: &StorageScope::Asset, identity: Some("x"), ..spec(None) };
+    let asset = UploadSpec { scope: &StorageScope::Asset, identity: Some(from_source("x")), ..spec(None) };
     assert!(matches!(
         s.begin_upload(&w, &asset, &big()).await,
         Err(RuntimeStoreError::Invalid(_))
     ));
+}
+
+/// The files' tables beside the journal's own, for what reads a run's claim.
+async fn store_beside_runs(pool: &Pool) -> (Arc<RuntimeStore>, Arc<FakeObjectStore>) {
+    let mut groups = weft_dispatcher::app::DISPATCHER_GROUPS.to_vec();
+    groups.push(&weft_broker::runtime_store::GROUP);
+    weft_task_store::db::testing::with_groups(pool, &groups).await;
+    let bucket = Arc::new(FakeObjectStore::new());
+    (Arc::new(RuntimeStore::new(pool.clone(), bucket.clone(), FakeClock::new())), bucket)
+}
+
+const PROJECT: uuid::Uuid = uuid::Uuid::from_u128(1);
+
+/// A run of [`PROJECT`], in the queue.
+async fn queued_run(pool: &Pool) -> uuid::Uuid {
+    let run_id = uuid::Uuid::new_v4();
+    pool.execute(
+        "INSERT INTO run (run_id, project_id, tenant_id, phase, kind, keeping, recorded, definition_hash, binary_hash, state, last_seq, started_at, spec_version) \
+         VALUES ($1, $2, 't1', 'fire', 'project', 'durable', TRUE, 'def-1', 'bin-1', 'queued', 0, 0, 1)",
+        &[&run_id, &PROJECT],
+    )
+    .await
+    .expect("run row");
+    run_id
+}
+
+/// The worker process `replica` claims the run, as it does whenever it
+/// picks it up.
+async fn claim(pool: &Pool, run_id: uuid::Uuid, replica: &str) {
+    let conn = pool.get().await.unwrap();
+    weft_journal_store::record::claim(&conn, run_id, PROJECT, replica).await.unwrap().expect("claimed");
+}
+
+/// `replica` hands the run back to the queue.
+async fn hand_back(pool: &Pool, run_id: uuid::Uuid, replica: &str) {
+    let worker = weft_broker::door::DoorWorker { tenant: "t1", project: PROJECT, replica };
+    assert!(weft_broker::door::let_go(pool, worker, run_id, weft_broker_client::protocol::LetGo::HandedBack).await.unwrap());
+}
+
+/// A run cut short part way through storing an identified file is claimed
+/// again, by another worker or by the same one, and stores that file as if
+/// nothing had been there: the half upload is ended, nothing the old body
+/// still sends reaches the new file, and no byte of the old one stays
+/// charged. Two bodies under one claim storing the same thing at once are
+/// told apart from that: the second is a conflict, and so is a worker the
+/// run is no longer driven by.
+#[weft_db_macros::test]
+async fn a_half_upload_never_blocks_its_run_once_claimed_again(pool: Pool) {
+    let (s, bucket) = store_beside_runs(&pool).await;
+    for (count, next) in [(1, "wrk-1"), (2, "wrk-2")] {
+        let run_id = queued_run(&pool).await;
+        claim(&pool, run_id, "wrk-1").await;
+        let run = run_id.to_string();
+        let w = worker("t1", "p1", Some(&run));
+        let spec = |replica: &'static str| UploadSpec {
+            scope: &StorageScope::Run,
+            mime: "application/json",
+            filename: "rows.json",
+            keep: None,
+            declared_size: None,
+            content_hash: None,
+            identity: Some(FileIdentity { label: "output:rows", replica: Some(replica) }),
+            slot: None,
+            imported: None,
+        };
+        let BeginUpload::Ready { key: old, part_size } = s.begin_upload(&w, &spec("wrk-1"), &big()).await.unwrap() else {
+            panic!("nothing stored yet")
+        };
+        let full = body(&vec![b'a'; part_size as usize]);
+        let parts = s.reserve_parts(&w, &old, &[ask(1, part_size)], &big(), &WORKER).await.unwrap();
+        let etag = bucket.put_part(&parts[0].url, full).unwrap();
+        s.record_part(&w, &old, 1, &etag).await.unwrap();
+        for other in ["wrk-1", "wrk-gone"] {
+            assert!(matches!(s.begin_upload(&w, &spec(other), &big()).await, Err(RuntimeStoreError::Conflict(_))), "{other}");
+        }
+
+        hand_back(&pool, run_id, "wrk-1").await;
+        claim(&pool, run_id, next).await;
+        let BeginUpload::Ready { key: new, part_size } = s.begin_upload(&w, &spec(next), &big()).await.unwrap() else {
+            panic!("the upload the first claim left is no answer")
+        };
+        assert_ne!(old, new);
+        assert_eq!(bucket.in_progress_uploads().len(), 1, "the old upload is gone from the bucket");
+        assert!(matches!(s.begin_upload(&w, &spec(next), &big()).await, Err(RuntimeStoreError::Conflict(_))), "a live twin");
+        // Whatever the old body sent late is refused.
+        assert!(s.complete_upload(&w, &old).await.is_err());
+        assert!(s.reserve_parts(&w, &old, &[ask(2, 5)], &big(), &WORKER).await.is_err());
+        upload_parts(&s, &bucket, &w, &new, part_size, &body(b"hello"), &big()).await.unwrap();
+        let stored = s.complete_upload(&w, &new).await.unwrap();
+        assert_eq!(bucket.get(&object_key(&stored.key)).await.unwrap().unwrap(), body(b"hello"));
+        assert_eq!(s.tenant_usage("t1").await.unwrap(), (count, 5 * count));
+    }
+}
+
+/// A copy into the run cut short with its worker: the run claimed again
+/// makes it anew. While the first claim still holds, the copy may be running,
+/// so a second one is told to ask again.
+#[weft_db_macros::test]
+async fn a_copy_cut_short_never_blocks_its_run_once_claimed_again(pool: Pool) {
+    let (s, bucket) = store_beside_runs(&pool).await;
+    let run_id = queued_run(&pool).await;
+    claim(&pool, run_id, "wrk-1").await;
+    let run = run_id.to_string();
+    let w = worker("t1", "p1", Some(&run));
+    let source = put_via(&s, &bucket, &w, &StorageScope::Project, "image/png", "a.png", None, &big(), body(b"PNG!")).await.unwrap();
+    let from = weft_core::storage::key::parse_key(&source.key).unwrap();
+    let identity = |replica: &'static str| Some(FileIdentity { label: "logo", replica: Some(replica) });
+    let spec = UploadSpec {
+        scope: &StorageScope::Run,
+        mime: "image/png",
+        filename: "a.png",
+        keep: None,
+        declared_size: Some(4),
+        content_hash: None,
+        identity: identity("wrk-1"),
+        slot: None,
+        imported: None,
+    };
+    let BeginUpload::Ready { key: old, .. } = s.begin_upload(&w, &spec, &big()).await.unwrap() else {
+        panic!("nothing stored yet")
+    };
+    // Where a copy leaves the row while the bucket works on it.
+    pool.execute("UPDATE runtime_file SET status = 'completing', upload_id = NULL WHERE key = $1", &[&old]).await.unwrap();
+    let twin = s.copy_file(&w, &from, &StorageScope::Run, identity("wrk-1"), None, &big()).await;
+    assert!(matches!(twin, Err(RuntimeStoreError::Completing(_))), "{twin:?}");
+
+    hand_back(&pool, run_id, "wrk-1").await;
+    claim(&pool, run_id, "wrk-2").await;
+    let copy = s.copy_file(&w, &from, &StorageScope::Run, identity("wrk-2"), None, &big()).await.unwrap();
+    assert_ne!(copy.key, old);
+    assert_eq!(bucket.get(&object_key(&copy.key)).await.unwrap().unwrap(), body(b"PNG!"));
+    assert_eq!(s.tenant_usage("t1").await.unwrap(), (2, 8), "nothing stays reserved for the copy cut short");
+}
+
+/// A worker that died after its last part, once the completion was claimed:
+/// the run going on elsewhere lands that upload and is answered with it.
+#[weft_db_macros::test]
+async fn an_upload_being_assembled_is_landed_for_whoever_asks_for_it(pool: Pool) {
+    let (s, bucket) = store_beside_runs(&pool).await;
+    let run_id = queued_run(&pool).await;
+    claim(&pool, run_id, "wrk-1").await;
+    let run = run_id.to_string();
+    let w = worker("t1", "p1", Some(&run));
+    let spec = |replica: &'static str| UploadSpec {
+        scope: &StorageScope::Run,
+        mime: "text/plain",
+        filename: "body.txt",
+        keep: None,
+        declared_size: Some(5),
+        content_hash: None,
+        identity: Some(FileIdentity { label: "output:body", replica: Some(replica) }),
+        slot: None,
+        imported: None,
+    };
+    let BeginUpload::Ready { key, part_size } = s.begin_upload(&w, &spec("wrk-1"), &big()).await.unwrap() else {
+        panic!("nothing stored yet")
+    };
+    upload_parts(&s, &bucket, &w, &key, part_size, &body(b"hello"), &big()).await.unwrap();
+    pool.execute("UPDATE runtime_file SET status = 'completing' WHERE key = $1", &[&key]).await.unwrap();
+    hand_back(&pool, run_id, "wrk-1").await;
+    claim(&pool, run_id, "wrk-2").await;
+    let BeginUpload::AlreadyStored { key: landed } = s.begin_upload(&w, &spec("wrk-2"), &big()).await.unwrap() else {
+        panic!("its parts are all there")
+    };
+    assert_eq!(landed, key);
+    assert_eq!(bucket.get(&object_key(&key)).await.unwrap().unwrap(), body(b"hello"));
+    assert!(bucket.in_progress_uploads().is_empty());
 }
 
 #[weft_db_macros::test]
@@ -2196,7 +2368,7 @@ async fn an_expired_file_is_gone_before_the_loop_removes_it(pool: Pool) {
         keep: Some(KeepTtl::Secs { secs: 10 }),
         declared_size: Some(3),
         content_hash: None,
-        identity: Some("source:1"),
+        identity: Some(from_source("source:1")),
         slot: None,
         imported: None,
     };
@@ -2641,10 +2813,10 @@ async fn a_copy_is_held_to_the_quota_and_to_its_identity(pool: Pool) {
         s.copy_file(&w, &parsed, &StorageScope::Project, None, None, &tight).await,
         Err(RuntimeStoreError::QuotaExceeded(_))
     ));
-    let first = s.copy_file(&w, &parsed, &StorageScope::Project, Some("doc-1"), None, &big()).await.unwrap();
+    let first = s.copy_file(&w, &parsed, &StorageScope::Project, Some(from_source("doc-1")), None, &big()).await.unwrap();
     let copies = || bucket.calls().iter().filter(|c| matches!(c, weft_platform_traits::object_store::fake::FakeCall::Copy { .. })).count();
     let before = copies();
-    let again = s.copy_file(&w, &parsed, &StorageScope::Project, Some("doc-1"), None, &big()).await.unwrap();
+    let again = s.copy_file(&w, &parsed, &StorageScope::Project, Some(from_source("doc-1")), None, &big()).await.unwrap();
     assert_eq!(again.key, first.key);
     assert_eq!(copies(), before, "nothing was copied the second time");
 }
@@ -3624,7 +3796,7 @@ async fn a_claim_or_an_identity_upload_with_no_first_connection_says_nothing_was
         keep: None,
         declared_size: Some(3),
         content_hash: None,
-        identity: Some("source:1"),
+        identity: Some(from_source("source:1")),
         slot: None,
         imported: None,
     };

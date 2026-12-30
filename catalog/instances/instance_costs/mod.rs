@@ -1,15 +1,16 @@
 //! InstanceCosts: what one instance's runs cost, narrowed by the optional
-//! filters: one page of the records, and on the first page the measured
-//! total of EVERY matching record and how many calls it is missing (both
-//! worked out by the query, so they hold however many records there are).
+//! filters: one page of the records, newest run first, and on the first
+//! page the measured total of EVERY matching record and how many calls it
+//! is missing (both worked out by the query, so they hold however many
+//! records there are).
 
 use async_trait::async_trait;
 
+use weft::context::LogLevel;
 use weft::instance::InstanceId;
 use weft::node::NodeOutput;
 use weft::program::{CostMark, PaidBy, MAX_COSTS_PAGE};
-use weft::{Node, NodeManifest, RunContext, RunId, WeftError, WeftResult};
-
+use weft::{Node, NodeManifest, RunContext, RunId, WeftResult};
 
 #[derive(NodeManifest)]
 pub struct InstanceCostsNode;
@@ -52,16 +53,19 @@ impl Node for InstanceCostsNode {
         let limit = ctx.inputs.opt::<u32>("limit")?;
         let page = query.list(limit.unwrap_or(MAX_COSTS_PAGE)).await?;
         // A program that reads `records` and never said how many it wants
-        // would take the first page for all of them, so that is said
-        // here. One that reads the totals alone has everything.
+        // could take the newest calls for all of them, so the run's log
+        // says it. One that reads the totals alone has everything.
         if limit.is_none() && page.next.is_some() && ctx.is_output_wired("records") {
-            return Err(WeftError::Input(format!(
-                "InstanceCosts: {}more calls match than the {MAX_COSTS_PAGE} `records` holds at most. Set `limit` \
-                 to say how many one page holds, and wire `next` back into `after` to read the page after it. \
-                 The first page's `totalUsd`, `unpricedCalls` and `count` already cover every matching call, so a \
-                 program that only totals can leave `records` unwired.",
-                page.totals.map_or(String::new(), |totals| format!("{} calls match, ", totals.count)),
-            )));
+            ctx.log(
+                LogLevel::Warn,
+                format!(
+                    "{}`records` holds the newest {} of them. To read the older ones, wire `next` into the `after` \
+                     of another read; the totals already cover every call",
+                    page.totals.map_or("more calls match than one page holds: ".to_string(), |totals| format!("{} calls match: ", totals.count)),
+                    page.costs.len(),
+                ),
+            )
+            .await?;
         }
         let mut output = NodeOutput::new().set_serialized("records", &page.costs)?.set_serialized("next", &page.next)?;
         // A page read with `after` adds nothing up, and its totals close.

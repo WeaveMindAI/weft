@@ -617,6 +617,23 @@ pub enum RunEvent {
         at_unix: u64,
     },
 
+    /// An output that went out weighed close to what a wire carries, or
+    /// more, so weft cut it, or left it out because nothing read it
+    /// (`weft_core::storage::fit`): which one, and how heavy. For the
+    /// graph's mark on that output and for `weft status`
+    /// (`crate::record::Written::weighed`). What a replay needs is the value
+    /// that went out, which `PortEmitted` holds; the fold keeps only which
+    /// were left out, for a run seeded from this one.
+    OutputWeighed {
+        #[serde(skip)]
+        run_id: RunId,
+        node_id: String,
+        frames: LoopFrames,
+        port: String,
+        weight: weft_core::storage::fit::OutputWeight,
+        at_unix: u64,
+    },
+
     /// A node owes a call when it ends (`ctx.after_node`,
     /// `weft_core::signal::cancel_call`): `call`, sent through the
     /// connection `access` (`None`: a public address, sent plain), as the
@@ -896,6 +913,7 @@ macro_rules! run_id_of {
             | Self::ChargeOpened { run_id, .. }
             | Self::LogLine { run_id, .. }
             | Self::FileEdited { run_id, .. }
+            | Self::OutputWeighed { run_id, .. }
             | Self::EndCallOwed { run_id, .. }
             | Self::EndCallsSettled { run_id, .. }
             | Self::RunTagged { run_id, .. }
@@ -1007,6 +1025,7 @@ impl RunEvent {
             | Self::ChargeOpened { at_unix, .. }
             | Self::LogLine { at_unix, .. }
             | Self::FileEdited { at_unix, .. }
+            | Self::OutputWeighed { at_unix, .. }
             | Self::EndCallOwed { at_unix, .. }
             | Self::EndCallsSettled { at_unix, .. }
             | Self::RunTagged { at_unix, .. }
@@ -1055,6 +1074,7 @@ impl RunEvent {
             Self::ChargeOpened { .. } => "charge_opened",
             Self::LogLine { .. } => "log_line",
             Self::FileEdited { .. } => "file_edited",
+            Self::OutputWeighed { .. } => "output_weighed",
             Self::EndCallOwed { .. } => "end_call_owed",
             Self::EndCallsSettled { .. } => "end_calls_settled",
             Self::RunTagged { .. } => "run_tagged",
@@ -1104,6 +1124,7 @@ impl RunEvent {
             | Self::NodeSkipped { node_id, frames: at, .. }
             | Self::FileEdited { node_id, frames: at, .. }
             | Self::EndCallsSettled { node_id, frames: at, .. } => node_id.len() + frames(at),
+            Self::OutputWeighed { node_id, frames: at, port, .. } => node_id.len() + frames(at) + port.len(),
             Self::EndCallOwed { node_id, frames: at, call, .. } => node_id.len() + frames(at) + call.url.len(),
             Self::NodeFailed { node_id, frames: at, error: text, .. }
             | Self::NodeCancelled { node_id, frames: at, reason: text, .. }
@@ -1534,6 +1555,23 @@ mod wire_tests {
                 },
                 at_unix: 1,
             },
+            RunEvent::OutputWeighed {
+                run_id: run_id(),
+                node_id: "n".into(),
+                frames: vec![weft_core::frames::Frame::Loop { index: 1 }],
+                port: "rows".into(),
+                weight: weft_core::storage::fit::OutputWeight {
+                    bytes: 200_000,
+                    cut: Some(weft_core::storage::fit::Cut {
+                        kept_bytes: 102_000,
+                        kept_end: true,
+                        items: Some(weft_core::storage::fit::KeptItems { kept: 5, of: 9 }),
+                        declare: Some("File".into()),
+                    }),
+                    left_out: false,
+                },
+                at_unix: 1,
+            },
             RunEvent::RunTagged { run_id: run_id(), tags: vec!["user_1".into()], at_unix: 3 },
             RunEvent::RunFailed { run_id: run_id(), error: "boom".into(), at_unix: 1 },
             RunEvent::RunCancelled { run_id: run_id(), reason: "stopped".into(), cause: Some(weft_core::run::CancelCause::User), at_unix: 1 },
@@ -1638,7 +1676,7 @@ mod wire_tests {
         let mut kinds: Vec<&'static str> = rows.iter().map(|r| r.kind_str()).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 41, "a variant has no row above: {kinds:?}");
+        assert_eq!(kinds.len(), 42, "a variant has no row above: {kinds:?}");
         for row in rows {
             let kind = row.kind_str();
             let json = round_trip(row);

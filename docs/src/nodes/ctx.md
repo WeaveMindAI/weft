@@ -82,7 +82,7 @@ honestly.
 
 | Call | What it does | It fails when |
 |---|---|---|
-| `pulse_downstream(output).await` | Sends values on | A port is mentioned twice, is not declared, gets a value its type does not allow or one over 100 KB, or is `_error` |
+| `pulse_downstream(output).await` | Sends values on | A port is mentioned twice, is not declared, gets a value its type does not allow or [one too big that cannot be cut](values-and-emission.md#when-a-value-is-too-big-for-a-wire), or is `_error` |
 | `yield_downstream(output, &mut state).await` | The same, but waits until the value was taken. The run can pause there, so it takes your state ([surviving a restart](durable-execution.md#a-stream-producer-that-pauses)) | Same, plus a delivery that can never happen, and an empty output |
 | `close_port("port").await` | Closes one output. On a stream port this is the end of the stream | The port was already mentioned this firing, or is `_error` |
 | `set_max_buffered_items("port", n)` | Raises the un-taken cap on a stream port above 4096 | The port is not a stream output, or `n` is 0 |
@@ -91,6 +91,11 @@ honestly.
 | `output_type("port")?` | The resolved type of one output | The node does not declare that output: a type error, so it fails the run even with `_error` wired |
 | `declared_outputs()` / `declared_inputs()` | Every port this node declares in the program, with its type | never |
 | `is_output_wired("port")` | Whether anything downstream reads that output in this run | never |
+| `is_output_read("port")` | Whether anything reads that output: a wire in this run, or, for a value saved with the infrastructure, the runs after it. A value too big for a wire never fails your node where this is false | never |
+| `stores_whole("port")` | Whether the program declared that output `File`, so weft stores all of what you send there ([too big for a wire](values-and-emission.md#when-a-value-is-too-big-for-a-wire)) | never |
+| `cap_text("port", text, max)` | The text cut to `max` characters, and whether what goes on from that output is less than all of it | never |
+| `wire_page("port", &items, offset, max)` | Which of `items` that output can send: at most `max` from `offset` | The item at `offset` alone is over 100 KB and something reads the output. It gives you that item's place |
+| `over_wire("port", &value)` | What the value weighs, when it is too big for that output; `None` when it goes whole, or when nothing reads the output | never |
 
 An ordinary port emits at most once per firing. Whatever you never mention is
 closed for you when the body returns. A task you spawned with a clone of `ctx`
@@ -753,7 +758,7 @@ copy instead of the shared one; `values()`, `connections()` and
 | `connections().instance(id).list() / forget()` | Lists an instance's connections, or forgets all of them (the values naming them go too) |
 | `triggers().instance(id).forget_sends().await` | Deletes the events an instance has a part in: the ones its runs sent that wait for a date or in a trigger's queue, a shared trigger's too, and the dated ones sent to its own copies. If you write your own wipe, cancel the instance's runs first, so none of them sends another |
 | `instances().list().await` | Every instance weft holds anything for, one entry each: how many values, connections, live tokens and dated events, its infra copies, and its triggers, each with the events waiting on a field not yet filled and why |
-| `costs().instance(id).service(s).since(t).list(limit).await` | One page of the cost records (1 to 200, oldest run first; `.after(mark)` with the page's `next` reads the one after it), each saying whose credential paid, narrowed by instance, node, service, run, `paid_by` or `since` (unix seconds). The first page also carries `totals` (`count`, `usd`, `unpriced`), which cover every matching record and not only the page, so if you want a sum you read it there. It is `None` on a page read with `.after(mark)`. A run's costs are deleted whenever the run is, whether its keep time ran out or something cleaned it (for how long runs are kept, go and read [how long a run is kept](../running/the-journal.md#how-long-a-run-is-kept)) |
+| `costs().instance(id).service(s).since(t).list(limit).await` | One page of the cost records (1 to 200, newest run first; `.after(mark)` with the page's `next` reads the one after it), each saying whose credential paid, narrowed by instance, node, service, run, `paid_by` or `since` (unix seconds). The first page also carries `totals` (`count`, `usd`, `unpriced`), which cover every matching record and not only the page, so if you want a sum you read it there. It is `None` on a page read with `.after(mark)`. A run's costs are deleted whenever the run is, whether its keep time ran out or something cleaned it (for how long runs are kept, go and read [how long a run is kept](../running/the-journal.md#how-long-a-run-is-kept)) |
 | `runs().instance(id).status(s)?.older_than(d).clean(running, stop_self).await` | Deletes the matching runs and answers how many it deleted, cancelled and left running. If a run is still going, `StillGoing::Leave` leaves it alone and `StillGoing::Cancel` cancels it (its rows go at the next clean). This run is never deleted. If you pass `StopSelf::Include` and this run matches the filters, it is stopped once the rest is cleaned, and the call does not return |
 | `runs()...list(limit).await` / `.count().await` | The newest `limit` matching runs (1 to 200) with how many match in all, or just the count; same filters as `clean` |
 | `tokens().mint_for_instance(id, expires_in).await` | An instance token, value shown once. Made again after a crash, from a state saved before it, it mints a fresh value for the same token, and the value handed out first stops working |

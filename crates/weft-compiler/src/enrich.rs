@@ -17,6 +17,7 @@ use weft_core::run::skip::{SHOULD_FLOW_PORT, SHOULD_NOT_FLOW_PORT};
 use weft_core::node::{derive_config_ports, materialize_auto_type_vars, MetadataCatalog, Widget, AUTO_TYPE_VAR};
 use weft_core::project::{InputDefinition, PortDefinition, ProjectDefinition, Span};
 use weft_core::node::Accepts;
+use weft_core::storage::fit::OutputShape;
 use weft_core::weft_type::WeftType;
 
 /// One enrich failure carrying the SOURCE SPAN of the offending node, so a
@@ -632,7 +633,7 @@ pub fn enrich_collecting(
             }
         }
         let output_fits = |catalog: &PortDefinition, declared: &WeftType| {
-            meta.output_declaration_fits(&catalog.name, &catalog.port_type, declared)
+            meta.output_declaration_fits(&catalog.name, &catalog.port_type, declared).map(drop)
         };
         let outputs = merge_ports(
             &catalog_outputs,
@@ -648,6 +649,31 @@ pub fn enrich_collecting(
 
         node.inputs = inputs;
         node.outputs = outputs;
+        // What weft does with each output beside sending it as it is:
+        // stored whole where the header says `File`, or cut the way the
+        // node type says. A declaration refused above stores nothing.
+        node.output_shapes = node
+            .outputs
+            .iter()
+            .filter_map(|output| {
+                let shape = match catalog_outputs.iter().find(|p| p.name == output.name) {
+                    Some(catalog) => {
+                        let declared = weft_outputs
+                            .iter()
+                            .find(|p| p.name == output.name && !p.is_untyped(weft_core::weft_type::PortSide::Output));
+                        meta.output_shape(&output.name, &catalog.port_type, declared.map(|p| &p.port_type))
+                    }
+                    None => meta.added_output_shape(&output.port_type),
+                };
+                shape.map(|shape| (output.name.clone(), shape))
+            })
+            .collect();
+        node.file_declarations = meta.file_declarations(node.outputs.iter().map(|output| {
+            match catalog_outputs.iter().find(|p| p.name == output.name) {
+                Some(catalog) => (output.name.as_str(), &catalog.port_type, &output.port_type, false),
+                None => (output.name.as_str(), &output.port_type, &output.port_type, true),
+            }
+        }));
         // The node's bounds: its type's, then the ones the program wrote
         // after the type name (`KeepFile[T: Image]`), which hold on top.
         // A written one must bound a variable the node's ports use, which
@@ -704,6 +730,26 @@ pub fn enrich_collecting(
                 }
                 Some(_) => {}
                 None => settled.push((var, concrete)),
+            }
+        }
+        // Added inputs that every one declare the same type name it for the
+        // node's outputs too: `List(a: String, b: String)` hands out a
+        // `List[String]`. When one of them declares none (one a wire or a
+        // constant made among them) or they differ (an Image and a Video),
+        // they name nothing here: what is wired in and out decides, or the
+        // program declares the output.
+        if let Some(custom) = &meta.features.custom_input_type {
+            let mut named = node.inputs.iter().filter(|p| !catalog_inputs.iter().any(|c| c.name == p.name)).map(|input| {
+                let mut bindings = Vec::new();
+                collect_type_var_bindings(custom, &input.port_type, &mut bindings);
+                bindings
+            });
+            if let Some(first) = named.next().filter(|first| named.all(|other| other == *first)) {
+                for (var, concrete) in first {
+                    if !settled.iter().any(|(v, _)| *v == var) {
+                        settled.push((var, concrete));
+                    }
+                }
             }
         }
         for (var, concrete) in &settled {
@@ -868,6 +914,7 @@ pub fn enrich_collecting(
     // buried the one real error under an `unresolved-typevar` for
     // every Switch, Debug and `_should_flow` in the file.
     resolve_type_vars(project);
+    refuse_unstorable(project, &mut errors);
 
     // A trigger that fires with the outputs its program added has its
     // `firesWith` made here, from their resolved types: the event it is
@@ -1230,6 +1277,7 @@ fn resolve_type_vars(project: &mut ProjectDefinition) {
                 place: at.path,
                 inputs: ports.inputs.into_iter().collect(),
                 outputs: ports.outputs.into_iter().collect(),
+                stored: ports.stored.into_iter().collect(),
                 type_params: ports.type_params,
             })
             .collect()
@@ -1242,6 +1290,9 @@ fn resolve_type_vars(project: &mut ProjectDefinition) {
         }
         for (output, (_, resolved)) in node.outputs.iter_mut().zip(&first.outputs) {
             output.port_type = resolved.clone();
+        }
+        for (port, resolved) in first.stored {
+            node.output_shapes.insert(port, OutputShape::StoredWhole(resolved));
         }
         node.type_params = first.type_params;
         node.place_types = per_place(places);
@@ -1260,16 +1311,46 @@ fn resolve_type_vars(project: &mut ProjectDefinition) {
     }
 }
 
+/// An output declared `File` whose type a wire only now told: weft stores
+/// data, so what turned out to hold a secret or a live handle at any place
+/// is refused, as it is where the node's type says so itself.
+fn refuse_unstorable(project: &ProjectDefinition, errors: &mut Vec<EnrichError>) {
+    for node in &project.nodes {
+        let own = node.output_shapes.iter().filter_map(|(port, shape)| match shape {
+            OutputShape::StoredWhole(sent) => Some((port, sent)),
+            _ => None,
+        });
+        let placed = node.place_types.iter().flat_map(|place| &place.stored);
+        let refused: std::collections::BTreeMap<&String, &WeftType> =
+            own.chain(placed).filter(|(_, sent)| !sent.contains_unresolved_leaf() && !sent.storable_whole()).collect();
+        for (port, sent) in refused {
+            errors.push(EnrichError {
+                code: "enrich",
+                span: node.header_span_or_default(),
+                file: node.source_file.clone(),
+                subjects: vec![node.id.clone()],
+                message: format!(
+                    "output '{port}' of '{}' is declared `File`, but what is wired into the node makes it {sent}, which holds a \
+                     secret or a live handle, and weft stores neither in a file: leave the declaration out",
+                    node.id
+                ),
+            });
+        }
+    }
+}
+
 /// One end of a stretch of wire in type resolution: the place (a node's
 /// or a group's), which side of it, and the port.
 type Slot = (weft_core::frames::Located, weft_core::project::CrossingSide, String);
 
 /// One place's copy of what type resolution works out: a node's port
-/// types, in the node's port order, and its type parameters.
+/// types, in the node's port order, what it sends on each output weft
+/// stores whole (whose port is typed `File`), and its type parameters.
 #[derive(Clone, PartialEq)]
 struct PlacePorts {
     inputs: Vec<(String, WeftType)>,
     outputs: Vec<(String, WeftType)>,
+    stored: Vec<(String, WeftType)>,
     type_params: Vec<weft_core::weft_type::TypeParam>,
 }
 
@@ -1278,6 +1359,14 @@ impl PlacePorts {
         Self {
             inputs: node.inputs.iter().map(|p| (p.name.clone(), p.port_type.clone())).collect(),
             outputs: node.outputs.iter().map(|p| (p.name.clone(), p.port_type.clone())).collect(),
+            stored: node
+                .output_shapes
+                .iter()
+                .filter_map(|(port, shape)| match shape {
+                    OutputShape::StoredWhole(sent) => Some((port.clone(), sent.clone())),
+                    _ => None,
+                })
+                .collect(),
             type_params: node.type_params.clone(),
         }
     }
@@ -1286,6 +1375,7 @@ impl PlacePorts {
         Self {
             inputs: group.in_ports.iter().map(|p| (p.name.clone(), p.port_type.clone())).collect(),
             outputs: group.out_ports.iter().map(|p| (p.name.clone(), p.port_type.clone())).collect(),
+            stored: Vec::new(),
             type_params: group.type_params.clone(),
         }
     }
@@ -1301,7 +1391,7 @@ impl PlacePorts {
     }
 
     fn substitute(&mut self, var_name: &str, concrete: &WeftType) -> bool {
-        let types = self.inputs.iter_mut().chain(self.outputs.iter_mut()).map(|(_, ty)| ty);
+        let types = self.inputs.iter_mut().chain(self.outputs.iter_mut()).chain(self.stored.iter_mut()).map(|(_, ty)| ty);
         substitute_in(types, &mut self.type_params, var_name, concrete)
     }
 }
@@ -1374,7 +1464,17 @@ fn substitute_type_var_on(
     var_name: &str,
     concrete: &WeftType,
 ) -> bool {
-    let types = node.inputs.iter_mut().map(|p| &mut p.port.port_type).chain(node.outputs.iter_mut().map(|p| &mut p.port_type));
+    // What an output weft stores whole sends is typed like its port.
+    let stored = node.output_shapes.values_mut().filter_map(|shape| match shape {
+        OutputShape::StoredWhole(sent) => Some(sent),
+        _ => None,
+    });
+    let types = node
+        .inputs
+        .iter_mut()
+        .map(|p| &mut p.port.port_type)
+        .chain(node.outputs.iter_mut().map(|p| &mut p.port_type))
+        .chain(stored);
     substitute_in(types, &mut node.type_params, var_name, concrete)
 }
 

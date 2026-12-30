@@ -43,11 +43,13 @@
     {
       "name": "documents",
       "type": "List[String]",
+      "trim": "never",
       "description": "The documents, best match first."
     },
     {
       "name": "scores",
       "type": "List[JsonDict]",
+      "trim": "never",
       "description": "Each entry: the original index and its relevance score, best first."
     }
   ],

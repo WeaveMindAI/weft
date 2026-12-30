@@ -48,6 +48,7 @@
 	import ErrorDock from './ErrorDock.svelte';
 	import RetryBadge from "./RetryBadge.svelte";
 	import { nodeRetry, retryLine } from "../../node-retry";
+	import { heaviestWeight, outputWeightMark, outputWeightNote } from "../../utils/output-weight";
 	import type { FileValueWire } from "../../../../protocol";
 	import { parseFileValue, isGatePort, SHOULD_FLOW_PORT, SHOULD_NOT_FLOW_PORT, instanceFilled, type InstanceFilled, instanceFilledValue, installPicked, portVar } from "../../../../protocol";
 
@@ -1994,6 +1995,7 @@
 				{#each rowOutputs as output}
 				{@const oMarker = portMarkerStyle(output, oneOfRequiredPorts, literalFilledPorts, getPortColor(output.portType), 'output')}
 				{@const outputDeleteAction = portDeleteAction(output, providedOutputs, offersOutputAdder)}
+				{@const outputWeight = heaviestWeight(firings, output.name)}
 				<!-- svelte-ignore a11y_no_static_element_interactions -->
 				<div
 					class="relative flex items-center gap-1 justify-end group pr-3"
@@ -2017,6 +2019,12 @@
 							onclick={(e) => { e.stopPropagation(); removeOutputPort(output.name); }}
 							title={outputDeleteAction === 'revert' ? 'Reset to default' : 'Remove port'}
 						>×</button>
+					{/if}
+					{#if outputWeight}
+						<span
+							class="shrink-0 rounded px-1 text-[8px] leading-3 {outputWeight.cut ? 'bg-amber-100 text-amber-800' : 'bg-zinc-100 text-zinc-500'}"
+							title={outputWeightNote(output.name, outputWeight)}
+						>{outputWeightMark(outputWeight)}</span>
 					{/if}
 					<span class="truncate" title={output.name}>{output.name}</span>
 				</div>

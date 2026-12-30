@@ -156,8 +156,8 @@ async fn fixture(store: &PostgresStore, project: Uuid) -> (RunId, RunId) {
 }
 
 /// What `ctx.costs()` answered before the table: every run of the
-/// project the filter reaches, in the order they started, each record's
-/// costs in its order, filtered in Rust. The measure the table's query is
+/// project the filter reaches, the last started first, each record's last
+/// cost first, filtered in Rust. The measure the table's query is
 /// held to.
 async fn read_off_the_records(pool: &Pool, project: &ProjectDefinition, filter: &CostFilter) -> Vec<CostRecord> {
     let runs: Vec<(RunId, Option<String>)> = pool
@@ -192,6 +192,8 @@ async fn read_off_the_records(pool: &Pool, project: &ProjectDefinition, filter: 
             });
         }
     }
+    // The records read from their start; the listing is newest first.
+    out.reverse();
     out
 }
 
@@ -266,8 +268,8 @@ async fn costs_answer_what_the_records_report(pool: Pool) {
     assert_eq!(rest.next, None, "a full last page names no next one either");
     assert_eq!(
         everything.iter().map(|record| (record.run, record.amount_usd)).collect::<Vec<_>>(),
-        [(first, Some(0.25)), (first, None), (first, Some(1e-7)), (second, Some(2.5))],
-        "every cost of every run, in order, each figure exactly as reported"
+        [(second, Some(2.5)), (first, Some(1e-7)), (first, None), (first, Some(0.25))],
+        "every cost of every run, newest first, each figure exactly as reported"
     );
     let elsewhere = weft_journal_store::costs::list(&pool, Uuid::new_v4(), None, &all, 200, None).await.unwrap();
     assert!(elsewhere.costs.is_empty() && elsewhere.totals.is_some_and(|totals| totals.count == 0), "another project's costs are not these: {elsewhere:?}");

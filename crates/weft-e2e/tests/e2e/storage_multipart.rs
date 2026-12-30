@@ -75,3 +75,22 @@ async fn multipart_uploads_round_trip_across_sizes() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Two outputs too big for a wire, sent by a real worker: the one declared
+/// `File` is stored whole in the real bucket, the other is cut, and `weft
+/// status` names the one that was cut.
+#[tokio::test]
+async fn a_big_output_is_stored_whole_or_cut_and_named_in_status() -> anyhow::Result<()> {
+    let disp = ensure::up().await?;
+    let mut project = Project::prepare("big_outputs", disp.clone()).await?;
+    let settled = run::run_and_settle(&mut project).await?;
+    settled.completed()?;
+
+    let whole = "line of text\n".repeat(40_000);
+    storage::assert_file_contents(&disp, &format!("run/{}/", settled.run_id), whole.as_bytes()).await?;
+
+    let status = project.weft(&["status"]).await?;
+    let named: Vec<&str> = status.lines().filter(|line| line.contains("shortened") || line.contains("whole")).collect();
+    anyhow::ensure!(matches!(named[..], [line] if line.contains("shortened") && line.contains("cut")), "{status}");
+    project.finish().await
+}

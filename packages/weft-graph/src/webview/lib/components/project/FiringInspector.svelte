@@ -9,6 +9,7 @@
 	import PayloadCards from './PayloadCards.svelte';
 	import { runValues } from '../../utils/run-values.svelte';
 	import { refKey } from '../../utils/value-ref';
+	import { outputWeightNote } from '../../utils/output-weight';
 	import CopyButton from '../ui/CopyButton.svelte';
 	import * as Dialog from '../ui/dialog';
 
@@ -203,6 +204,12 @@
 		return origin ? `${how} from run ${short ? shortRunId(origin) : origin}` : how;
 	}
 
+	/// How an output came out too heavy for a wire, or nearly.
+	function weightNote(firing: NodeFiring, port: string): string | undefined {
+		const weight = firing.outputWeights?.[port];
+		return weight && outputWeightNote(port, weight);
+	}
+
 	function parentFramesLabel(frames: Frame[]): string {
 		if (!frames || frames.length === 0) return 'root';
 		return frames.map(frameText).join(' / ');
@@ -386,6 +393,9 @@
 {@const closedPortsText = (selected.closedPorts && selected.closedPorts.length > 0)
 	? selected.closedPorts.map((p) => `${p}: (closed)`).join('\n')
 	: null}
+{@const weightsText = Object.keys(selected.outputWeights ?? {})
+	.map((port) => `${port}: ${weightNote(selected, port)}`)
+	.join('\n')}
 {@const inputSection = [inputJson, portOriginsText, closedPortsText].filter(Boolean).join('\n') || '(none)'}
 {@const busSection = formatBusLogsForCopy(busLogs)}
 {@const loopSection = formatLoopEventsForCopy(loopEvents)}
@@ -394,7 +404,7 @@
      then everything about how the firing went. -->
 {@const fullCopyText = [
 	`--- Input ---`, inputSection, ``,
-	`--- Output ---`, outputJson ?? '(none)', ``,
+	`--- Output ---`, [outputJson, weightsText].filter(Boolean).join('\n') || '(none)', ``,
 	`--- Details ---`, detailsText, ``,
 	...(busSection ? [`--- Bus Communication ---`, busSection, ``] : []),
 	...(loopSection ? [`--- Loop Activity ---`, loopSection, ``] : []),
@@ -460,7 +470,7 @@
 					<PayloadCards
 						payload={outputShown?.values}
 						errors={outputShown?.errors}
-						noteFor={(port) => outputShown?.gone[port]}
+						noteFor={(port) => outputShown?.gone[port] ?? weightNote(selected, port)}
 						empty={outputShown?.reading ? 'Reading...' : 'No output'}
 					/>
 				</div>

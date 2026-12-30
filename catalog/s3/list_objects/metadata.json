@@ -52,11 +52,13 @@
     {
       "name": "objects",
       "type": "List[{ key: String, sizeBytes: Number, lastModified: String }]",
+      "trim": "never",
       "description": "This page's objects, in key order. Each object: key, sizeBytes, lastModified."
     },
     {
       "name": "keys",
-      "type": "List[String]"
+      "type": "List[String]",
+      "trim": "never"
     },
     {
       "name": "count",

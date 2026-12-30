@@ -19,7 +19,7 @@
 
 import type { EditPortSig, RevertedPortSig, OutputSpec, TypeParamWire, WeftType } from '../../../protocol';
 import { isLanguagePort, containsUnresolvedLeaf, inputIsRequired, narrowingBound, parseWeftType, tryParseWeftType } from '../../../protocol';
-import { collectTypeVarBindings, fitsWithin, isCompatible, typeParamBound, typeParamViolation, weftTypesEqual, weftTypeToString } from '../types';
+import { collectTypeVarBindings, fitsWithin, isCompatible, storableWhole, storedWholeAs, typeParamBound, typeParamViolation, weftTypesEqual, weftTypeToString } from '../types';
 
 export interface HeaderPortLike {
 	name: string;
@@ -295,6 +295,9 @@ export function removedPortNames(
 		.map((p) => p.name);
 }
 
+/** What an output is declared for weft to store it whole. */
+export type StoredAs = ReturnType<typeof storedWholeAs>;
+
 /** What the program may declare on a port its node type provides, the
  *  rule the compiler holds a header to:
  *   - `free`: any type (a port the program added).
@@ -306,36 +309,43 @@ export function removedPortNames(
  *     (`fitsWithin`).
  *   - `fixed`: an output that is the node's contract, so nothing but
  *     its own type.
+ *  An output with a `storable` takes that type too (`File`, or `File |
+ *  Null` where the value may be null): the node sends what it always
+ *  sends, and weft stores it whole. Not a `baked` one, whose value outlives
+ *  the run a stored file goes with.
  *  `provided` is the node type's own port of that name, absent for a
- *  port the program added; for an output it carries `narrowable`.
+ *  port the program added; for an output it carries `narrowable` and
+ *  `baked`.
  *  `typeParams` is the node's bounds on its type variables. */
-// SYNC: declarationRule <-> crates/weft-compiler/src/enrich.rs input_fits, crates/weft-core/src/node.rs NodeMetadata::output_declaration_fits
+// SYNC: declarationRule <-> crates/weft-compiler/src/enrich.rs input_fits, crates/weft-core/src/node.rs NodeMetadata::output_declaration_fits, crates/weft-core/src/node.rs NodeMetadata::added_output_shape
 export type DeclarationRule =
 	| { kind: 'free' }
-	| { kind: 'fits'; bound: string; narrowable: boolean; typeParams?: readonly TypeParamWire[] }
-	| { kind: 'fixed'; type: string };
+	| { kind: 'fits'; bound: string; narrowable: boolean; storable?: StoredAs; typeParams?: readonly TypeParamWire[] }
+	| { kind: 'fixed'; type: string; storable?: StoredAs };
 
 export function declarationRule(
 	side: 'input' | 'output',
-	provided: (HeaderPortLike & Partial<Pick<OutputSpec, 'narrowable'>>) | undefined,
+	provided: (HeaderPortLike & Partial<Pick<OutputSpec, 'narrowable' | 'baked'>>) | undefined,
 	typeParams?: readonly TypeParamWire[],
 ): DeclarationRule {
 	if (!provided) return { kind: 'free' };
 	const own = parseWeftType(provided.portType);
 	// A type this side cannot read is the compiler's to judge.
 	if (!own) return { kind: 'free' };
+	const storable = side === 'output' && !provided.baked && storableWhole(own) ? { storable: storedWholeAs(own) } : {};
 	if (side === 'input' || containsUnresolvedLeaf(own)) {
 		return {
 			kind: 'fits',
 			bound: provided.portType,
 			narrowable: false,
+			...storable,
 			...(typeParams?.length && containsUnresolvedLeaf(own) ? { typeParams } : {}),
 		};
 	}
 	const bound = narrowingBound({ type: provided.portType, narrowable: provided.narrowable });
 	return bound === null
-		? { kind: 'fixed', type: provided.portType }
-		: { kind: 'fits', bound, narrowable: true };
+		? { kind: 'fixed', type: provided.portType, ...storable }
+		: { kind: 'fits', bound, narrowable: true, ...storable };
 }
 
 /** Why `declared` may not be written on a port under `rule`, or null
@@ -349,20 +359,24 @@ export function declarationProblem(
 ): string | null {
 	const parsed = tryParseWeftType(declared);
 	if (!parsed.ok) return parsed.unknownName ? null : parsed.error;
+	const stored = rule.kind === 'free' ? undefined : rule.storable;
+	const file = stored ? parseWeftType(stored) : null;
+	const asFile = file !== null && weftTypesEqual(parsed.type, file);
+	const orFile = stored ? ` (\`${stored}\` is taken too: weft then stores the whole value as a file)` : '';
 	switch (rule.kind) {
 		case 'free':
 			return null;
 		case 'fixed': {
 			const own = parseWeftType(rule.type);
-			return own && weftTypesEqual(parsed.type, own)
+			return asFile || (own && weftTypesEqual(parsed.type, own))
 				? null
-				: `this output always holds ${rule.type}`;
+				: `this output always holds ${rule.type}${orFile}`;
 		}
 		case 'fits': {
 			const bound = parseWeftType(rule.bound);
 			if (!bound) return null;
 			const fits = rule.narrowable ? fitsWithin(parsed.type, bound) : isCompatible(parsed.type, bound);
-			if (!fits) return `${declared} does not fit in ${weftTypeToString(bound)}`;
+			if (!fits) return asFile ? null : `${declared} does not fit in ${weftTypeToString(bound)}${orFile}`;
 			return rule.typeParams ? pinnedBoundProblem(bound, parsed.type, rule.typeParams) : null;
 		}
 	}

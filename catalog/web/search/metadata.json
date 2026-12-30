@@ -50,7 +50,7 @@
         "step": 1
       },
       "label": "Text per result",
-      "description": "Max page-text characters per result. `numResults` times this must be at most 102,400 (the 100 KB a wire carries), or the node refuses before searching; the default keeps ten results near 40 KB. Text in a script that takes several bytes a character (Chinese, Japanese) weighs more, and the longest texts are then cut shorter to fit. Ignored when `includeText` is off."
+      "description": "Max page-text characters per result. `numResults` times this must be at most 102,400 (the 100 KB a wire carries), or the node refuses before searching (unless the program declares `-> (results: File)`); the default keeps ten results near 40 KB. Text in a script that takes several bytes a character (Chinese, Japanese) weighs more, and the longest texts are then cut shorter to fit. Ignored when `includeText` is off."
     },
     {
       "name": "includeDomains",

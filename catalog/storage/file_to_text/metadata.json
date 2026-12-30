@@ -1,7 +1,7 @@
 {
   "type": "FileToText",
   "label": "File to Text",
-  "description": "Read a stored text file (an upload, a TextToFile output) and emit its content as a String. Non-text files (image, audio, video, non-UTF-8 bytes) are refused by name, and text over 100 KB fails on the wire: pass the file on instead.",
+  "description": "Read a stored text file (an upload, a TextToFile output, an output declared `File`) and emit its content as a String. A file with more text than the 100 KB a wire carries comes out a part at a time: `text` is the part from `startByte`, `hasMore` says whether there is more, and `nextByte` is where the next part starts, to wire into the next call's `startByte`. Only that part is read, so a file of any size is fine. Non-text files (image, audio, video, non-UTF-8 bytes) are refused by name.",
   "tags": [
     "storage",
     "text",
@@ -17,13 +17,39 @@
       "type": "File",
       "required": true,
       "description": "Stored text file."
+    },
+    {
+      "name": "startByte",
+      "type": "Number",
+      "default": 0,
+      "widget": { "kind": "number", "min": 0, "step": 1 },
+      "label": "Start at byte",
+      "description": "Where in the file to start reading: 0 is its start, and `nextByte` of the part before is where the next one starts."
+    },
+    {
+      "name": "keep",
+      "type": "String",
+      "default": "start",
+      "widget": { "kind": "select", "options": ["start", "end"] },
+      "label": "Keep",
+      "description": "Which part to send when there is more text than a wire carries: `start` sends the first part from `startByte`, `end` sends the last part of the file (a log's newest lines), and then there is no next part."
     }
   ],
   "outputs": [
     {
       "name": "text",
       "type": "String",
-      "description": "The file's content."
+      "description": "The file's content, or the part of it one wire carries. Always cut between two characters. Declared `File`, it holds everything from `startByte` to the end."
+    },
+    {
+      "name": "hasMore",
+      "type": "Boolean",
+      "description": "Whether the file goes on after `text`. Always false with `keep: \"end\"`."
+    },
+    {
+      "name": "nextByte",
+      "type": "Number",
+      "description": "Where the next part starts, to wire into `startByte`. Absent when `text` reaches the end of the file."
     }
   ]
 }

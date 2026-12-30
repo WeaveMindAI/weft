@@ -35,12 +35,7 @@ fn line(held: &InstanceHoldings, now_unix: i64) -> String {
     let running = held.copies.iter().filter(|c| c.status == weft_core::infra::InfraNodeStatus::Running).count();
     let last = match held.last_run_unix {
         None => "never".to_string(),
-        Some(at) => match (now_unix - at).max(0) {
-            secs @ 0..120 => format!("{secs}s ago"),
-            secs @ 120..7200 => format!("{} min ago", secs / 60),
-            secs @ 7200..172_800 => format!("{} h ago", secs / 3600),
-            secs => format!("{} days ago", secs / 86_400),
-        },
+        Some(at) => weft_core::projects::ago(at, now_unix),
     };
     format!(
         "{:<24}  {:<10}  {:<10}  {last}",
