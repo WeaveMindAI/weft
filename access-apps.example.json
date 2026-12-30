@@ -60,7 +60,7 @@
       "events": {
         "signingSecret": "REPLACE_WITH_SLACK_SIGNING_SECRET"
       },
-      "_setupEvents": "For event triggers via pushes: under Event Subscriptions, enable events, set the Request URL to <your public weft>/events/slack/messages, subscribe the bot to message.channels (plus reaction_added/reaction_removed and file_shared for those triggers), and copy the Signing Secret (Basic Information) here. For button approvals (Slack: Await Action), also enable Interactivity and set its Request URL to <your public weft>/events/slack/interactions.",
+      "_setupEvents": "For event triggers via pushes: under Event Subscriptions, enable events, set the Request URL to <your public weft>/events/slack/messages, subscribe the bot to message.channels, and to message.groups for private channels (plus reaction_added/reaction_removed and file_shared for those triggers), and copy the Signing Secret (Basic Information) here. For button approvals (Slack: Await Action), also enable Interactivity and set its Request URL to <your public weft>/events/slack/interactions.",
       "kind": "oauth_app"
     }
   ],

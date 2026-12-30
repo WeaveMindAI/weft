@@ -59,6 +59,15 @@ apart by the provider's own event id (`eventId` in the events recipe). Any
 other push, a Slack button click included, counts as the same event only if it
 says exactly the same and arrives in the same five minutes of the clock.
 
+**If a Slack trigger should watch a private channel**, the Slack app has to
+subscribe to the `message.groups` event, on top of `message.channels`, and be
+reinstalled to the workspace. Slack gives no error without it: the messages just
+never arrive. The setup text and the node now say so.
+
+**`weft connect --forget` works in the folder of a project you removed or never
+ran.** It used to refuse, saying it could not tell which nodes use the
+connection.
+
 **A trigger on an event stream gets back what it missed while its connection
 was down**, if the source keeps its events: weft sends `Last-Event-ID` when it
 connects again. The WhatsApp bridge now keeps its last 1000 events for this. To

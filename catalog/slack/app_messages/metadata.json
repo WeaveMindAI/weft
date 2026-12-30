@@ -33,7 +33,7 @@
       "requiresValues": [
         "appToken"
       ],
-      "description": "Your own app's connection, with the xapp-... token pasted; needs channels:history on the installs."
+      "description": "Your own app's connection, with the xapp-... token pasted; needs channels:history on the installs (groups:history for private channels). Under Event Subscriptions, the Slack app subscribes to message.channels, and to message.groups for private channels: without it Slack sends nothing and says nothing."
     },
     {
       "name": "keyword",
