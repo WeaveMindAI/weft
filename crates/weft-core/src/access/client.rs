@@ -1601,14 +1601,6 @@ pub fn apply_steps(
     Ok(())
 }
 
-/// An HTTP client that applies `steps` (already resolved against the
-/// connection's values) to every request. What the store uses for test
-/// calls and lookups; the worker composes [`AuthMiddleware`] with its
-/// metering middleware instead.
-pub fn authed_client(steps: Vec<AppliedStep>, typed_by: TypedBy) -> reqwest_middleware::ClientWithMiddleware {
-    connection_client_with(crate::outside::process(), Vec::new(), steps, typed_by)
-}
-
 /// A middleware-shaped client with NO auth at all, for a node whose
 /// optional connection input is absent (the address it calls serves
 /// link-shared resources anonymously). Same hygiene base as every

@@ -1647,7 +1647,6 @@ async fn send_cancel_call(
     req: &weft_core::signal::listener_protocol::CancelCallRequest,
     ctx: &SpawnCtx,
 ) -> Result<()> {
-    use anyhow::Context;
     use weft_core::signal::CancelMethod;
     let call = &req.call;
     let url = call.url.as_str();
@@ -1667,7 +1666,10 @@ async fn send_cancel_call(
     // sending it, for good.
     let request = request.timeout(CANCEL_CALL_TIMEOUT);
     let what = format!("{} {}", call.method.as_http(), call.url);
-    let resp = request.send().await.with_context(|| format!("the last call {what} did not reach the service"))?;
+    // `send_error`: the raw one quotes the address as signed in.
+    let resp = request.send().await.map_err(|e| {
+        anyhow::anyhow!("the last call {what} did not reach the service: {}", weft_core::access::client::send_error(e))
+    })?;
     let status = resp.status();
     if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
         return Ok(());

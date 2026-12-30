@@ -1323,6 +1323,23 @@ async fn a_signal_reaches_a_private_address_only_through_its_program_or_its_auth
     assert_eq!(calls.lock().unwrap().len(), 2, "the two allowed calls, and nothing of a refused one");
 }
 
+/// A last call that reaches nobody says so without the credential its
+/// connection put in the address.
+#[tokio::test]
+async fn a_last_call_that_reaches_nobody_does_not_quote_its_credential() {
+    let rig = rig(false).await;
+    // Bound and let go at once: nobody listens there.
+    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    *rig.get_held.connection.lock().unwrap() = Some(json!({
+        "values": { "token": "the-secret" }, "auth": [{ "kind": "query", "name": "key", "value": "{token}" }],
+        "events": {}, "recipe_values": {}, "connected_by": null
+    }));
+    let mut call = cancel_request(weft_core::signal::CancelCall::delete(format!("http://{gone}/jobs/8")));
+    call.access = Some(serde_json::from_value(json!({ "id": "c1", "service": "store" })).unwrap());
+    let why = format!("{:#}", weft_listener::kinds::cancel_call(&rig.state, call).await.expect_err("nobody answers there"));
+    assert!(why.contains("did not reach the service") && !why.contains("the-secret"), "{why}");
+}
+
 /// A server on this machine that hangs up on whoever connects, and how
 /// many did.
 async fn spawn_hanging_up() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {

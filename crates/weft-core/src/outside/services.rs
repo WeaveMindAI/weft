@@ -270,6 +270,10 @@ impl Reach {
 pub struct Outside {
     reach: Arc<Reach>,
     http: reqwest::Client,
+    /// What a signed-in call goes out with. It follows no redirect: the
+    /// sign-in above it does ([`AuthMiddleware`]), so a hop to another
+    /// host leaves the credentials behind.
+    following_nothing: reqwest::Client,
     /// Those that call one more host, by that host ([`Self::also_at`]).
     also: Arc<Mutex<HashMap<HostEntry, Outside>>>,
 }
@@ -286,21 +290,26 @@ impl Outside {
         // besides.
         let proxied = proxied && (for_owner || rules == Rules::Local);
         let reach = Arc::new(Reach { rules, for_owner, proxied, resolved: Mutex::default() });
+        let client = |redirects: reqwest::redirect::Policy| {
+            let mut builder = crate::net::http_client()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                // Some APIs (GitHub) refuse UA-less requests outright.
+                .user_agent("weft")
+                .dns_resolver(Resolver(reach.clone()))
+                .connector_layer(ConnectedCheck(reach.clone()))
+                .redirect(redirects);
+            if !proxied {
+                builder = builder.no_proxy();
+            }
+            builder.build().expect("client construction only parses defaults")
+        };
         let hops = reach.clone();
-        let mut builder = crate::net::http_client()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            // Some APIs (GitHub) refuse UA-less requests outright.
-            .user_agent("weft")
-            .dns_resolver(Resolver(reach.clone()))
-            .connector_layer(ConnectedCheck(reach.clone()))
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| match hops.check_hop(attempt.url()) {
-                Ok(()) => crate::retry::follow(attempt),
-                Err(refused) => attempt.error(refused),
-            }));
-        if !proxied {
-            builder = builder.no_proxy();
-        }
-        Self { reach, http: builder.build().expect("client construction only parses defaults"), also: Arc::default() }
+        let http = client(reqwest::redirect::Policy::custom(move |attempt| match hops.check_hop(attempt.url()) {
+            Ok(()) => crate::retry::follow(attempt),
+            Err(refused) => attempt.error(refused),
+        }));
+        let following_nothing = client(reqwest::redirect::Policy::none());
+        Self { reach, http, following_nothing, also: Arc::default() }
     }
 
     /// The same caller, who may also call `written`, the host the
@@ -338,9 +347,10 @@ impl Outside {
     /// A client that applies `steps` (already resolved against the
     /// connection's values) to every request.
     pub fn signed_in(&self, steps: Vec<AppliedStep>) -> ClientWithMiddleware {
-        reqwest_middleware::ClientBuilder::new(self.http.clone())
+        reqwest_middleware::ClientBuilder::new(self.following_nothing.clone())
             .with(AuthMiddleware::new(steps))
-            // Under the sign-in, which may set the address.
+            // Under the sign-in, which may set the address and follows
+            // the redirects, so every hop is checked here too.
             .with(WrittenCheck(self.reach.clone()))
             .build()
     }
@@ -798,6 +808,50 @@ mod tests {
         assert!(reached.lock().unwrap().is_empty());
         owner(Rules::Local).signed_in(steps()).get("https://api.example.com/v1").send().await.unwrap();
         assert_eq!(reached.lock().unwrap().len(), 1);
+    }
+
+    /// What a sign-in adds, a header of the provider's own included, goes
+    /// to the host it was made for: a redirect elsewhere arrives without
+    /// it, one within the host keeps it, and one to a private address is
+    /// refused as the first address would be.
+    #[tokio::test]
+    async fn a_redirect_elsewhere_leaves_the_sign_in_behind() {
+        async fn keyed(to: Option<String>) -> (SocketAddr, Arc<Mutex<Vec<bool>>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut read = vec![0u8; 8192];
+                    let n = socket.read(&mut read).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&read[..n]).to_string();
+                    log.lock().unwrap().push(request.contains("x-api-key: the-key"));
+                    let answer = match &to {
+                        Some(to) if request.starts_with("GET /start") => hop(to),
+                        _ => ok(),
+                    };
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                }
+            });
+            (addr, seen)
+        }
+        let steps = || vec![AppliedStep::Header { name: "x-api-key".into(), value: "the-key".into() }];
+        let (elsewhere, seen_elsewhere) = keyed(None).await;
+        let (away, seen_away) = keyed(Some(format!("http://{elsewhere}/landed"))).await;
+        let (home, seen_home) = keyed(Some("/landed".into())).await;
+
+        let client = owner(Rules::Local).signed_in(steps());
+        assert_eq!(client.get(format!("http://{away}/start")).send().await.unwrap().text().await.unwrap(), "hi");
+        assert_eq!((seen_away.lock().unwrap().clone(), seen_elsewhere.lock().unwrap().clone()), (vec![true], vec![false]));
+        client.get(format!("http://{home}/start")).send().await.unwrap();
+        assert_eq!(*seen_home.lock().unwrap(), [true, true]);
+
+        let visitors = visitor(cloud(&[&away.to_string()])).signed_in(steps());
+        let refused = why(visitors, &format!("http://{away}/start")).await;
+        assert!(refused.contains(&elsewhere.to_string()), "{refused}");
+        assert_eq!(seen_elsewhere.lock().unwrap().len(), 1, "a refused hop gets no request");
     }
 
     /// A raw dial follows the same rules.

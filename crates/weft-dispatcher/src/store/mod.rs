@@ -692,11 +692,22 @@ pub struct FreshPlace {
 /// Version 3 of a signal's spec gives a wait the private addresses it
 /// names (`weft_core::primitive::SIGNAL_SPEC_UPGRADES`). A trigger is
 /// registered again on the new weft, which reads them off its program, so
-/// its row is only labelled: the step never sees it.
-pub const SIGNAL_SPEC_FILLS: &[weft_task_store::documents::Fill] = &[weft_task_store::documents::Fill {
-    from: 2,
-    sql: "UPDATE signal SET spec_json_version = 3 WHERE spec_json_version = 2 AND NOT is_resume",
-}];
+/// its row is only labelled: the step never sees it. Whose wait it is only
+/// its row says, so an instance's, sent as a connection, that noted no host
+/// of its author's gets that said in its spec (`"writtenHosts":[]`), which
+/// the step reads. Added as text: a spec may hold what JSONB refuses.
+pub const SIGNAL_SPEC_FILLS: &[weft_task_store::documents::Fill] = &[
+    weft_task_store::documents::Fill {
+        from: 2,
+        sql: "UPDATE signal SET spec_json_version = 3 WHERE spec_json_version = 2 AND NOT is_resume",
+    },
+    weft_task_store::documents::Fill {
+        from: 2,
+        sql: r#"UPDATE signal SET spec_json = '{"writtenHosts":[],' || substr(ltrim(spec_json), 2)
+                WHERE spec_json_version = 2 AND is_resume AND instance_id IS NOT NULL
+                  AND spec_json::json -> 'access' IS NOT NULL AND spec_json::json -> 'writtenHosts' IS NULL"#,
+    },
+];
 
 impl SignalRegistration {
     /// The signal's spec, read off `spec_json`.

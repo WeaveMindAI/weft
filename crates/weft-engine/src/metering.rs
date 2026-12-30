@@ -2384,8 +2384,12 @@ pub(crate) mod tests {
             &[("token".to_string(), "42".to_string())].into_iter().collect(),
         )
         .unwrap();
-        let client =
-            weft_core::access::client::authed_client(steps, weft_core::access::client::TypedBy::WhoRunsTheProgram);
+        let client = weft_core::access::client::connection_client_with(
+            weft_core::outside::process(),
+            Vec::new(),
+            steps,
+            weft_core::access::client::TypedBy::WhoRunsTheProgram,
+        );
 
         let resp = client.get(format!("{here}/start?/landed")).send().await.expect("follow the hop");
         assert!(resp.status().is_success());

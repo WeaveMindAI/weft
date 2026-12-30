@@ -31,5 +31,11 @@
   {
     "kind": "poll_endpoint",
     "config": { "url": "http://{host}/mint", "headers": { "Referer": "http://{{host}}:8000/x" } }
+  },
+  {
+    "kind": "poll_endpoint",
+    "config": { "url": "http://10.0.0.5:8080/status", "headers": { "Referer": "http://10.0.0.6:8080/x" } },
+    "access": { "id": "7e2b9a41-0c3d-4e5f-8a6b-1c2d3e4f5a6b", "service": "queue" },
+    "privateHosts": ["10.0.0.6:8080"]
   }
 ]

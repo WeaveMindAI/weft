@@ -63,6 +63,17 @@ in one transaction unless you set `transaction` to `per_statement`.
 **The Mistral document node takes a `model`**, if you want to keep one version
 and its price.
 
+**What is fixed:**
+
+**A provider's key no longer follows a redirect to another site.** When weft
+tests a connection, fills a picker or asks a provider for its events, and the
+provider answers by sending weft elsewhere, a key sent in a header of the
+provider's own (like `x-api-key`) went along. It now stays with the site it was
+made for.
+
+**A cancelled run's last call that fails no longer puts the connection's token
+in the log**, for services that carry it in the address, like Telegram.
+
 **For node authors:**
 
 - A connection can have a field that is a dropdown (`options`), fields traded for

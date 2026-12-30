@@ -130,7 +130,12 @@ impl Sender<'_> {
             Some(body) => request.json(body),
             None => request,
         };
-        let resp = request.timeout(CALL_TIMEOUT).send().await.map_err(|e| format!("it did not reach the service: {e}"))?;
+        // `send_error`: the raw one quotes the address as signed in.
+        let resp = request
+            .timeout(CALL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("it did not reach the service: {}", weft_core::access::client::send_error(e)))?;
         let status = resp.status();
         // A 404: what the call ends or removes is gone already.
         if status.is_success() || status == weft_core::reqwest::StatusCode::NOT_FOUND {

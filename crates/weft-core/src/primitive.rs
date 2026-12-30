@@ -117,16 +117,26 @@ pub const SIGNAL_SPEC_UPGRADES: &[&[crate::stored::Op]] =
 /// Version 3: a wait says which private addresses it may reach
 /// ([`SignalSpec::private_hosts`]). One an older weft filed reached
 /// whatever it named, so it keeps the private ones it names, each at its
-/// port; the hosts it noted in their stead (`writtenHosts`) go. (A
-/// trigger's row skips this: it is registered again.)
+/// port. An instance's, sent as a connection, reached only those of them
+/// its program's author wrote (`writtenHosts`, which the boot adds empty
+/// where such a wait noted none: `weft_dispatcher::store::SIGNAL_SPEC_FILLS`),
+/// so an address its visitor typed stays closed. (A trigger's row skips
+/// this: it is registered again.)
 fn name_private_hosts(spec: &mut Value) -> Result<(), String> {
     let Value::Object(fields) = spec else { return Err(format!("a signal's spec should be an object, and is {spec}")) };
     if fields.contains_key("privateHosts") {
         return Ok(());
     }
     let last_call = fields.get("onCancel").and_then(|call| call.get("url")).and_then(Value::as_str);
-    let named: std::collections::BTreeSet<String> =
-        private_addresses(fields.get("config").unwrap_or(&Value::Null), last_call).iter().map(ToString::to_string).collect();
+    let written = fields.get("access").and(fields.get("writtenHosts")).and_then(Value::as_array);
+    // One that no longer reads as a host (a metadata address) opens nothing.
+    let authors: Option<Vec<crate::hosts::HostEntry>> =
+        written.map(|hosts| hosts.iter().filter_map(|host| crate::hosts::HostEntry::parse(host.as_str()?).ok()).collect());
+    let named: std::collections::BTreeSet<String> = private_addresses(fields.get("config").unwrap_or(&Value::Null), last_call)
+        .iter()
+        .filter(|host| authors.as_ref().is_none_or(|authors| authors.iter().any(|author| author.covers(host))))
+        .map(ToString::to_string)
+        .collect();
     if !named.is_empty() {
         fields.insert("privateHosts".into(), named.into_iter().collect());
     }
