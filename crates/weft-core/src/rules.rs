@@ -309,20 +309,25 @@ enum Reading<'a> {
     /// has no answer here, and never needs one: the compile answered it,
     /// and folded it out of the rule.
     Arrived { project: &'a ProjectDefinition, values: &'a dyn Arrived },
+    /// The values a node test handed its node, with no program around
+    /// it ([`check_in_rig`]): a question about a value is answered, so
+    /// is which outputs the test wired, and every other question about
+    /// the program has no answer.
+    Rig { project: &'a ProjectDefinition, values: &'a dyn Arrived, wired_outputs: &'a std::collections::HashSet<String> },
 }
 
 impl Reading<'_> {
     fn project(&self) -> &ProjectDefinition {
         match self {
             Reading::Program { cx, .. } => cx.project(),
-            Reading::Arrived { project, .. } => project,
+            Reading::Arrived { project, .. } | Reading::Rig { project, .. } => project,
         }
     }
 }
 
 fn written<'a>(node: &'a NodeDefinition, field: &str, at: &Reading<'a>) -> Written<'a> {
     let cx = match at {
-        Reading::Arrived { values, .. } => return Written::Known(values.value(field)),
+        Reading::Arrived { values, .. } | Reading::Rig { values, .. } => return Written::Known(values.value(field)),
         Reading::Program { cx, .. } => cx,
     };
     // A wire is authoritative over a written value (`ready::fill_input_from_literals`).
@@ -588,12 +593,14 @@ fn answer(cond: &Condition, node: &NodeDefinition, at: &Reading) -> Option<bool>
             Written::Unknown => (!checks.reads_content()).then_some(true),
             Written::Arrives { may_be_absent } => (checks.is_empty() && !may_be_absent).then_some(true),
         },
+        // A test's node has no program around it, so no name is known.
+        Condition::InputNames { .. } if matches!(at, Reading::Rig { .. }) => None,
         Condition::InputNames { port, names } => match written(node, port, at) {
             Written::Known(value) => Some(misnamed(value, at.project(), *names).is_empty()),
             Written::Unknown | Written::Arrives { .. } => None,
         },
         Condition::InputSatisfied { port } => match at {
-            Reading::Arrived { values, .. } => Some(values.value(port).is_some_and(|v| !v.is_null())),
+            Reading::Arrived { values, .. } | Reading::Rig { values, .. } => Some(values.value(port).is_some_and(|v| !v.is_null())),
             Reading::Program { cx, .. } if has_incoming_edge(node, &cx.graph, port) => {
                 (!wired_may_arrive_empty(node, port)).then_some(true)
             }
@@ -608,6 +615,10 @@ fn answer(cond: &Condition, node: &NodeDefinition, at: &Reading) -> Option<bool>
         _ => match at {
             Reading::Program { cx, custom } => Some(about_the_program(cond, node, cx, custom)),
             Reading::Arrived { .. } => None,
+            Reading::Rig { wired_outputs, .. } => match cond {
+                Condition::OutputWired { port } => Some(wired_outputs.contains(port)),
+                _ => None,
+            },
         },
     }
 }
@@ -819,6 +830,73 @@ pub fn recheck(node: &NodeDefinition, project: &ProjectDefinition, values: &dyn 
         }
     }
     Ok(())
+}
+
+/// Check a node type's `rules` on the `values` a node test handed its
+/// node, before the body runs: what a compile and a run's recheck
+/// decide together for a node in a program, as far as a test can know
+/// it. A rule about a value (`value`, `input_satisfied`) and about which
+/// outputs the test wired (`output_wired`) is answered; a rule that
+/// also asks about the program around the node (its other wires, its
+/// run, the install) stays undecided and says nothing. Only an error
+/// fails a firing. The first rule that fires answers its own message,
+/// as an input error.
+pub fn check_in_rig(
+    rules: &[ValidationRule],
+    node_type: &str,
+    node_id: &str,
+    values: &dyn Arrived,
+    wired_outputs: &std::collections::HashSet<String>,
+) -> crate::error::WeftResult<()> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let read = |what: &str, e: serde_json::Error| crate::error::WeftError::Runtime(anyhow::anyhow!("the test rig's stand-in {what} does not read: {e}"));
+    let project: ProjectDefinition = serde_json::from_value(serde_json::json!({
+        "id": uuid::Uuid::nil(), "nodes": [], "edges": []
+    }))
+    .map_err(|e| read("program", e))?;
+    let node: NodeDefinition = serde_json::from_value(serde_json::json!({
+        "id": node_id, "nodeType": node_type, "label": null, "position": { "x": 0.0, "y": 0.0 }
+    }))
+    .map_err(|e| read("node", e))?;
+    let at = Reading::Rig { project: &project, values, wired_outputs };
+    for rule in rules.iter().filter(|rule| rule.then.severity == crate::node::RuleSeverity::Error) {
+        if let Folded::Known(true) = fold(&rule.when, &node, &at) {
+            let mut message = rule.then.message.replace("{id}", node_id);
+            if let Some(port) = &rule.then.port {
+                message = message.replace("{port}", port);
+            }
+            if let Some(field) = &rule.then.field {
+                message = message.replace("{field}", field);
+            }
+            for refusal in Refusal::ALL {
+                message = found_hole(message, refusal, &rule.when, &node, &at);
+            }
+            // The rule's own words are for a program, where the output is
+            // wired by drawing a wire; a test says it on its rig.
+            let mut unwired = Vec::new();
+            unwired_outputs(&rule.when, wired_outputs, &mut unwired);
+            if !unwired.is_empty() {
+                let wire = unwired.iter().map(|port| format!("`rig.wire_output(\"{port}\")`")).collect::<Vec<_>>().join(", ");
+                message.push_str(&format!(
+                    " (the node type's rule asks what the program wired, and this test wired none of what it asks about: {wire} wires it)"
+                ));
+            }
+            return Err(crate::error::WeftError::Input(message));
+        }
+    }
+    Ok(())
+}
+
+/// The outputs `cond` asks to be wired that a node test did not wire.
+fn unwired_outputs<'c>(cond: &'c Condition, wired: &std::collections::HashSet<String>, found: &mut Vec<&'c str>) {
+    match cond {
+        Condition::OutputWired { port } if !wired.contains(port) && !found.contains(&port.as_str()) => found.push(port),
+        Condition::All { of } | Condition::Any { of } => of.iter().for_each(|c| unwired_outputs(c, wired, found)),
+        Condition::Not { of } => unwired_outputs(of, wired, found),
+        _ => {}
+    }
 }
 
 /// Whether `node` sits in a run with a node of one of `types`, looking

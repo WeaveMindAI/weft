@@ -42,6 +42,24 @@ weft::access_node!(SlackAccessNode);
 There is a fourth, `runtime`, and **you never write it.** It is the stored form
 of a shared connect, written by the store, and declaring one is refused.
 
+### A field that is a choice
+
+If a field only takes a few fixed values (a region, an environment), list them
+in `options` and the form draws a dropdown:
+
+```json
+{ "name": "region", "label": "Region", "secret": false,
+  "options": [{ "value": "eu", "label": "Europe" }, { "value": "us", "label": "United States" }] }
+```
+
+The connection stores the `value`; the `label` is what the person sees, and it
+is the value itself when you leave it out. In `weft connect` the choices are
+numbered and the person answers with the number, the label or the value, and
+`--set region=eu` takes the value. Whoever sends the form, weft refuses a value
+that is not in the list with `field 'region' takes one of 'eu', 'us', not
+'asia'`. A field with `options` has to say `"secret": false`, since a dropdown
+shows what it holds.
+
 ### Pasting a key
 
 A `static` acquisition lists the ways somebody can sign in. Most services have
@@ -163,6 +181,41 @@ paste rather than ten days later:
 whole file, from a machine signed in
 ```
 
+### Fields traded for a token
+
+Some services hand out no key at all. You give them an account id with an
+app's id and secret, or a username and a password, and they answer a token
+that lasts an hour. Zoom's server-to-server app works that way, and it has its
+own grant type, so the `client_credentials` grant below does not fit it.
+
+If your service is like that, declare a way with a `renewal` that has a `call`
+and no `paste`:
+
+```json
+{ "fields": [{ "name": "accountId", "label": "Account ID", "secret": false },
+             { "name": "clientId", "label": "Client ID", "secret": false },
+             { "name": "clientSecret", "label": "Client secret" }],
+  "renewal": {
+    "call": { "url": "https://zoom.us/oauth/token", "method": "POST",
+              "form": { "grant_type": "account_credentials", "account_id": "{accountId}" },
+              "auth": [{ "kind": "basic", "username": "{clientId}", "password": "{clientSecret}" }] } } }
+```
+
+weft makes the call when the person connects, so a wrong secret is refused
+right there, and stores the answer's token as `token` beside the fields. It
+makes the same call again whenever the token is about to expire. Your `auth`
+steps use `{token}`.
+
+The call may use the way's fields and nothing else, because nothing else is
+stored before the first token. Its answer has to say when the token expires
+(see [the token answer](#reading-the-token-answer)): if it does not, the
+connect is refused with where weft looked, since a token weft never knew to
+replace would stop working with no warning.
+
+A username and password traded for a token is the same shape with two fields.
+A signed assertion (a JWT you sign with a key and exchange) is the `mint_jwt`
+acquisition instead.
+
 ### Signing in
 
 An `oauth2` acquisition needs two keys. `grant` is either
@@ -170,6 +223,23 @@ An `oauth2` acquisition needs two keys. `grant` is either
 on unless you set `"pkce": false`, or `client_credentials`, where weft asks the
 token endpoint directly with the app's id and secret. `tokenUrl` is where the
 code is exchanged and the token renewed.
+
+If the provider puts a tenant or a realm in those addresses, write it as a
+placeholder and declare the field the person fills it with:
+
+```json
+"grant": { "kind": "authorization_code",
+           "authUrl": "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize" },
+"tokenUrl": "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+"registrationFields": [{ "name": "tenant", "label": "Tenant id", "secret": false }]
+```
+
+`tokenUrl` and `authUrl` can use `{client_id}` and any `registrationFields`
+entry marked `"secret": false`, and only after the host. The app's secret is
+sent to `tokenUrl`, so weft never lets a typed value choose the host: a
+placeholder there is refused when the recipe loads, with `interpolates
+'{tenant}' in its host`. If a secret has to reach the token endpoint, send it
+in `extraParams`.
 
 Everything else is for a provider that does something differently from the
 OAuth standard:
@@ -334,6 +404,20 @@ Every value is a template interpolating stored values by name, like
 `"Bearer {token}"`. If you need a literal brace, write it twice: `{{` for `{`
 and `}}` for `}`. That is how a JSON body carries a GraphQL query, so
 `"query": "{{ viewer {{ login }} }}"` sends `{ viewer { login } }`.
+
+If the service lives at an address each person has their own of (a sandbox
+and a production host, a self-hosted server, an S3-compatible store), declare
+a field for the address that is not `secret`, and add
+`{ "kind": "base_url", "value": "{apiBase}" }`. Your node then writes its
+requests to any stand-in host (`https://service/v1/items`), and the step
+swaps in the stored address and keeps the path and the query. If the stored
+address has a path of its own (`https://host/api`), that path goes in front
+of the node's. The same field works in `test.url` (`"{apiBase}/v1/me"`), so
+the key is tried against the address the person typed. When it is you who typed
+the address, into a connection of your own, it may be a private one (a server on
+the local network) without the program listing it under
+[`private_hosts`](../nodes/ctx.md#addresses-weft-refuses). One a visitor typed
+into their own connection needs that entry.
 
 A `header` step's `name` can be a template too, for a connection where the
 person types which header their key goes in (a generic API key):

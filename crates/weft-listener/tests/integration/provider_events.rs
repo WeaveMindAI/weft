@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 
-use weft_core::outside::services::{set_rules, Rules};
 use weft_core::signal::{to_spec, Predicate, PredicateOp, ProviderEvents};
 use weft_core::Access;
 use weft_listener::kinds::bring_up;
@@ -198,7 +197,7 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
         )
         .route(
             "/v1/access/listener-resolve",
-            post(move |State(_s): State<S>, axum::Json(req): axum::Json<Value>| async move {
+            post(move |State(s): State<S>, axum::Json(req): axum::Json<Value>| async move {
                 assert_eq!(req["service"], "fakechat");
                 let of_instance = instances_srv.lock().unwrap().iter().any(|id| req["access_id"] == json!(id));
                 let connect = json!({
@@ -211,7 +210,9 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
                 let replies = json!([{ "whenField": "envelope_id",
                                        "frame": "{\"envelope_id\":\"{value}\"}" }]);
                 axum::Json(json!({
-                    "values": { "token": "tok-api" },
+                    // The author typed the gateway's address, so the
+                    // socket may be on their own network.
+                    "values": { "token": "tok-api", "gateway": s.gateway_url },
                     "auth": [{ "kind": "header", "name": "Authorization",
                                "value": "Bearer {token}" }],
                     "recipe_values": { "appToken": "xapp-1" },
@@ -631,13 +632,11 @@ async fn run_shared_credential_scenario() {
     assert_eq!(acks, expected, "each frame acknowledged once");
 }
 
-/// On a cloud install, the socket connections of one app share is opened
-/// for the owner while one of them is the owner's: a private address
-/// nobody listed is not called for an instance's alone, and once the
-/// owner's joins, both hear it.
+/// The socket connections of one app share is opened through the owner's
+/// while one of them is theirs: a private address nobody listed is not
+/// called for an instance's alone, and once the owner's joins, both hear it.
 #[tokio::test]
 async fn a_shared_socket_is_opened_for_the_owner_when_one_of_its_connections_is_theirs() {
-    set_rules(Rules::Cloud { private_hosts: Vec::new() });
     let run_id = uuid::Uuid::new_v4().simple().to_string();
     let gateway = spawn_gateway().await;
     let (broker_base, broker) = spawn_broker(gateway.url.clone(), false, true).await;
@@ -650,7 +649,7 @@ async fn a_shared_socket_is_opened_for_the_owner_when_one_of_its_connections_is_
     let instances_token = format!("sig-instance-{run_id}");
     register_subscription(&rig, &instances_token, to_spec(ProviderEvents::new(&instances, "messages", Vec::new()))).await;
     let says = || rig.state.registry.get(&instances_token).map(|sig| sig.serving.lock().status.clone()).unwrap_or_default();
-    wait_until(|| says().contains("Ask whoever runs this site"), "the instance's subscription to say why").await;
+    wait_until(|| says().contains("private_hosts"), "the instance's subscription to say why").await;
     assert!(broker.mint_auth_seen.lock().unwrap().is_empty(), "its address was never asked for");
 
     let owners_token = format!("sig-owner-{run_id}");

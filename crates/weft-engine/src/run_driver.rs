@@ -2724,7 +2724,6 @@ async fn drive(
             .with_run_instance(instance.cloned())
             .with_declared_infra(declared_infra.clone())
             .with_baked_outputs(node_def.baked_outputs.clone())
-            .with_program(instance.map(|_| program.project.clone()))
             .with_settings(settings);
             if let Some(policy) = retry {
                 runner = runner.with_retry(policy, &node_def.features, &failed_before);
@@ -6470,12 +6469,6 @@ mod unfilled_tests;
 #[cfg(test)]
 #[path = "run_driver_tests/error_port.rs"]
 mod error_port_tests;
-
-// Layer 3: a signal registered in an instance's run is enqueued with the
-// hosts the program's author wrote.
-#[cfg(test)]
-#[path = "run_driver_tests/written_hosts.rs"]
-mod written_hosts_tests;
 
 // Layer 3: a call a node registers with `ctx.after_node` is sent once
 // when it ends, whether its body returned or failed.

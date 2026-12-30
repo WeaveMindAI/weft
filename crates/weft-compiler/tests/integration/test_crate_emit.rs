@@ -68,9 +68,11 @@ fn emitted_test_crate_has_the_expected_shape() {
     );
 
     let main_rs = std::fs::read_to_string(dir.path().join("src/main.rs")).unwrap();
+    // The recipe of the service the package's nodes call is baked, so
+    // the rig sends a test's request through the recipe's own steps.
     assert!(
-        main_rs.contains(r#"weft_engine::test_runner::main(&registry::PROJECT_CATALOG, "[]")"#),
-        "no slack node publishes, so no recipe is baked:\n{main_rs}"
+        main_rs.contains(r#"weft_engine::test_runner::main(&registry::PROJECT_CATALOG, "[{\"service\":\"slack\""#),
+        "the slack recipe is baked:\n{main_rs}"
     );
     assert!(main_rs.contains("TypeRegistry::install"), "baked types installed first");
 

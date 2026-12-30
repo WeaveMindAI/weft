@@ -251,13 +251,19 @@ variable "alert_after_minutes" {
 
 # SYNC: private_hosts <-> crates/weft-core/src/outside/services.rs (Refused::how_to_open names this file and this variable)
 variable "private_hosts" {
-  description = "The private hosts your programs' instances (your customers) may name in a connection, by the name or the address they type for each, with a port or without: [\"idp.corp.example\", \"10.0.0.5:8443\"]. Your own connections and triggers reach every private host with nothing listed, and so do the addresses you write for your instances; leave this empty unless a customer types the address of a service on a network joined to this install's (docs/src/running/cloud.md lists the few other cases)."
+  description = "The private hosts your programs' instances (your customers) may name in a connection, by the name or the address they type for each, with a port or without: [\"idp.corp.example\", \"10.0.0.5:8443\"]. Your own connections sign in at every private host with nothing listed, and so do your instances at the addresses you write in a recipe; what a program's nodes and triggers call is listed in its own weft.toml. Leave this empty unless a customer types the address of a service on a network joined to this install's (docs/src/running/cloud.md lists the few other cases)."
   type        = list(string)
   default     = []
 
   validation {
     condition     = alltrue([for host in var.private_hosts : can(regex("^(([A-Za-z0-9._-]*[A-Za-z0-9_-][A-Za-z0-9._-]*|\\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*\\])(:([0-9]{1,4}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)$", host))])
     error_message = "private_hosts holds hosts, or a host and a port, with no scheme and no path, the port from 0 to 65535: \"idp.corp.example\", \"10.0.0.5:8443\"."
+  }
+
+  # SYNC: the hosts weft never calls <-> crates/weft-core/src/hosts.rs (never_reached, METADATA_NAMES)
+  validation {
+    condition     = alltrue([for host in var.private_hosts : !can(regex("^(169\\.254\\.[0-9.]+|\\[?fe[89ab][0-9a-f]:.*|metadata\\.google\\.internal|metadata\\.goog|instance-data\\.ec2\\.internal)\\.?(:[0-9]+)?$", lower(host)))])
+    error_message = "private_hosts names a link-local address (169.254.x.x, fe80::) or a cloud's metadata service. weft never calls one, so take it out."
   }
 }
 

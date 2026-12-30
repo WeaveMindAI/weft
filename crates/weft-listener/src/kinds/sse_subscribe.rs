@@ -402,7 +402,7 @@ fn spawn_loop(
             // The connection and the address are kept between connects
             // (`crate::reach`); a refusal fetches the credential again, a
             // failed connect to an infra endpoint asks where it is again.
-            let (client, fresh) = match crate::listener_access::client_for(&spec.access, &spec.written_hosts, &url, &ctx).await {
+            let (client, fresh) = match crate::listener_access::client_for(&spec.access, &ctx).await {
                 Ok(c) => c,
                 Err(e) => {
                     warn!(target: "weft_listener::sse_subscribe", %url, error = %format!("{e:#}"), "connection resolve failed");

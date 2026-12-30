@@ -93,6 +93,10 @@ pub struct SpawnCtx {
     /// Where a kind that reads several signals' events off one connection
     /// opens each signal's queue (`crate::event_queue`).
     pub queues: Arc<crate::event_queue::EventQueues>,
+    /// The private addresses this signal's program opens, and no other
+    /// (`weft_core::outside`): every call, socket and pipe the signal
+    /// opens is checked against it.
+    pub hosts: Arc<weft_core::outside::PrivateHosts>,
 }
 
 /// Everything a kind needs to render what it is showing. Bundled
@@ -539,7 +543,7 @@ pub async fn prepare_signal(
     // Settling may look at the signal's connection, through the broker,
     // as the signal itself would once up; its slot shows nothing, and it
     // has no registration yet to give up on, nor to keep what it fetched for.
-    let ctx = spawn_ctx(state, &token, crate::reach::UNREGISTERED, &tenant_id, for_instance, spec.match_predicates.clone(), true, Arc::default());
+    let ctx = spawn_ctx(state, &token, crate::reach::UNREGISTERED, &tenant_id, for_instance, spec.match_predicates.clone(), &spec.private_hosts, true, Arc::default());
     let kind_state = handler.settle(&spec, computed, &ctx).await?;
     let holds = handler.between_fires(&spec, &kind_state)? == BetweenFires::Holds;
     let signal = RegisteredSignal {
@@ -577,7 +581,7 @@ pub async fn check_signal(
     let handler = handler_or_err(&identity.spec.kind)?;
     let (token, tenant_id, spec) = (identity.token.clone(), identity.tenant_id.clone(), identity.spec.clone());
     let prepared = prepare_signal(state, identity, for_instance.clone(), None, asked_at_unix_ms).await?;
-    let ctx = spawn_ctx(state, &token, crate::reach::UNREGISTERED, &tenant_id, for_instance, spec.match_predicates.clone(), true, Arc::default());
+    let ctx = spawn_ctx(state, &token, crate::reach::UNREGISTERED, &tenant_id, for_instance, spec.match_predicates.clone(), &spec.private_hosts, true, Arc::default());
     handler.check_coming_up(&spec, &prepared.kind_state, &ctx).await
 }
 
@@ -674,7 +678,7 @@ pub async fn bring_up(state: &crate::ListenerState, row: weft_broker_client::pro
             // ([`crate::registry::hold`] leaves a newer one be).
             stop_held(state, &row.token, Registrations::UpTo(row.generation)).await;
             let serving = Arc::new(Mutex::new(ServingState::default()));
-            let mut ctx = spawn_ctx(state, &row.token, row.generation, &row.tenant_id, row.for_instance.clone(), spec.match_predicates.clone(), fresh, serving.clone());
+            let mut ctx = spawn_ctx(state, &row.token, row.generation, &row.tenant_id, row.for_instance.clone(), spec.match_predicates.clone(), &spec.private_hosts, fresh, serving.clone());
             // Its fires go out under this holder's claim, so a copy that
             // lost the row (to another holder, or to a registration that no
             // longer holds) delivers nothing from then on.
@@ -1022,9 +1026,18 @@ fn spawn_ctx(
     tenant_id: &str,
     for_instance: Option<weft_core::instance::InstanceScope>,
     predicates: Vec<weft_core::signal::Predicate>,
+    private_hosts: &[String],
     fresh: bool,
     serving: Arc<Mutex<ServingState>>,
 ) -> SpawnCtx {
+    // The dispatcher wrote the list from a program whose build checked
+    // every entry, so one that does not read is a bug: it is said, and
+    // the signal opens nothing.
+    let nothing = weft_core::outside::opening_nothing();
+    let hosts = nothing.opening_written(private_hosts.iter().map(String::as_str)).unwrap_or_else(|e| {
+        tracing::error!(target: "weft_listener::kinds", token, error = %e, "the signal's private hosts do not read; it opens none");
+        nothing.clone()
+    });
     SpawnCtx {
         fire: FireContext::new(
             state.fire_sink.clone(),
@@ -1042,6 +1055,7 @@ fn spawn_ctx(
         room: Arc::default(),
         reach: state.reach.clone(),
         queues: state.queues.clone(),
+        hosts,
     }
 }
 
@@ -1402,7 +1416,7 @@ pub async fn wake(state: &crate::ListenerState, body: WakeBody) -> Result<Option
     // A `Wakes` kind keeps nothing in this process between calls (see
     // `bring_up`), so its serving slot lives for this one wake.
     let serving = Arc::new(Mutex::new(ServingState::default()));
-    let ctx = spawn_ctx(state, &row.token, row.generation, &row.tenant_id, row.for_instance.clone(), spec.match_predicates.clone(), false, serving);
+    let ctx = spawn_ctx(state, &row.token, row.generation, &row.tenant_id, row.for_instance.clone(), spec.match_predicates.clone(), &spec.private_hosts, false, serving);
     let woken = Woken { aimed_at_ms, now_ms, stored: RowState { state: row.kind_state.clone(), seq: row.kind_state_seq }, is_resume: row.is_resume };
     let after = match handler.on_wake(&spec, woken, ctx).await {
         Ok(Some(after)) => after,
@@ -1618,7 +1632,7 @@ pub fn last_answer(sig: &RegisteredSignal) -> Option<weft_core::signal::listener
 /// status and what the service said.
 pub async fn cancel_call(state: &crate::ListenerState, req: weft_core::signal::listener_protocol::CancelCallRequest) -> Result<()> {
     req.call.validate().map_err(|e| anyhow::anyhow!(e))?;
-    let ctx = spawn_ctx(state, &req.token, crate::reach::UNREGISTERED, &req.tenant_id, req.for_instance.clone(), Vec::new(), false, Arc::default());
+    let ctx = spawn_ctx(state, &req.token, crate::reach::UNREGISTERED, &req.tenant_id, req.for_instance.clone(), Vec::new(), &req.private_hosts, false, Arc::default());
     // Nothing it fetched is kept (`UNREGISTERED`), so there is nothing to
     // forget after it: dropping what is kept under the token would only
     // drop a newer registration's.
@@ -1633,11 +1647,10 @@ async fn send_cancel_call(
     req: &weft_core::signal::listener_protocol::CancelCallRequest,
     ctx: &SpawnCtx,
 ) -> Result<()> {
-    use anyhow::Context;
     use weft_core::signal::CancelMethod;
     let call = &req.call;
     let url = call.url.as_str();
-    let (client, _) = crate::listener_access::client_for(&req.access, &req.written_hosts, url, ctx).await?;
+    let (client, _) = crate::listener_access::client_for(&req.access, ctx).await?;
     let request = match call.method {
         CancelMethod::Post => client.post(url),
         CancelMethod::Put => client.put(url),
@@ -1653,7 +1666,10 @@ async fn send_cancel_call(
     // sending it, for good.
     let request = request.timeout(CANCEL_CALL_TIMEOUT);
     let what = format!("{} {}", call.method.as_http(), call.url);
-    let resp = request.send().await.with_context(|| format!("the last call {what} did not reach the service"))?;
+    // `send_error`: the raw one quotes the address as signed in.
+    let resp = request.send().await.map_err(|e| {
+        anyhow::anyhow!("the last call {what} did not reach the service: {}", weft_core::access::client::send_error(e))
+    })?;
     let status = resp.status();
     if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
         return Ok(());
@@ -1934,7 +1950,7 @@ mod tests {
                 settings: Default::default(),
                 on_cancel: None,
                 branch_of: None,
-                written_hosts: Vec::new(),
+                private_hosts: Vec::new(),
             },
             node_id: "ask".into(),
             tenant_id: "t".into(),
@@ -2164,7 +2180,7 @@ mod tests {
                 settings: Default::default(),
                 on_cancel: None,
                 branch_of: None,
-                written_hosts: Vec::new(),
+                private_hosts: Vec::new(),
             },
             node_id: "n1".into(),
             tenant_id: "t1".into(),

@@ -21,6 +21,12 @@
       "type": "File",
       "required": true,
       "description": "The stored document (PDF, image, scan)."
+    },
+    {
+      "name": "model",
+      "type": "String",
+      "default": "mistral-ocr-latest",
+      "description": "The Mistral OCR model. Left alone, the newest one Mistral serves, whose price per page can change when Mistral ships a new model; name one (`mistral-ocr-2505`) to keep the model and its price fixed."
     }
   ],
   "outputs": [
@@ -36,7 +42,8 @@
     },
     {
       "name": "pageCount",
-      "type": "Number"
+      "type": "Number",
+      "description": "How many pages the OCR read, which is what Mistral bills by."
     }
   ]
 }

@@ -401,15 +401,25 @@ pub async fn connect_direct(
     match (&spec.acquisition, way) {
         (Acquisition::Static { .. }, Some(way)) => {
             values = storable_values(spec, &way.fields, values).map_err(AccessError::Invalid)?;
-            // A sign-in weft keeps alive: the pasted document becomes the
-            // token set it renews from, the renewal in `resolve` takes it
-            // from there, and the document (it holds the refresh token) is
-            // stored nowhere.
-            if let Some(renewal) = &way.renewal {
-                let (unpacked, at) =
-                    weft_core::access::spec::unpacked_paste(renewal, values, chrono::Utc::now()).map_err(AccessError::Invalid)?;
-                values = unpacked;
-                life = Some(at);
+            match way.renewal.as_deref() {
+                // A sign-in weft keeps alive: the pasted document becomes
+                // the token set it renews from, the renewal in `resolve`
+                // takes it from there, and the document (it holds the
+                // refresh token) is stored nowhere.
+                Some(weft_core::access::spec::WayRenewal { paste: Some(paste), call }) => {
+                    let (unpacked, at) = weft_core::access::spec::unpacked_paste(paste, call, values, chrono::Utc::now())
+                        .map_err(AccessError::Invalid)?;
+                    values = unpacked;
+                    life = Some(at);
+                }
+                // Fields traded for a token: the trade is made now, so a
+                // wrong password is refused at the connect, and `resolve`
+                // makes it again whenever the token is due.
+                Some(weft_core::access::spec::WayRenewal { paste: None, call }) => {
+                    let expiry = run_token_call(outside, &spec.service, call, &BTreeMap::new(), &mut values, AnswerOf::First).await?;
+                    life = Some(traded_life(expiry, call).map_err(AccessError::Invalid)?);
+                }
+                None => {}
             }
         }
         (Acquisition::Static { .. }, None) => {
@@ -1308,9 +1318,13 @@ pub async fn begin_oauth(
         format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
     });
 
+    // The consent page, with the app's values placed in it (validation
+    // held them to its non-secret ones, after the host).
     let mut url: url::Url = auth_url
+        .resolve_url(&app_values)
+        .map_err(AccessError::Invalid)?
         .parse()
-        .map_err(|e| AccessError::Invalid(format!("bad authUrl '{auth_url}': {e}")))?;
+        .map_err(|e| AccessError::Invalid(format!("bad authUrl '{}': {e}", auth_url.0)))?;
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("response_type", "code");
@@ -1593,7 +1607,7 @@ async fn finish_connect(
     }
     let basic = token_params(&spec, &reg, &mut params)?;
     let outside = on_behalf_of(instance.as_ref());
-    let resp = token_request(outside, token_url, &params, basic, answer).await.map_err(sign_in_spent)?;
+    let resp = token_request(outside, &token_address(token_url, &reg)?, &params, basic, answer).await.map_err(sign_in_spent)?;
 
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let read = read_token(answer, &resp, "the token endpoint")?;
@@ -1701,8 +1715,8 @@ pub(crate) fn token_params(
             reg.get("client_secret").cloned().unwrap_or_default(),
         )),
     };
-    // Extra params interpolate registration values (Zoom's account_id
-    // is pasted at registration time).
+    // Extra params interpolate registration values (a resource or an
+    // audience pasted at registration time).
     for (name, template) in extra_params {
         params.push((name.clone(), template.resolve(reg).map_err(AccessError::Invalid)?));
     }
@@ -1761,6 +1775,26 @@ pub(crate) async fn run_token_call(
     let expiry = store_token(read, values, of);
     apply_captures(&call.captures, &resp, values, of)?;
     Ok(expiry)
+}
+
+/// When the first token of a way that trades its fields for one stops
+/// working, read off the trade's answer. The trade is made again at that
+/// time, so an answer that does not say it is refused, naming where the
+/// recipe should say the expiry is: a token weft never knew to replace
+/// would stop working without a word.
+pub(crate) fn traded_life(expiry: TokenExpiry, call: &weft_core::access::spec::TokenCall) -> Result<TokenLife, String> {
+    match expiry {
+        TokenExpiry::At(life) => Ok(life),
+        TokenExpiry::Unreadable(why) => {
+            Err(format!("{why} (declared on the way's renewal.call), so weft cannot know when to ask for the next token"))
+        }
+        TokenExpiry::Never | TokenExpiry::Unknown => Err(format!(
+            "the provider's answer names no expiry at {}, so weft would never know when to ask for the next \
+             token. If the provider sends the lifetime under another name, declare it on the way's \
+             renewal.call (`expiresInPath` for seconds, `expiresPath` for a time)",
+            call.answer.expiry_source()
+        )),
+    }
 }
 
 /// The two `access_grant` columns a token's life is stored in:
@@ -1855,6 +1889,15 @@ fn sign_in_spent(e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// The token endpoint of an app: the recipe's `tokenUrl` with the app's
+/// values placed in it (a tenant in its path).
+pub(crate) fn token_address(
+    token_url: &weft_core::access::spec::Template,
+    reg: &BTreeMap<String, String>,
+) -> anyhow::Result<String> {
+    Ok(token_url.resolve_url(reg).map_err(AccessError::Invalid)?)
+}
+
 /// One request to a provider's token endpoint, answered as JSON. Not
 /// reached, cut off, or answered busy or down (408, 429, 5xx, or an
 /// error code saying so whatever the status: [`RefusalKind::of`])
@@ -1869,6 +1912,15 @@ pub(crate) async fn token_request(
     basic: Option<(String, String)>,
     answer: &TokenAnswer,
 ) -> anyhow::Result<Value> {
+    // What a refusal may quote back of the request: only the parameters
+    // that hold nothing secret.
+    let mut secrets: Vec<String> = params
+        .iter()
+        .filter(|(name, _)| !["grant_type", "client_id", "redirect_uri", "scope"].contains(&name.as_str()))
+        .map(|(_, value)| value.clone())
+        .collect();
+    secrets.extend(basic.iter().map(|(_, pass)| pass.clone()));
+    let said = |text: &str| weft_core::access::client::without_values(text, secrets.iter().map(String::as_str));
     let mut req = outside
         .client()
         .post(token_url)
@@ -1886,13 +1938,13 @@ pub(crate) async fn token_request(
     let parsed: Option<Value> = serde_json::from_str(&body).ok();
     let paths = answer.refusal_paths();
     if !status.is_success() {
-        let answered = format!("token endpoint answered {status}: {}", head_of(&body));
+        let answered = format!("token endpoint answered {status}: {}", head_of(&said(&body)));
         let kind = RefusalKind::of(status, paths, parsed.as_ref().unwrap_or(&Value::Null));
         return Err(crate::refusal(kind, answered, AccessError::Invalid).into());
     }
     let parsed = parsed.ok_or_else(|| AccessError::Invalid(format!(
         "token endpoint answered non-JSON: {}",
-        head_of(&body)
+        head_of(&said(&body))
     )))?;
     // A refusal answered with a success status, where the recipe's
     // reader says it sits, classified by its code like any other answer
@@ -1900,7 +1952,7 @@ pub(crate) async fn token_request(
     if let Some(why) = paths.refusal(&parsed) {
         return Err(crate::refusal(
             RefusalKind::of(status, paths, &parsed),
-            format!("the token endpoint refused: {why}"),
+            format!("the token endpoint refused: {}", said(&why.to_string())),
             AccessError::Invalid,
         )
         .into());
@@ -2494,6 +2546,27 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{addr}/token")
+    }
+
+    /// A token endpoint that quotes the request back in its refusal does
+    /// not hand the app's secret or the code on, wherever it quotes them.
+    #[tokio::test]
+    async fn a_token_endpoints_refusal_never_holds_the_apps_secret() {
+        let oauth = TokenAnswer::default();
+        let params = [("client_id", "app-id-1"), ("client_secret", "form-secret"), ("code", "one-time-code")]
+            .map(|(name, value)| (name.to_string(), value.to_string()));
+        for (status, body) in [
+            (400, r#"{"error":"bad","sent":"app-id-1 form-secret one-time-code basic-secret"}"#),
+            (200, r#"{"error":"bad app-id-1 form-secret one-time-code basic-secret"}"#),
+            (200, "not json: app-id-1 form-secret one-time-code basic-secret"),
+        ] {
+            let basic = Some(("app-id-1".to_string(), "basic-secret".to_string()));
+            let err = format!("{:#}", token_request(for_owner(), &token_endpoint(status, body).await, &params, basic, &oauth).await.unwrap_err());
+            for secret in ["form-secret", "one-time-code", "basic-secret"] {
+                assert!(!err.contains(secret), "{status} {body}: {err}");
+            }
+            assert!(err.contains("app-id-1"), "the rest still reads: {err}");
+        }
     }
 
     /// A token endpoint busy or down (408, 429, 5xx), or never reached,

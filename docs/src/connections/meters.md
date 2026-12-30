@@ -92,10 +92,28 @@ If your program needs the numbers (to bill somebody, or to stop spending), the
 `InstanceCosts` node reads them for one instance. Give it `instance`, and
 narrow it if you want with `run` (a run id, the one `GetRunId` gives),
 `service`, `node`, `paidBy` (whose credential paid: `platform` for the runtime's
-credit, `author` for your own connection, `instance` for the instance's own) or `since` (unix seconds). It answers with three
-outputs: `records`, one entry per call; `totalUsd`, the
-sum; and `unpricedCalls`, how many of those calls have no known price. `totalUsd` adds up only the known ones, so it is the whole cost
-only when `unpricedCalls` is `0`.
+credit, `author` for your own connection, `instance` for the instance's own) or `since` (unix seconds).
+
+Three of its outputs cover every matching call: `totalUsd`, the sum;
+`unpricedCalls`, how many of those calls have no known price; and `count`, how
+many calls there are. `totalUsd` adds up only the known prices, so it is the
+whole cost only when `unpricedCalls` is `0`.
+
+`records` has one entry per call, 200 of them at most. If more calls match and
+you wired `records`, the node fails rather than hand you part of them as if it
+were all. To read them page by page, set `limit` (1 to 200) and wire `next`
+into the `after` of the read that follows. `next` is null on the last page, and
+a null `after` reads the first page again, so stop there. The three totals come
+with the first page only.
+
+If a loop carries the mark from page to page, the first turn has no mark yet, so
+write `after` with a `?` in the node's header:
+
+```weft
+page = InstanceCosts(after?: { startedAt: Number, run: String, seq: Number, idx: Number } | Null) { instance: self.instance, limit: 200 }
+page.after = self.mark
+self.mark = page.next
+```
 
 ## Capping what one instance spends
 
@@ -212,3 +230,23 @@ bytes flow rather than buffering it. Return `None` when the provider will not
 tell you, rather than guessing. And if a route could never be priced when it
 comes back, say so in `priceable` **before** the call, so the caller finds out
 before spending rather than after.
+
+You rarely have to write the tap yourself. `weft-providers` has one, and you
+tell it what to read off the answer:
+
+```rust
+JsonBodyObservation::new().first_field("id", "/id").field("usage", "/usage").note_outcome()
+```
+
+It reads a provider that answers one JSON document and one that streams
+(`data:` lines). It tells them apart by the first byte, so one declaration
+covers a route that can answer both ways.
+
+`field` keeps what the answer says at a JSON pointer. On a stream that is the
+last frame that said anything there, which is where a provider puts its usage.
+`first_field` keeps the first, for an id every frame repeats. `header_f64`
+reads a number off a response header, `seed` carries in what your meter
+already knew (the model it asked for), and `note_outcome` adds whether the
+call was accepted, cut short, or too large to read whole. If you declare
+none of these, you get the whole document. OpenRouter's meter is written with
+it.

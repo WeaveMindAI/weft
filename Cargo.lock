@@ -4687,7 +4687,9 @@ name = "weft-catalog"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "minillmlib",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -4695,6 +4697,7 @@ dependencies = [
  "toml",
  "tracing",
  "weft-core",
+ "weft-jwt",
  "weft-workspace-hack",
 ]
 

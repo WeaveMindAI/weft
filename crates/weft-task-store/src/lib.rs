@@ -75,4 +75,4 @@ pub use tasks::{
     claim_duration_secs, claim_heartbeat_interval, claim_next, complete, enqueue, enqueue_dedup, fail, heartbeat, Claim,
     TERMINAL_RETENTION_SECS,
 };
-pub use traits::{PostgresInfraReader, PostgresTaskStoreClient, Reached, StoredEndpoint};
+pub use traits::{CopyAddress, PostgresInfraReader, PostgresTaskStoreClient, Reached, StoredEndpoint};

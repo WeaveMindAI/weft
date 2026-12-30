@@ -23,8 +23,6 @@ use base64::Engine as _;
 use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::task::JoinHandle;
-use weft_core::access::spec::Template;
-use weft_core::outside::services::{for_owner, Outside};
 use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::stream_listen::{PLACE_AFTER, PLACE_FROM};
 use weft_core::signal::{Signal, SocketFrame, StreamListen};
@@ -177,33 +175,18 @@ async fn prepare_cycle(
     ctx: &SpawnCtx,
     kept_ones: &std::sync::atomic::AtomicBool,
 ) -> Result<StreamPlan, PrepareError> {
-    kept_ones.store(false, std::sync::atomic::Ordering::SeqCst);
-    let (values, outside): (BTreeMap<String, String>, Outside) = match &spec.access {
-        None => (BTreeMap::new(), for_owner().clone()),
-        Some(access) => {
-            let resolved = crate::listener_access::resolve(access, ctx)
-                .await
-                .map_err(PrepareError::of_resolve)?;
-            kept_ones.store(!resolved.fresh, std::sync::atomic::Ordering::SeqCst);
-            let outside = crate::listener_access::outside_of(
-                &resolved.source,
-                &spec.written_hosts,
-                Template::new(cfg.address.as_str()).written_host(),
-            );
-            let mut v = resolved.source.values;
-            v.extend(resolved.source.recipe_values);
-            (v, outside)
-        }
-    };
+    let stored = crate::listener_access::stored(&spec.access, ctx).await.map_err(PrepareError::of_resolve)?;
+    kept_ones.store(spec.access.is_some() && !stored.fresh, std::sync::atomic::Ordering::SeqCst);
+    let values = &stored.values;
 
-    let address = interpolate_frame(&cfg.address, &values)
+    let address = interpolate_frame(&cfg.address, values)
         .map_err(|e| PrepareError::Fatal(anyhow::anyhow!(e)))?;
     let script = cfg
         .script
         .iter()
         .map(|step| {
             Ok(PlanStep {
-                send: frame_bytes(&step.send, &values)?,
+                send: frame_bytes(&step.send, values)?,
                 until: compiled(&step.until)?,
             })
         })
@@ -214,14 +197,14 @@ async fn prepare_cycle(
         .map(|reply| {
             Ok(PlanReply {
                 when: compiled(&reply.when)?,
-                frame: frame_bytes(&reply.frame, &values)?,
+                frame: frame_bytes(&reply.frame, values)?,
             })
         })
         .collect::<Result<Vec<_>, PrepareError>>()?;
     let heartbeat = cfg
         .heartbeat
         .as_ref()
-        .map(|f| frame_bytes(f, &values))
+        .map(|f| frame_bytes(f, values))
         .transpose()?;
 
     let place = cfg
@@ -256,8 +239,8 @@ async fn prepare_cycle(
     }
 
     Ok(StreamPlan {
+        hosts: stored.pipe_hosts(&ctx.hosts, &address),
         address,
-        outside,
         tls: cfg.tls,
         framing: cfg.framing.clone(),
         script,

@@ -5684,6 +5684,96 @@ fn a_loop_output_nothing_inside_writes_is_refused() {
     assert!(!codes(&build("self.res = self.items")).contains(&"loop-output-unwritten"));
 }
 
+// ── private addresses the program writes ─────────────────────────────────────
+
+/// A private address written in the program opens for it as if it were
+/// listed, exact host and port, wherever it is written: a node's setting,
+/// a list or an object inside one, a group's input. A public-looking
+/// name, a bare host, a sentence naming one, a template, a metadata
+/// address and a field each instance fills open nothing.
+#[test]
+fn a_private_address_the_program_writes_opens_for_it() {
+    let mut project = parse_enrich(
+        r#"
+local = CustomProvider { baseUrl: "http://localhost:11434/v1", model: "llama3", name: "Ollama" }
+home = HttpRequest { url: "http://nas.local/files", headers: { "X-From": "http://192.168.1.20:9000/me" } }
+other = HttpRequest { url: "http://127.0.0.1:14111/p/other/ask" }
+public = HttpRequest { url: "https://models.example/v1" }
+cloud = HttpRequest { url: "http://metadata.google.internal/computeMetadata/v1" }
+numbers = HttpRequest { url: "http://169.254.169.254/latest" }
+bare = Text { value: "localhost:5432" }
+no_port = Text { value: "nas.lan" }
+ratio = Text { value: "16:9" }
+words = Text { value: "open http://localhost:3000 to see it" }
+built = Format(host: String) { template: "http://{{host}}:8000/api" }
+built.host = "nas"
+bare_words = Text { value: "open localhost:3001 to see it" }
+theirs = RssFeed { feedUrl: @instance_filled }
+work = Group(url: String) -> (out: String) {
+  t = Text { value: self.url }
+  self.out = t.value
+}
+work.url = "http://[::1]:8080/x"
+"#,
+    );
+    project.defaults.private_hosts = vec!["localhost:11434".into(), "db.example".into()];
+    project.open_written_hosts();
+    assert_eq!(
+        project.defaults.private_hosts,
+        ["localhost:11434", "db.example", "127.0.0.1:14111", "192.168.1.20:9000", "[::1]:8080", "localhost:5432", "nas.local:80"],
+        "what weft.toml lists stays first, and nothing is listed twice"
+    );
+}
+
+/// An address no setting opens warns where it is written; every other
+/// private address the program writes is open, so none of those does.
+#[test]
+fn a_metadata_address_written_in_the_program_warns() {
+    let d = validate(
+        &parse_enrich(
+            r#"
+a = HttpRequest { url: "http://169.254.169.254/latest" }
+b = HttpRequest { url: "http://metadata.google.internal/x" }
+c = HttpRequest { url: "http://localhost:3000/x" }
+d = Text { value: "169.254.169.254:80" }
+"#,
+        ),
+        stdlib(),
+    );
+    let warned: Vec<_> = d.iter().filter(|x| x.code.as_deref() == Some("never-reached-address")).collect();
+    assert_eq!(warned.iter().map(|x| (x.line, x.severity)).collect::<Vec<_>>(), [(2, Severity::Warning), (3, Severity::Warning), (5, Severity::Warning)], "{d:?}");
+    assert!(warned[0].message.contains("'a.url' names '169.254.169.254:80'"), "{}", warned[0].message);
+}
+
+/// The costs of an instance read page by page in a program: a page's
+/// `next` is what the next read's `after` takes, null included, straight
+/// or carried around a loop from an unset start.
+#[test]
+fn a_costs_page_feeds_the_next_read() {
+    let d = validate(
+        &parse_enrich(
+            r#"
+who = Text { value: "ada" }
+first = InstanceCosts { instance: "ada", limit: 200 }
+second = InstanceCosts { instance: "ada", limit: 200 }
+second.after = first.next
+
+pages = Loop(instance: String, mark?: { startedAt: Number, run: String, seq: Number, idx: Number } | Null) -> (mark: { startedAt: Number, run: String, seq: Number, idx: Number } | Null) {
+  carry: ["mark"]
+  maxIters: 50
+  page = InstanceCosts(after?: { startedAt: Number, run: String, seq: Number, idx: Number } | Null) { instance: self.instance, limit: 200 }
+  page.after = self.mark
+  self.mark = page.next
+}
+pages.instance = who.value
+"#,
+        ),
+        stdlib(),
+    );
+    let errors: Vec<_> = d.iter().filter(|x| x.severity == Severity::Error).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 // ── _retry ───────────────────────────────────────────────────────────────────
 
 const CALL: &str = "call = HttpRequest { url: \"https://example.com\", method: \"GET\"";

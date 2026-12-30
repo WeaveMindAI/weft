@@ -343,10 +343,13 @@ async fn listener_state(doors: Arc<FakeDoors>) -> ListenerState {
 }
 
 fn row_of(token: &str, url: String) -> Value {
-    let kind = SseSubscribe { url, event_name: String::new(), filters: Vec::new() };
+    let opened = weft_core::outside::HostEntry::written_private(&url).expect("the test's own server");
+    let mut spec = to_spec(SseSubscribe { url, event_name: String::new(), filters: Vec::new() });
+    // The program writes the server's address, so its build opens it.
+    spec.private_hosts = vec![opened.to_string()];
     json!({
         "token": token, "tenant_id": "tenant-a", "for_instance": null, "node_id": "events",
-        "spec_json": serde_json::to_string(&to_spec(kind)).unwrap(), "is_resume": false, "run_id": null,
+        "spec_json": serde_json::to_string(&spec).unwrap(), "is_resume": false, "run_id": null,
         "surface_kind": "internal", "mount_path": null, "mount_methods": [], "auth_kind": "none",
         "auth_config": null, "kind_state": {}, "kind_state_seq": 1, "holds": true, "serving": null
     })

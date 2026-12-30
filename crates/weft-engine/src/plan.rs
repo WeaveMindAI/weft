@@ -432,12 +432,21 @@ impl Plans {
     pub(crate) async fn project(&self, clients: &crate::context::EngineClients, definition_hash: &str) -> Result<Arc<ProjectDefinition>, LoadFailed> {
         self.projects
             .get_or_load(definition_hash.to_string(), || async {
-                clients.project.fetch_definition(self.project_id, definition_hash).await?.ok_or_else(|| {
+                let project = clients.project.fetch_definition(self.project_id, definition_hash).await?.ok_or_else(|| {
                     anyhow::Error::new(crate::contents::Gone(format!(
                         "no row in project_definition for project {} hash {definition_hash}: a run was started for a program that was never recorded",
                         self.project_id
                     )))
-                })
+                })?;
+                // The private hosts the program's `weft.toml` lets it
+                // reach (`[network] private_hosts`): this worker runs one
+                // project, so they open for the process, and stay open
+                // while it lives (a version that listed one is one the
+                // person who runs the project wrote).
+                for host in &project.defaults.private_hosts {
+                    weft_core::outside::process().allow(host).map_err(|e| anyhow::anyhow!("the program's private hosts: {e}"))?;
+                }
+                Ok(project)
             })
             .await
     }

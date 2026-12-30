@@ -1412,26 +1412,51 @@ fn baked_type_decls(catalog: &FsCatalog) -> String {
         .collect()
 }
 
-/// The recipes of the services `node_types` publish, as the JSON of a
-/// `Vec<AccessSpec>` a node-test binary bakes in. Each is resolved the
-/// way enrich resolves it for a project build
-/// ([`weft_core::access::spec::published_recipe`], against the WHOLE
-/// catalog), so a package publishing a service another package declares
-/// tests against the same recipe production holds it to, and a node
-/// publishing a service nothing declares is refused here, at emit time.
+/// The recipes of the services `node_types` publish or take a
+/// connection to, as the JSON of a `Vec<AccessSpec>` a node-test binary
+/// bakes in. A published one is resolved the way enrich resolves it for
+/// a project build ([`weft_core::access::spec::published_recipe`],
+/// against the WHOLE catalog), so a package publishing a service another
+/// package declares tests against the same recipe production holds it
+/// to, and a node publishing a service nothing declares is refused here,
+/// at emit time. A service an `Access[service]` input names is baked so
+/// the fake rig sends a node's requests through the recipe's own steps;
+/// one no node of the catalog declares is left out (the compiler says
+/// so where a program wires it).
 pub(crate) fn baked_published_services(catalog: &FsCatalog, node_types: &[String]) -> BuildResult<String> {
     use weft_core::MetadataCatalog as _;
     let mut services: BTreeMap<&str, &weft_core::AccessSpec> = BTreeMap::new();
     for node_type in node_types {
-        let Some(service) = catalog.lookup(node_type).and_then(|m| m.publishes.as_deref()) else {
-            continue;
-        };
-        let spec = weft_core::access::spec::published_recipe(catalog.all(), node_type, service)
-            .map_err(BuildError::Build)?;
-        services.insert(&spec.service, spec);
+        let Some(metadata) = catalog.lookup(node_type) else { continue };
+        if let Some(service) = metadata.publishes.as_deref() {
+            let spec = weft_core::access::spec::published_recipe(catalog.all(), node_type, service)
+                .map_err(BuildError::Build)?;
+            services.insert(&spec.service, spec);
+        }
+        let mut taken = Vec::new();
+        for input in &metadata.inputs {
+            services_of_type(&input.input_type, &mut taken);
+        }
+        for service in taken {
+            let declared = catalog.all().into_iter().find_map(|m| m.service.as_ref().filter(|spec| spec.service == service));
+            if let Some(spec) = declared {
+                services.insert(&spec.service, spec);
+            }
+        }
     }
     let specs: Vec<&weft_core::AccessSpec> = services.into_values().collect();
     serde_json::to_string(&specs).map_err(|e| BuildError::Build(format!("serialize the published services: {e}")))
+}
+
+/// The services a port's type takes a connection to: `Access[x]`, and
+/// each member of a union of them.
+fn services_of_type(ty: &weft_core::weft_type::WeftType, services: &mut Vec<String>) {
+    use weft_core::weft_type::WeftType;
+    match ty.structural() {
+        WeftType::Access(Some(service)) => services.push(service.clone()),
+        WeftType::Union(members) => members.iter().for_each(|member| services_of_type(member, services)),
+        _ => {}
+    }
 }
 
 fn write_main_rs(src_dir: &Path, catalog: &FsCatalog) -> BuildResult<()> {

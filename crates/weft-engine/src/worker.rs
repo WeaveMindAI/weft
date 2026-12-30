@@ -1263,6 +1263,9 @@ async fn run_handler(State(state): State<ServerState>, headers: HeaderMap, Path(
 pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config: WorkerConfig) -> Result<()> {
     weft_core::net::install_crypto_provider();
     weft_core::time_scale::announce();
+    // This process runs a program from here on, so the addresses it may
+    // not reach are refused before it loads one.
+    weft_core::outside::process().guard_a_program();
     // The port first: a worker that cannot have it ends here, before it
     // takes anything on.
     let listener = crate::listen::bind(config.port).await?;

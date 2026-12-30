@@ -800,7 +800,60 @@ pub struct CostFilter {
     pub since_unix: Option<u64>,
 }
 
-/// One cost record, as `ctx.costs().list()` answers it. Weft reports the
+/// The most cost records one page of `ctx.costs().list(limit)` holds:
+/// the runs listing's own bound.
+pub const MAX_COSTS_PAGE: u32 = MAX_RUNS_PAGE;
+
+/// One page of cost records. The first page also says what EVERY record
+/// the filters reach adds up to, so a program totals a month of spending
+/// in one call however many records there are.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostPage {
+    /// The page: oldest run first, each run's costs in the order it
+    /// booked them.
+    pub costs: Vec<CostRecord>,
+    /// What every record the filters reach adds up to, the ones outside
+    /// the page included. Only on the first page: a page asked for with
+    /// `after` reads its own records and adds nothing up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<CostTotals>,
+    /// Where the page after this one starts, when records are left after
+    /// it: handed back as the next call's `after`. `None` on the last
+    /// page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<CostMark>,
+}
+
+/// What a set of cost records adds up to ([`CostPage::totals`]).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostTotals {
+    /// How many records there are.
+    pub count: u64,
+    /// The sum of every measured amount among them.
+    pub usd: f64,
+    /// How many have no measured amount, so are missing from `usd`.
+    pub unpriced: u64,
+}
+
+/// The last record of a page of costs, which the next page starts after
+/// (the runs listing's `runs::PageMark`, for a record inside a run). A
+/// walk that hands each page's mark back reaches every record that was
+/// booked when it began exactly once. The order is the runs' and not the
+/// booking's, so a cost booked during the walk by a run the walk is
+/// already past is in none of its pages. Its fields are the listing's
+/// order and mean nothing else to a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CostMark {
+    pub started_at: u64,
+    pub run: uuid::Uuid,
+    pub seq: i32,
+    pub idx: i32,
+}
+
+/// One cost record, as `ctx.costs().list(limit)` answers it. Weft reports the
 /// price it measured; what anybody is billed is the program's business.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

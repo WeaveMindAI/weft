@@ -223,6 +223,12 @@ pub struct WebhookRecipe {
     /// (operator configuration), while WHICH scheme to run is a fact
     /// about the service.
     pub verify: VerifyKind,
+    /// Example pushes `verify` is held to: accepted ones and refused
+    /// ones, each with its secret and a fixed clock. Checked when the
+    /// catalog loads the recipe, so a block that would refuse the
+    /// provider's real pushes fails where it is written. Test data: never stored, never compared.
+    #[serde(default, skip_serializing)]
+    pub verify_examples: VerifyExamples,
     /// How an incoming event names what it belongs to.
     #[serde(default)]
     pub route_by: RouteBy,
@@ -234,6 +240,195 @@ pub struct WebhookRecipe {
     /// subscription expires, re-told before it lapses).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscribe: Option<SubscriptionCalls>,
+}
+
+/// The example pushes written beside a `verify` block
+/// ([`WebhookRecipe::verify_examples`]). Two recipes that differ only in
+/// their examples are the same recipe, so these always compare equal:
+/// a recipe read back from where it is stored carries none.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(transparent)]
+pub struct VerifyExamples(pub Vec<VerifyExample>);
+
+impl PartialEq for VerifyExamples {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl VerifyExamples {
+    /// Examples that could not catch a wrong block are refused: with none
+    /// accepted, a block that refuses every push passes, and a refusal
+    /// expected to say nothing is matched by any.
+    fn validate(&self, service: &str) -> Result<(), String> {
+        if !self.0.is_empty() && !self.0.iter().any(|example| example.expect == ExampleVerdict::Accepted) {
+            return Err(format!(
+                "service '{service}' has `verifyExamples` with none that ends `\"accepted\"`, so a `verify` block refusing \
+                 every real push would pass them: add the request the provider documents, with `\"expect\": \"accepted\"`"
+            ));
+        }
+        for example in &self.0 {
+            if matches!(&example.expect, ExampleVerdict::Refused(with) if with.trim().is_empty()) {
+                return Err(format!(
+                    "service '{service}': the verify example \"{}\" expects a refusal and does not say which, so any refusal \
+                     would pass it: write part of its text, like `{{ \"refused\": \"does not match\" }}`",
+                    example.name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One example push a `verify` block is held to.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifyExample {
+    /// What the example shows, for the report: "the request in Slack's
+    /// own documentation", "a body changed after signing".
+    pub name: String,
+    pub request: ExampleRequest,
+    /// What the receiving side holds for the scheme.
+    #[serde(default)]
+    pub secrets: ExampleSecrets,
+    /// The clock the push is checked at, in Unix seconds: a provider's
+    /// documented request carries a timestamp from years ago, which the
+    /// real clock would refuse as a replay.
+    pub now: i64,
+    pub expect: ExampleVerdict,
+}
+
+/// The push of a [`VerifyExample`], as the provider sends it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExampleRequest {
+    #[serde(default = "default_example_method")]
+    pub method: String,
+    /// The full address the push was sent to, for a scheme that signs
+    /// it.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// The exact body, as text.
+    #[serde(default)]
+    pub body: String,
+}
+
+fn default_example_method() -> String {
+    "POST".to_string()
+}
+
+/// What the receiver holds in a [`VerifyExample`], by the names the
+/// schemes reserve.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExampleSecrets {
+    /// `hmac`: the shared secret, as the provider shows it.
+    #[serde(default)]
+    pub signing_secret: Option<String>,
+    /// `signature`: the public key.
+    #[serde(default)]
+    pub public_key: Option<String>,
+    /// `token_echo`: the token weft minted when it subscribed.
+    #[serde(default)]
+    pub subscription_token: Option<String>,
+    /// `oidc`: the audience the token must name.
+    #[serde(default)]
+    pub audience: Option<String>,
+    /// `oidc`: the identity the token must be issued to.
+    #[serde(default)]
+    pub push_email: Option<String>,
+    /// `oidc`: the key set the issuer would publish at `jwksUrl` (a
+    /// JWKS document), so the example needs no network.
+    #[serde(default)]
+    pub jwks: Option<Value>,
+}
+
+/// What a [`VerifyExample`] must end as.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExampleVerdict {
+    /// The push verifies.
+    Accepted,
+    /// The push is refused, and the refusal's text contains this (`"does
+    /// not match"`, `"outside the replay window"`).
+    Refused(String),
+}
+
+/// How one [`VerifyExample`] ended, against what it expects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExampleOutcome {
+    pub name: String,
+    /// `Err`: what happened instead of what the example expects.
+    pub result: Result<(), String>,
+}
+
+impl ExampleOutcome {
+    /// `ended` (how the scheme ruled on the push) held to what
+    /// `example` expects.
+    pub fn of(example: &VerifyExample, ended: Result<(), String>) -> Self {
+        let result = match (&example.expect, ended) {
+            (ExampleVerdict::Accepted, Ok(())) => Ok(()),
+            (ExampleVerdict::Accepted, Err(why)) => Err(format!("expected to be accepted, and was refused: {why}")),
+            (ExampleVerdict::Refused(with), Err(why)) if why.contains(with.as_str()) => Ok(()),
+            (ExampleVerdict::Refused(with), Err(why)) => {
+                Err(format!("expected a refusal saying \"{with}\", and was refused with: {why}"))
+            }
+            (ExampleVerdict::Refused(with), Ok(())) => {
+                Err(format!("expected a refusal saying \"{with}\", and was accepted"))
+            }
+        };
+        Self { name: example.name.clone(), result }
+    }
+}
+
+impl WebhookRecipe {
+    /// Run every example whose scheme needs nothing but the request and
+    /// the secret (`hmac`, `signature`, `token_echo`), as the receiving
+    /// side runs a real push: `None` for an `oidc` recipe, whose check
+    /// needs a token library this crate does not link (the catalog runs
+    /// those).
+    #[cfg(feature = "runtime")]
+    pub fn run_verify_examples(&self) -> Option<Vec<ExampleOutcome>> {
+        use super::verify::{verify_push, PushParts, VerifySecrets};
+        if super::verify::needs_issuer_keys(&self.verify) {
+            return None;
+        }
+        let outcomes = self.verify_examples.0.iter().map(|example| {
+            let headers: Vec<(String, String)> = example.request.headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let push = PushParts {
+                body: example.request.body.as_bytes(),
+                headers: &headers,
+                url: example.request.url.as_deref(),
+                method: &example.request.method,
+            };
+            let ended = (|| {
+                // A token echo reads the token off the push where the
+                // recipe says it rides, as the receiver does.
+                let presented_token = match &self.verify {
+                    VerifyKind::TokenEcho => {
+                        let body = serde_json::from_slice(push.body).unwrap_or(Value::Null);
+                        read_path(&body, &headers, self.token_path.as_deref().unwrap_or_default())
+                            .map_err(|e| e.to_string())?
+                            .as_ref()
+                            .map(predicate::display_of)
+                    }
+                    _ => None,
+                };
+                let secrets = VerifySecrets {
+                    signing_secret: example.secrets.signing_secret.clone(),
+                    public_key: example.secrets.public_key.clone(),
+                    minted_token: example.secrets.subscription_token.clone(),
+                    presented_token,
+                    ..Default::default()
+                };
+                verify_push(&self.verify, &push, &secrets, example.now).map(|_| ()).map_err(|e| e.to_string())
+            })();
+            ExampleOutcome::of(example, ended)
+        });
+        Some(outcomes.collect())
+    }
 }
 
 /// The address-proving exchange, in the three shapes providers use.
@@ -1193,8 +1388,9 @@ pub struct ResolvedEventSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<i64>,
     /// The instance that connected it; `None` when the connection is the
-    /// owner's. Whoever calls through it calls for them
-    /// (`crate::outside::services::on_behalf_of`).
+    /// owner's, or one the program's own infra published. Only an address
+    /// the owner typed may be a private one
+    /// (`super::client::TypedBy::of_connected`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connected_by: Option<crate::instance::InstanceId>,
 }
@@ -1401,6 +1597,7 @@ impl WebhookRecipe {
         // The scheme parameters are data; hold them to their shape
         // here, where the recipe's author is watching.
         self.verify.validate(service, VerifySide::Push)?;
+        self.verify_examples.validate(service)?;
         if let Some(calls) = &self.subscribe {
             calls.subscribe.validate("events.webhook.subscribe")?;
             if let Some(unsub) = &calls.unsubscribe {
@@ -1993,6 +2190,31 @@ mod tests {
             "timestamp": { "in": "header:X-Ts" }, "concat": "{header:x-ts}.{body}"
         }))
         .expect("signing the timestamp's own header signs it");
+    }
+
+    /// Examples that could not catch a wrong block are refused: none
+    /// accepted, or a refusal that does not say which.
+    #[test]
+    fn verify_examples_that_prove_nothing_are_refused() {
+        let with = |examples: serde_json::Value| -> Result<(), String> {
+            let spec: EventsSpec = serde_json::from_value(json!({
+                "fields": { "kind": "kind" },
+                "account": { "value": "user", "path": "account" },
+                "webhook": {
+                    "verify": { "kind": "hmac", "signature": { "in": "header:X-Sig" }, "concat": "{body}" },
+                    "verifyExamples": examples
+                }
+            }))
+            .map_err(|e| e.to_string())?;
+            spec.validate("svc")
+        };
+        let ending = |expect: serde_json::Value| json!({ "name": "one", "request": { "body": "{}" }, "now": 1, "expect": expect });
+        let accepted = ending(json!("accepted"));
+        with(json!([accepted, ending(json!({ "refused": "does not match" }))])).expect("one of each");
+        let err = with(json!([ending(json!({ "refused": "does not match" }))])).unwrap_err();
+        assert!(err.contains("refusing") && err.contains("\"expect\": \"accepted\""), "{err}");
+        let err = with(json!([accepted, ending(json!({ "refused": " " }))])).unwrap_err();
+        assert!(err.contains("does not say which"), "{err}");
     }
 
     /// A scheme that signs only fields of the body (Mailgun's

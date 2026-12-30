@@ -63,7 +63,7 @@ keep the file private.
 |---|---|
 | `label` | Unique within the service |
 | `covers` | Exactly the permissions this app asks for, by their ids from the service's catalogue |
-| `authUrl`, `tokenUrl` | The provider addresses this app signs in against, copied from the recipe |
+| `authUrl`, `tokenUrl` | The provider addresses this app signs in against, copied from the recipe. If the recipe's address holds a placeholder (`.../{tenant}/oauth2/v2.0/token`), write it out whole for this app (`.../3f2c.../oauth2/v2.0/token`): weft fills the recipe's address with this app's values and compares the result with what you wrote here |
 | `origins` | Only if the recipe's own token calls run on another host than `tokenUrl`. Each entry is a bare origin, a scheme and a host with nothing after them, like `https://graph.instagram.com` |
 | `client_id`, `client_secret` | From the provider. `client_secret` is absent for a public PKCE app |
 | `events` | Only if this app receives pushes. Whatever the recipe verifies them with: `signingSecret` (Slack), `publicKey` (Discord, SendGrid), or for a signed identity token, `audience` and `pushEmail` |

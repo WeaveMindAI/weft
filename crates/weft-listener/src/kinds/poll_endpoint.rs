@@ -401,7 +401,7 @@ async fn poll_once(
         // so: the poll gives up until it is registered again. Any other
         // failure to resolve it is a failed poll, counted like the
         // endpoint's own.
-        let client = match crate::listener_access::client_for(access, &spec.written_hosts, url, ctx).await {
+        let client = match crate::listener_access::client_for(access, ctx).await {
             Ok((c, _)) => c,
             Err(e) if crate::listener_access::answered_for_good(&e) => return Err(super::for_good(e)),
             Err(e) => break 'poll failed("connection resolve failed", format!("{e:#}")),

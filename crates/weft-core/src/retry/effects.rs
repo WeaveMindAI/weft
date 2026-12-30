@@ -588,7 +588,13 @@ fn answered(resp: reqwest::Response, effects: &Arc<Effects>, begun: Option<Begun
 }
 
 fn with_watch(client: reqwest_middleware::ClientWithMiddleware, watch: Watch) -> reqwest_middleware::ClientWithMiddleware {
-    reqwest_middleware::ClientBuilder::from_client(client).with(watch).build()
+    crate::access::client::right_before_the_send(client, Arc::new(watch))
+}
+
+/// The layer that marks a call in the try whose body makes it, for a
+/// client with none ([`watch_whoever_calls`] names the service).
+pub(crate) fn marks_whoever_calls() -> Arc<dyn reqwest_middleware::Middleware> {
+    Arc::new(Watch { effects: None, service: None })
 }
 
 /// `client` with what it does marked in `effects`. The layer sits last,

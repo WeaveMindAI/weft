@@ -268,7 +268,7 @@ fn end_unowned(g: &mut FakeState, run_id: RunId, cause: &weft_core::run::CancelC
     note(row, &writes);
     let (tenant_id, project_id) = (row.tenant_id.clone(), row.project_id);
     let owed = weft_journal::OwedCalls::of_record(&record);
-    g.cancel_calls.extend(crate::api::run::owed_call_requests(run_id, owed, &tenant_id, project_id));
+    g.cancel_calls.extend(crate::api::run::owed_call_requests(run_id, owed, &tenant_id, project_id, &[]));
     g.events.extend(writes);
     Ok(())
 }

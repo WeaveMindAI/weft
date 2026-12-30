@@ -3,7 +3,7 @@
 
 use futures::future::BoxFuture;
 use weft_core::instance::InstanceId;
-use weft_core::program::{CostFilter, CostRecord, PaidBy};
+use weft_core::program::{CostFilter, CostPage, CostRecord, CostTotals, PaidBy};
 use weft_core::project::ProjectDefinition;
 use weft_core::{CredentialOwner, RunId};
 use weft_journal::costs::Cost;
@@ -127,16 +127,35 @@ async fn insert_columns_in(db: &impl Client, columns: &CostColumns<'_, RunId>) -
     Ok(())
 }
 
-/// The costs of `project_id`'s runs that `filter` reaches, in the order
-/// the runs started and, within one, in its record's: each one's node
-/// spelled through `project` (the address a person writes, as a filter
-/// names it), or its id when the project has no program.
+/// The costs [`list`] reads from: every one the filter reaches.
+const MATCHED: &str = "SELECT c.run_id, c.instance_id, c.node_id, c.call_path, c.service, c.model, c.amount_usd, c.paid_by, \
+            c.paid_by_instance, c.at_unix, r.started_at, c.seq, c.idx \
+     FROM run_cost c JOIN run r ON r.run_id = c.run_id \
+     WHERE c.project_id = $1 \
+       AND ($2::text IS NULL OR c.instance_id = $2) \
+       AND ($3::uuid IS NULL OR c.run_id = $3) \
+       AND ($4::bigint IS NULL OR c.at_unix >= $4) \
+       AND ($5::text IS NULL OR c.service = $5) \
+       AND ($6::text IS NULL OR c.paid_by = $6) \
+       AND ($7::text IS NULL OR c.node_id = $7) \
+       AND ($8::text[] IS NULL OR c.call_path = $8)";
+
+/// One page of the costs of `project_id`'s runs that `filter` reaches
+/// (the first `limit` of them, or the `limit` after the record `after`
+/// marks), in the order the runs started and, within one, in its
+/// record's: each one's node spelled through `project` (the address a
+/// person writes, as a filter names it), or its id when the project has
+/// no program. The first page carries what every cost the filter reaches
+/// adds up to, read by the same statement; a later one does not add them
+/// up again.
 pub async fn list(
     db: &impl Client,
     project_id: uuid::Uuid,
     project: Option<&ProjectDefinition>,
     filter: &CostFilter,
-) -> anyhow::Result<Vec<CostRecord>> {
+    limit: u32,
+    after: Option<&weft_core::program::CostMark>,
+) -> anyhow::Result<CostPage> {
     // A node is named by its address; its rows keep its id and the call
     // path it ran under, which the address resolves to. With no program
     // to resolve it against, the address is the id itself.
@@ -147,34 +166,63 @@ pub async fn list(
         }
         None => (spelled.to_string(), None),
     });
-    let rows: Vec<Listed> = db
-        .all(
-            "SELECT c.run_id, c.instance_id, c.node_id, c.call_path, c.service, c.model, c.amount_usd, c.paid_by, \
-                    c.paid_by_instance, c.at_unix \
-             FROM run_cost c JOIN run r ON r.run_id = c.run_id \
-             WHERE c.project_id = $1 \
-               AND ($2::text IS NULL OR c.instance_id = $2) \
-               AND ($3::uuid IS NULL OR c.run_id = $3) \
-               AND ($4::bigint IS NULL OR c.at_unix >= $4) \
-               AND ($5::text IS NULL OR c.service = $5) \
-               AND ($6::text IS NULL OR c.paid_by = $6) \
-               AND ($7::text IS NULL OR c.node_id = $7) \
-               AND ($8::text[] IS NULL OR c.call_path = $8) \
-             ORDER BY r.started_at, c.run_id, c.seq, c.idx",
-            &[
-                &project_id,
-                &filter.instance.as_ref().map(InstanceId::as_str),
-                &filter.run,
-                &filter.since_unix.map(|since| since as i64),
-                &filter.service,
-                &filter.paid_by.as_ref().map(PaidBy::as_str),
-                &node.as_ref().map(|(id, _)| id.as_str()),
-                &node.as_ref().and_then(|(_, call_path)| call_path.as_ref()),
-            ],
-        )
-        .await?;
+    let instance = filter.instance.as_ref().map(InstanceId::as_str);
+    let since = filter.since_unix.map(|since| since as i64);
+    let paid_by = filter.paid_by.as_ref().map(PaidBy::as_str);
+    let node_id = node.as_ref().map(|(id, _)| id.as_str());
+    let call_path = node.as_ref().and_then(|(_, call_path)| call_path.as_ref());
+    // One more than the page, which says whether records are left after it.
+    let reads = i64::from(limit) + 1;
+    let filters: [db::Param<'_>; 9] =
+        [&project_id, &instance, &filter.run, &since, &filter.service, &paid_by, &node_id, &call_path, &reads];
+    let (totals, mut listed): (Option<CostTotals>, Vec<Listed>) = match after {
+        // The totals are one row, and the page hangs off it, so an empty
+        // page still answers them (one row, with no cost).
+        None => {
+            let rows: Vec<Paged> = db
+                .all(
+                    &format!(
+                        "WITH matched AS ({MATCHED}), totals AS ( \
+                           SELECT count(*) AS count, coalesce(sum(amount_usd), 0)::float8 AS usd, \
+                                  count(*) FILTER (WHERE amount_usd IS NULL) AS unpriced \
+                           FROM matched \
+                         ), page AS (SELECT * FROM matched ORDER BY started_at, run_id, seq, idx LIMIT $9) \
+                         SELECT t.count, t.usd, t.unpriced, p.* FROM totals t LEFT JOIN page p ON true \
+                         ORDER BY p.started_at, p.run_id, p.seq, p.idx"
+                    ),
+                    &filters,
+                )
+                .await?;
+            let totals = rows.first().map(|row| row.totals).ok_or_else(|| anyhow::anyhow!("the costs query answered no totals row"))?;
+            (Some(totals), rows.into_iter().filter_map(|row| row.cost).collect())
+        }
+        Some(mark) => {
+            let started_at = mark.started_at as i64;
+            let place: [db::Param<'_>; 4] = [&started_at, &mark.run, &mark.seq, &mark.idx];
+            let rows = db
+                .all(
+                    &format!(
+                        "SELECT * FROM ({MATCHED}) matched \
+                         WHERE (started_at, run_id, seq, idx) > ($10::bigint, $11::uuid, $12::int, $13::int) \
+                         ORDER BY started_at, run_id, seq, idx LIMIT $9"
+                    ),
+                    &[&filters[..], &place[..]].concat(),
+                )
+                .await?;
+            (None, rows)
+        }
+    };
     let graph = project.map(weft_core::project::graph::ProjectGraph::new);
-    rows.into_iter()
+    let more = listed.len() > limit as usize;
+    listed.truncate(limit as usize);
+    let next = listed.last().filter(|_| more).map(|last| weft_core::program::CostMark {
+        started_at: last.started_at as u64,
+        run: last.run_id,
+        seq: last.seq,
+        idx: last.idx,
+    });
+    let costs = listed
+        .into_iter()
         .map(|row| {
             let paid_by = row.paid_by()?;
             let node = match &graph {
@@ -192,10 +240,34 @@ pub async fn list(
                 at_unix: row.at_unix as u64,
             })
         })
-        .collect()
+        .collect::<anyhow::Result<Vec<CostRecord>>>()?;
+    Ok(CostPage { costs, totals, next })
 }
 
-/// One row of [`list`]'s query.
+/// One row of [`list`]'s first page: the totals, which every row repeats, and
+/// one cost of the page (none on the single row of an empty page).
+struct Paged {
+    totals: CostTotals,
+    cost: Option<Listed>,
+}
+
+impl FromRow for Paged {
+    fn from_row(row: Row) -> db::Result<Self> {
+        let totals = CostTotals {
+            count: row.try_get::<_, i64>("count")? as u64,
+            usd: row.try_get("usd")?,
+            unpriced: row.try_get::<_, i64>("unpriced")? as u64,
+        };
+        let listed: Option<RunId> = row.try_get("run_id")?;
+        let cost = match listed {
+            Some(_) => Some(Listed::from_row(row)?),
+            None => None,
+        };
+        Ok(Self { totals, cost })
+    }
+}
+
+/// One cost of [`list`]'s page.
 struct Listed {
     run_id: RunId,
     instance_id: Option<String>,
@@ -207,6 +279,10 @@ struct Listed {
     paid_by: String,
     paid_by_instance: Option<String>,
     at_unix: i64,
+    /// Where it stands in the listing's order, for the page's mark.
+    started_at: i64,
+    seq: i32,
+    idx: i32,
 }
 
 impl Listed {
@@ -236,6 +312,9 @@ impl FromRow for Listed {
             paid_by: row.try_get("paid_by")?,
             paid_by_instance: row.try_get("paid_by_instance")?,
             at_unix: row.try_get("at_unix")?,
+            started_at: row.try_get("started_at")?,
+            seq: row.try_get("seq")?,
+            idx: row.try_get("idx")?,
         })
     }
 }

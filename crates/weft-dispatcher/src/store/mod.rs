@@ -689,6 +689,26 @@ pub struct FreshPlace {
 }
 
 
+/// Version 3 of a signal's spec gives a wait the private addresses it
+/// names (`weft_core::primitive::SIGNAL_SPEC_UPGRADES`). A trigger is
+/// registered again on the new weft, which reads them off its program, so
+/// its row is only labelled: the step never sees it. Whose wait it is only
+/// its row says, so an instance's, sent as a connection, that noted no host
+/// of its author's gets that said in its spec (`"writtenHosts":[]`), which
+/// the step reads. Added as text: a spec may hold what JSONB refuses.
+pub const SIGNAL_SPEC_FILLS: &[weft_task_store::documents::Fill] = &[
+    weft_task_store::documents::Fill {
+        from: 2,
+        sql: "UPDATE signal SET spec_json_version = 3 WHERE spec_json_version = 2 AND NOT is_resume",
+    },
+    weft_task_store::documents::Fill {
+        from: 2,
+        sql: r#"UPDATE signal SET spec_json = '{"writtenHosts":[],' || substr(ltrim(spec_json), 2)
+                WHERE spec_json_version = 2 AND is_resume AND instance_id IS NOT NULL
+                  AND spec_json::json -> 'access' IS NOT NULL AND spec_json::json -> 'writtenHosts' IS NULL"#,
+    },
+];
+
 impl SignalRegistration {
     /// The signal's spec, read off `spec_json`.
     pub fn spec(&self) -> anyhow::Result<weft_core::primitive::SignalSpec> {
@@ -711,7 +731,7 @@ impl SignalRegistration {
                 .map(|instance| weft_core::instance::InstanceScope { project_id: self.project_id, instance }),
             call,
             access: spec.access,
-            written_hosts: spec.written_hosts,
+            private_hosts: spec.private_hosts,
         }))
     }
 
@@ -1545,14 +1565,14 @@ mod cancel_call_tests {
     use super::SignalRegistration;
 
     /// The last call of a cancelled wait goes to the listener with the
-    /// connection it signs in through and the hosts the author wrote, as
+    /// connection it signs in through and the private hosts it may reach, as
     /// the wait's row kept them.
     #[test]
     fn a_waits_last_call_carries_what_its_row_kept() {
         let mut spec = weft_core::primitive::SignalSpec::of_kind("poll_endpoint", serde_json::json!({}));
         spec.access = Some(weft_core::primitive::AccessRef { id: "a1".into(), service: "jobs".into(), required_values: Vec::new() });
         spec.on_cancel = Some(weft_core::signal::CancelCall::delete("http://10.0.0.5:8080/jobs/1".to_string()));
-        spec.written_hosts = vec![weft_core::outside::HostEntry::parse("10.0.0.5:8080").unwrap()];
+        spec.private_hosts = vec!["10.0.0.5:8080".into()];
         let wait = SignalRegistration {
             instance: Some("user-42".parse().unwrap()),
             activation_trigger: None,
@@ -1583,7 +1603,7 @@ mod cancel_call_tests {
             generation: 0,
         };
         let call = wait.cancel_call().unwrap().expect("the wait carries a last call");
-        assert_eq!(call.written_hosts, spec.written_hosts);
+        assert_eq!(call.private_hosts, spec.private_hosts);
         assert_eq!(call.access, spec.access);
         assert_eq!(call.for_instance.map(|scope| scope.instance), wait.instance);
     }

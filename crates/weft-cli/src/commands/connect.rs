@@ -2239,7 +2239,21 @@ pub(crate) fn collect_field_values(
                     .as_deref()
                     .map(|p| format!(" [{p}]"))
                     .unwrap_or_default();
-                let text = format!("{label}{placeholder}{suffix}: ");
+                // A choice lists what it takes, numbered; the answer is
+                // a number, a label or the value itself.
+                let choices: String = f
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, option)| match &option.label {
+                        Some(shown) => format!("\n  {}. {shown} ({})", i + 1, option.value),
+                        None => format!("\n  {}. {}", i + 1, option.value),
+                    })
+                    .collect();
+                let text = match choices.is_empty() {
+                    true => format!("{label}{placeholder}{suffix}: "),
+                    false => format!("{label}{suffix}, one of:{choices}\nYour choice: "),
+                };
                 let typed = if f.secret {
                     secret_line(&text)?
                 } else {
@@ -2262,6 +2276,19 @@ pub(crate) fn collect_field_values(
             }
             bail!("'{label}' cannot be empty");
         }
+        // A choice is settled here, so a wrong one is named before
+        // anything is sent: a number or a label typed at the prompt
+        // becomes the value it stands for, and a `--set` holds the value
+        // itself.
+        let value = match f.options.is_empty() {
+            true => value,
+            false => {
+                let chosen = if supplied_by_flag { None } else { f.choice_for(&value) };
+                let value = chosen.map(str::to_string).unwrap_or(value);
+                f.check_choice(&value).map_err(|why| anyhow::anyhow!("{why}"))?;
+                value
+            }
+        };
         out.insert(f.name.clone(), value);
     }
     Ok(out)
@@ -2297,6 +2324,7 @@ mod tests {
             optional,
             secret,
             placeholder: None,
+            options: Vec::new(),
         }
     }
 

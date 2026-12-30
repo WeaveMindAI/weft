@@ -794,45 +794,34 @@ async fn verify_identity_token(
     issuers: &[String],
     jwks_url: &str,
 ) -> Result<IdentityClaims, VerifyError> {
-    let mut validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
-    validation.set_audience(audiences);
-    validation.set_issuer(issuers);
-    decode_jwt(token, &validation, jwks_url, None).await
+    decode_jwt(token, issuers, audiences, jwks_url, None).await
 }
 
-/// Decode and verify one JWT against the keys published at `jwks_url`
-/// (the key named by the token's `kid`), under `validation`. The one
-/// signature-plus-keys step both the push path (`verify_identity_token`)
-/// and the caller path (`caller_auth`) share; what each demands of the
-/// claims is theirs. `connected_by` is the instance whose connection names
-/// the address, `None` when the owner's does.
+/// Decode and verify one identity token against the keys published at
+/// `jwks_url` (`weft_jwt::decode_identity`). The one signature-plus-keys
+/// step both the push path (`verify_identity_token`) and the caller path
+/// (`caller_auth`) share; what each demands of the claims beyond the
+/// issuer, the audience and the expiry is theirs. `connected_by` is the
+/// instance whose connection names the address, `None` when the owner's
+/// does.
 pub(crate) async fn decode_jwt<T: serde::de::DeserializeOwned>(
     token: &str,
-    validation: &weft_jwt::Validation,
+    issuers: &[impl ToString],
+    audiences: &[impl ToString],
     jwks_url: &str,
     connected_by: Option<&InstanceId>,
 ) -> Result<T, VerifyError> {
     // Checked here, on the address about to be fetched: a gated route's
     // comes off its connection's stored values, unknown until now.
     check_jwks_url(jwks_url).map_err(VerifyError::UnusableKeyAddress)?;
-    let header = weft_jwt::decode_header(token)
-        .map_err(|e| VerifyError::BadIdentityToken(format!("unreadable header: {e}")))?;
-    let kid = header
-        .kid
-        .ok_or_else(|| VerifyError::BadIdentityToken("no key id".into()))?;
+    let refused = |why: weft_jwt::KeySetRefusal| VerifyError::BadIdentityToken(why.to_string());
+    let kid = weft_jwt::key_id(token).map_err(refused)?;
     let keys_of = if connected_by.is_some() { &VISITORS_JWKS } else { &OWNERS_JWKS };
     let jwks = keys_of
         .keys(jwks_url, &kid)
         .await
         .map_err(|why| VerifyError::BadIdentityToken(format!("key fetch failed: {why}")))?;
-    let jwk = jwks
-        .find(&kid)
-        .ok_or_else(|| VerifyError::BadIdentityToken("unknown signing key".into()))?;
-    let key = weft_jwt::DecodingKey::from_jwk(jwk)
-        .map_err(|e| VerifyError::BadIdentityToken(format!("unusable key: {e}")))?;
-    let data = weft_jwt::decode::<T>(token, &key, validation)
-        .map_err(|e| VerifyError::BadIdentityToken(format!("{e}")))?;
-    Ok(data.claims)
+    weft_jwt::decode_identity(token, &jwks, issuers, audiences, weft_jwt::unix_now()).map_err(refused)
 }
 
 #[cfg(test)]
@@ -982,10 +971,9 @@ mod tests {
         let url = format!("https://{}/jwks.json", closed.local_addr().unwrap());
         // Unsigned: only its header is read before the keys are fetched.
         let token = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.e30.AA";
-        let validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
         let instance: InstanceId = "user-42".parse().unwrap();
         for (connected_by, refused) in [(Some(&instance), true), (None, false), (Some(&instance), true)] {
-            let why = decode_jwt::<Value>(token, &validation, &url, connected_by).await.unwrap_err().to_string();
+            let why = decode_jwt::<Value>(token, &["i"], &["a"], &url, connected_by).await.unwrap_err().to_string();
             assert!(why.contains("key fetch failed"), "{why}");
             assert_eq!(why.contains("weft did not call"), refused, "{why}");
         }
@@ -996,8 +984,7 @@ mod tests {
     /// to be fetched, before anything of the token is read.
     #[tokio::test]
     async fn an_http_key_address_is_refused_before_any_fetch() {
-        let validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
-        let err = decode_jwt::<Value>("not.a.token", &validation, "http://issuer.example/jwks.json", None).await.unwrap_err();
+        let err = decode_jwt::<Value>("not.a.token", &["https://issuer.example"], &["a"], "http://issuer.example/jwks.json", None).await.unwrap_err();
         assert!(matches!(err, VerifyError::UnusableKeyAddress(_)), "{err}");
     }
 

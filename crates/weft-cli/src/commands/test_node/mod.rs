@@ -183,6 +183,9 @@ pub async fn run(ctx: Ctx, args: TestNodeArgs) -> Result<()> {
     // Packages whose binary could not be run at all (not a failing
     // test: a broken invocation), each with why.
     let mut broken: Vec<(String, anyhow::Error)> = Vec::new();
+    if local.contains(&TestTier::Basic) {
+        reports.extend(verify_example_reports(&catalog, &targets, args.test.as_deref()));
+    }
     if !local.is_empty() {
         // Every package compiles before any test runs: nothing to run
         // until the code builds, and cargo's own diagnostics have
@@ -532,6 +535,41 @@ fn resolve_targets(catalog: &FsCatalog, targets: &[String]) -> Result<Vec<Target
     Ok(resolved)
 }
 
+/// The example pushes written beside each `verify` block of the targeted
+/// access nodes (`verifyExamples` in a push recipe), each as one passed
+/// basic test named `verify <topic>: <example>`. The catalog runs them
+/// all as it loads a node and refuses the node when one does not end as
+/// it expects, so a node that is here passed every one of its own.
+fn verify_example_reports(catalog: &FsCatalog, targets: &[TargetPackage], test_filter: Option<&str>) -> Vec<PackageReport> {
+    let mut reports = Vec::new();
+    for target in targets {
+        let Some(package) = catalog.package_named(&target.name) else { continue };
+        for entry in package.node_types.iter().filter(|node| target.tests_node(node)).filter_map(|node| catalog.entry(node)) {
+            let Some(spec) = &entry.metadata.service else { continue };
+            for (topic, events) in &spec.events {
+                for example in events.webhook.iter().flat_map(|webhook| &webhook.verify_examples.0) {
+                    let test = format!("verify {topic}: {}", example.name);
+                    if test_filter.is_some_and(|only| only != test) {
+                        continue;
+                    }
+                    reports.push(PackageReport {
+                        package: target.name.clone(),
+                        report: TestReport {
+                            node: entry.node_type.clone(),
+                            test,
+                            tier: TestTier::Basic,
+                            passed: true,
+                            error: None,
+                            run_ids: Vec::new(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+    reports
+}
+
 /// What every package's local run shares: the test filter, the tiers,
 /// and the concurrency cap.
 struct LocalRun<'a> {
@@ -714,9 +752,14 @@ fn cached_listings(
 ) -> Result<BTreeMap<String, Vec<NodeTestsListing>>> {
     #[derive(serde::Serialize, serde::Deserialize)]
     struct StoredListing {
+        /// The listing's own shape: an entry written before a live test
+        /// could name several services has none, does not read, and is
+        /// rebuilt.
+        shape: u32,
         hash: String,
         nodes: Vec<NodeTestsListing>,
     }
+    const SHAPE: u32 = 2;
     let mut listings = BTreeMap::new();
     // (package, its hash, where its listing is stored) for every
     // package whose stored listing is missing or stale.
@@ -736,7 +779,7 @@ fn cached_listings(
         let stored = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<StoredListing>(&bytes).ok())
-            .filter(|stored| stored.hash == hash);
+            .filter(|stored| stored.shape == SHAPE && stored.hash == hash);
         match stored {
             Some(stored) => {
                 listings.insert(target.name.clone(), stored.nodes);
@@ -758,7 +801,7 @@ fn cached_listings(
         std::fs::create_dir_all(path.parent().expect("the listings path has a parent"))?;
         std::fs::write(
             &path,
-            serde_json::to_vec(&StoredListing { hash, nodes: nodes.clone() })
+            serde_json::to_vec(&StoredListing { shape: SHAPE, hash, nodes: nodes.clone() })
                 .expect("a listing serializes"),
         )?;
         listings.insert(package, nodes);
@@ -860,7 +903,8 @@ struct LiveRun {
     package: String,
     node: String,
     test: String,
-    service: String,
+    /// The services the test declares: none to several.
+    services: Vec<String>,
 }
 
 async fn run_live(
@@ -894,9 +938,7 @@ async fn run_live(
                 if args.test.as_deref().is_some_and(|f| f != t.name) {
                     continue;
                 }
-                let service = t.service.clone().with_context(|| {
-                    format!("live test {}/{} declares no service", node.node_type, t.name)
-                })?;
+                let services = t.services.clone();
                 for fixture in &t.fixtures {
                     if !fixture.required {
                         continue;
@@ -915,7 +957,7 @@ async fn run_live(
                     package: target.name.clone(),
                     node: node.node_type.clone(),
                     test: t.name.clone(),
-                    service,
+                    services,
                 });
             }
         }
@@ -960,7 +1002,7 @@ async fn run_live(
         NeedsEphemeral,
     }
     let services: std::collections::BTreeSet<String> =
-        runs.iter().map(|r| r.service.clone()).collect();
+        runs.iter().flat_map(|r| r.services.iter().cloned()).collect();
     for k in &args.key {
         if !services.contains(k) {
             bail!(
@@ -1460,9 +1502,16 @@ async fn run_live_tests(
                 let image = servers.get(&run.package).cloned().with_context(|| {
                     format!("no test server resolved for package '{}'", run.package)
                 });
-                let connection = connections.get(&run.service).cloned().with_context(|| {
-                    format!("no connection resolved for service '{}'", run.service)
-                });
+                let connection: Result<BTreeMap<String, String>> = run
+                    .services
+                    .iter()
+                    .map(|service| {
+                        let id = connections
+                            .get(service)
+                            .with_context(|| format!("no connection resolved for service '{service}'"))?;
+                        Ok((service.clone(), id.to_string()))
+                    })
+                    .collect();
                 let client = &client;
                 let progress = &progress;
                 async move {
@@ -1506,7 +1555,7 @@ async fn run_one_live_test(
     project_id: &str,
     run: &LiveRun,
     image: &str,
-    connection: uuid::Uuid,
+    connections: BTreeMap<String, String>,
     fixtures: &BTreeMap<String, String>,
     progress: &LiveProgress,
 ) -> Result<TestReport> {
@@ -1518,7 +1567,7 @@ async fn run_one_live_test(
                 image_ref: image.to_string(),
                 node: run.node.clone(),
                 test: run.test.clone(),
-                live_connection: Some(connection.to_string()),
+                live_connections: Some(connections),
                 fixtures: fixtures.clone(),
             })?,
         )

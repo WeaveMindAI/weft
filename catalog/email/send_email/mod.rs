@@ -38,19 +38,26 @@ impl Node for SendEmailNode {
     }
 
     async fn run(&self, ctx: RunContext) -> WeftResult<()> {
-        send(ctx, |host, port| async move { open(&host, port).await }).await
+        let account: Access = ctx.inputs.get("account")?;
+        let conn = ctx.open(&account).await?;
+        send(ctx, &conn, |host, port| {
+            let conn = &conn;
+            // The connection checks where its server is before lettre
+            // dials it, so lettre is handed the checked addresses.
+            async move { open(&conn.addresses(&host, port).await?, &host, port).await.map_err(WeftError::NodeFailed) }
+        })
+        .await
     }
 }
 
-/// The run: build the mail and hand it over once, on a connection borrowed
-/// from the worker's pool for the mailbox, opened by `dial` (given the
-/// server's host and port) when none is idle.
-pub async fn send<D, F>(ctx: RunContext, dial: D) -> WeftResult<()>
+/// The run: build the mail and hand it over once, as the mailbox `conn`
+/// stores, on a connection borrowed from the worker's pool for it, opened by
+/// `dial` (given the server's host and port) when none is idle.
+pub async fn send<D, F>(ctx: RunContext, conn: &weft::access::OpenedConnection, dial: D) -> WeftResult<()>
 where
     D: Fn(String, u16) -> F + Send + Sync,
-    F: std::future::Future<Output = Result<AsyncSmtpConnection, String>> + Send,
+    F: std::future::Future<Output = WeftResult<AsyncSmtpConnection>> + Send,
 {
-    let account: Access = ctx.inputs.get("account")?;
     let to = weft::comma_list(ctx.inputs.list::<String>("to")?);
     let subject: String = ctx.inputs.get("subject")?;
     let body: String = ctx.inputs.get("body")?;
@@ -58,8 +65,7 @@ where
     let bcc = weft::comma_list(ctx.inputs.list::<String>("bcc")?);
     let reply_to: Option<String> = ctx.inputs.opt("replyToMessageId")?;
 
-    let conn = ctx.open(&account).await?;
-    let server = super::mailbox::smtp(&conn)?;
+    let server = super::mailbox::smtp(conn)?;
 
     let mut builder = Message::builder()
         .from(mailbox(&server.sender, "the connection's send-as address")?)
@@ -151,17 +157,17 @@ pub struct SignedIn {
 async fn borrow<D, F>(ctx: &RunContext, server: &Smtp, dial: &D) -> WeftResult<weft::shared::pool::Lease<SignedIn>>
 where
     D: Fn(String, u16) -> F + Send + Sync,
-    F: std::future::Future<Output = Result<AsyncSmtpConnection, String>> + Send,
+    F: std::future::Future<Output = WeftResult<AsyncSmtpConnection>> + Send,
 {
     let mailbox = format!("smtp:{}:{}:{}", server.host, server.port, server.user);
     ctx.pool(mailbox.as_str(), |()| async move {
         let signing_in = async {
             let mut connection = dial(server.host.clone(), server.port).await?;
             let credentials = Credentials::new(server.user.clone(), server.password.clone());
-            connection.auth(DEFAULT_MECHANISMS, &credentials).await.map_err(|e| format!("the SMTP server refused the sign-in: {e}"))?;
-            Ok::<_, String>(connection)
+            connection.auth(DEFAULT_MECHANISMS, &credentials).await.map_err(|e| WeftError::NodeFailed(format!("the SMTP server refused the sign-in: {e}")))?;
+            Ok::<_, WeftError>(connection)
         };
-        let connection = ctx.cancellation().race(signing_in).await?.map_err(WeftError::NodeFailed)?;
+        let connection = ctx.cancellation().race(signing_in).await??;
         Ok::<_, WeftError>(SignedIn { connection, password: server.password.clone(), sat_idle: false })
     })
     .max(MOST_AT_ONCE)
@@ -171,19 +177,20 @@ where
     .await
 }
 
-/// Dial the SMTP server and encrypt the connection, ready for the sign-in.
+/// Dial the SMTP server `host`, at the addresses `at`, and encrypt the
+/// connection, ready for the sign-in.
 /// 465 is the one implicit-TLS port (RFC 8314): TLS from the first byte.
 /// Every other port (587 submission, 25 relay, 2525 and other custom ones)
 /// opens in plain text and upgrades with STARTTLS, which is required, so
 /// the session is never left unencrypted.
-async fn open(host: &str, port: u16) -> Result<AsyncSmtpConnection, String> {
+async fn open(at: &[std::net::SocketAddr], host: &str, port: u16) -> Result<AsyncSmtpConnection, String> {
     let tls = TlsParameters::new(host.into()).map_err(|e| format!("the SMTP server address is unusable: {e}"))?;
     let hello = ClientId::default();
     let no_dial = |e| format!("connecting to the SMTP server: {e}");
     if port == IMPLICIT_TLS_PORT {
-        return AsyncSmtpConnection::connect_tokio1((host, port), Some(DIAL_WITHIN), &hello, Some(tls), None).await.map_err(no_dial);
+        return AsyncSmtpConnection::connect_tokio1(at, Some(DIAL_WITHIN), &hello, Some(tls), None).await.map_err(no_dial);
     }
-    let mut connection = AsyncSmtpConnection::connect_tokio1((host, port), Some(DIAL_WITHIN), &hello, None, None).await.map_err(no_dial)?;
+    let mut connection = AsyncSmtpConnection::connect_tokio1(at, Some(DIAL_WITHIN), &hello, None, None).await.map_err(no_dial)?;
     connection.starttls(tls, &hello).await.map_err(|e| format!("the SMTP server did not encrypt the connection (STARTTLS): {e}"))?;
     Ok(connection)
 }

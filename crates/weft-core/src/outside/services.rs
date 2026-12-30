@@ -24,33 +24,17 @@
 //! APIs, the service's own identity) are addressed by the install's
 //! configuration and do not come through here.
 
-use std::collections::{BTreeSet, HashMap};
-use std::future::Future;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll};
 
-use hyper_util::client::legacy::connect::{Connection, HttpInfo};
 use reqwest_middleware::ClientWithMiddleware;
 
-use super::{canonical, private_reason, HostEntry, LINK_LOCAL};
+use super::{never_reached, private_reason, ConnectedCheck, HostEntry, JudgesConnections, Ports};
+use crate::hosts::{canonical, LINK_LOCAL};
 use crate::access::client::{AppliedStep, AuthMiddleware};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
-
-/// How many redirects a call follows.
-const MAX_REDIRECTS: usize = 10;
-
-/// The metadata addresses that are not link-local.
-const METADATA_V6: [Ipv6Addr; 2] =
-    [Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254), Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)];
-
-/// The names a cloud gives its metadata service, refused as written:
-/// where the call goes through a proxy, the name is the proxy's to
-/// resolve, and it may not resolve here at all. A name of one word may be
-/// anybody's machine, so it is judged by what it resolves to.
-const METADATA_NAMES: [&str; 3] = ["metadata.google.internal", "metadata.goog", "instance-data.ec2.internal"];
 
 /// Which private addresses an install's services may call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,8 +61,9 @@ pub struct Refused {
 impl Refused {
     /// Refuse `entry`. One the owner can open says how in the install's
     /// log: whoever reads the refusal itself may not run the install.
-    fn of(entry: HostEntry, (why, opens): (&'static str, bool)) -> Self {
-        let refused = Self { entry: Some(entry), why, opens };
+    /// `entry` is `None` for a host no entry can name.
+    fn of(entry: Option<HostEntry>, (why, opens): (&'static str, bool)) -> Self {
+        let refused = Self { entry, why, opens };
         if let Some(how) = refused.how_to_open() {
             tracing::warn!(target: "weft_core::outside", "{how}");
         }
@@ -142,36 +127,6 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// The ports of one private address an allowed name resolved to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Ports {
-    Any,
-    Only(BTreeSet<u16>),
-}
-
-impl Ports {
-    fn of(port: Option<u16>) -> Self {
-        port.map_or(Ports::Any, |port| Ports::Only(BTreeSet::from([port])))
-    }
-
-    fn with(self, other: Ports) -> Self {
-        match (self, other) {
-            (Ports::Only(mut a), Ports::Only(b)) => {
-                a.extend(b);
-                Ports::Only(a)
-            }
-            _ => Ports::Any,
-        }
-    }
-
-    fn holds(&self, port: u16) -> bool {
-        match self {
-            Ports::Any => true,
-            Ports::Only(ports) => ports.contains(&port),
-        }
-    }
-}
-
 /// What decides whether one address is called, for one kind of caller.
 #[derive(Debug)]
 struct Reach {
@@ -193,7 +148,7 @@ impl Reach {
     fn refusal(&self, ip: IpAddr, listed: bool) -> Option<(&'static str, bool)> {
         let ip = canonical(ip);
         let why = private_reason(ip);
-        if why == Some(LINK_LOCAL) || matches!(ip, IpAddr::V6(v6) if METADATA_V6.contains(&v6)) {
+        if never_reached(ip) {
             return Some((LINK_LOCAL, false));
         }
         if self.rules == Rules::Local || self.for_owner || listed {
@@ -220,11 +175,11 @@ impl Reach {
     }
 
     fn check_entry(&self, entry: HostEntry) -> Result<(), Refused> {
-        let refusal = match entry.host.parse::<IpAddr>() {
-            Ok(ip) => self.refusal(ip, self.lists(&entry.host, entry.port)),
-            Err(_) => METADATA_NAMES.contains(&entry.host.as_str()).then_some((LINK_LOCAL, false)),
+        let refusal = match entry.host().parse::<IpAddr>() {
+            Ok(ip) => self.refusal(ip, self.lists(entry.host(), entry.port())),
+            Err(_) => entry.never_reached().then_some((LINK_LOCAL, false)),
         };
-        refusal.map_or(Ok(()), |refusal| Err(Refused::of(entry, refusal)))
+        refusal.map_or(Ok(()), |refusal| Err(Refused::of(Some(entry), refusal)))
     }
 
     /// The addresses of `addrs`, what `name` resolved to, that may be
@@ -236,8 +191,8 @@ impl Reach {
         let ports = self
             .entries()
             .iter()
-            .filter(|entry| entry.host == name && (port.is_none() || entry.opens(&name, port)))
-            .map(|entry| Ports::of(entry.port))
+            .filter(|entry| entry.host() == name && (port.is_none() || entry.opens(&name, port)))
+            .map(|entry| Ports::of(entry.port()))
             .reduce(Ports::with);
         let mut refused = None;
         let mut admitted = Vec::with_capacity(addrs.len());
@@ -258,7 +213,7 @@ impl Reach {
             }
         }
         match refused {
-            Some(refusal) if admitted.is_empty() => Err(Refused::of(HostEntry { host: name, port }, refusal)),
+            Some(refusal) if admitted.is_empty() => Err(Refused::of(HostEntry::at(&name, port), refusal)),
             _ => Ok(admitted),
         }
     }
@@ -280,7 +235,7 @@ impl Reach {
         let port = url.port_or_known_default()?;
         let elsewhere = || {
             let host = name.trim_end_matches('.').to_ascii_lowercase();
-            !self.for_owner && !self.lists(&host, Some(port)) && self.entries().iter().any(|entry| entry.host == host)
+            !self.for_owner && !self.lists(&host, Some(port)) && self.entries().iter().any(|entry| entry.host() == host)
         };
         (self.proxied || elsewhere()).then(|| (name.to_string(), port))
     }
@@ -315,6 +270,10 @@ impl Reach {
 pub struct Outside {
     reach: Arc<Reach>,
     http: reqwest::Client,
+    /// What a signed-in call goes out with. It follows no redirect: the
+    /// sign-in above it does ([`AuthMiddleware`]), so a hop to another
+    /// host leaves the credentials behind.
+    following_nothing: reqwest::Client,
     /// Those that call one more host, by that host ([`Self::also_at`]).
     also: Arc<Mutex<HashMap<HostEntry, Outside>>>,
 }
@@ -331,21 +290,26 @@ impl Outside {
         // besides.
         let proxied = proxied && (for_owner || rules == Rules::Local);
         let reach = Arc::new(Reach { rules, for_owner, proxied, resolved: Mutex::default() });
+        let client = |redirects: reqwest::redirect::Policy| {
+            let mut builder = crate::net::http_client()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                // Some APIs (GitHub) refuse UA-less requests outright.
+                .user_agent("weft")
+                .dns_resolver(Resolver(reach.clone()))
+                .connector_layer(ConnectedCheck(reach.clone()))
+                .redirect(redirects);
+            if !proxied {
+                builder = builder.no_proxy();
+            }
+            builder.build().expect("client construction only parses defaults")
+        };
         let hops = reach.clone();
-        let mut builder = crate::net::http_client()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            // Some APIs (GitHub) refuse UA-less requests outright.
-            .user_agent("weft")
-            .dns_resolver(Resolver(reach.clone()))
-            .connector_layer(ConnectedCheck(reach.clone()))
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| match hops.check_hop(attempt.url()) {
-                Ok(()) => reqwest::redirect::Policy::limited(MAX_REDIRECTS).redirect(attempt),
-                Err(refused) => attempt.error(refused),
-            }));
-        if !proxied {
-            builder = builder.no_proxy();
-        }
-        Self { reach, http: builder.build().expect("client construction only parses defaults"), also: Arc::default() }
+        let http = client(reqwest::redirect::Policy::custom(move |attempt| match hops.check_hop(attempt.url()) {
+            Ok(()) => crate::retry::follow(attempt),
+            Err(refused) => attempt.error(refused),
+        }));
+        let following_nothing = client(reqwest::redirect::Policy::none());
+        Self { reach, http, following_nothing, also: Arc::default() }
     }
 
     /// The same caller, who may also call `written`, the host the
@@ -358,8 +322,8 @@ impl Outside {
         let (Some(written), Rules::Cloud { private_hosts }, false) = (written, &self.reach.rules, self.reach.for_owner) else {
             return self.clone();
         };
-        let public = written.host.parse::<IpAddr>().is_ok_and(|ip| private_reason(ip).is_none());
-        if public || self.reach.lists(&written.host, written.port) {
+        let public = written.host().parse::<IpAddr>().is_ok_and(|ip| private_reason(ip).is_none());
+        if public || self.reach.lists(written.host(), written.port()) {
             return self.clone();
         }
         let mut also = self.also.lock().expect("changed only in whole steps");
@@ -383,9 +347,10 @@ impl Outside {
     /// A client that applies `steps` (already resolved against the
     /// connection's values) to every request.
     pub fn signed_in(&self, steps: Vec<AppliedStep>) -> ClientWithMiddleware {
-        reqwest_middleware::ClientBuilder::new(self.http.clone())
+        reqwest_middleware::ClientBuilder::new(self.following_nothing.clone())
             .with(AuthMiddleware::new(steps))
-            // Under the sign-in, which may set the address.
+            // Under the sign-in, which may set the address and follows
+            // the redirects, so every hop is checked here too.
             .with(WrittenCheck(self.reach.clone()))
             .build()
     }
@@ -399,7 +364,7 @@ impl Outside {
         let host = host.trim_start_matches('[').trim_end_matches(']');
         let addrs = match host.parse::<IpAddr>() {
             Ok(ip) => {
-                let entry = HostEntry { host: canonical(ip).to_string(), port: Some(port) };
+                let entry = HostEntry::at(host, Some(port)).expect("an address is always an entry");
                 self.reach.check_entry(entry).map_err(std::io::Error::other)?;
                 vec![SocketAddr::new(ip, port)]
             }
@@ -499,7 +464,7 @@ impl reqwest_middleware::Middleware for WrittenCheck {
         }
         let called = HostEntry::of_url(req.url());
         next.run(req, extensions).await.map_err(|error| match (Refused::in_error(&error), called) {
-            (Some(Refused { entry: None, why, opens }), Some(called)) => refused(Refused::of(called, (why, *opens))),
+            (Some(Refused { entry: None, why, opens }), Some(called)) => refused(Refused::of(Some(called), (why, *opens))),
             _ => error,
         })
     }
@@ -519,53 +484,9 @@ impl reqwest::dns::Resolve for Resolver {
     }
 }
 
-/// The connector layer that checks each connection once it is open.
-#[derive(Clone)]
-struct ConnectedCheck(Arc<Reach>);
-
-impl<S> tower::Layer<S> for ConnectedCheck {
-    type Service = CheckedConnector<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        CheckedConnector { inner, reach: self.0.clone() }
-    }
-}
-
-#[derive(Clone)]
-struct CheckedConnector<S> {
-    inner: S,
-    reach: Arc<Reach>,
-}
-
-impl<S, Request> tower::Service<Request> for CheckedConnector<S>
-where
-    S: tower::Service<Request, Error = BoxError>,
-    S::Response: Connection + Send,
-    S::Future: Send + 'static,
-{
-    type Response = S::Response;
-    type Error = BoxError;
-    type Future = Pin<Box<dyn Future<Output = Result<S::Response, BoxError>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: Request) -> Self::Future {
-        let connecting = self.inner.call(request);
-        let reach = self.reach.clone();
-        Box::pin(async move {
-            let connection = connecting.await?;
-            let mut extras = http::Extensions::new();
-            connection.connected().get_extras(&mut extras);
-            // A connection that does not say where it landed cannot be
-            // checked, so it is not used.
-            let Some(info) = extras.get::<HttpInfo>() else {
-                return Err("weft could not tell which address this connection reached, so it did not use it".into());
-            };
-            reach.check_connected(info.remote_addr())?;
-            Ok(connection)
-        })
+impl JudgesConnections for Arc<Reach> {
+    fn judge(&self, reached: SocketAddr) -> Result<(), BoxError> {
+        Ok(self.check_connected(reached)?)
     }
 }
 
@@ -638,7 +559,10 @@ mod tests {
     /// however it is spelled, and whatever the owner listed.
     #[test]
     fn a_link_local_or_metadata_address_is_never_called() {
-        let listed = cloud(&["169.254.169.254", "metadata.google.internal", "fd00:ec2::254", "somewhere.example"]);
+        for never in ["169.254.169.254", "metadata.google.internal", "fd00:ec2::254"] {
+            assert!(HostEntry::parse(never).is_err(), "{never} is no entry of a list");
+        }
+        let listed = cloud(&["somewhere.example"]);
         for outside in [owner(Rules::Local), visitor(Rules::Local), owner(listed.clone()), visitor(listed)] {
             for url in [
                 "http://169.254.169.254/x",
@@ -803,7 +727,9 @@ mod tests {
         assert!(named.reach.check_connected("10.0.0.7:22".parse().unwrap()).is_err());
 
         for never in ["169.254.169.254:80", "metadata.google.internal:80"] {
-            assert!(written(&outside.also_at(entry(never)), &format!("http://{never}/x")).is_err(), "{never}");
+            let host = HostEntry::of_url(&format!("http://{never}").parse().unwrap());
+            assert!(host.is_some(), "{never}");
+            assert!(written(&outside.also_at(host), &format!("http://{never}/x")).is_err(), "{never}");
         }
 
         // One per host, and none where there is nothing to open.
@@ -882,6 +808,50 @@ mod tests {
         assert!(reached.lock().unwrap().is_empty());
         owner(Rules::Local).signed_in(steps()).get("https://api.example.com/v1").send().await.unwrap();
         assert_eq!(reached.lock().unwrap().len(), 1);
+    }
+
+    /// What a sign-in adds, a header of the provider's own included, goes
+    /// to the host it was made for: a redirect elsewhere arrives without
+    /// it, one within the host keeps it, and one to a private address is
+    /// refused as the first address would be.
+    #[tokio::test]
+    async fn a_redirect_elsewhere_leaves_the_sign_in_behind() {
+        async fn keyed(to: Option<String>) -> (SocketAddr, Arc<Mutex<Vec<bool>>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut read = vec![0u8; 8192];
+                    let n = socket.read(&mut read).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&read[..n]).to_string();
+                    log.lock().unwrap().push(request.contains("x-api-key: the-key"));
+                    let answer = match &to {
+                        Some(to) if request.starts_with("GET /start") => hop(to),
+                        _ => ok(),
+                    };
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                }
+            });
+            (addr, seen)
+        }
+        let steps = || vec![AppliedStep::Header { name: "x-api-key".into(), value: "the-key".into() }];
+        let (elsewhere, seen_elsewhere) = keyed(None).await;
+        let (away, seen_away) = keyed(Some(format!("http://{elsewhere}/landed"))).await;
+        let (home, seen_home) = keyed(Some("/landed".into())).await;
+
+        let client = owner(Rules::Local).signed_in(steps());
+        assert_eq!(client.get(format!("http://{away}/start")).send().await.unwrap().text().await.unwrap(), "hi");
+        assert_eq!((seen_away.lock().unwrap().clone(), seen_elsewhere.lock().unwrap().clone()), (vec![true], vec![false]));
+        client.get(format!("http://{home}/start")).send().await.unwrap();
+        assert_eq!(*seen_home.lock().unwrap(), [true, true]);
+
+        let visitors = visitor(cloud(&[&away.to_string()])).signed_in(steps());
+        let refused = why(visitors, &format!("http://{away}/start")).await;
+        assert!(refused.contains(&elsewhere.to_string()), "{refused}");
+        assert_eq!(seen_elsewhere.lock().unwrap().len(), 1, "a refused hop gets no request");
     }
 
     /// A raw dial follows the same rules.

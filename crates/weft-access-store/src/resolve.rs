@@ -24,7 +24,7 @@ use weft_core::outside::services::{on_behalf_of, Outside};
 
 use crate::flows::{
     apply_captures, life_columns, read_token, renewed_life, run_token_call, store_token, token_params,
-    token_request, AnswerOf,
+    token_address, token_request, AnswerOf,
 };
 use crate::{scopes_of, spec_of, values_of, AccessError};
 
@@ -1082,9 +1082,11 @@ async fn refresh(
         _ => anyhow::Error::from(reconnect(format!("the refresh was refused ({e})"))),
     };
     let expiry = match &spec.acquisition {
-        // A pasted sign-in weft keeps alive renews through its declared
-        // call, over what the paste stored (`{refresh_token}`): the same
-        // reader and the same write-back as a consent's declared renewal.
+        // A way with a renewal renews through its declared call: over
+        // what the paste stored (`{refresh_token}`), or, for a way that
+        // trades its fields for a token, over those fields again. The
+        // same reader and the same write-back as a consent's declared
+        // renewal.
         Acquisition::Static { .. } => match way.and_then(|id| spec.way(id)).and_then(|way| way.renewal.as_deref()) {
             Some(renewal) => run_token_call(outside, &spec.service, &renewal.call, &BTreeMap::new(), values, AnswerOf::Renewal)
                 .await
@@ -1137,7 +1139,7 @@ async fn refresh(
                         ("refresh_token".into(), refresh_token),
                     ];
                     let basic = token_params(spec, &reg, &mut params)?;
-                    let resp = token_request(outside, token_url, &params, basic, answer).await.map_err(refused)?;
+                    let resp = token_request(outside, &token_address(token_url, &reg)?, &params, basic, answer).await.map_err(refused)?;
                     let read = read_token(answer, &resp, "the token endpoint").map_err(refused)?;
                     let expiry = store_token(read, values, AnswerOf::Renewal);
                     apply_captures(captures, &resp, values, AnswerOf::Renewal)?;
@@ -1149,7 +1151,7 @@ async fn refresh(
     Ok(renewed_life(expiry, lifetime))
 }
 
-/// Request a client-credentials token (Zoom S2S class) into `values`,
+/// Request a client-credentials token (the standard grant) into `values`,
 /// for the connect (`AnswerOf::First`: the first answer must carry
 /// every capture) and for the re-request on expiry
 /// (`AnswerOf::Renewal`). Hands back the answer's expiry for the caller
@@ -1168,7 +1170,7 @@ pub(crate) async fn client_credentials_token(
     let mut params: Vec<(String, String)> =
         vec![("grant_type".into(), "client_credentials".into())];
     let basic = token_params(spec, reg, &mut params)?;
-    let resp = token_request(outside, token_url, &params, basic, answer).await?;
+    let resp = token_request(outside, &token_address(token_url, reg)?, &params, basic, answer).await?;
     let read = read_token(answer, &resp, "the token endpoint")?;
     let expiry = store_token(read, values, of);
     apply_captures(captures, &resp, values, of)?;

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::outside::HostEntry;
+use crate::hosts::HostEntry;
 
 /// What a provider accepts as its OAuth callback address
 /// ([`AccessSpec::callback`]).
@@ -466,7 +466,7 @@ pub struct AppRegistration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
     /// Extra registration values a service declares beyond id + secret
-    /// (e.g. a Zoom `account_id`), keyed by the `registrationFields`
+    /// (e.g. a directory's `tenant`), keyed by the `registrationFields`
     /// name. Flattened so the app reads as one flat object.
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, String>,
@@ -496,7 +496,13 @@ impl AppRegistration {
         if let Some(f) = fields.iter().find(|f| !f.optional && self.lacks(&f.name)) {
             return Err(format!("the app is missing the required field '{}'", f.name));
         }
-        self.check_keys(fields, false)
+        self.check_keys(fields, false)?;
+        for field in fields {
+            if let Some(value) = self.extra.get(&field.name).filter(|v| !v.trim().is_empty()) {
+                field.check_choice(value)?;
+            }
+        }
+        Ok(())
     }
 
     /// Every rule for an app a node's `metadata.json` ships (`accessApps`).
@@ -612,6 +618,55 @@ pub struct CredentialField {
     pub secret: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<String>,
+    /// The values this field takes, when it is a choice instead of
+    /// free text (an environment, a region): the form draws a dropdown
+    /// of their labels and stores the chosen value, so "Sandbox" can
+    /// store the sandbox's address and every template reads it like any
+    /// other value. Empty for a field the person types. A field with
+    /// options is never a secret (a dropdown shows its values).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<FieldOption>,
+}
+
+/// One choice of a [`CredentialField`] with `options`.
+// SYNC: FieldOption <-> packages/weft-connect/src/core/wire.ts FieldOptionWire
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FieldOption {
+    /// What is stored when this choice is made.
+    pub value: String,
+    /// What the form shows; the value itself when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl CredentialField {
+    /// Refuse `value` when this field is a choice and `value` is none
+    /// of its options: the one check behind every place a value is
+    /// stored for a field, whoever drew the form.
+    pub fn check_choice(&self, value: &str) -> Result<(), String> {
+        if self.options.is_empty() || self.options.iter().any(|option| option.value == value) {
+            return Ok(());
+        }
+        Err(format!(
+            "field '{}' takes one of {}, not '{value}'",
+            self.name,
+            self.options.iter().map(|option| format!("'{}'", option.value)).collect::<Vec<_>>().join(", ")
+        ))
+    }
+
+    /// The value a person meant by `typed` on a terminal: an option's
+    /// value, its label, or its number in the list (from 1). `None`
+    /// when the field is free text or `typed` names no option.
+    pub fn choice_for(&self, typed: &str) -> Option<&str> {
+        let typed = typed.trim();
+        let by_number = typed.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|at| self.options.get(at));
+        self.options
+            .iter()
+            .find(|option| option.value == typed || option.label.as_deref() == Some(typed))
+            .or(by_number)
+            .map(|option| option.value.as_str())
+    }
 }
 
 fn default_true() -> bool {
@@ -670,18 +725,22 @@ pub struct LoginWay {
     /// with it elsewhere.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_only: bool,
-    /// What is pasted this way is a sign-in weft keeps alive: the
-    /// provider's token set (a login file), read once at the paste into
-    /// what the connection stores, and renewed by weft when it is due.
-    /// For a provider whose refresh token rotates (each renewal retires
-    /// the one before), so that only weft ever renews it: every node
-    /// holding the connection is handed the same short-lived token, and
-    /// one renewal serves them all.
+    /// This way's token is one weft gets and keeps alive, in one of two
+    /// shapes ([`WayRenewal`]). With a `paste`: what is pasted is the
+    /// provider's token set (a login file), read once into what the
+    /// connection stores and renewed by weft when it is due; for a
+    /// provider whose refresh token rotates (each renewal retires the
+    /// one before), so that only weft ever renews it. Without one: the
+    /// way's fields are what a token is traded for (an account id with
+    /// an app's id and secret, a username and password), and weft makes
+    /// that trade at the connect and again each time the token is due.
+    /// Either way every node holding the connection is handed the same
+    /// short-lived token, and one renewal serves them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal: Option<Box<WayRenewal>>,
 }
 
-/// How a pasted sign-in is kept alive ([`LoginWay::renewal`]).
+/// How a way's token is got and kept alive ([`LoginWay::renewal`]).
 // The shape is the OAuth2 renewal's own vocabulary ([`TokenAnswer`],
 // [`Capture`], [`TokenCall`]) so a pasted login and a consent store the
 // same values (`token`, `refresh_token`) and renew through the same code:
@@ -689,12 +748,17 @@ pub struct LoginWay {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WayRenewal {
-    /// How the pasted token set is read.
-    pub paste: PastedTokens,
-    /// The call that renews it, over what the connection stores
-    /// (`{refresh_token}`, the captures). Its answer, read with its own
-    /// reader, replaces the token, its expiry and (when it carries one)
-    /// the refresh token.
+    /// How the pasted token set is read. Absent when nothing pasted is a
+    /// token: the first token comes from `call` too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paste: Option<PastedTokens>,
+    /// The call that answers a token. With a `paste` it is the renewal,
+    /// over what the connection stores (`{refresh_token}`, the
+    /// captures). Without one it is the trade itself, over the way's
+    /// fields (`{username}`, `{password}`), run at the connect for the
+    /// first token and again whenever the token is due. Its answer, read
+    /// with its own reader, replaces the token, its expiry and (when it
+    /// carries one) the refresh token.
     pub call: TokenCall,
 }
 
@@ -725,11 +789,11 @@ pub struct PastedTokens {
 /// The reason the paste cannot be used otherwise, in the words of the
 /// person who pasted it.
 pub fn unpacked_paste(
-    renewal: &WayRenewal,
+    paste: &PastedTokens,
+    call: &TokenCall,
     mut values: BTreeMap<String, String>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(BTreeMap<String, String>, TokenLife), String> {
-    let paste = &renewal.paste;
     let text = values.remove(&paste.field).ok_or_else(|| format!("field '{}' is required", paste.field))?;
     let document: Value = serde_json::from_str(&text)
         .map_err(|e| format!("'{}' is not the JSON document it should be ({e}); paste the whole file", paste.field))?;
@@ -765,7 +829,7 @@ pub fn unpacked_paste(
     }
     // Everything the renewal sends must be there now, or the first
     // renewal would fail long after the paste looked fine.
-    for name in renewal.call.value_names()? {
+    for name in call.value_names()? {
         if !values.contains_key(&name) {
             return Err(format!(
                 "'{}' holds no {} (the renewal needs '{name}'); paste the whole file, from a machine signed in",
@@ -806,7 +870,13 @@ pub enum Acquisition {
     #[serde(rename = "oauth2")]
     OAuth2 {
         grant: OAuthGrant,
-        token_url: String,
+        /// Where tokens are asked for. A template over the app's
+        /// non-secret values (`client_id` and the non-secret
+        /// `registrationFields`), each placed after the host: a tenant
+        /// in the path (`https://login.example.com/{tenant}/oauth2/token`).
+        /// The host is always the recipe's own, so an app's secret only
+        /// ever travels to a host the recipe wrote ([`check_address`]).
+        token_url: Template,
         /// How ticked permission ids join in the consent URL. RFC
         /// default is a space; Slack-class providers use a comma.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -825,9 +895,12 @@ pub enum Acquisition {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         auth_params: BTreeMap<String, Template>,
         /// Extra params some providers demand on EVERY token call
-        /// (exchange, refresh, client credentials): Zoom S2S
-        /// `account_id`, audience params. Values are templates over
-        /// registration values.
+        /// (exchange, refresh, client credentials): an audience, a
+        /// resource. Values are templates over registration values.
+        /// They only ADD parameters: a provider whose server-to-server
+        /// grant has its own `grant_type` (Zoom's `account_credentials`)
+        /// is a static way that trades its fields for a token
+        /// ([`WayRenewal`] with no `paste`).
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         extra_params: BTreeMap<String, Template>,
         /// Registration fields beyond the implicit client id + secret.
@@ -1465,14 +1538,19 @@ impl TokenCall {
 pub enum OAuthGrant {
     /// Browser consent -> code -> token. The self-host flow weft ships.
     AuthorizationCode {
-        auth_url: String,
+        /// The consent page. A template held to the same rule as
+        /// `tokenUrl` ([`check_address`]).
+        auth_url: Template,
         /// PKCE on by default; a provider that rejects it opts out.
         #[serde(default = "default_true")]
         pkce: bool,
     },
     /// Server-to-server: token requested directly from client
     /// credentials, re-requested on expiry, no refresh token, no
-    /// consent page (Zoom S2S, client-credential APIs).
+    /// consent page. The request is the standard one
+    /// (`grant_type=client_credentials`); a provider with its own grant
+    /// type is a static way with a `renewal` and no `paste`
+    /// ([`WayRenewal`]).
     ClientCredentials,
 }
 
@@ -2013,7 +2091,7 @@ impl Template {
             text.push_str(literal);
         }
         let closed = whole || text.split_once("://").is_some_and(|(_, rest)| rest.contains(['/', '?', '#']));
-        closed.then(|| HostEntry::of_address(&text)).flatten()
+        closed.then(|| HostEntry::whole_address(&text)).flatten()
     }
 
     /// The one interpolation loop: `place` turns a value into what is
@@ -2349,6 +2427,9 @@ pub fn storable_values(
         if empty && !f.optional {
             return Err(format!("field '{}' is required", f.name));
         }
+        if let Some(value) = values.get(&f.name).filter(|_| !empty) {
+            f.check_choice(value)?;
+        }
     }
     if let Some(unknown) = values.keys().find(|k| !fields.iter().any(|f| &&f.name == k)) {
         return Err(format!(
@@ -2562,6 +2643,8 @@ impl AccessSpec {
                 ways.iter().map(|w| &w.fields).collect()
             }
             Acquisition::OAuth2 {
+                grant,
+                token_url,
                 extra_params,
                 auth_params,
                 client_params,
@@ -2581,6 +2664,10 @@ impl AccessSpec {
                 let public: Vec<String> = std::iter::once("client_id".to_string())
                     .chain(registration_fields.iter().filter(|f| !f.secret).map(|f| f.name.clone()))
                     .collect();
+                check_address("acquisition.tokenUrl", token_url, &public)?;
+                if let OAuthGrant::AuthorizationCode { auth_url, .. } = grant {
+                    check_address("acquisition.grant.authUrl", auth_url, &public)?;
+                }
                 check_params("acquisition.authParams", auth_params, &public)?;
                 check_params("acquisition.extraParams", extra_params, &oauth_registration(registration_fields))?;
                 validate_captures(captures)?;
@@ -2725,6 +2812,24 @@ impl AccessSpec {
                 }
                 if !seen.insert(&f.name) {
                     return Err(format!("duplicate field name '{}'", f.name));
+                }
+                if !f.options.is_empty() {
+                    if f.secret {
+                        return Err(format!(
+                            "field '{}' has `options` and is a secret: a dropdown shows its values, so \
+                             write `\"secret\": false` on it",
+                            f.name
+                        ));
+                    }
+                    let mut values = std::collections::HashSet::new();
+                    for option in &f.options {
+                        if option.value.trim().is_empty() {
+                            return Err(format!("field '{}' has an option with an empty value", f.name));
+                        }
+                        if !values.insert(&option.value) {
+                            return Err(format!("field '{}' lists the option '{}' twice", f.name, option.value));
+                        }
+                    }
                 }
             }
         }
@@ -2985,6 +3090,7 @@ impl AccessSpec {
             optional: false,
             secret,
             placeholder: None,
+            options: Vec::new(),
         };
         match &self.acquisition {
             Acquisition::Static { .. } => way.map(|w| w.fields.clone()).unwrap_or_default(),
@@ -3177,7 +3283,14 @@ impl AccessSpec {
             .chain(identity.into_iter().map(|name| (name, "the identity names it, so every connect that way would fail", true)));
         for (name, why, may_be_captured) in needs {
             for way in ways {
-                let collected = way.fields.iter().any(|f| f.name == name) || (may_be_captured && captured.contains(&name.as_str()));
+                // A way weft gets a token for stores it as `token`, and
+                // a paste's captures under their own names.
+                let renewed = way.renewal.as_deref().is_some_and(|renewal| {
+                    name == "token" || renewal.paste.as_ref().is_some_and(|paste| paste.captures.iter().any(|c| c.name == name))
+                });
+                let collected = renewed
+                    || way.fields.iter().any(|f| f.name == name)
+                    || (may_be_captured && captured.contains(&name.as_str()));
                 if !collected {
                     return Err(format!(
                         "way '{}' does not collect '{name}': {why}. Add the field to that way, or leave \
@@ -3234,6 +3347,40 @@ fn oauth_exchanged(registration_fields: &[CredentialField], captures: &[Capture]
     names
 }
 
+/// Refuse a sign-in address (`tokenUrl`, `authUrl`) that interpolates a
+/// name outside `known`, or interpolates anything before its path. The
+/// app's secret is sent to the token address, so its host is never
+/// something a typed value decides: a value may pick a tenant's path
+/// (`/{tenant}/oauth2/token`), never the host, and the shared door's
+/// pin then compares an address whose host the recipe wrote.
+fn check_address(what: &str, address: &Template, known: &[String]) -> Result<(), String> {
+    let mut before = String::new();
+    for piece in address.pieces()? {
+        match piece {
+            TemplatePiece::Literal(text) => before.push_str(text),
+            TemplatePiece::Value(name) => {
+                if !known.iter().any(|k| k == name) {
+                    return Err(format!(
+                        "{what} interpolates '{{{name}}}', which it cannot use here (it can use: {}). \
+                         An address is written into logs by whoever serves it, so a secret never rides \
+                         one: send it in `extraParams`",
+                        known.join(", ")
+                    ));
+                }
+                let path_started = before.split_once("://").is_some_and(|(_, rest)| rest.contains('/'));
+                if !path_started {
+                    return Err(format!(
+                        "{what} interpolates '{{{name}}}' in its host, and the host an app's secret \
+                         is sent to is never a typed value: write the host out and interpolate \
+                         after it (`https://login.example.com/{{{name}}}/oauth2/token`)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a parameter map (`authParams`, `extraParams`) whose name is
 /// unusable or whose value interpolates a name outside `known`.
 fn check_params(
@@ -3258,12 +3405,31 @@ fn check_params(
     Ok(())
 }
 
-/// A renewed way's own rules ([`LoginWay::renewal`]): its document is
-/// one of the way's fields, the document says when its token dies, and
-/// the renewal call interpolates only what the paste stores.
+/// A renewed way's own rules ([`LoginWay::renewal`]). With a paste: its
+/// document is one of the way's fields, the document says when its token
+/// dies, and the renewal call interpolates only what the paste stores.
+/// Without one: the call interpolates only the way's fields, since it
+/// also makes the first token, when nothing else is stored yet. Either
+/// way the call's answer says when its token dies.
 fn validate_renewal(way: &LoginWay, renewal: &WayRenewal) -> Result<(), String> {
     let what = format!("way '{}'.renewal", way.id);
-    let paste = &renewal.paste;
+    let Some(paste) = &renewal.paste else {
+        let fields: Vec<String> = way.fields.iter().map(|f| f.name.clone()).collect();
+        renewal.call.validate_over(&format!("{what}.call"), &fields).map_err(|why| {
+            format!(
+                "{why}. With no `paste`, this call also makes the first token, from the way's fields alone \
+                 ({}): nothing else is stored yet",
+                fields.join(", ")
+            )
+        })?;
+        if !renewal.call.answer.reads_expiry() {
+            return Err(format!(
+                "{what}.call declares neverExpires: a token that never expires needs no renewal. Have the \
+                 person paste the token itself, or say where the answer keeps its expiry"
+            ));
+        }
+        return Ok(());
+    };
     if !way.fields.iter().any(|f| f.name == paste.field) {
         return Err(format!("{what}.paste.field '{}' is not one of the way's fields", paste.field));
     }
@@ -3347,6 +3513,7 @@ mod tests {
             optional: false,
             secret: false,
             placeholder: None,
+            options: Vec::new(),
         }];
         let missing = AppRegistration {
             label: "App".into(),
@@ -3384,6 +3551,7 @@ mod tests {
             optional,
             secret,
             placeholder: None,
+            options: Vec::new(),
         };
         let app = |secret: Option<&str>, extra: &[(&str, &str)]| AppRegistration {
             label: "Ours".into(),
@@ -3470,6 +3638,7 @@ mod tests {
                 optional: false,
                 secret: true,
                 placeholder: Some("xoxb-...".into()),
+                options: Vec::new(),
             }],
         });
         spec.validate().expect("paste covering {token} is valid");
@@ -3500,6 +3669,7 @@ mod tests {
             optional: true,
             secret: false,
             placeholder: None,
+            options: Vec::new(),
         });
         spec.capabilities = vec![Capability {
             label: "act as the account".into(),
@@ -3512,6 +3682,7 @@ mod tests {
                 optional: false,
                 secret: true,
                 placeholder: None,
+                options: Vec::new(),
             }],
         });
         spec.validate().expect("the full spec is valid");
@@ -3533,6 +3704,7 @@ mod tests {
                 optional: false,
                 secret: true,
                 placeholder: None,
+                options: Vec::new(),
             }],
         });
         let err = spec.validate().unwrap_err();
@@ -3560,6 +3732,7 @@ mod tests {
                     optional: false,
                     secret: true,
                     placeholder: None,
+                    options: Vec::new(),
                 }],
             }),
         });
@@ -3781,6 +3954,96 @@ mod tests {
     /// passes. A blank required value is MISSING, not stored: a
     /// downstream node would otherwise get an empty password and fail
     /// at the provider instead of here.
+    #[test]
+    fn a_sign_in_address_takes_public_app_values_after_its_host() {
+        let recipe = |token_url: &str, auth_url: &str| {
+            serde_json::from_value::<AccessSpec>(serde_json::json!({
+                "service": "svc",
+                "acquisition": {
+                    "kind": "oauth2",
+                    "grant": { "kind": "authorization_code", "authUrl": auth_url },
+                    "tokenUrl": token_url,
+                    "registrationFields": [
+                        { "name": "tenant", "secret": false },
+                        { "name": "signing_key" },
+                    ],
+                },
+            }))
+            .expect("the recipe parses")
+            .validate()
+        };
+        let token = "https://login.example.com/{tenant}/oauth2/v2.0/token";
+        let consent = "https://login.example.com/{tenant}/oauth2/v2.0/authorize";
+        recipe(token, consent).expect("a tenant in the path of both addresses");
+
+        // The value is one path segment, whatever it holds.
+        let values = BTreeMap::from([("tenant".to_string(), "a/b?c".to_string())]);
+        assert_eq!(
+            Template(token.into()).resolve_url(&values).unwrap(),
+            "https://login.example.com/a%2Fb%3Fc/oauth2/v2.0/token"
+        );
+
+        let in_host = recipe("https://{tenant}.example.com/token", consent).expect_err("a typed host");
+        assert!(in_host.contains("acquisition.tokenUrl") && in_host.contains("in its host"), "{in_host}");
+        let in_host = recipe(token, "https://{tenant}.example.com/authorize").expect_err("a typed host");
+        assert!(in_host.contains("acquisition.grant.authUrl") && in_host.contains("in its host"), "{in_host}");
+        for secret in ["client_secret", "signing_key"] {
+            let refused = recipe(&format!("https://login.example.com/{{{secret}}}/token"), consent).expect_err("a secret");
+            assert!(refused.contains(secret) && refused.contains("`extraParams`"), "{refused}");
+        }
+        let unknown = recipe("https://login.example.com/{realm}/token", consent).expect_err("no such value");
+        assert!(unknown.contains("'{realm}'") && unknown.contains("tenant"), "{unknown}");
+    }
+
+    #[test]
+    fn a_field_with_options_stores_only_one_of_them() {
+        let recipe = |field: serde_json::Value| {
+            serde_json::from_value::<AccessSpec>(serde_json::json!({
+                "service": "svc",
+                "acquisition": { "kind": "static", "ways": [{ "fields": [
+                    { "name": "key" },
+                    field,
+                ]}]},
+            }))
+        };
+        let spec = recipe(serde_json::json!({
+            "name": "region", "secret": false,
+            "options": [{ "value": "eu", "label": "Europe" }, { "value": "us" }],
+        }))
+        .expect("a choice parses");
+        spec.validate().expect("a choice of two is a valid field");
+        let fields = &publishable_way(&spec).expect("a static spec publishes").fields;
+        let values = |region: &str| -> BTreeMap<String, String> {
+            [("key", "k"), ("region", region)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+
+        storable_values(&spec, fields, values("eu")).expect("an option's value is stored");
+        // The label is what the form shows; what is stored is the value.
+        let refused = storable_values(&spec, fields, values("Europe")).expect_err("a label is not a value");
+        assert!(refused.contains("takes one of 'eu', 'us'") && refused.contains("'Europe'"), "{refused}");
+
+        // On a terminal a person may answer with the number, the label
+        // or the value; all three mean the same option.
+        let region = &fields[1];
+        assert_eq!(region.choice_for("1"), Some("eu"));
+        assert_eq!(region.choice_for("Europe"), Some("eu"));
+        assert_eq!(region.choice_for("us"), Some("us"));
+        assert_eq!(region.choice_for("3"), None);
+
+        let secret = recipe(serde_json::json!({ "name": "region", "options": [{ "value": "eu" }] }))
+            .expect("parses")
+            .validate()
+            .expect_err("a secret choice is refused");
+        assert!(secret.contains("\"secret\": false"), "{secret}");
+        let twice = recipe(serde_json::json!({
+            "name": "region", "secret": false, "options": [{ "value": "eu" }, { "value": "eu" }],
+        }))
+        .expect("parses")
+        .validate()
+        .expect_err("a repeated option is refused");
+        assert!(twice.contains("lists the option 'eu' twice"), "{twice}");
+    }
+
     #[test]
     fn the_value_check_holds_a_pasted_and_a_published_connection_to_one_rule() {
         // The fields come from the spec itself, so the rule and the
@@ -4761,6 +5024,50 @@ mod tests {
         format!("{}.{}.sig", part(&json!({"alg": "none"})), part(&claims))
     }
 
+    /// A way with a `renewal` and no `paste` trades its fields for a
+    /// token: Zoom's server-to-server app (its own grant type, the app's
+    /// id and secret as HTTP Basic) and a username and password. The
+    /// call may read the way's fields and nothing else, and has to say
+    /// when its token dies.
+    #[test]
+    fn a_way_can_trade_its_fields_for_a_token() {
+        let way = |call: Value| {
+            serde_json::from_value::<AccessSpec>(json!({
+                "service": "zoom",
+                "acquisition": { "kind": "static", "ways": [{
+                    "fields": [{ "name": "accountId", "secret": false }, { "name": "clientId", "secret": false },
+                               { "name": "clientSecret" }],
+                    "renewal": { "call": call }
+                }] },
+                "auth": [{ "kind": "header", "name": "Authorization", "value": "Bearer {token}" }]
+            }))
+            .expect("the recipe parses")
+        };
+        let zoom = way(json!({
+            "url": "https://zoom.us/oauth/token", "method": "POST",
+            "form": { "grant_type": "account_credentials", "account_id": "{accountId}" },
+            "auth": [{ "kind": "basic", "username": "{clientId}", "password": "{clientSecret}" }]
+        }));
+        zoom.validate().expect("the way's fields are all the call reads, and `token` is what it stores");
+        assert!(zoom.renews(Some(DEFAULT_WAY)), "weft asks again when the token is due");
+
+        let reads_a_token = way(json!({
+            "url": "https://zoom.us/oauth/token", "method": "POST",
+            "form": { "grant_type": "refresh_token", "refresh_token": "{refresh_token}" }
+        }))
+        .validate()
+        .expect_err("nothing is stored before the first token");
+        assert!(reads_a_token.contains("refresh_token") && reads_a_token.contains("With no `paste`"), "{reads_a_token}");
+
+        let never = way(json!({
+            "url": "https://zoom.us/oauth/token", "method": "POST",
+            "form": { "account_id": "{accountId}" }, "neverExpires": true
+        }))
+        .validate()
+        .expect_err("a token that never dies needs no renewal");
+        assert!(never.contains("neverExpires"), "{never}");
+    }
+
     /// The paste is read into the token set the renewal works from: the
     /// document itself is not stored (it holds the refresh token), the
     /// expiry is the token's own, and one already past is stored due.
@@ -4776,23 +5083,25 @@ mod tests {
             (token, BTreeMap::from([("authJson".to_string(), file.to_string())]))
         };
         let (token, values) = paste(1_500_000);
-        let (stored, life) = unpacked_paste(renewal, values, now).unwrap();
+        let paste_of = renewal.paste.as_ref().expect("the codex way reads a paste");
+        let unpacked_paste = |values, now| unpacked_paste(paste_of, &renewal.call, values, now);
+        let (stored, life) = unpacked_paste(values, now).unwrap();
         assert_eq!(stored.keys().map(String::as_str).collect::<Vec<_>>(), ["accountId", "refresh_token", "token"]);
         assert_eq!(stored["token"], token);
         assert_eq!(life.at.timestamp(), 1_500_000);
         assert_eq!(life.lifetime, chrono::Duration::seconds(864_000), "the lifetime the token was issued with");
 
         let (_, values) = paste(900_000);
-        let (_, life) = unpacked_paste(renewal, values, now).expect("a login file older than its token still pastes");
+        let (_, life) = unpacked_paste(values, now).expect("a login file older than its token still pastes");
         assert!(life.at < now, "stored due, so the first open renews it");
 
         let no_refresh = BTreeMap::from([(
             "authJson".to_string(),
             json!({ "tokens": { "access_token": jwt(json!({"exp": 1_500_000})), "account_id": "acct" } }).to_string(),
         )]);
-        let err = unpacked_paste(renewal, no_refresh, now).unwrap_err();
+        let err = unpacked_paste(no_refresh, now).unwrap_err();
         assert!(err.contains("holds no refresh token"), "{err}");
-        let err = unpacked_paste(renewal, BTreeMap::from([("authJson".to_string(), "not json".to_string())]), now).unwrap_err();
+        let err = unpacked_paste(BTreeMap::from([("authJson".to_string(), "not json".to_string())]), now).unwrap_err();
         assert!(err.contains("paste the whole file"), "{err}");
     }
 

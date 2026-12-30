@@ -38,3 +38,21 @@ fn cloud_compile_enumerates_the_infra_nodes_image() {
     assert_eq!(images[0].node_id, svc.id);
     assert!(images[0].source_dir.join("Dockerfile").is_file());
 }
+
+/// A build carries the private addresses the program writes with the ones
+/// its `weft.toml` lists, which is what a worker and a trigger read.
+#[test]
+fn a_build_carries_the_private_hosts_the_program_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("weft.toml"),
+        "[package]\nname = \"local\"\nid = \"00000000-0000-0000-0000-000000000007\"\nversion = \"0.1.0\"\n\n[network]\nprivate_hosts = [\"nas.local\"]\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("src/main.weft"), "ask = HttpRequest { url: \"http://localhost:14111/ask\" }\n").unwrap();
+    weft_compiler::project::seed_base_catalog(tmp.path()).expect("seed base catalog");
+    let project = weft_compiler::project::Project::load(tmp.path()).expect("load project");
+    let (definition, _) = weft_compiler::hash::load_program(&project, None).expect("compile");
+    assert_eq!(definition.defaults.private_hosts, ["nas.local", "localhost:14111"]);
+}

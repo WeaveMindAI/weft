@@ -16,9 +16,7 @@ use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
-use weft_core::access::spec::written_host_of;
-use weft_core::outside::services::{for_owner, Outside};
-use weft_core::outside::HostEntry;
+use weft_core::access::client::RecipeFrom;
 use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::socket_listen::interpolate_frame;
 use weft_core::signal::{Signal, SocketFrame, SocketListen};
@@ -123,36 +121,19 @@ async fn prepare_cycle(
     spec: &SignalSpec,
     ctx: &SpawnCtx,
 ) -> Result<CyclePlan, PrepareError> {
-    let (values, fresh, outside): (BTreeMap<String, String>, bool, Outside) = match &spec.access {
-        None => (BTreeMap::new(), false, for_owner().clone()),
-        Some(access) => {
-            let resolved = crate::listener_access::resolve(access, ctx)
-                .await
-                .map_err(PrepareError::of_resolve)?;
-            // An address the mint answers with is judged as whoever
-            // connected it, unless it stays on the host that minted it.
-            let named = match &cfg.minted.connect {
-                Some(call) => written_host_of(&call.url, &call.auth),
-                None => HostEntry::of_address(&cfg.url),
-            };
-            let outside = crate::listener_access::outside_of(&resolved.source, &spec.written_hosts, named);
-            let mut v = resolved.source.values;
-            v.extend(resolved.source.recipe_values);
-            (v, resolved.fresh, outside)
-        }
-    };
+    let stored = crate::listener_access::stored(&spec.access, ctx).await.map_err(PrepareError::of_resolve)?;
 
     let url = match (&cfg.minted.connect, &spec.access) {
         (None, _) => cfg.url.clone(),
-        (Some(_), Some(_)) => socket_engine::mint_signed_in(&outside, &cfg.minted, &values, fresh, ctx).await?,
-        (Some(_), None) => socket_engine::mint_socket_url(&outside, &cfg.minted, &values).await?,
+        (Some(_), Some(_)) => socket_engine::mint_signed_in(&cfg.minted, RecipeFrom::TheSignal, &stored, ctx).await?,
+        (Some(_), None) => socket_engine::mint_socket_url(&cfg.minted, RecipeFrom::TheSignal, &stored, &ctx.hosts).await?,
     };
 
     Ok(CyclePlan {
+        hosts: stored.socket_hosts(&ctx.hosts, &url),
         url,
-        outside,
-        handshake: prepare_frame(cfg.handshake.as_ref(), &values)?,
-        heartbeat: prepare_frame(cfg.heartbeat.as_ref(), &values)?,
+        handshake: prepare_frame(cfg.handshake.as_ref(), &stored.values)?,
+        heartbeat: prepare_frame(cfg.heartbeat.as_ref(), &stored.values)?,
         heartbeat_secs: cfg.heartbeat_secs,
         replies: cfg.minted.replies.clone(),
     })

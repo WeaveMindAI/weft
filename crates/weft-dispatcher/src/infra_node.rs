@@ -53,7 +53,8 @@ pub struct InfraNodeRow {
     /// reach it (a URL, or `tcp://host:port`), or the endpoint of another
     /// node it lives inside, which [`reach`] follows. `BTreeMap`: callers
     /// resolve endpoints by name, and a deterministic order keeps any
-    /// "first" semantics stable.
+    /// "first" semantics stable. Where the copy last answered, while it
+    /// does not: read it by the status (`InfraNodeStatus::answers`).
     pub endpoints: BTreeMap<String, weft_core::infra::EndpointRecord>,
     /// Endpoint name → the path a `Public` endpoint answers at on the
     /// front door (`/infra/<project>/<copy_id>/<declared path>`), for
@@ -96,6 +97,14 @@ pub struct InfraNodeRow {
 }
 
 impl InfraNodeRow {
+    /// Where the copy answers now, for a status line: its first endpoint
+    /// by name (node code asks for one by name, `ctx.endpoint`), and none
+    /// while it does not answer.
+    pub fn shown_address(&self) -> Option<String> {
+        let first = self.endpoints.values().next().filter(|_| self.status.answers())?;
+        Some(first.summary())
+    }
+
     /// The latest restart of any of its units' containers since weft last
     /// started that unit (`UnitRuntime::last_restart`), for the status
     /// answer.
@@ -937,6 +946,23 @@ mod tests {
             waiting: waiting.map(str::to_string),
             provisioning_since_unix: since,
             source_hash: None,
+        }
+    }
+
+    /// A copy being started again keeps where it last answered, which no
+    /// status line shows as its address.
+    #[test]
+    fn a_copys_address_shows_only_while_it_answers() {
+        let mut row = provisioning_row(None, None);
+        row.endpoints = [("api".to_string(), weft_core::infra::EndpointRecord::Url("http://127.0.0.1:5000".into()))].into();
+        for (status, shown) in [
+            (InfraNodeStatus::Provisioning, None),
+            (InfraNodeStatus::Stopped, None),
+            (InfraNodeStatus::Running, Some("http://127.0.0.1:5000")),
+            (InfraNodeStatus::Flaky, Some("http://127.0.0.1:5000")),
+        ] {
+            row.status = status;
+            assert_eq!(row.shown_address().as_deref(), shown, "{status:?}");
         }
     }
 

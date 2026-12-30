@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
+pub use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls;
 
 /// Whether a URL points at a loopback-only address (localhost or a
@@ -93,7 +93,9 @@ pub async fn get_body(http: &reqwest_middleware::ClientWithMiddleware, url: &str
 }
 
 /// Dial `host:port` and wrap the pipe in TLS, verifying the peer
-/// against the system's trust roots (SNI from the host part). weft does
+/// against the system's trust roots (SNI from the host part). The
+/// address is checked against the process's private hosts
+/// ([`tls_connect_on`]). weft does
 /// not see what is said over it, so for a node that could be tried again
 /// an opened pipe counts as something done (`crate::retry::Effects`),
 /// unless the node declares what it does where weft cannot see
@@ -103,7 +105,7 @@ pub async fn get_body(http: &reqwest_middleware::ClientWithMiddleware, url: &str
 /// tried again and is running then, even when the task's own node has no
 /// `_retry`.
 pub async fn tls_connect(address: &str) -> Result<TlsStream<TcpStream>, String> {
-    counted(address, tls_dial(address)).await
+    tls_connect_on(crate::outside::process(), address).await
 }
 
 /// `dial`, a connection to `address`, counted once it is open: nothing is
@@ -119,11 +121,23 @@ async fn counted<T>(address: &str, dial: impl std::future::Future<Output = Resul
     Ok(pipe)
 }
 
-async fn tls_dial(address: &str) -> Result<TlsStream<TcpStream>, String> {
-    let tcp = TcpStream::connect(address)
-        .await
-        .map_err(|e| format!("connecting to {address}: {e}"))?;
-    tls_over(tcp, address).await
+/// Dial `address` (`host:port`) through `hosts`, refusing a private one
+/// the list does not open.
+pub async fn tcp_connect_on(hosts: &std::sync::Arc<crate::outside::PrivateHosts>, address: &str) -> Result<TcpStream, String> {
+    let (host, port) = address
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+        .ok_or_else(|| format!("'{address}' is not a host and a port"))?;
+    hosts.connect(host, port).await.map_err(|e| match crate::outside::Refused::in_error(&e) {
+        Some(refused) => refused.to_string(),
+        None => format!("connecting to {address}: {e}"),
+    })
+}
+
+/// [`tls_connect`] through the list `hosts`: a connection's own
+/// (`crate::access::client::connection_hosts`), or a program's.
+pub async fn tls_connect_on(hosts: &std::sync::Arc<crate::outside::PrivateHosts>, address: &str) -> Result<TlsStream<TcpStream>, String> {
+    counted(address, async { tls_over(tcp_connect_on(hosts, address).await?, address).await }).await
 }
 
 /// Wrap `tcp`, open to `address` (`host:port`), in TLS, verifying the

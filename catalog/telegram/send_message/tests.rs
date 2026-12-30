@@ -24,7 +24,7 @@ pub fn tests() -> Vec<NodeTest> {
 async fn sends(rig: FakeRig) -> WeftResult<()> {
     rig.respond(
         "POST",
-        "/sendMessage",
+        "/botfake-token/sendMessage",
         json!({ "ok": true, "result": { "message_id": 42 } }),
     );
     let outcome = rig
@@ -72,7 +72,7 @@ async fn live_send(rig: LiveRig) -> WeftResult<()> {
 fn refuse_the_send(rig: &FakeRig) {
     rig.respond(
         "POST",
-        "/sendMessage",
+        "/botfake-token/sendMessage",
         json!({ "ok": false, "description": "Forbidden: bot was blocked by the user" }),
     );
 }

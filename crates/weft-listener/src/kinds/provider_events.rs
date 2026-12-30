@@ -45,8 +45,7 @@ use weft_broker_client::protocol::{
     SubscriptionDropRequest, SubscriptionEnsureRequest, SubscriptionEnsureResponse,
 };
 use weft_core::access::events::EventsSpec;
-use weft_core::instance::InstanceId;
-use weft_core::outside::services::on_behalf_of;
+use weft_core::access::client::TypedBy;
 use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::{EventScope, ProviderEvents, Signal};
 
@@ -832,7 +831,7 @@ async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Resu
     for seat in subscribers.iter() {
         connections.entry(seat.resolves_as()).or_default().push(seat.value().clone());
     }
-    let mut mint_as: Option<(Arc<Subscriber>, _, _, _, Option<InstanceId>)> = None;
+    let mut mint_as: Option<(Arc<Subscriber>, _, crate::listener_access::Stored)> = None;
     let mut for_now = None;
     for mut seated in connections.into_values() {
         // The same one asks each cycle, so a credential the service
@@ -860,20 +859,22 @@ async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Resu
                 continue;
             }
         };
-        let mut values = resolved.source.values;
-        values.extend(resolved.source.recipe_values);
+        let stored = resolved.stored();
         for sub in seated {
             let topic = resolved.source.events.get(&sub.topic_name);
-            let Some(topic) = topic.filter(|t| socket_identity(t, &sub.topic_name, &values).is_ok_and(|now| now == identity)) else {
+            let Some(topic) = topic.filter(|t| socket_identity(t, &sub.topic_name, &stored.values).is_ok_and(|now| now == identity)) else {
                 if sub.leave(subscribers) {
                     sub.moved.notify_one();
                 }
                 continue;
             };
             let socket = topic.socket.as_ref().expect("a topic with a socket identity has a socket recipe");
-            let connected_by = &resolved.source.connected_by;
-            if mint_as.as_ref().is_none_or(|(.., held_by)| held_by.is_some() && connected_by.is_none()) {
-                mint_as = Some((sub.clone(), socket.minted.clone(), values.clone(), resolved.fresh, connected_by.clone()));
+            // One call mints the socket for them all: made through a
+            // connection whoever runs the program made while one is here,
+            // since only that one's private address is called.
+            let visitors = |stored: &crate::listener_access::Stored| stored.typed_by == TypedBy::AVisitor;
+            if mint_as.as_ref().is_none_or(|(_, _, held)| visitors(held) && !visitors(&stored)) {
+                mint_as = Some((sub.clone(), socket.minted.clone(), stored.clone()));
             }
             if let Some(mut seat) = subscribers.get_mut(sub.token()).filter(|seat| seat.registration() == sub.registration()) {
                 *seat = Arc::new(Subscriber {
@@ -884,17 +885,17 @@ async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Resu
             }
         }
     }
-    let Some((sub, minted, values, fresh, connected_by)) = mint_as else {
+    let Some((sub, minted, stored)) = mint_as else {
         return Err(for_now.map_or(CycleFailed::NobodyLeft, CycleFailed::ForNow));
     };
-    let outside = on_behalf_of(connected_by.as_ref()).clone();
-    let url = socket_engine::mint_signed_in(&outside, &minted, &values, fresh, &sub.ctx).await.map_err(|e| match e {
+    let url = socket_engine::mint_signed_in(&minted, weft_core::access::client::RecipeFrom::TheConnection, &stored, &sub.ctx).await.map_err(|e| match e {
         PrepareError::Transient(e) => CycleFailed::ForNow(e),
         PrepareError::Fatal(e) => CycleFailed::Refused(e),
     })?;
     // The socket has one set of replies (its identity covers them), so a
     // frame is acknowledged once, whatever topics ride on it.
-    Ok(CyclePlan { url, outside, handshake: None, heartbeat: None, heartbeat_secs: 30, replies: minted.replies })
+    let hosts = stored.socket_hosts(&sub.ctx.hosts, &url);
+    Ok(CyclePlan { url, handshake: None, heartbeat: None, heartbeat_secs: 30, replies: minted.replies, hosts })
 }
 
 /// Hand one frame to every subscription whose topic takes it

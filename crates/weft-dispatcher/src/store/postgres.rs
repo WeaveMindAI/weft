@@ -283,7 +283,17 @@ async fn cancel_unowned_in(
     }
     // What its firings owed goes out now that they ended with no worker,
     // queued in the same commit so a crash cannot lose it.
-    let calls = crate::api::run::owed_call_requests(run_id, owed, &locked.tenant_id, locked.project_id);
+    let instance = owed.instance().cloned();
+    let mut calls = crate::api::run::owed_call_requests(
+        run_id,
+        owed,
+        &locked.tenant_id,
+        locked.project_id,
+        program.map_or(&[][..], |program| &program.defaults.private_hosts),
+    );
+    if let Some(program) = program {
+        crate::signal_hosts::open_infra_for(tx, locked.project_id, instance.as_ref(), program, locked.cut_from.as_deref(), &mut calls).await?;
+    }
     queue_call_requests_in(tx, Some(run_id), locked.project_id, &calls).await?;
     Ok(node_cancellations)
 }
@@ -2242,11 +2252,15 @@ pub(crate) async fn erase_project_runs(tx: &impl Client, project_id: uuid::Uuid)
     // What the firings of a run it ends owed goes out too, read off its
     // record before the record goes (an ended run's firings settled
     // theirs as they ended).
-    let unended: Vec<(RunId, String)> = tx
-        .all("SELECT run_id, tenant_id FROM run WHERE project_id = $1 AND state <> 'ended'", &[&project_id])
+    let unended: Vec<(RunId, String, Option<String>)> = tx
+        .all("SELECT run_id, tenant_id, definition_hash FROM run WHERE project_id = $1 AND state <> 'ended'", &[&project_id])
         .await?;
+    // The private hosts of each program those runs ran: its owed calls
+    // reach what the program reached, but its infra, which went before
+    // the project did. The programs go after the runs do.
+    let mut private_hosts: std::collections::HashMap<String, Vec<String>> = Default::default();
     let mut owed_calls = Vec::new();
-    for (run_id, tenant_id) in unended {
+    for (run_id, tenant_id, definition_hash) in unended {
         let owed = weft_journal::record::fold_pages(
             |after| weft_journal_store::record::read_page(tx, run_id, after),
             None,
@@ -2257,7 +2271,26 @@ pub(crate) async fn erase_project_runs(tx: &impl Client, project_id: uuid::Uuid)
             },
         )
         .await?;
-        owed_calls.push((run_id, crate::api::run::owed_call_requests(run_id, owed, &tenant_id, project_id)));
+        let mut calls = crate::api::run::owed_call_requests(run_id, owed, &tenant_id, project_id, &[]);
+        if let Some(hash) = definition_hash.filter(|_| !calls.is_empty()) {
+            if !private_hosts.contains_key(&hash) {
+                let listed = match crate::project_store::program_in(tx, project_id, &hash).await {
+                    Ok(program) => program.map(|program| program.defaults.private_hosts).unwrap_or_default(),
+                    // A program that no longer reads must not keep its
+                    // project from being removed.
+                    Err(e) => {
+                        tracing::error!(
+                            target: "weft_dispatcher::store", project_id = %project_id, run_id = %run_id, error = %format!("{e:#}"),
+                            "the program of a run being removed does not read, so its last calls reach no private host"
+                        );
+                        Vec::new()
+                    }
+                };
+                private_hosts.insert(hash.clone(), listed);
+            }
+            calls.iter_mut().for_each(|call| call.private_hosts.clone_from(&private_hosts[&hash]));
+        }
+        owed_calls.push((run_id, calls));
     }
     let removed = erase_run_ids(tx, &run_ids).await?;
     let cut_short_waits: Vec<SignalRegistration> =

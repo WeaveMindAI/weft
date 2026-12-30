@@ -117,6 +117,12 @@ a loop's or an included file's own port is refused too
 value. A key that is not one of the node's inputs cannot take the mark either
 (`instance-filled-not-an-input`).
 
+If the field holds an address your program calls (`HttpRequest`'s `url`), a
+visitor can type any public address into it, and any private one your program
+opens, even one you opened for another node. Before you put a private address in
+such a program, read [an open address is open to your visitors
+too](../nodes/ctx.md#an-open-address-is-open-to-your-visitors-too).
+
 ### A field an instance may leave empty
 
 If some instances will never fill a field, give it `null` as the value an
@@ -471,8 +477,19 @@ instance's own (`Instance`). `ctx.costs()` reads them, and you can narrow it by
 instance, node, service, run, who paid (`paid_by`) or `since` (unix seconds):
 
 ```rust
-let spent = ctx.costs().instance("user-42").service("openrouter").since(month_start).list().await?;
+let spent = ctx.costs().instance("user-42").service("openrouter").since(month_start).list(200).await?;
+let dollars = spent.totals.map_or(0.0, |totals| totals.usd);
 ```
+
+`list(limit)` answers one page of the records (`spent.costs`, 1 to 200 of
+them, oldest run first). To read the page after it, pass its `next` to
+`.after(mark)`; `next` is `None` on the last page. The pages go run by run, so a
+call booked while you read, by a run you are already past, is in none of them.
+
+If you want the sum, you need no other page: the first one carries `totals`,
+which cover every matching record. `usd` adds up the amounts weft could measure,
+`unpriced` counts the calls it could not, and `count` counts them all. A page
+read with `.after(mark)` has no `totals`.
 
 A run's costs are deleted with the run, so `ctx.costs()` only sees the runs
 weft still keeps. If you add up a month of spending, as the example above does,

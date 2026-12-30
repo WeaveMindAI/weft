@@ -56,7 +56,7 @@ async fn live_edit(rig: LiveRig) -> WeftResult<()> {
 }
 
 async fn edits(rig: FakeRig) -> WeftResult<()> {
-    rig.respond("POST", "/editMessageText", json!({ "ok": true, "result": {} }));
+    rig.respond("POST", "/botfake-token/editMessageText", json!({ "ok": true, "result": {} }));
     let outcome = rig
         .run(
             &TelegramEditMessageNode,

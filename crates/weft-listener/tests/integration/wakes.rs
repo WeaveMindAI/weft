@@ -10,11 +10,23 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use weft_core::outside::services::{set_rules, Rules};
 use weft_core::signal::{to_spec, Timer, TimerSpec};
 use weft_listener::kinds::{prepare_signal, wake, SignalIdentity, WakeBody};
 use weft_listener::{ListenerConfig, ListenerState};
 use weft_platform_traits::FakeAlarm;
+
+/// The spec of `kind` as the dispatcher files it for a program that
+/// opens the private address the kind calls (the tests' own servers).
+fn local_spec<K: weft_core::signal::Signal>(kind: K) -> weft_core::primitive::SignalSpec {
+    let mut spec = to_spec(kind);
+    spec.private_hosts = opened(spec.config["url"].as_str().unwrap());
+    spec
+}
+
+/// The entry that opens `url`, when it is a private address.
+fn opened(url: &str) -> Vec<String> {
+    weft_core::outside::HostEntry::written_private(url).map(|entry| entry.to_string()).into_iter().collect()
+}
 
 // ---------- Fakes ----------
 
@@ -56,6 +68,7 @@ struct GetHeld {
     reads: std::sync::atomic::AtomicUsize,
     failing_writes: std::sync::atomic::AtomicUsize,
     resolve_status: std::sync::atomic::AtomicU16,
+    /// What a connection resolve answers in place of that refusal.
     connection: Mutex<Option<Value>>,
 }
 
@@ -115,8 +128,8 @@ async fn spawn_broker(rows: Rows, landing: Landing, get_held: Arc<GetHeld>, queu
     let let_go_book = book.clone();
     let resolving = get_held.clone();
     let app = axum::Router::new()
-        // A connection resolve: what the test set, or refused with the
-        // status it set.
+        // A connection resolve: the connection the test set, or a
+        // refusal with the status it set.
         .route(
             "/v1/access/listener-resolve",
             post(move |axum::Json(_): axum::Json<Value>| {
@@ -889,7 +902,7 @@ async fn shown(state: &ListenerState, token: &str) -> String {
 async fn a_poll_failure_streak_rides_its_wakes_and_priming_is_explicit() {
     let failing = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let feed = spawn_feed(failing.clone()).await;
-    let spec = to_spec(
+    let spec = local_spec(
         serde_json::from_value::<weft_core::signal::PollEndpoint>(json!({
             "url": feed,
             "interval_secs": 60,
@@ -953,7 +966,7 @@ async fn spawn_paged_feed(items: Arc<Mutex<Vec<String>>>) -> (String, Arc<Mutex<
 
 /// A set-mode delta poll of `url` that follows its pages.
 fn paged_poll(url: &str) -> weft_core::primitive::SignalSpec {
-    to_spec(
+    local_spec(
         serde_json::from_value::<weft_core::signal::PollEndpoint>(json!({
             "url": url,
             "interval_secs": 60,
@@ -1056,7 +1069,7 @@ const WAITING_RUN: &str = "00000000-0000-0000-0000-0000000000e1";
 
 /// A wait on a job: resumes on the first answer whose `status` says done.
 fn job_wait(url: &str) -> weft_core::primitive::SignalSpec {
-    to_spec(weft_core::signal::PollEndpoint {
+    local_spec(weft_core::signal::PollEndpoint {
         url: url.into(),
         interval_secs: 60,
         filters: vec![weft_core::signal::Predicate::regex("status", "COMPLETED|FAILED")],
@@ -1251,7 +1264,8 @@ async fn spawn_cancel_target(status: u16) -> (String, Arc<Mutex<Vec<(String, Str
 }
 
 fn cancel_request(call: weft_core::signal::CancelCall) -> weft_core::signal::listener_protocol::CancelCallRequest {
-    weft_core::signal::listener_protocol::CancelCallRequest { token: "wait".into(), tenant_id: "tenant-a".into(), for_instance: None, call, access: None, written_hosts: Vec::new() }
+    let private_hosts = opened(&call.url);
+    weft_core::signal::listener_protocol::CancelCallRequest { token: "wait".into(), tenant_id: "tenant-a".into(), for_instance: None, call, access: None, private_hosts }
 }
 
 /// The last call goes once, with its verb and body, to the address it
@@ -1265,6 +1279,212 @@ async fn a_cancelled_waits_last_call_goes_once_with_its_verb_and_body() {
     let resp = weft_core::net::http_client().build().unwrap().post(format!("{base}/cancel_call")).json(&cancel_request(call)).send().await.unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT, "{:?}", resp.text().await);
     assert_eq!(*calls.lock().unwrap(), vec![("POST".to_string(), "/jobs/7/cancel".to_string(), json!({ "reason": "cancelled" }))]);
+}
+
+/// The listener opens a private address for one signal at a time: the
+/// hosts its program lists, and the address typed in its own connection
+/// when the author owns that connection. An instance's own connection
+/// opens nothing, and neither does the opening of the signal before it,
+/// nor a list that does not read.
+#[tokio::test]
+async fn a_signal_reaches_a_private_address_only_through_its_program_or_its_authors_connection() {
+    let rig = rig(false).await;
+    let (target, calls) = spawn_cancel_target(202).await;
+    let plain = || {
+        let mut call = cancel_request(weft_core::signal::CancelCall::delete(format!("{target}/jobs/7")));
+        call.private_hosts.clear();
+        call
+    };
+    let refused = |answer: anyhow::Result<()>| {
+        let why = format!("{:#}", answer.expect_err("a private address"));
+        assert!(why.contains("private_hosts"), "{why}");
+    };
+
+    refused(weft_listener::kinds::cancel_call(&rig.state, plain()).await);
+    let mut listed = plain();
+    listed.private_hosts = vec![target.trim_start_matches("http://").to_string()];
+    weft_listener::kinds::cancel_call(&rig.state, listed.clone()).await.expect("the program lists it");
+    refused(weft_listener::kinds::cancel_call(&rig.state, plain()).await);
+    listed.private_hosts.push("no host/at all".into());
+    refused(weft_listener::kinds::cancel_call(&rig.state, listed).await);
+
+    let through_a_connection = |connected_by: Value| {
+        *rig.get_held.connection.lock().unwrap() = Some(json!({
+            "values": {}, "auth": [{ "kind": "base_url", "value": target }], "events": {}, "recipe_values": {}, "connected_by": connected_by
+        }));
+        let mut call = cancel_request(weft_core::signal::CancelCall::delete("https://service/jobs/8"));
+        call.access = Some(serde_json::from_value(json!({ "id": "c1", "service": "store" })).unwrap());
+        // The signal of an instance, whoever owns the connection it uses.
+        call.for_instance = Some(serde_json::from_value(json!({ "projectId": uuid::Uuid::nil(), "instance": "i1" })).unwrap());
+        call
+    };
+    weft_listener::kinds::cancel_call(&rig.state, through_a_connection(Value::Null)).await.expect("the author typed it");
+    refused(weft_listener::kinds::cancel_call(&rig.state, through_a_connection(json!("i1"))).await);
+    assert_eq!(calls.lock().unwrap().len(), 2, "the two allowed calls, and nothing of a refused one");
+}
+
+/// A last call that reaches nobody says so without the credential its
+/// connection put in the address.
+#[tokio::test]
+async fn a_last_call_that_reaches_nobody_does_not_quote_its_credential() {
+    let rig = rig(false).await;
+    // Bound and let go at once: nobody listens there.
+    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    *rig.get_held.connection.lock().unwrap() = Some(json!({
+        "values": { "token": "the-secret" }, "auth": [{ "kind": "query", "name": "key", "value": "{token}" }],
+        "events": {}, "recipe_values": {}, "connected_by": null
+    }));
+    let mut call = cancel_request(weft_core::signal::CancelCall::delete(format!("http://{gone}/jobs/8")));
+    call.access = Some(serde_json::from_value(json!({ "id": "c1", "service": "store" })).unwrap());
+    let why = format!("{:#}", weft_listener::kinds::cancel_call(&rig.state, call).await.expect_err("nobody answers there"));
+    assert!(why.contains("did not reach the service") && !why.contains("the-secret"), "{why}");
+}
+
+/// A server on this machine that hangs up on whoever connects, and how
+/// many did.
+async fn spawn_hanging_up() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reached.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    (at, reached)
+}
+
+/// A signal that calls the address its connection holds (`at`), one of
+/// each way a kind goes out.
+fn through_its_connection(way: &str, at: std::net::SocketAddr) -> weft_core::primitive::SignalSpec {
+    use weft_core::signal::{Framing, PollEndpoint, SocketListen, SseSubscribe, StreamListen};
+    let mut spec = match way {
+        "poll" => to_spec(PollEndpoint { url: "https://service/feed".into(), interval_secs: 3600, ..Default::default() }),
+        "event stream" => to_spec(SseSubscribe { url: "https://service/events".into(), event_name: String::new(), filters: vec![] }),
+        "mailbox" => {
+            let mut mailbox = StreamListen::new("{host}:{port}", Framing::Delimiter { bytes: "\r\n".into() }, "EXISTS");
+            mailbox.tls = false;
+            to_spec(mailbox)
+        }
+        "socket" => to_spec(serde_json::from_value::<SocketListen>(json!({ "url": format!("ws://{at}/live") })).unwrap()),
+        "minted socket" => to_spec(
+            serde_json::from_value::<SocketListen>(json!({
+                "connect": { "url": "http://{host}:{port}/mint", "method": "POST", "auth": [], "captures": [{ "name": "url", "path": "url" }] },
+                "urlFrom": "url"
+            }))
+            .unwrap(),
+        ),
+        other => panic!("no way called {other}"),
+    };
+    spec.access = Some(serde_json::from_value(json!({ "id": "c1", "service": "store" })).unwrap());
+    spec
+}
+
+/// Every way a trigger goes out is held to the same rule, in a listener
+/// nothing guarded by hand: a private address a visitor typed in their
+/// connection is refused, one no visitor typed is reached, and a metadata
+/// address never is.
+#[tokio::test]
+async fn a_triggers_calls_reach_a_private_address_only_when_no_visitor_typed_it() {
+    let rig = rig(true).await;
+    // (the instance that connected it, whether it holds a metadata
+    // address, what the refusal says)
+    let cases = [
+        (json!("i1"), false, Some("private_hosts")),
+        (Value::Null, false, None),
+        (json!("i1"), true, Some("no setting opens it")),
+        (Value::Null, true, Some("no setting opens it")),
+    ];
+    for way in ["poll", "event stream", "mailbox", "socket", "minted socket"] {
+        for (n, (connected_by, metadata, refusal)) in cases.iter().enumerate() {
+            let (server, reached) = spawn_hanging_up().await;
+            let at = if *metadata { "169.254.169.254:80".parse().unwrap() } else { server };
+            *rig.get_held.connection.lock().unwrap() = Some(json!({
+                "values": { "host": at.ip().to_string(), "port": at.port().to_string() },
+                "auth": [{ "kind": "base_url", "value": format!("http://{at}") }],
+                "events": {}, "recipe_values": {}, "connected_by": connected_by
+            }));
+            goes_out(&rig, &format!("{way} {n}"), &through_its_connection(way, at), &reached, *refusal).await;
+        }
+    }
+}
+
+/// Bring `spec` up as `token` and let it go out once: it reaches the
+/// server counting in `reached`, or is refused saying `refusal` with
+/// nothing reached.
+async fn goes_out(
+    rig: &Rig,
+    token: &str,
+    spec: &weft_core::primitive::SignalSpec,
+    reached: &std::sync::atomic::AtomicUsize,
+    refusal: Option<&str>,
+) {
+    let polls = spec.kind == <weft_core::signal::PollEndpoint as weft_core::signal::Signal>::TAG;
+    register(rig, token, spec, now_ms()).await.unwrap();
+    if polls {
+        wake(&rig.state, last_wake(rig, token)).await.unwrap();
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let says = match polls {
+            true => rig.rows.lock().unwrap()[token]["kind_state"].to_string(),
+            false => rig.state.registry.get(token).unwrap().serving.lock().status.clone(),
+        };
+        let hits = reached.load(std::sync::atomic::Ordering::SeqCst);
+        match refusal {
+            Some(refusal) if says.contains(refusal) => return assert_eq!(hits, 0, "{token}: {says}"),
+            None if hits > 0 => return,
+            _ => assert!(std::time::Instant::now() < until, "{token}: {says}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// An address an instance fills in the trigger's own field (a feed's
+/// URL) is nobody's the program opened: with no connection, and with the
+/// author's, whose typed address opens for itself alone (the host they
+/// typed is the filled one's too, and its port is not). Listing it is what
+/// opens it.
+#[tokio::test]
+async fn a_private_address_an_instance_fills_is_refused_whoever_owns_the_connection() {
+    use weft_core::signal::{PollEndpoint, SocketListen, SseSubscribe};
+    let rig = rig(true).await;
+    // The author's own service, which their connection holds.
+    let (authors, authors_reached) = spawn_hanging_up().await;
+    *rig.get_held.connection.lock().unwrap() = Some(json!({
+        "values": { "endpoint": format!("http://{authors}"), "host": authors.ip().to_string(), "token": "t" },
+        "auth": [{ "kind": "header", "name": "Authorization", "value": "Bearer {token}" }],
+        "events": {}, "recipe_values": {}
+    }));
+    let filled = |way: &str, at: std::net::SocketAddr| match way {
+        "poll" => to_spec(PollEndpoint { url: format!("http://{at}/feed"), interval_secs: 3600, ..Default::default() }),
+        "event stream" => to_spec(SseSubscribe { url: format!("http://{at}/events"), event_name: String::new(), filters: vec![] }),
+        "minted socket" => to_spec(
+            serde_json::from_value::<SocketListen>(json!({
+                "connect": { "url": format!("http://{at}/mint"), "method": "POST", "captures": [{ "name": "url", "path": "url" }] },
+                "urlFrom": "url"
+            }))
+            .unwrap(),
+        ),
+        _ => to_spec(serde_json::from_value::<SocketListen>(json!({ "url": format!("ws://{at}/live") })).unwrap()),
+    };
+    for way in ["poll", "event stream", "socket", "minted socket"] {
+        for signed_in in [false, true] {
+            let (server, reached) = spawn_hanging_up().await;
+            let mut spec = filled(way, server);
+            if signed_in {
+                spec.access = Some(serde_json::from_value(json!({ "id": "c1", "service": "store" })).unwrap());
+            }
+            goes_out(&rig, &format!("{way} {signed_in}"), &spec, &reached, Some("private_hosts")).await;
+            spec.private_hosts = vec![server.to_string()];
+            goes_out(&rig, &format!("{way} {signed_in} listed"), &spec, &reached, None).await;
+        }
+    }
+    assert_eq!(authors_reached.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let mut own = filled("socket", authors);
+    own.access = Some(serde_json::from_value(json!({ "id": "c1", "service": "store" })).unwrap());
+    goes_out(&rig, "the author's own", &own, &authors_reached, None).await;
 }
 
 /// A service that refuses the last call fails it, naming the call, the
@@ -1365,7 +1585,7 @@ async fn a_wait_in_delta_mode_is_refused() {
 /// A poll that fires nothing (its filter drops every answer), so its wakes
 /// touch no row, on a grid of an hour.
 fn quiet_poll(url: &str) -> weft_core::primitive::SignalSpec {
-    to_spec(weft_core::signal::PollEndpoint {
+    local_spec(weft_core::signal::PollEndpoint {
         url: url.into(),
         interval_secs: 3600,
         filters: vec![weft_core::signal::Predicate::regex("status", "DONE")],
@@ -1454,47 +1674,12 @@ async fn a_poll_whose_connection_is_gone_gives_up_once_and_one_unreachable_polls
     assert_eq!(rig.alarm.wakes_for("signal:poll").len(), 2, "nothing polls after it");
 }
 
-/// On a cloud install, a poll calls for whoever connected the connection
-/// it signs in through: a private address nobody listed answers the
-/// owner's, and an instance's only when the program's author wrote it and
-/// the connection does not set another.
-#[tokio::test]
-async fn a_poll_reaches_what_whoever_connected_it_may_reach() {
-    set_rules(Rules::Cloud { private_hosts: Vec::new() });
-    let theirs = json!("user-42");
-    for (connected_by, wrote_it, rebased, polls) in
-        [(theirs.clone(), false, false, 0), (theirs.clone(), true, false, 1), (theirs, true, true, 0), (Value::Null, false, false, 1)]
-    {
-        let rig = rig(false).await;
-        let (url, hits) = spawn_status(vec![(200, json!({ "status": "RUNNING" }))]).await;
-        *rig.get_held.connection.lock().unwrap() =
-            Some(json!({
-                "values": { "base": url }, "events": {}, "recipe_values": {}, "connected_by": connected_by,
-                "auth": if rebased { json!([{ "kind": "base_url", "value": "{base}" }]) } else { json!([]) }
-            }));
-        // Braces in a poll's query are its own text.
-        let url = format!(r#"{url}?filter={{"state":"open"}}"#);
-        let host = weft_core::outside::HostEntry::of_address(&url).unwrap();
-        let mut spec = to_spec(weft_core::signal::PollEndpoint { url, interval_secs: 60, ..Default::default() });
-        spec.access = Some(weft_core::primitive::AccessRef { id: uuid::Uuid::nil().to_string(), service: "feeds".into(), required_values: vec![] });
-        if wrote_it {
-            spec.written_hosts = vec![host];
-        }
-        let case = format!("connected by {connected_by}, written {wrote_it}, rebased {rebased}");
-        register(&rig, "poll", &spec, now_ms()).await.unwrap();
-        assert_eq!(wake(&rig.state, last_wake(&rig, "poll")).await.unwrap(), None);
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), polls, "{case}");
-        assert_eq!(shown(&rig.state, "poll").await.contains("Ask whoever runs this site"), polls == 0, "{case}");
-        assert_eq!(rig.alarm.wakes_for("signal:poll").len(), 2, "it polls again either way");
-    }
-}
-
 // ---------- Held connections: one bring-up path ----------
 
 /// A held-connection spec whose loop only ever retries (nothing listens
 /// on the port), so bringing it up needs nothing reachable.
 fn sse_spec() -> weft_core::primitive::SignalSpec {
-    to_spec(weft_core::signal::SseSubscribe {
+    local_spec(weft_core::signal::SseSubscribe {
         url: "http://127.0.0.1:1/events".into(),
         event_name: String::new(),
         filters: vec![],
@@ -1646,7 +1831,7 @@ async fn a_down_signal_whose_row_went_is_no_longer_tried() {
 use weft_core::signal::listener_protocol::StartMode;
 
 fn sse_at(url: &str) -> weft_core::primitive::SignalSpec {
-    to_spec(weft_core::signal::SseSubscribe { url: url.into(), event_name: String::new(), filters: vec![] })
+    local_spec(weft_core::signal::SseSubscribe { url: url.into(), event_name: String::new(), filters: vec![] })
 }
 
 fn unreadable_sse() -> weft_core::primitive::SignalSpec {
@@ -1825,7 +2010,7 @@ fn recording_spec(test: &str, n: u32) -> weft_core::primitive::SignalSpec {
         settings: Default::default(),
         on_cancel: None,
         branch_of: None,
-        written_hosts: Vec::new(),
+        private_hosts: Vec::new(),
     }
 }
 
@@ -2802,7 +2987,7 @@ async fn spawn_steady_feed() -> String {
 }
 
 fn delta_poll(url: &str) -> weft_core::primitive::SignalSpec {
-    to_spec(serde_json::from_value::<weft_core::signal::PollEndpoint>(json!({ "url": url, "interval_secs": 60, "delta": { "items": "items", "cursor_field": "id" } })).unwrap())
+    local_spec(serde_json::from_value::<weft_core::signal::PollEndpoint>(json!({ "url": url, "interval_secs": 60, "delta": { "items": "items", "cursor_field": "id" } })).unwrap())
 }
 
 /// A poll that finds nothing new, handled by a listener that just

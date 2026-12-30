@@ -248,9 +248,12 @@ fn numbered_stream(address: &str) -> StreamListen {
 }
 
 fn row_of(token: &str, kind: &StreamListen, kind_state: Value, seq: i64) -> Value {
+    let mut spec = to_spec(kind.clone());
+    // The program writes the peer's address, so its build opens it.
+    spec.private_hosts = vec![kind.address.clone()];
     json!({
         "token": token, "tenant_id": "tenant-a", "for_instance": null, "node_id": "mail",
-        "spec_json": serde_json::to_string(&to_spec(kind.clone())).unwrap(), "is_resume": false, "run_id": null,
+        "spec_json": serde_json::to_string(&spec).unwrap(), "is_resume": false, "run_id": null,
         "surface_kind": "internal", "mount_path": null, "mount_methods": [], "auth_kind": "none",
         "auth_config": null, "kind_state": kind_state, "kind_state_seq": seq, "holds": true, "serving": null, "generation": 1
     })

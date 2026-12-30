@@ -767,7 +767,7 @@ pub fn cut(project: &ProjectDefinition, walked: &Walk, given: &mut Given) -> Res
         groups,
         created_at: project.created_at,
         updated_at: project.updated_at,
-        defaults: project.defaults,
+        defaults: project.defaults.clone(),
         given: given.places(),
         broken: Vec::new(),
         // A cut runs, and a run answers a rule asking the install from it.

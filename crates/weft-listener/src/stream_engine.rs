@@ -27,7 +27,6 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval, Duration, MissedTickBehavior};
 use tracing::{info, warn};
 
-use weft_core::outside::services::Outside;
 use weft_core::signal::Framing;
 
 use crate::kinds::event_source::{Backoff, Said};
@@ -60,8 +59,10 @@ pub struct PlanReply {
 pub struct StreamPlan {
     /// `host:port` to dial.
     pub address: String,
-    /// Whom the pipe is opened for.
-    pub outside: Outside,
+    /// The private addresses the dial may reach: the signal's
+    /// (`crate::kinds::SpawnCtx::hosts`), and the one its connection's
+    /// owner typed (`crate::listener_access::Stored::pipe_hosts`).
+    pub hosts: std::sync::Arc<weft_core::outside::PrivateHosts>,
     pub tls: bool,
     pub framing: Framing,
     pub script: Vec<PlanStep>,
@@ -618,34 +619,32 @@ pub fn unit_payload(unit: &[u8]) -> serde_json::Value {
     }
 }
 
-/// Dial the plan's address, over a connection weft may make for whom the
-/// plan names ([`weft_core::outside::services`]), wrapping in TLS when asked, through
-/// the shared pipe helper (system trust roots, ring provider).
+/// Dial the plan's address through its list of private hosts, wrapping in
+/// TLS when asked, through the shared pipe helper (system trust roots, ring
+/// provider).
 async fn dial(plan: &StreamPlan) -> anyhow::Result<Box<dyn Pipe>> {
-    let address = &plan.address;
-    let tcp = plan
-        .outside
-        .dial(address)
-        .await
-        .map_err(|e| anyhow::anyhow!("connecting to {address}: {e}"))?;
     if !plan.tls {
-        return Ok(Box::new(tcp));
+        return Ok(Box::new(weft_core::net::tcp_connect_on(&plan.hosts, &plan.address).await.map_err(|e| anyhow::anyhow!(e))?));
     }
-    Ok(Box::new(weft_core::net::tls_over(tcp, address).await.map_err(|e| anyhow::anyhow!(e))?))
+    Ok(Box::new(
+        weft_core::net::tls_connect_on(&plan.hosts, &plan.address)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A pipe is dialed at any address weft's services may call, and at
+    /// A pipe is dialed at a private address its signal's list opens, and at
     /// no other, under TLS or not.
     #[tokio::test]
-    async fn a_pipe_opens_only_where_services_may_call() {
+    async fn a_pipe_opens_only_where_its_list_says() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let plan = |address: String, tls: bool| StreamPlan {
+        let plan = |address: String, tls: bool, listed: &[String]| StreamPlan {
             address,
-            outside: weft_core::outside::services::for_owner().clone(),
+            hosts: weft_core::outside::opening_nothing().opening_written(listed.iter().map(String::as_str)).unwrap(),
             tls,
             framing: Framing::Delimiter { bytes: "\n".into() },
             script: Vec::new(),
@@ -657,9 +656,12 @@ mod tests {
             credential_refused: None,
             place: None,
         };
-        dial(&plan(listener.local_addr().unwrap().to_string(), false)).await.unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        dial(&plan(at.clone(), false, std::slice::from_ref(&at))).await.unwrap();
         for tls in [false, true] {
-            let why = dial(&plan("169.254.0.1:993".into(), tls)).await.err().expect("refused").to_string();
+            let why = dial(&plan(at.clone(), tls, &[])).await.err().expect("refused").to_string();
+            assert!(why.contains("private_hosts"), "{why}");
+            let why = dial(&plan("169.254.0.1:993".into(), tls, &[])).await.err().expect("refused").to_string();
             assert!(why.contains("weft did not call '169.254.0.1:993'"), "{why}");
         }
     }

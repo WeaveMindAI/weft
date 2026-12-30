@@ -54,7 +54,7 @@ struct TestRequest<'a> {
 // SYNC: LiveTest <-> crates/weft-engine/src/test_runner.rs LiveRequest
 #[derive(Debug, Serialize)]
 struct LiveTest<'a> {
-    connection: &'a str,
+    connections: &'a std::collections::BTreeMap<String, String>,
     run_id: uuid::Uuid,
     replica: &'a str,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -107,7 +107,7 @@ impl TaskExecutor<DispatcherState> for RunNodeTestExecutor {
         // The replica the run names itself with, and on a live run the
         // run: both the task's, so every claim lands on the same ones.
         let replica = format!("node-test-{}", task.id.simple());
-        let run_id: Option<weft_core::RunId> = payload.live_connection.as_ref().map(|_| task.id);
+        let run_id: Option<weft_core::RunId> = payload.live_connections.as_ref().map(|_| task.id);
 
         let stored = weft_task_store::tasks::stored_result(&state.pg_pool, task.id)
             .await?
@@ -184,8 +184,8 @@ async fn call_test_server(
     let request = TestRequest {
         node: &payload.node,
         test: &payload.test,
-        live: payload.live_connection.as_deref().zip(run_id).map(|(connection, run_id)| LiveTest {
-            connection,
+        live: payload.live_connections.as_ref().zip(run_id).map(|(connections, run_id)| LiveTest {
+            connections,
             run_id,
             replica,
             fixtures: &payload.fixtures,
@@ -279,22 +279,24 @@ mod tests {
         assert_eq!(serde_json::to_value(Progress::Calling).unwrap(), serde_json::json!({ "at": "calling" }));
     }
 
-    /// The request the test server reads: a live run carries its
-    /// connection, run, replica and fixtures; a free-tier run none.
+    /// The request the test server reads: a live run carries the
+    /// connection of each service it declared, its run, replica and
+    /// fixtures; a free-tier run none.
     #[test]
     fn the_test_request_reads_as_the_server_expects() {
         let fixtures = std::collections::BTreeMap::from([("WEFT_NODE_TEST_CHAT".to_string(), "1".to_string())]);
         let run_id = uuid::Uuid::from_u128(7);
+        let connections = std::collections::BTreeMap::from([("slack".to_string(), "c1".to_string())]);
         let live = TestRequest {
             node: "SlackSendMessage",
             test: "posts",
-            live: Some(LiveTest { connection: "c1", run_id, replica: "node-test-x", fixtures: &fixtures }),
+            live: Some(LiveTest { connections: &connections, run_id, replica: "node-test-x", fixtures: &fixtures }),
         };
         assert_eq!(
             serde_json::to_value(&live).unwrap(),
             serde_json::json!({
                 "node": "SlackSendMessage", "test": "posts",
-                "live": { "connection": "c1", "run_id": run_id, "replica": "node-test-x", "fixtures": { "WEFT_NODE_TEST_CHAT": "1" } }
+                "live": { "connections": { "slack": "c1" }, "run_id": run_id, "replica": "node-test-x", "fixtures": { "WEFT_NODE_TEST_CHAT": "1" } }
             })
         );
         let free = TestRequest { node: "Text", test: "t", live: None };

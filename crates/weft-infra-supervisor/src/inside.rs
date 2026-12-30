@@ -137,10 +137,16 @@ pub fn removals(node: &SupervisorInfraNode, nodes: &[SupervisorInfraNode], taken
             Some(EndpointRecord::Within(_)) => {
                 return Err(format!(
                     "'{name}' lives inside {within}, which is itself inside another node's endpoint: an endpoint \
-                     inside one is followed one step only, so nothing can be asked to remove it"
+                     inside one is followed one step only, so nothing can be asked to remove it. Terminate '{host}' on \
+                     its own first, then '{name}'"
                 ))
             }
-            None => return Err(format!("'{name}' lives inside {within}, which that node does not declare")),
+            None => {
+                return Err(format!(
+                    "'{name}' lives inside {within}, which that node does not declare, so nothing can be asked to \
+                     remove it. Terminate '{host}' on its own first, then '{name}'"
+                ))
+            }
         };
         if out.iter().all(|r| r.url != url) {
             out.push(Removal { endpoint: endpoint.clone(), host: within.clone(), path: path.clone(), url });

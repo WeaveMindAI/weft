@@ -366,9 +366,9 @@ async fn json_inputs_merge(rig: FakeRig) -> WeftResult<()> {
 
 async fn refused(rig: FakeRig) -> WeftResult<()> {
     rig.wire_output("_error");
-    // What the rules cannot see: a dict's values, and what the JSON
-    // inputs set. The MCP server count and the knowledge base's closed
-    // values are metadata rules, which this rig does not run.
+    // What the rules cannot see (a dict's values, and what the JSON
+    // inputs set), and what a rule refuses first, in the rig as in a
+    // program (an English agent on a voice model that takes none).
     for (extra, says) in [
         (
             json!({ "dataCollection": { "party_size": { "type": "integer", "description": "How many", "enum": ["2"] } } }),
@@ -381,8 +381,11 @@ async fn refused(rig: FakeRig) -> WeftResult<()> {
             json!({ "conversationConfig": { "agent": { "prompt": { "llm": "custom-llm" } } } }),
             "needs that model's definition",
         ),
-        (json!({ "language": "en", "ttsModel": "eleven_flash_v2_5" }), "an English agent only on a turbo voice model"),
-        (json!({ "ttsModel": "eleven_multilingual_v2" }), "not 'eleven_multilingual_v2'"),
+        (json!({ "language": "en", "ttsModel": "eleven_flash_v2_5" }), "an English agent only on"),
+        (
+            json!({ "conversationConfig": { "tts": { "model_id": "eleven_multilingual_v2" } } }),
+            "not 'eleven_multilingual_v2'",
+        ),
     ] {
         let err = rig.run(&ElevenLabsCreateAgentNode, inputs(&rig, extra.clone())).await.failure()?;
         assert!(err.starts_with("input error"), "a mistake in the program fails the run even with `_error` wired: {extra}: {err}");

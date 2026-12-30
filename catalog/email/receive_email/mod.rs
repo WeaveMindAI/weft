@@ -116,20 +116,25 @@ impl Node for ReceiveEmailNode {
     }
 
     async fn run(&self, ctx: RunContext) -> WeftResult<()> {
-        receive(ctx, |address| async move { weft::net::tls_connect(&address).await }).await
+        let account: Access = ctx.inputs.get("account")?;
+        let conn = ctx.open(&account).await?;
+        receive(ctx, &conn, |address| {
+            let conn = &conn;
+            async move { conn.tls_connect(&address).await }
+        })
+        .await
     }
 }
 
-/// The run: read the mail its fire names on a connection borrowed from the
-/// worker's pool for the mailbox, opened by `connect` (given `host:port`)
-/// when none is idle.
-pub async fn receive<S, C, F>(ctx: RunContext, connect: C) -> WeftResult<()>
+/// The run: read the mail its fire names in the mailbox `conn` stores, on a
+/// connection borrowed from the worker's pool for it, opened by `connect`
+/// (given `host:port`) when none is idle.
+pub async fn receive<S, C, F>(ctx: RunContext, conn: &weft::access::OpenedConnection, connect: C) -> WeftResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug + 'static,
     C: Fn(String) -> F + Send + Sync,
     F: std::future::Future<Output = Result<S, String>> + Send,
 {
-    let account: Access = ctx.inputs.get("account")?;
     let wanted = Wanted {
         from_contains: ctx.inputs.opt("fromContains")?,
         subject_contains: ctx.inputs.opt("subjectContains")?,
@@ -139,8 +144,7 @@ where
     let numbering: String = ctx.wake.get("numbering")?;
     let number: u64 = ctx.wake.get("number")?;
 
-    let conn = ctx.open(&account).await?;
-    let imap = super::mailbox::imap(&conn)?;
+    let imap = super::mailbox::imap(conn)?;
     let failed = |why: String| weft::WeftError::NodeFailed(format!("reading mail {number} of the inbox over IMAP: {why}"));
     let read = loop {
         // Held here, outside the read: a run cancelled while it reads

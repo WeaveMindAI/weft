@@ -227,17 +227,50 @@ async fn costs_answer_what_the_records_report(pool: Pool) {
         },
     ];
     for filter in &filters {
-        let listed = weft_journal_store::costs::list(&pool, project_id, Some(&project), filter).await.unwrap();
-        assert_eq!(listed, read_off_the_records(&pool, &project, filter).await, "{filter:?}");
+        let listed = weft_journal_store::costs::list(&pool, project_id, Some(&project), filter, 200, None).await.unwrap();
+        let records = read_off_the_records(&pool, &project, filter).await;
+        // The totals are of every record the filter reaches, held to the
+        // records themselves like the page is.
+        let totals = listed.totals.expect("a first page carries the totals");
+        assert_eq!(totals.count, records.len() as u64, "{filter:?}");
+        assert_eq!(totals.unpriced, records.iter().filter(|r| r.amount_usd.is_none()).count() as u64, "{filter:?}");
+        let sum: f64 = records.iter().filter_map(|r| r.amount_usd).fold(0.0, |sum, amount| sum + amount);
+        assert!((totals.usd - sum).abs() < 1e-12, "{filter:?}: {} against {sum}", totals.usd);
+        assert_eq!(listed.costs, records, "{filter:?}");
     }
-    let everything = weft_journal_store::costs::list(&pool, project_id, Some(&project), &CostFilter::default()).await.unwrap();
+    let all = CostFilter::default();
+    let whole = weft_journal_store::costs::list(&pool, project_id, Some(&project), &all, 200, None).await.unwrap();
+    assert_eq!(whole.next, None, "a page that holds every record names no next one");
+    let everything = whole.costs;
+    // A walk that hands each page's mark back reaches every record once,
+    // in the same order (a record inside a run's write included: the
+    // first run books three). Only the first page adds them all up.
+    let mut walked = Vec::new();
+    let mut after = None;
+    for _ in 0..everything.len() {
+        let page = weft_journal_store::costs::list(&pool, project_id, Some(&project), &all, 1, after.as_ref()).await.unwrap();
+        assert_eq!(page.costs.len(), 1);
+        assert_eq!(page.totals.map(|totals| (totals.count, totals.unpriced)), after.is_none().then_some((4, 1)));
+        walked.extend(page.costs);
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(walked, everything);
+    assert_eq!(after, None, "the last page names no next one");
+    let pair = weft_journal_store::costs::list(&pool, project_id, Some(&project), &all, 2, None).await.unwrap();
+    assert_eq!(pair.costs, everything[..2]);
+    let rest = weft_journal_store::costs::list(&pool, project_id, Some(&project), &all, 2, pair.next.as_ref()).await.unwrap();
+    assert_eq!(rest.costs, everything[2..]);
+    assert_eq!(rest.next, None, "a full last page names no next one either");
     assert_eq!(
         everything.iter().map(|record| (record.run, record.amount_usd)).collect::<Vec<_>>(),
         [(first, Some(0.25)), (first, None), (first, Some(1e-7)), (second, Some(2.5))],
         "every cost of every run, in order, each figure exactly as reported"
     );
-    let elsewhere = weft_journal_store::costs::list(&pool, Uuid::new_v4(), None, &CostFilter::default()).await.unwrap();
-    assert!(elsewhere.is_empty(), "another project's costs are not these: {elsewhere:?}");
+    let elsewhere = weft_journal_store::costs::list(&pool, Uuid::new_v4(), None, &all, 200, None).await.unwrap();
+    assert!(elsewhere.costs.is_empty() && elsewhere.totals.is_some_and(|totals| totals.count == 0), "another project's costs are not these: {elsewhere:?}");
 }
 
 /// The boot's data step fills the table with exactly the rows the writers

@@ -51,6 +51,7 @@ pub mod install;
 pub mod instance;
 pub mod instance_door;
 pub mod live;
+pub mod hosts;
 #[cfg(feature = "runtime")]
 pub mod live_event;
 pub mod maintenance;
@@ -65,6 +66,7 @@ pub mod net;
 pub mod node;
 #[cfg(feature = "runtime")]
 pub mod node_test;
+#[cfg(feature = "runtime")]
 pub mod outside;
 pub mod primitive;
 pub mod program;
@@ -252,8 +254,8 @@ pub use weft_node_derive::NodeManifest;
 pub use node::{Node, NodeCatalog};
 #[cfg(feature = "runtime")]
 pub use node_test::{
-    fixture_spec, fixture_spec_like, with_cleanup, EndpointCall, FakeRig, LiveRig, NodeTest,
-    NodeTestInfo, RigOutcome, SentRequest, TestTier,
+    fixture_spec, fixture_spec_like, with_cleanup, Answer, EndpointCall, FakeRig, LiveRig, NodeTest,
+    NodeTestInfo, RigOutcome, Route, SentRequest, TestTier,
 };
 #[cfg(feature = "runtime")]
 pub use primitive::RunSnapshot;

@@ -4,6 +4,89 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## 2026-12-30 (0.2.300)
+
+**What you need to do:**
+
+**If a program calls a private address it does not write, list the address in
+its `weft.toml`.** A private address is your own machine (`localhost`) or a
+private network (`192.168.x`, `10.x`, `nas.local`). A node or a trigger now calls
+one only in these cases:
+
+- the program writes it as a whole value, like
+  `HttpRequest { url: "http://localhost:8080/items" }`
+- it is the program's own infrastructure
+- you typed it into a connection of your own
+- `weft.toml` lists it:
+
+```toml
+[network]
+private_hosts = ["localhost:11434"]
+```
+
+So an address that comes from a webhook, a model, a value given to `weft run`,
+or a visitor of your program is refused until you list it, and the error gives
+the line to add. `weft maintenance off` builds your projects again, which opens
+the addresses they write. If it says a project has nothing stored to build again
+from, run `weft resync` in its folder.
+
+An open address is open to the whole program, so a visitor who can type an
+address into it can reach that one too. If your program does both, go and read
+[an open address is open to your visitors
+too](docs/src/nodes/ctx.md#an-open-address-is-open-to-your-visitors-too).
+
+**If you filled `private_hosts` in `deploy/terraform/gcp/variables.tf` for your
+triggers, copy those hosts into the program's `weft.toml`.** That list came with
+6abc38d3 and now covers only what weft calls to connect an account: signing in,
+renewing, testing a key, a picker's list, asking a provider for its events. What
+your nodes and triggers call follows the program. For the whole rule, go and read
+[services on a private
+network](docs/src/running/cloud.md#services-on-a-private-network).
+
+**What breaks after this update:**
+
+**A program's calls no longer go through a proxy.** If `HTTPS_PROXY` was set for
+your workers, their calls now go straight to the address. weft's own calls still
+use the proxy.
+
+**`InstanceCosts` reads at most 200 records at a time.** If more calls match and
+you wired `records`, the node fails instead of handing you part of them. Set
+`limit` and wire `next` into `after` to read page by page. `totalUsd`,
+`unpricedCalls` and the new `count` always cover every matching call. If you call
+`ctx.costs()` in a node of your own, `list` now takes that limit too.
+
+**What is new:**
+
+**`PostgresExecuteQuery` runs whole SQL files**: `files: [@file("schema.sql")]`,
+in one transaction unless you set `transaction` to `per_statement`.
+
+**The Mistral document node takes a `model`**, if you want to keep one version
+and its price.
+
+**What is fixed:**
+
+**A provider's key no longer follows a redirect to another site.** When weft
+tests a connection, fills a picker or asks a provider for its events, and the
+provider answers by sending weft elsewhere, a key sent in a header of the
+provider's own (like `x-api-key`) went along. It now stays with the site it was
+made for.
+
+**A cancelled run's last call that fails no longer puts the connection's token
+in the log**, for services that carry it in the address, like Telegram.
+
+**For node authors:**
+
+- A connection can have a field that is a dropdown (`options`), fields traded for
+  a token that weft keeps fresh, and a tenant in its sign-in addresses. For all
+  three, go and read `docs/src/connections/declaring-a-service.md`.
+- A `verify` block can carry the provider's own example request
+  (`verifyExamples`). weft checks it when it loads the node.
+- A test can answer by host, by body or call after call, and it refuses a private
+  address the way a run does. If your node connects with a library of its own,
+  ask the connection for the address first (`conn.addresses`,
+  `conn.tls_connect`). For both, go and read `docs/src/nodes/testing.md` and
+  `docs/src/nodes/ctx.md`.
+
 ## 2026-12-30 (0.2.299)
 
 **What is new:**

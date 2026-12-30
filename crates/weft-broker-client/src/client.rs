@@ -626,6 +626,12 @@ impl InfraReader for BrokerInfraClient {
         Ok(resp.address)
     }
 
+    async fn own_address(&self, run_id: weft_core::RunId, url: &str) -> Result<Option<weft_task_wire::infra::OwnAddress>> {
+        let req = InfraOwnAddressRequest { run_id, url: url.to_string() };
+        let resp: InfraOwnAddressResponse = self.http.post(INFRA_OWN_ADDRESS, &req).await?;
+        Ok(resp.own)
+    }
+
     async fn baked_outputs(
         &self,
         run_id: weft_core::RunId,

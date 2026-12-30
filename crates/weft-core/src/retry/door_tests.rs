@@ -291,6 +291,68 @@ async fn a_paid_call_whose_answer_was_lost_is_final_even_for_a_read() {
     assert_eq!(verdict(async |client| checked_send(client.post(&busy).with_extension(Paid), "ask").await).await, Ok(()));
 }
 
+/// The run's own infra: one address, opened for this run alone.
+struct OneOfOurs(Arc<crate::outside::PrivateHosts>);
+
+#[async_trait::async_trait]
+impl crate::outside::OwnAddresses for OneOfOurs {
+    async fn hosts_for(&self, url: &url::Url) -> Option<Arc<crate::outside::PrivateHosts>> {
+        self.0.check_url(url).ok().map(|()| self.0.clone())
+    }
+}
+
+/// A client whose list opens nothing, for a run whose own infra is `base`.
+fn beside_own_infra(base: &str) -> ClientWithMiddleware {
+    let nothing = crate::outside::opening_nothing();
+    let ours = nothing.opening_written([base.trim_start_matches("http://")]).unwrap();
+    crate::access::client::client_in(&crate::outside::Reach::of(nothing).with_own(Arc::new(OneOfOurs(ours))), Vec::new())
+}
+
+/// A call to the run's own infra leaves on another client than the one the
+/// node holds. It is a call like any other all the same: what it did counts
+/// (sent by hand too), and it ends with its run.
+#[tokio::test]
+async fn a_call_to_the_runs_own_infra_counts_and_ends_with_the_run() {
+    let base = serving(|_| reply(200, "", "{}")).await;
+    let effects = Effects::of_try(false);
+    let client = watch(beside_own_infra(&base), effects.clone(), None);
+    client.post(&base).send().await.expect("its own infra is reached");
+    assert!(effects.first().is_some_and(|did| did.contains("sent a POST request")), "{:?}", effects.first());
+
+    let by_hand = Effects::of_try(false);
+    let request = reqwest::Client::new().post(&base).build().unwrap();
+    let sent = watched(Some(by_hand.clone()), beside_own_infra(&base).execute(request)).await;
+    sent.expect("its own infra is reached");
+    assert!(by_hand.first().is_some_and(|did| did.contains("sent a POST request")), "{:?}", by_hand.first());
+
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", silent.local_addr().unwrap());
+    let flag = Arc::new(crate::cancellation::CancellationFlag::default());
+    let client = crate::cancellation::ends_with_run(beside_own_infra(&base), flag.clone());
+    let calling = tokio::spawn(client.post(&base).send());
+    silent.accept().await.unwrap();
+    flag.cancel_because(crate::run::CancelCause::User);
+    let ended = tokio::time::timeout(Duration::from_secs(10), calling).await.expect("it ends with the run").unwrap();
+    let ended = ended.unwrap_err();
+    assert!(matches!(&ended, reqwest_middleware::Error::Middleware(why) if crate::cancellation::is_cancel(&**why)), "{ended:?}");
+}
+
+/// An address weft refuses is refused again next time, so no try follows,
+/// written in numbers or behind a redirect.
+#[tokio::test]
+async fn a_refused_private_address_is_not_tried_again() {
+    let (_held, inside) = refusing();
+    let to = inside.clone();
+    let outside = serving(move |_| reply(302, &format!("location: {to}\r\n"), "")).await;
+    for url in [&inside, &outside] {
+        let effects = Effects::of_try(false);
+        let client = watch(beside_own_infra(&outside), effects.clone(), None);
+        let error = watched(Some(effects.clone()), checked_send(client.get(url), "ask")).await.unwrap_err();
+        assert!(error.to_string().contains("private_hosts"), "{url}: {error}");
+        assert!(again(&error, &effects).is_err(), "{url}: {error}");
+    }
+}
+
 /// A client many runs share marks the try whose body makes the call.
 #[tokio::test]
 async fn a_shared_client_marks_the_try_that_calls() {

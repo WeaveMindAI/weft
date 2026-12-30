@@ -68,9 +68,10 @@ impl TestTier {
 pub struct NodeTestInfo {
     pub name: String,
     pub tier: TestTier,
-    /// Live only: the service whose grant the test needs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<String>,
+    /// Live only: the services whose connections the test needs, none
+    /// to several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
     /// Live only: the test's declared parameters, in the same shape as
     /// node inputs, so a runner renders and collects them with the
     /// machinery it already has for inputs (widgets included). Each
@@ -125,8 +126,11 @@ pub struct RunNodeTestRequest {
     pub image_ref: String,
     pub node: String,
     pub test: String,
+    /// Present for a live test: the connection (grant) id for each
+    /// service it declares, by service (empty for a test that declares
+    /// none). Absent for a basic or fake one.
     #[serde(default)]
-    pub live_connection: Option<String>,
+    pub live_connections: Option<BTreeMap<String, String>>,
     /// Live-test fixture variables (`WEFT_NODE_TEST_*`), handed to the
     /// test with the request.
     #[serde(default)]
@@ -195,6 +199,29 @@ pub fn concurrency_limit(parallel: Option<usize>, total: usize) -> usize {
     }
 }
 
+/// The services a live test declares ([`NodeTest::live`]): one name, or
+/// a list of them (empty for none).
+pub trait LiveServices {
+    fn named(self) -> Vec<&'static str>;
+}
+
+impl LiveServices for &'static str {
+    fn named(self) -> Vec<&'static str> {
+        vec![self]
+    }
+}
+
+impl<const N: usize> LiveServices for [&'static str; N] {
+    fn named(self) -> Vec<&'static str> {
+        let mut named: Vec<&'static str> = Vec::new();
+        for service in self {
+            assert!(!named.contains(&service), "a live test declares service '{service}' twice");
+            named.push(service);
+        }
+        named
+    }
+}
+
 enum TestFn {
     Basic(fn() -> WeftResult<()>),
     Fake(Box<dyn Fn(FakeRig) -> BoxFuture<'static, WeftResult<()>> + Send + Sync>),
@@ -208,9 +235,9 @@ enum TestFn {
 pub struct NodeTest {
     pub name: &'static str,
     pub tier: TestTier,
-    /// Live only: the service whose grant this test needs. `None` on
-    /// basic/fake.
-    pub service: Option<&'static str>,
+    /// Live only: the services whose connections this test needs
+    /// (none to several). Empty on basic/fake.
+    pub services: Vec<&'static str>,
     /// Live only: the declared parameters this test reads through
     /// `rig.fixture`, as node-input specs (see
     /// [`NodeTestInfo::fixtures`]). Declared with [`Self::with_fixture`].
@@ -230,7 +257,7 @@ impl NodeTest {
         Self {
             name,
             tier: TestTier::Basic,
-            service: None,
+            services: Vec::new(),
             fixtures: Vec::new(),
             run: TestFn::Basic(run),
         }
@@ -247,16 +274,19 @@ impl NodeTest {
         Self {
             name,
             tier: TestTier::Fake,
-            service: None,
+            services: Vec::new(),
             fixtures: Vec::new(),
             run: TestFn::Fake(Box::new(move |rig| Box::pin(run(rig)))),
         }
     }
 
     /// A live-tier test: the body receives a [`LiveRig`] carrying the
-    /// production handle and the resolved grant for `service`. May
-    /// spend real money; runners gate it behind an explicit opt-in.
-    pub fn live<F, Fut>(name: &'static str, service: &'static str, run: F) -> Self
+    /// production handle and one resolved connection per service of
+    /// `services`: one service (`"slack"`), several (`["slack",
+    /// "openai"]`), or none (`[]`, for a node that needs no connection
+    /// but must run for real). May spend real money; runners gate it
+    /// behind an explicit opt-in.
+    pub fn live<F, Fut>(name: &'static str, services: impl LiveServices, run: F) -> Self
     where
         F: Fn(LiveRig) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = WeftResult<()>> + Send + 'static,
@@ -264,7 +294,7 @@ impl NodeTest {
         Self {
             name,
             tier: TestTier::Live,
-            service: Some(service),
+            services: services.named(),
             fixtures: Vec::new(),
             run: TestFn::Live(Box::new(move |rig| Box::pin(run(rig)))),
         }
@@ -297,7 +327,7 @@ impl NodeTest {
         NodeTestInfo {
             name: self.name.to_string(),
             tier: self.tier,
-            service: self.service.map(str::to_string),
+            services: self.services.iter().map(|service| service.to_string()).collect(),
             fixtures: self.fixtures.clone(),
         }
     }
@@ -502,7 +532,7 @@ impl std::fmt::Debug for NodeTest {
         f.debug_struct("NodeTest")
             .field("name", &self.name)
             .field("tier", &self.tier)
-            .field("service", &self.service)
+            .field("services", &self.services)
             .field("fixtures", &self.fixtures.iter().map(|f| f.name.as_str()).collect::<Vec<_>>())
             .finish()
     }
@@ -594,6 +624,11 @@ impl RigOutcome {
 pub struct SentRequest {
     /// Uppercase method (`"POST"`).
     pub method: String,
+    /// The full address the request went to, query included
+    /// (`"https://slack.com/api/chat.postMessage?limit=5"`), after the
+    /// connection's own steps aimed it: what tells apart a node calling
+    /// the right path on the wrong host.
+    pub url: String,
     /// URL path (`"/api/chat.postMessage"`), no query.
     pub path: String,
     /// Raw query string, if any.
@@ -619,6 +654,206 @@ impl SentRequest {
     }
 }
 
+/// What a declared question is answered with, call after call: the one
+/// answer model behind a canned route ([`FakeRig::respond_to`],
+/// [`FakeRig::respond_in_order`]) and an endpoint's answers
+/// ([`FakeRig::answer_endpoint`]).
+#[derive(Clone)]
+enum Answers<T> {
+    /// The same answer to every call.
+    Every(T),
+    /// One answer per call, in the order declared; a call past the last
+    /// has none, and fails.
+    InOrder(VecDeque<T>),
+}
+
+impl<T: Clone> Answers<T> {
+    /// The answer to the next call, if one is left.
+    fn next(&mut self) -> Option<T> {
+        match self {
+            Self::Every(answer) => Some(answer.clone()),
+            Self::InOrder(left) => left.pop_front(),
+        }
+    }
+}
+
+/// What a request's body must hold for a route to answer it
+/// ([`Route::when_body`], [`Route::when_body_text`]).
+#[derive(Clone, Debug, PartialEq)]
+enum BodyCondition {
+    /// The body is JSON holding every field of this, at any depth
+    /// written (an object is matched field by field, anything else by
+    /// equality).
+    Json(Value),
+    /// The body, as text, contains this.
+    Text(String),
+}
+
+impl BodyCondition {
+    fn holds(&self, body_text: Option<&str>, body: Option<&Value>) -> bool {
+        match self {
+            Self::Json(wanted) => body.is_some_and(|body| json_holds(body, wanted)),
+            Self::Text(wanted) => body_text.is_some_and(|text| text.contains(wanted.as_str())),
+        }
+    }
+}
+
+/// Whether `body` holds everything `wanted` writes: objects field by
+/// field (extra fields in `body` are fine), anything else by equality.
+fn json_holds(body: &Value, wanted: &Value) -> bool {
+    match (body, wanted) {
+        (Value::Object(body), Value::Object(wanted)) => {
+            wanted.iter().all(|(key, wanted)| body.get(key).is_some_and(|held| json_holds(held, wanted)))
+        }
+        _ => body == wanted,
+    }
+}
+
+/// Which requests a canned answer is for: a method, an address, and
+/// optionally what the body holds.
+///
+/// The address is a path (`"/v1/items"`, answering that path on ANY
+/// host) or a full address (`"https://api.example.com/v1/items"`,
+/// answering only that host), each with or without a query. A full
+/// address wins over a path when both match.
+#[derive(Clone, Debug)]
+pub struct Route {
+    method: String,
+    address: String,
+    when: Option<BodyCondition>,
+}
+
+impl Route {
+    pub fn new(method: &str, address: &str) -> Self {
+        Self { method: method.to_string(), address: address.to_string(), when: None }
+    }
+
+    /// Answer only a request whose JSON body holds every field of
+    /// `fields` (`json!({ "model": "small" })` matches a body with that
+    /// model and anything else beside it). Several routes on one address
+    /// may each carry their own condition; one without a condition
+    /// answers whatever the others did not.
+    pub fn when_body(mut self, fields: Value) -> Self {
+        self.when = Some(BodyCondition::Json(fields));
+        self
+    }
+
+    /// Answer only a request whose body, read as text, contains `text`:
+    /// for a form, XML, or any body that is not JSON.
+    pub fn when_body_text(mut self, text: &str) -> Self {
+        self.when = Some(BodyCondition::Text(text.to_string()));
+        self
+    }
+
+    fn describe(&self) -> String {
+        match &self.when {
+            None => format!("{} {}", self.method, self.address),
+            Some(BodyCondition::Json(fields)) => format!("{} {} with a body holding {fields}", self.method, self.address),
+            Some(BodyCondition::Text(text)) => format!("{} {} with a body containing \"{text}\"", self.method, self.address),
+        }
+    }
+}
+
+/// What a canned route answers one call with ([`FakeRig::respond_to`],
+/// [`FakeRig::respond_in_order`]).
+#[derive(Clone)]
+pub struct Answer(CannedRoute);
+
+impl Answer {
+    /// A 200 with `body` as JSON.
+    pub fn json(body: Value) -> Self {
+        Self::status(200, body)
+    }
+
+    /// `body` as JSON under `status`.
+    pub fn status(status: u16, body: Value) -> Self {
+        Self::raw(status, "application/json", serde_json::to_vec(&body).expect("canned JSON serializes"))
+    }
+
+    /// Raw bytes under an explicit content type.
+    pub fn raw(status: u16, content_type: &str, body: impl Into<bytes::Bytes>) -> Self {
+        assert!(
+            !(300..=399).contains(&status),
+            "a redirect is declared with Answer::redirect(status, location), which the rig follows \
+             the way the real client does"
+        );
+        Self(CannedRoute::Respond(CannedResponse {
+            status,
+            content_type: content_type.to_string(),
+            headers: Vec::new(),
+            body: body.into(),
+        }))
+    }
+
+    /// This answer with one more response header.
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        check_canned_header(name, value, "an Answer");
+        match &mut self.0 {
+            CannedRoute::Respond(response) => response.headers.push((name.to_string(), value.to_string())),
+            CannedRoute::FailConnection => panic!("a failed connection answers nothing, so it carries no header"),
+        }
+        self
+    }
+
+    /// A redirect to `location` (a full address, or a path on the same
+    /// host), under `status` (301, 302, 303, 307 or 308). The rig follows
+    /// it as the real client does: the next request goes to `location`
+    /// and needs its own route; a 301 or 302 turns a POST, and a 303
+    /// anything but a HEAD, into a GET without its body; a hop to another
+    /// host, port or scheme loses `Authorization` and `Cookie`; and every
+    /// hop's address is held to the same private-address check as the
+    /// first.
+    pub fn redirect(status: u16, location: &str) -> Self {
+        assert!(
+            matches!(status, 301 | 302 | 303 | 307 | 308),
+            "{status} is not a redirect the client follows (301, 302, 303, 307, 308)"
+        );
+        check_canned_header("location", location, "Answer::redirect");
+        Self(CannedRoute::Respond(CannedResponse {
+            status,
+            content_type: "text/plain".to_string(),
+            headers: vec![("location".to_string(), location.to_string())],
+            body: bytes::Bytes::new(),
+        }))
+    }
+
+    /// The call fails before any response, as against a server that is
+    /// down ([`FakeRig::fail_connection`]).
+    pub fn connection_failure() -> Self {
+        Self(CannedRoute::FailConnection)
+    }
+}
+
+/// A canned response header, checked where it is declared: left to the
+/// response builder, a bad name surfaces only when a request hits the
+/// route, as the node's own HTTP error, and a route no request hits
+/// never reports it at all.
+fn check_canned_header(name: &str, value: &str, on: &str) {
+    assert!(
+        !name.eq_ignore_ascii_case("content-type"),
+        "the content type is the `content_type` argument; declaring it again as a \
+         header would give the response two"
+    );
+    assert!(
+        http::header::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+        "'{name}' is not a valid header name (declared on {on})"
+    );
+    // `from_bytes`, as the response builder and the real client read
+    // one: a provider may send a latin-1 value, and a rig that refused
+    // it would refuse what production serves.
+    assert!(
+        http::header::HeaderValue::from_bytes(value.as_bytes()).is_ok(),
+        "the value of header '{name}' is not a valid header value (declared on {on})"
+    );
+}
+
+/// One declaration on a [`RouteKey`]: the body it is for, and its
+/// answers.
+struct DeclaredRoute {
+    when: Option<BodyCondition>,
+    answers: Answers<CannedRoute>,
+}
+
 /// What one canned route does when a request hits it.
 #[derive(Clone)]
 enum CannedRoute {
@@ -640,26 +875,45 @@ struct CannedResponse {
     body: bytes::Bytes,
 }
 
-/// One canned route's CANONICAL key: method, path, and the declared
-/// query as a decoded, order-normalized parameter MULTISET (`None` =
-/// declared bare). Canonical at declaration time so the duplicate
+/// One canned route's CANONICAL key: method, the host it is for when
+/// it was declared with a full address (`None` = any host), path, and
+/// the declared query as a decoded, order-normalized parameter MULTISET
+/// (`None` = declared bare). Canonical at declaration time so the duplicate
 /// guard and the matcher agree by construction: two declarations that
 /// differ only in parameter order (or encoding) are the same route,
 /// and repeated parameters stay distinct instead of collapsing.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct RouteKey {
     method: String,
+    /// `scheme://host[:port]` as a URL's origin writes it.
+    origin: Option<String>,
     path: String,
     query: Option<Vec<(Vec<u8>, Vec<u8>)>>,
 }
 
 impl RouteKey {
-    fn declared(method: &str, declared_path: &str) -> Self {
-        let (path, query) = match declared_path.split_once('?') {
+    fn declared(method: &str, address: &str) -> Self {
+        let method = method.to_ascii_uppercase();
+        if address.starts_with("http://") || address.starts_with("https://") {
+            let url = reqwest::Url::parse(address)
+                .unwrap_or_else(|e| panic!("'{address}' is not an address a route can be declared on: {e}"));
+            return Self {
+                method,
+                origin: Some(url.origin().ascii_serialization()),
+                path: url.path().to_string(),
+                query: url.query().map(query_params),
+            };
+        }
+        assert!(
+            address.starts_with('/'),
+            "a route is declared on a path (\"/v1/items\") or a full address \
+             (\"https://api.example.com/v1/items\"), not '{address}'"
+        );
+        let (path, query) = match address.split_once('?') {
             Some((p, q)) => (p.to_string(), Some(query_params(q))),
-            None => (declared_path.to_string(), None),
+            None => (address.to_string(), None),
         };
-        Self { method: method.to_ascii_uppercase(), path, query }
+        Self { method, origin: None, path, query }
     }
 }
 
@@ -803,14 +1057,16 @@ impl FakeState {
     }
 }
 
-/// The recipes of the services a node package's nodes publish, by
-/// service name, as the build resolves them: against the WHOLE catalog,
+/// The recipes of the services a node package's nodes publish or take
+/// a connection to, by service name, as the build resolves them: against the WHOLE catalog,
 /// the way the compiler stamps a publishing node's definition
 /// ([`crate::access::spec::published_recipe`]), baked into the node-test
 /// binary by its emitter. A publish in a test is held to the recipe
 /// found here, the way a real one is held to the recipe its definition
 /// carries, so a package publishing a service another package declares
-/// tests the same as one declaring its own.
+/// tests the same as one declaring its own. A connection a test opens is
+/// sent through the recipe found here too (its `auth` steps), so a
+/// request reaches the canned routes as a real one reaches the provider.
 #[derive(Debug, Clone, Default)]
 pub struct PublishedServices(BTreeMap<String, crate::access::spec::AccessSpec>);
 
@@ -845,7 +1101,13 @@ struct FakeState {
     /// [`RouteKey`]. `respond` declares them; the connection client's
     /// answering middleware matches an exact query parameter set
     /// first, then the bare path.
-    routes: Mutex<HashMap<RouteKey, CannedRoute>>,
+    routes: Mutex<HashMap<RouteKey, Vec<DeclaredRoute>>>,
+    /// The private addresses a run on this rig may call: the rig's own
+    /// list, standing for the program's `[network] private_hosts`
+    /// ([`FakeRig::allow_private_host`]), plus every address the test
+    /// declared an endpoint at. Everything else private is refused as a
+    /// worker refuses it.
+    private_hosts: Arc<crate::outside::PrivateHosts>,
     /// Every request sent through the rig's HTTP surface, in order.
     requests: Mutex<Vec<SentRequest>>,
     /// Canned wait endings (an answer, a wait given up or skipped, or a
@@ -875,6 +1137,9 @@ struct FakeState {
     /// (`conn.way()`), keyed by service; a service with none was signed
     /// in another way.
     connection_ways: Mutex<BTreeMap<String, String>>,
+    /// The services whose connection a visitor made
+    /// ([`FakeRig::visitor_connection`]).
+    visitor_connections: Mutex<std::collections::BTreeSet<String>>,
     /// What a renewal of each service's connection hands (`ctx.renew`),
     /// or why the service refuses it, keyed by service
     /// ([`FakeRig::connection_renewal`]).
@@ -984,7 +1249,7 @@ struct FakeState {
     /// the endpoint because a node with two of them calling the wrong
     /// one is a real bug, and a fake that answered either identically
     /// would pass it.
-    endpoint_answers: Mutex<BTreeMap<(EndpointKey, EndpointMethod, String), VecDeque<CannedAnswer>>>,
+    endpoint_answers: Mutex<BTreeMap<(EndpointKey, EndpointMethod, String), Answers<CannedAnswer>>>,
     /// Every endpoint call the node made, in order.
     endpoint_calls: Mutex<Vec<EndpointCall>>,
     /// Per node body, the state it last saved (`ctx.keep`), keyed the way
@@ -1076,14 +1341,81 @@ impl FakeState {
     /// shared pool keeps the one-base-client rule intact) wrapped in
     /// the answering middleware.
     fn canned_client(self: &Arc<Self>) -> reqwest_middleware::ClientWithMiddleware {
-        let base = reqwest_middleware::ClientBuilder::new(crate::access::client::base_client().clone()).build();
-        // The canned answer is this client's last layer, so what a try
-        // does is watched right before it.
+        self.answering(None, self.private_hosts.clone())
+    }
+
+    /// The base client, signed in by `auth`, over the canned answers, which
+    /// follow the redirects themselves when no sign-in does. They are its
+    /// last layer, so what a try does is watched right before them.
+    fn answering(
+        self: &Arc<Self>,
+        auth: Option<crate::access::client::AuthMiddleware>,
+        hosts: Arc<crate::outside::PrivateHosts>,
+    ) -> reqwest_middleware::ClientWithMiddleware {
+        let follows = auth.is_none();
+        let base = reqwest_middleware::ClientBuilder::new(crate::access::client::base_client().clone());
+        let base = match auth {
+            Some(auth) => base.with(auth).build(),
+            None => base.build(),
+        };
         let watched = match self.effects.lock().unwrap().clone() {
             Some(effects) => crate::retry::watch(base, effects, None),
             None => base,
         };
-        reqwest_middleware::ClientBuilder::from_client(watched).with(CannedAnswerMiddleware { state: self.clone() }).build()
+        reqwest_middleware::ClientBuilder::from_client(watched).with(CannedAnswerMiddleware { state: self.clone(), hosts, follows }).build()
+    }
+
+    /// Who typed the values of `service`'s connection.
+    fn typed_by(&self, service: &str) -> crate::access::client::TypedBy {
+        match self.visitor_connections.lock().unwrap().contains(service) {
+            true => crate::access::client::TypedBy::AVisitor,
+            false => crate::access::client::TypedBy::WhoRunsTheProgram,
+        }
+    }
+
+    /// The client a connection to `service` hands a node: the canned
+    /// answers behind the recipe's own steps (`service.auth`: its
+    /// headers, query parameters, `path_prefix`, `base_url`, signing),
+    /// resolved against the connection's values, so a request reaches
+    /// the canned routes aimed and dressed as a real one reaches the
+    /// provider. A value the steps name that the test did not declare
+    /// stands in as `fake-<name>` (`https://fake-<name>.test` where it is
+    /// the whole base address), which a test sees in what was sent. A
+    /// service whose recipe the build did not bake (a rig made with
+    /// `FakeRig::new`) gets the canned answers bare.
+    fn connection_client(
+        self: &Arc<Self>,
+        service: &str,
+        values: &BTreeMap<String, String>,
+    ) -> WeftResult<reqwest_middleware::ClientWithMiddleware> {
+        let Some(spec) = self.services.get(service) else { return Ok(self.canned_client()) };
+        let mut values = values.clone();
+        for step in &spec.auth {
+            let names = crate::access::spec::worker_value_names_of(std::slice::from_ref(step)).map_err(WeftError::Config)?;
+            for name in names {
+                if values.contains_key(&name) {
+                    continue;
+                }
+                let whole_base = matches!(
+                    step,
+                    crate::access::spec::AuthStep::BaseUrl { value } if value.0.starts_with(&format!("{{{name}}}"))
+                );
+                let stand_in = if whole_base {
+                    format!("https://fake-{}.test", name.to_ascii_lowercase())
+                } else {
+                    format!("fake-{name}")
+                };
+                values.insert(name, stand_in);
+            }
+        }
+        let steps = crate::access::client::resolve_steps(&spec.auth, &values)
+            .map_err(|e| WeftError::Config(format!("the '{service}' connection's steps do not resolve: {e}")))?;
+        // The address a connection's owner typed is reachable by that
+        // connection without the program listing it, as on a worker,
+        // and by nothing else. The sign-in layer follows the redirects,
+        // as on a worker, so the canned answers under it follow none.
+        let hosts = crate::access::client::connection_hosts(&self.private_hosts, &steps, self.typed_by(service));
+        Ok(self.answering(Some(crate::access::client::AuthMiddleware::new(steps)), hosts))
     }
 
     /// A publish of `service`'s connection, held to the store's own
@@ -1116,6 +1448,7 @@ impl FakeState {
     fn new(services: Arc<PublishedServices>) -> Arc<Self> {
         Arc::new(Self {
             routes: Mutex::new(HashMap::new()),
+            private_hosts: Arc::new(crate::outside::PrivateHosts::of_a_test_rig()),
             requests: Mutex::new(Vec::new()),
             signals: Mutex::new(VecDeque::new()),
             wake: Mutex::new(None),
@@ -1125,6 +1458,7 @@ impl FakeState {
             awaited_signals: Mutex::new(Vec::new()),
             connection_values: Mutex::new(BTreeMap::new()),
             connection_ways: Mutex::new(BTreeMap::new()),
+            visitor_connections: Mutex::default(),
             connection_renewals: Mutex::new(BTreeMap::new()),
             connection_renewed: Mutex::new(BTreeMap::new()),
             published: Mutex::new(BTreeMap::new()),
@@ -1274,36 +1608,17 @@ impl FakeRig {
         body: impl Into<bytes::Bytes>,
     ) {
         // Production's client follows redirects, so a node never sees
-        // a 3xx; handing one out raw would exercise a path production
-        // does not have.
+        // a 3xx it can follow; a raw one would exercise a path
+        // production does not have.
         assert!(
             !(300..=399).contains(&status),
-            "the fake rig does not model redirects; declare the final response's \
-             route directly"
+            "a redirect is declared with rig.respond_to(Route::new(..), Answer::redirect(status, \
+             location)), which the rig follows the way the real client does"
         );
-        assert!(
-            !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")),
-            "the content type is the `content_type` argument; declaring it again as a \
-             header would give the response two"
-        );
-        // Checked here, at declaration, naming the header and the route:
-        // left to the response builder, a bad name surfaces only when a
-        // request hits the route, as the node's own HTTP error, and a
-        // route no request hits never reports it at all.
         for (name, value) in headers {
-            assert!(
-                http::header::HeaderName::from_bytes(name.as_bytes()).is_ok(),
-                "'{name}' is not a valid header name (declared on {method} {path})"
-            );
-            // `from_bytes`, as the response builder and the real client
-            // read one: a provider may send a latin-1 value, and a rig
-            // that refused it would refuse what production serves.
-            assert!(
-                http::header::HeaderValue::from_bytes(value.as_bytes()).is_ok(),
-                "the value of header '{name}' is not a valid header value (declared on {method} {path})"
-            );
+            check_canned_header(name, value, &format!("{method} {path}"));
         }
-        self.declare_route(method, path, CannedRoute::Respond(CannedResponse {
+        self.declare(Route::new(method, path), Answers::Every(CannedRoute::Respond(CannedResponse {
             status,
             content_type: content_type.to_string(),
             headers: headers
@@ -1311,7 +1626,40 @@ impl FakeRig {
                 .map(|(name, value)| (name.to_string(), value.to_string()))
                 .collect(),
             body: body.into(),
-        }));
+        })));
+    }
+
+    /// Declare what `route` answers, on every call. The general form of
+    /// [`Self::respond`] and its siblings: the route may name a full
+    /// address and carry a body condition ([`Route`]), and the answer
+    /// may be a redirect or a failed connection ([`Answer`]).
+    pub fn respond_to(&self, route: Route, answer: Answer) {
+        self.declare(route, Answers::Every(answer.0));
+    }
+
+    /// Declare what `route` answers call after call: the first call gets
+    /// the first answer, the second the next. A call past the last
+    /// answer fails, naming the route, so a node that asks once more
+    /// than the test expects is caught. For a node that asks the same
+    /// question until the answer changes (a job polled until it is
+    /// done, a call retried after a 429).
+    pub fn respond_in_order(&self, route: Route, answers: impl IntoIterator<Item = Answer>) {
+        let answers: VecDeque<CannedRoute> = answers.into_iter().map(|answer| answer.0).collect();
+        assert!(!answers.is_empty(), "{} is declared with no answer; give it at least one", route.describe());
+        self.declare(route, Answers::InOrder(answers));
+    }
+
+    /// Let runs on this rig call a private address, the way a program
+    /// does by listing it under `[network] private_hosts` in its
+    /// `weft.toml`: `"localhost:11434"`, `"10.0.0.5"`, `"db.internal"`.
+    /// Without it, a call to a loopback, private or link-local address
+    /// is refused before any canned route is looked at, as on a worker.
+    /// An address the test declared an endpoint at needs none.
+    pub fn allow_private_host(&self, host: &str) {
+        self.state
+            .private_hosts
+            .allow(host)
+            .unwrap_or_else(|e| panic!("'{host}' is not a host a program can list: {e}"));
     }
 
     /// Declare that a request matching (method, path) FAILS before any
@@ -1324,27 +1672,29 @@ impl FakeRig {
     /// rig's own, so `is_connect()` on it is false; test what the node
     /// does with a failed call, not how the error classifies itself.
     pub fn fail_connection(&self, method: &str, path: &str) {
-        self.declare_route(method, path, CannedRoute::FailConnection);
+        self.declare(Route::new(method, path), Answers::Every(CannedRoute::FailConnection));
     }
 
-    fn declare_route(&self, method: &str, path: &str, route: CannedRoute) {
+    fn declare(&self, route: Route, answers: Answers<CannedRoute>) {
         // Keys are canonical (decoded, order-normalized query
         // multiset), so two spellings of one route collide here
         // instead of shadowing each other at match time.
-        let key = RouteKey::declared(method, path);
+        let key = RouteKey::declared(&route.method, &route.address);
         // The duplicate check releases the lock before asserting, so a
         // refused declaration never poisons the routes mutex.
         let already_declared = {
             let routes = self.state.routes.lock().unwrap();
-            routes.contains_key(&key)
+            routes.get(&key).is_some_and(|declared| declared.iter().any(|d| d.when == route.when))
         };
         assert!(
             !already_declared,
-            "a canned response for {method} {path} is already declared (query \
+            "a canned response for {} is already declared (query \
              parameter ORDER and encoding do not distinguish routes); each route \
-             is declared once"
+             is declared once. For a route that answers differently call after call, \
+             declare its answers together with rig.respond_in_order(..)",
+            route.describe()
         );
-        self.state.routes.lock().unwrap().insert(key, route);
+        self.state.routes.lock().unwrap().entry(key).or_default().push(DeclaredRoute { when: route.when, answers });
     }
 
     /// Queue a canned answer for the node's next wait (`state.wait`).
@@ -1544,6 +1894,9 @@ impl FakeRig {
         {
             panic!("endpoint '{taken}' of '{place}' is already declared at {url}; give '{}' its own", key.1);
         }
+        // An address weft hands a node is reachable without the program
+        // listing it, as a real infra endpoint is.
+        self.state.private_hosts.allow_url(url);
         endpoints.insert(key, url.to_string());
     }
 
@@ -1615,13 +1968,11 @@ impl FakeRig {
         path: &str,
         answer: CannedAnswer,
     ) {
-        self.state
-            .endpoint_answers
-            .lock()
-            .unwrap()
-            .entry((endpoint, method, path.to_string()))
-            .or_default()
-            .push_back(answer);
+        let mut answers = self.state.endpoint_answers.lock().unwrap();
+        match answers.entry((endpoint, method, path.to_string())).or_insert_with(|| Answers::InOrder(VecDeque::new())) {
+            Answers::InOrder(queued) => queued.push_back(answer),
+            Answers::Every(_) => unreachable!("an endpoint's answers are always declared one per call"),
+        }
     }
 
     /// Press stop, the way a person does with `weft stop` or the
@@ -1690,6 +2041,13 @@ impl FakeRig {
     /// `way()` answers `None`.
     pub fn connection_way(&self, service: &str, way: &str) {
         self.state.connection_ways.lock().unwrap().insert(service.to_string(), way.to_string());
+    }
+
+    /// Make `service`'s connection one a visitor of the program made, for
+    /// the runs that follow. An address typed in it opens nothing private,
+    /// where one in the author's own connection does.
+    pub fn visitor_connection(&self, service: &str) {
+        self.state.visitor_connections.lock().unwrap().insert(service.to_string());
     }
 
     /// What `service`'s connection stores now: the values declared with
@@ -1857,6 +2215,17 @@ impl FakeRig {
         // with a manifest default must shape the outputs the same way
         // it shapes the run.
         let config = Value::Object(bag.object()?.clone());
+        // The node type's own rules (`validate` in its metadata), on the
+        // values the test handed it: a combination the compiler or the
+        // run refuses for a node in a program is refused here with the
+        // same message, before the body.
+        crate::rules::check_in_rig(
+            &manifest.validate,
+            &manifest.node_type,
+            NODE_UNDER_TEST_ID,
+            bag.object()?,
+            &self.state.wired_outputs.lock().unwrap(),
+        )?;
         let mut outputs = declared_output_map(manifest, &config);
         declare_output_types(manifest, &config, &mut outputs, &self.state.output_types.lock().unwrap())?;
         // A body that saved, or that the rig crashed, is its firing run
@@ -2868,7 +3237,7 @@ impl ContextHandle for TestHandle {
             .lock()
             .unwrap()
             .get_mut(&(key, method, path.to_string()))
-            .and_then(VecDeque::pop_front);
+            .and_then(Answers::next);
         match answer {
             Some(CannedAnswer::Body(v)) => Ok(v),
             // Worded exactly as production words it, so a node that
@@ -2977,7 +3346,7 @@ impl ContextHandle for TestHandle {
                 }
             }
         }
-        let client = self.state.canned_client();
+        let client = self.state.connection_client(service, &values)?;
         let way = self.state.connection_ways.lock().unwrap().get(service).cloned();
         self.handed.lock().unwrap().insert(service.to_string(), values.clone());
         Ok(OpenedConnection::assemble(
@@ -2989,6 +3358,7 @@ impl ContextHandle for TestHandle {
             way,
             client,
             Arc::new(NoFakeSocket),
+            (self.state.private_hosts.clone(), self.state.typed_by(service)),
         ))
     }
 
@@ -3271,48 +3641,11 @@ impl ContextHandle for TestHandle {
         }
         // Answered from the SAME canned routes every other fake call
         // uses, so a fetch stays offline: declare the URL's route with
-        // `rig.respond*` and the "download" lands in fake storage.
-        let resp = self
-            .state
-            .canned_client()
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| WeftError::NodeFailed(format!("fake put_from_url: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(WeftError::NodeFailed(format!(
-                "fake put_from_url: the canned route answered {}",
-                resp.status()
-            )));
-        }
-        // Mime and filename derive through the same core helpers
-        // production funnels a fetched URL through, so a fake-passing
-        // node stores the same metadata production would: the caller's
-        // stated type wins over the canned route's.
-        let mime = match mime {
-            Some(mime) => mime.to_string(),
-            None => crate::storage::normalize_content_type(
-                resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
-            ),
-        };
-        // The caller's name, then the one the canned route serves in
-        // its Content-Disposition, then the URL: the same order as
-        // production, so a test sees the name a node would.
-        let name = filename
-            .filter(|f| !f.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                resp.headers()
-                    .get("content-disposition")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(crate::storage::filename_from_disposition)
-            })
-            .unwrap_or_else(|| crate::storage::filename_from_url(url));
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| WeftError::NodeFailed(format!("fake put_from_url body: {e}")))?;
-        self.storage_put(scope, identity, crate::storage::bytes_stream(bytes), &mime, &name, keep, None)
+        // `rig.respond*` and the "download" lands in fake storage. The
+        // fetch itself is production's (`crate::storage::fetch_url`), so
+        // the type, the name and a refusal read as they do for real.
+        let fetched = crate::storage::fetch_url(&self.state.canned_client(), url, mime, filename).await?;
+        self.storage_put(scope, identity, fetched.bytes, &fetched.mime_type, &fetched.filename, keep, None)
             .await
     }
 
@@ -3333,13 +3666,16 @@ impl ContextHandle for TestHandle {
 
     async fn storage_get_url(
         &self,
-        _url: &str,
-        _declared_mime: &str,
-        _declared_filename: &str,
-        _declared_size: u64,
-        _range: Option<crate::storage::ByteRange>,
+        url: &str,
+        declared_mime: &str,
+        declared_filename: &str,
+        declared_size: u64,
+        range: Option<crate::storage::ByteRange>,
     ) -> WeftResult<(crate::storage::StoredFileMeta, crate::storage::ByteStream)> {
-        Err(unsupported("url-backed file reads (they fetch a real URL; fake tests stay offline)"))
+        // Production's read (`crate::storage::read_url`) over the canned
+        // routes: declare the URL's route with `rig.respond*` and a
+        // URL-backed file reads offline, ranges and redirects included.
+        crate::storage::read_url(&self.state.canned_client(), url, declared_mime, declared_filename, declared_size, range).await
     }
 
     async fn storage_delete(&self, key: &str) -> WeftResult<()> {
@@ -3556,6 +3892,13 @@ impl crate::access::socket::SocketDial for NoFakeSocket {
 /// request is recorded first, matched or not.
 struct CannedAnswerMiddleware {
     state: Arc<FakeState>,
+    /// The private hosts this client reaches: the rig's, and for a
+    /// connection's client the address its owner typed.
+    hosts: Arc<crate::outside::PrivateHosts>,
+    /// Whether a canned redirect is followed here, as the plain client
+    /// follows one, or handed up to the sign-in layer above, which
+    /// follows it on a connection's client.
+    follows: bool,
 }
 
 #[async_trait::async_trait]
@@ -3573,111 +3916,193 @@ impl reqwest_middleware::Middleware for CannedAnswerMiddleware {
         if self.state.cancellation.is_cancelled() {
             return Err(reqwest_middleware::Error::Middleware(anyhow::Error::new(crate::error::WeftError::Cancelled)));
         }
-        let method = req.method().as_str().to_ascii_uppercase();
-        let path = req.url().path().to_string();
-        let query = req.url().query().map(str::to_string);
         let body_streamed = req.body().is_some_and(|b| b.as_bytes().is_none());
         // The fake answers itself and never forwards, so a streamed body
         // (an upload from storage) is read whole for the test to see.
-        let body_bytes = match req.body_mut().take() {
-            None => None,
-            Some(body) => match body.as_bytes() {
-                Some(bytes) => Some(bytes.to_vec()),
-                None => Some(
-                    http_body_util::BodyExt::collect(body)
-                        .await
-                        .map_err(|e| reqwest_middleware::Error::Middleware(anyhow::anyhow!("the node-test rig could not read a streamed request body: {e}")))?
-                        .to_bytes()
-                        .to_vec(),
-                ),
-            },
-        };
-        let body_text = body_bytes.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
-        let body = body_text.as_deref().and_then(|t| serde_json::from_str(t).ok());
-        let headers = req
-            .headers()
-            .iter()
-            .map(|(k, v)| {
-                (k.as_str().to_ascii_lowercase(), String::from_utf8_lossy(v.as_bytes()).into_owned())
-            })
-            .collect();
-        self.state.requests.lock().unwrap().push(SentRequest {
+        if body_streamed {
+            let body = req.body_mut().take().expect("a streamed body is a body");
+            let read = http_body_util::BodyExt::collect(body)
+                .await
+                .map_err(|e| reqwest_middleware::Error::Middleware(anyhow::anyhow!("the node-test rig could not read a streamed request body: {e}")))?
+                .to_bytes();
+            *req.body_mut() = Some(read.into());
+        }
+        // One pass per hop: the request itself, then each redirect the
+        // canned answers send it on, followed by the rules a real one is
+        // (`crate::access::client::redirected`).
+        for hop in 0..=crate::outside::MAX_REDIRECTS {
+            let url = req.url().clone();
+            // A private address is refused before anything is sent, on
+            // the first hop and on every later one, as on a worker.
+            if let Err(refused) = self.hosts.check_url(&url) {
+                return Err(reqwest_middleware::Error::Middleware(anyhow::Error::new(refused)));
+            }
+            let body = req.body().and_then(|body| body.as_bytes());
+            let canned = self.state.answer(req.method(), &url, req.headers(), body, body_streamed, !self.follows).map_err(|why| {
+                reqwest_middleware::Error::Middleware(anyhow::anyhow!(why))
+            })?;
+            let canned = match canned {
+                CannedRoute::Respond(canned) => canned,
+                CannedRoute::FailConnection => {
+                    return Err(reqwest_middleware::Error::Middleware(anyhow::anyhow!(
+                        "error sending request for url ({url}): connection refused (the rig's \
+                         fail_connection for {} {})",
+                        req.method(),
+                        url.path()
+                    )));
+                }
+            };
+            // A streamed body cannot be sent twice, so the real client
+            // hands back a redirect that keeps it; so does the rig.
+            let next = canned
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .filter(|_| self.follows && matches!(canned.status, 301 | 302 | 303 | 307 | 308))
+                .and_then(|(_, location)| url.join(location).ok())
+                .map(|to| {
+                    let again = req.try_clone().expect("the body was read into bytes above, so the request copies");
+                    crate::access::client::redirected(again, canned.status, to, &[])
+                })
+                .filter(|next| !(body_streamed && next.body().is_some()));
+            if next.is_some() {
+                crate::retry::note_followed();
+            }
+            let Some(next) = next else {
+                use reqwest::ResponseBuilderExt as _;
+                let mut response = http::Response::builder()
+                    .status(canned.status)
+                    .url(url.clone())
+                    .header(http::header::CONTENT_TYPE, canned.content_type.as_str());
+                for (name, value) in &canned.headers {
+                    response = response.header(name.as_str(), value.as_str());
+                }
+                let response = response
+                    .body(canned.body.to_vec())
+                    .map_err(|e| reqwest_middleware::Error::Middleware(anyhow::anyhow!("build canned response: {e}")))?;
+                return Ok(reqwest::Response::from(response));
+            };
+            if hop == crate::outside::MAX_REDIRECTS {
+                break;
+            }
+            req = next;
+        }
+        Err(reqwest_middleware::Error::Middleware(anyhow::anyhow!(
+            "error following redirect for url ({}): the canned routes redirected more than {} times",
+            req.url(),
+            crate::outside::MAX_REDIRECTS
+        )))
+    }
+}
+
+impl FakeState {
+    /// Record one request and find what the canned routes answer it
+    /// with: `Err` is the text of the rig's own failure (no route for
+    /// it, or a route out of answers). `signed_in` is a request that went
+    /// through a connection's recipe, whose steps may have changed its
+    /// address since the node wrote it.
+    fn answer(
+        &self,
+        method: &http::Method,
+        url: &reqwest::Url,
+        headers: &http::HeaderMap,
+        body_bytes: Option<&[u8]>,
+        body_streamed: bool,
+        signed_in: bool,
+    ) -> Result<CannedRoute, String> {
+        let method = method.as_str().to_ascii_uppercase();
+        let path = url.path().to_string();
+        let query = url.query().map(str::to_string);
+        let body_text = body_bytes.map(|b| String::from_utf8_lossy(b).into_owned());
+        let body: Option<Value> = body_text.as_deref().and_then(|t| serde_json::from_str(t).ok());
+        self.requests.lock().unwrap().push(SentRequest {
             method: method.clone(),
+            url: url.to_string(),
             path: path.clone(),
             query: query.clone(),
-            body_text,
-            body,
+            body_text: body_text.clone(),
+            body: body.clone(),
             body_streamed,
-            headers,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.as_str().to_ascii_lowercase(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+                .collect(),
         });
-        self.state.press_stop_if_due();
+        self.press_stop_if_due();
 
         // Matching runs on CANONICAL keys (decoded, order-normalized
         // query multisets), so parameter order and encoding never
-        // matter: an exact query match wins; a query-less request
-        // takes the bare declaration; a request WITH a query that
-        // matched no queried declaration falls back to bare only when
-        // no queried sibling shares the path (once pages are
-        // distinguished by query, an unmatched query must fail loud,
-        // never silently receive the wrong page).
-        let routes = self.state.routes.lock().unwrap();
-        let req_key = RouteKey {
-            method: method.clone(),
-            path: path.clone(),
-            query: query.as_deref().map(query_params),
-        };
-        let bare_key = RouteKey { method: method.clone(), path: path.clone(), query: None };
-        let exact = routes.get(&req_key).cloned();
-        let bare = routes.get(&bare_key).cloned();
-        let queried_siblings: Vec<String> = routes
-            .keys()
-            .filter(|k| k.method == method && k.path == path && k.query.is_some())
-            .map(|k| format!("{path}?{}", render_query(k.query.as_ref().unwrap())))
-            .collect();
-        drop(routes);
-        let canned = exact.or_else(|| {
-            if req_key.query.is_some() && !queried_siblings.is_empty() {
-                None
-            } else {
-                bare
-            }
-        });
-        let Some(canned) = canned else {
-            let declared = if queried_siblings.is_empty() {
-                String::new()
-            } else {
-                format!("; declared on this path: {queried_siblings:?}")
+        // matter. A route declared on this host is looked at before one
+        // declared on the path alone. Within each: an exact query match
+        // wins; a query-less request takes the bare declaration; a
+        // request WITH a query that matched no queried declaration falls
+        // back to bare only when no queried sibling shares the path
+        // (once pages are distinguished by query, an unmatched query
+        // must fail loud, never silently receive the wrong page). On the
+        // address found, a declaration whose body condition holds wins
+        // over the one with none.
+        let origin = url.origin().ascii_serialization();
+        let req_query = query.as_deref().map(query_params);
+        let mut routes = self.routes.lock().unwrap();
+        let mut declared_beside: Vec<String> = Vec::new();
+        let mut unmet_conditions = false;
+        for scope in [Some(origin), None] {
+            let key = |query: Option<Vec<(Vec<u8>, Vec<u8>)>>| RouteKey {
+                method: method.clone(),
+                origin: scope.clone(),
+                path: path.clone(),
+                query,
             };
-            return Err(reqwest_middleware::Error::Middleware(anyhow::anyhow!(
-                "the fake rig has no canned response for {method} {path}{}{declared}; \
-                 declare one with rig.respond(\"{method}\", \"{path}\", json!(..))",
-                query.map(|q| format!("?{q}")).unwrap_or_default(),
-            )));
-        };
-        let canned = match canned {
-            CannedRoute::Respond(canned) => canned,
-            CannedRoute::FailConnection => {
-                return Err(reqwest_middleware::Error::Middleware(anyhow::anyhow!(
-                    "error sending request for url ({}): connection refused (the rig's \
-                     fail_connection for {method} {path})",
-                    req.url()
-                )));
+            let queried_siblings: Vec<String> = routes
+                .keys()
+                .filter(|k| k.method == method && k.origin == scope && k.path == path && k.query.is_some())
+                .map(|k| format!("{path}?{}", render_query(k.query.as_ref().unwrap())))
+                .collect();
+            let mut candidates = vec![key(req_query.clone())];
+            if req_query.is_some() && queried_siblings.is_empty() {
+                candidates.push(key(None));
             }
-        };
-        let mut response = http::Response::builder()
-            .status(canned.status)
-            .header(http::header::CONTENT_TYPE, canned.content_type.as_str());
-        for (name, value) in &canned.headers {
-            response = response.header(name.as_str(), value.as_str());
+            declared_beside.extend(queried_siblings);
+            for candidate in candidates {
+                let Some(declared) = routes.get_mut(&candidate) else { continue };
+                let at = declared
+                    .iter()
+                    .position(|d| d.when.as_ref().is_some_and(|when| when.holds(body_text.as_deref(), body.as_ref())))
+                    .or_else(|| declared.iter().position(|d| d.when.is_none()));
+                let Some(at) = at else {
+                    unmet_conditions = true;
+                    continue;
+                };
+                return declared[at].answers.next().ok_or_else(|| {
+                    format!(
+                        "the fake rig has no answer left for {method} {path}: every answer declared for it \
+                         with rig.respond_in_order(..) has been given, and the node called it again"
+                    )
+                });
+            }
         }
-        let response = response
-            .body(canned.body.to_vec())
-            .map_err(|e| {
-                reqwest_middleware::Error::Middleware(anyhow::anyhow!(
-                    "build canned response: {e}"
-                ))
-            })?;
-        Ok(reqwest::Response::from(response))
+        let declared = if declared_beside.is_empty() {
+            String::new()
+        } else {
+            format!("; declared on this path: {declared_beside:?}")
+        };
+        let unmet = if unmet_conditions {
+            "; routes are declared on it with a body condition, and this request's body meets none of them"
+        } else {
+            ""
+        };
+        let aimed = if signed_in {
+            ". The service's own recipe has been applied to this request, so its path and its host are the ones the \
+             provider would get: a `path_prefix` step (Telegram's `/bot<token>`), a `base_url` step or a query \
+             parameter is part of the address a route is declared at"
+        } else {
+            ""
+        };
+        Err(format!(
+            "the fake rig has no canned response for {method} {path}{}{declared}{unmet} (sent to {url}); \
+             declare one with rig.respond(\"{method}\", \"{path}\", json!(..)){aimed}",
+            query.map(|q| format!("?{q}")).unwrap_or_default(),
+        ))
     }
 }
 
@@ -3756,10 +4181,11 @@ pub type LiveHandleFactory = Arc<
 /// The live-tier harness handle: same surface shape as [`FakeRig`],
 /// but `run` goes through the PRODUCTION handle (real connection
 /// resolution, relaying, metering, billing). The rig carries the
-/// resolved grant for the test's declared service.
+/// resolved connection for each service the test declared.
 pub struct LiveRig {
     factory: LiveHandleFactory,
-    access: Access,
+    /// The connection the runner resolved for each declared service.
+    accesses: BTreeMap<String, Access>,
     /// The `WEFT_NODE_TEST_*` values the run was handed, by full name.
     fixtures: std::collections::BTreeMap<String, String>,
     /// Output ports the case wires downstream, as [`FakeRig::wire_output`].
@@ -3774,16 +4200,24 @@ pub struct LiveRig {
 
 impl LiveRig {
     /// Composed by the runtime's test runner, never by test code.
-    pub fn new(factory: LiveHandleFactory, access: Access, fixtures: std::collections::BTreeMap<String, String>) -> Self {
+    pub fn new(factory: LiveHandleFactory, accesses: impl IntoIterator<Item = Access>, fixtures: std::collections::BTreeMap<String, String>) -> Self {
         Self {
             factory,
-            access,
+            accesses: accesses.into_iter().map(|access| (access.service().to_string(), access)).collect(),
             fixtures,
             wired_outputs: Mutex::new(HashSet::new()),
             input_types: Mutex::new(Vec::new()),
             output_types: Mutex::new(HashMap::new()),
             bus_seeds: AtomicU64::new(0),
         }
+    }
+
+    /// Let this test's runs call a private address, as
+    /// [`FakeRig::allow_private_host`] does on the fake tier. A URL handed
+    /// in a fixture needs none: whoever runs the test wrote it. It stays
+    /// open while the test server runs.
+    pub fn allow_private_host(&self, host: &str) {
+        crate::outside::process().allow(host).unwrap_or_else(|e| panic!("'{host}' is not a host a program can list: {e}"));
     }
 
     /// Wire output `port` downstream for the runs that follow, as
@@ -3811,23 +4245,29 @@ impl LiveRig {
         self.output_types.lock().unwrap().insert(port.to_string(), ty);
     }
 
-    /// The connection marker for the test's declared service, to place
-    /// on the node's access input:
+    /// The connection marker for one of the test's declared services,
+    /// to place on the node's access input:
     /// `inputs = json!({"account": rig.access("exa"), ...})`. Takes the
     /// service like [`FakeRig::access`] (a fake test converts to live
-    /// without editing its input block) and asserts it matches the
-    /// test's DECLARED service: the runner resolved a grant for that
-    /// one, and quietly handing it out under another name would sign
-    /// the wrong provider's calls.
+    /// without editing its input block) and asserts the test DECLARED
+    /// it: the runner resolved a connection for those only, and quietly
+    /// handing one out under another name would sign the wrong
+    /// provider's calls.
     pub fn access(&self, service: &str) -> Value {
-        assert_eq!(
-            service,
-            self.access.service(),
-            "this live test declared service '{}'; rig.access(\"{service}\") asks for a \
-             grant the runner did not resolve",
-            self.access.service(),
-        );
-        self.access.to_value()
+        self.declared(service).to_value()
+    }
+
+    fn declared(&self, service: &str) -> &Access {
+        self.accesses.get(service).unwrap_or_else(|| {
+            panic!(
+                "this live test declared {}; '{service}' asks for a connection the runner did not \
+                 resolve (name it in NodeTest::live(.., [..], ..))",
+                match self.accesses.len() {
+                    0 => "no service".to_string(),
+                    _ => format!("the service(s) {}", self.accesses.keys().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ")),
+                }
+            )
+        })
     }
 
     /// A live fixture: a value the test cannot self-provision in the
@@ -3884,7 +4324,21 @@ impl LiveRig {
             .map_err(|e| WeftError::NodeFailed(format!("read the stored file {key}: {e}")))
     }
 
-    /// Open the test's declared-service grant through the PRODUCTION
+    /// [`Self::connect_to`] for a test that declared exactly one
+    /// service.
+    pub async fn connect(&self) -> WeftResult<OpenedConnection> {
+        let mut declared = self.accesses.keys();
+        match (declared.next(), declared.next()) {
+            (Some(service), None) => self.connect_to(&service.clone()).await,
+            _ => Err(WeftError::Config(format!(
+                "rig.connect() opens the one service a live test declared, and this test declared {}; \
+                 name the one to open with rig.connect_to(\"<service>\")",
+                self.accesses.len()
+            ))),
+        }
+    }
+
+    /// Open the connection of one declared service through the PRODUCTION
     /// handle and hand back the [`OpenedConnection`], so a test can
     /// make its own signed provider calls (`conn.client()`) for setup
     /// and teardown around the node under test: create a resource
@@ -3893,12 +4347,12 @@ impl LiveRig {
     /// default work window, exactly like a node's `ctx.open`; the
     /// runner's settle releases the lease with every other connection
     /// the run opened.
-    pub async fn connect(&self) -> WeftResult<OpenedConnection> {
+    pub async fn connect_to(&self, service: &str) -> WeftResult<OpenedConnection> {
         // A setup/teardown connection emits nothing, so its handle
         // declares no outputs.
         let handle = (self.factory)(HandleRole::Harness { node_type: "NodeTestConnect" }, HashMap::new())?;
         handle
-            .open_connection(&self.access, crate::context::DEFAULT_PROVIDER_WINDOW)
+            .open_connection(self.declared(service), crate::context::DEFAULT_PROVIDER_WINDOW)
             .await
     }
 
@@ -4579,6 +5033,269 @@ mod tests {
             &json!({"text": "default-text"}),
             "the manifest default filled the absent input"
         );
+    }
+
+    /// A GET through the rig's plain client, as `ctx.http()` sends one:
+    /// the status and the JSON body, or the failure's text.
+    async fn rig_get(rig: &FakeRig, url: &str) -> Result<(u16, Value), String> {
+        let resp = rig.state.canned_client().get(url).send().await.map_err(crate::access::client::send_error)?;
+        let status = resp.status().as_u16();
+        Ok((status, resp.json().await.unwrap_or(Value::Null)))
+    }
+
+    /// A route declared with answers in order gives one per call, and a
+    /// call past the last fails naming the route.
+    #[tokio::test]
+    async fn a_route_answers_call_after_call_and_fails_when_it_runs_out() {
+        let rig = FakeRig::new();
+        rig.respond_in_order(
+            Route::new("GET", "/api/job"),
+            [Answer::status(429, json!({"retry": true})), Answer::json(json!({"done": false})), Answer::json(json!({"done": true}))],
+        );
+        assert_eq!(rig_get(&rig, "https://provider.example/api/job").await, Ok((429, json!({"retry": true}))));
+        assert_eq!(rig_get(&rig, "https://provider.example/api/job").await, Ok((200, json!({"done": false}))));
+        assert_eq!(rig_get(&rig, "https://provider.example/api/job").await, Ok((200, json!({"done": true}))));
+        let out = rig_get(&rig, "https://provider.example/api/job").await.expect_err("no answer is left");
+        assert!(out.contains("no answer left for GET /api/job"), "{out}");
+        assert_eq!(rig.requests().len(), 4, "the call past the last is recorded too");
+    }
+
+    /// A route declared on a full address answers that host only, and
+    /// wins there over one declared on the path; every request records
+    /// the whole address it went to.
+    #[tokio::test]
+    async fn a_route_on_a_full_address_answers_only_its_host() {
+        let rig = FakeRig::new();
+        rig.respond_to(Route::new("GET", "https://eu.provider.example/v1/me"), Answer::json(json!("eu")));
+        rig.respond("GET", "/v1/me", json!("anywhere"));
+        assert_eq!(rig_get(&rig, "https://eu.provider.example/v1/me").await, Ok((200, json!("eu"))));
+        assert_eq!(rig_get(&rig, "https://us.provider.example/v1/me?x=1").await, Ok((200, json!("anywhere"))));
+        let sent = rig.requests();
+        assert_eq!(sent[0].url, "https://eu.provider.example/v1/me");
+        assert_eq!(sent[1].url, "https://us.provider.example/v1/me?x=1");
+        // Alone, a full-address route leaves every other host unanswered.
+        let rig = FakeRig::new();
+        rig.respond_to(Route::new("GET", "https://eu.provider.example/v1/me"), Answer::json(json!("eu")));
+        let other = rig_get(&rig, "https://us.provider.example/v1/me").await.expect_err("another host");
+        assert!(other.contains("no canned response for GET /v1/me") && other.contains("https://us.provider.example/v1/me"), "{other}");
+    }
+
+    /// Routes on one address are told apart by what the body holds; the
+    /// one with no condition answers what the others did not.
+    #[tokio::test]
+    async fn a_body_condition_picks_the_route() {
+        let rig = FakeRig::new();
+        rig.respond_to(Route::new("POST", "/v1/chat").when_body(json!({"model": "small", "opts": {"stream": true}})), Answer::json(json!("small")));
+        rig.respond_to(Route::new("POST", "/v1/chat").when_body_text("\"model\":\"large\""), Answer::json(json!("large")));
+        let post = |body: Value| {
+            let client = rig.state.canned_client();
+            async move {
+                let resp = client.post("https://provider.example/v1/chat").json(&body).send().await.map_err(crate::access::client::send_error)?;
+                resp.json::<Value>().await.map_err(|e| e.to_string())
+            }
+        };
+        assert_eq!(post(json!({"model": "small", "opts": {"stream": true, "n": 1}, "x": 2})).await, Ok(json!("small")));
+        assert_eq!(post(json!({"model": "large"})).await, Ok(json!("large")));
+        let unmet = post(json!({"model": "small", "opts": {"stream": false}})).await.expect_err("no condition holds");
+        assert!(unmet.contains("meets none of them"), "{unmet}");
+        rig.respond("POST", "/v1/chat", json!("any"));
+        assert_eq!(post(json!({"model": "medium"})).await, Ok(json!("any")));
+    }
+
+    /// A redirect is followed as the real client follows one: the next
+    /// request goes to the new address as a GET without the body, a hop
+    /// to another host loses the credentials, and the response says
+    /// where it ended.
+    #[tokio::test]
+    async fn a_redirect_is_followed_as_the_real_client_follows_it() {
+        let rig = FakeRig::new();
+        rig.respond_to(Route::new("POST", "https://a.example/start"), Answer::redirect(302, "https://b.example/next?step=2"));
+        rig.respond_to(Route::new("GET", "https://b.example/next"), Answer::redirect(307, "/end"));
+        rig.respond_to(Route::new("GET", "https://b.example/end"), Answer::json(json!("there")));
+        let resp = rig
+            .state
+            .canned_client()
+            .post("https://a.example/start")
+            .header("authorization", "Bearer secret")
+            .json(&json!({"a": 1}))
+            .send()
+            .await
+            .expect("followed");
+        assert_eq!(resp.url().as_str(), "https://b.example/end");
+        assert_eq!(resp.json::<Value>().await.unwrap(), json!("there"));
+        let sent = rig.requests();
+        assert_eq!(sent.iter().map(|r| (r.method.as_str(), r.url.as_str())).collect::<Vec<_>>(), vec![
+            ("POST", "https://a.example/start"),
+            ("GET", "https://b.example/next?step=2"),
+            ("GET", "https://b.example/end"),
+        ]);
+        assert_eq!(sent[0].header("authorization"), Some("Bearer secret"));
+        assert_eq!(sent[1].header("authorization"), None, "another host does not get the credentials");
+        assert_eq!((sent[1].body_text.as_deref(), sent[1].header("content-type")), (None, None));
+        // A 307 on the same host keeps the method and the body.
+        let rig = FakeRig::new();
+        rig.respond_to(Route::new("PUT", "/a"), Answer::redirect(307, "/b"));
+        rig.respond("PUT", "/b", json!("kept"));
+        rig.state.canned_client().put("https://a.example/a").header("authorization", "k").body("payload").send().await.expect("followed");
+        let sent = rig.requests();
+        assert_eq!((sent[1].method.as_str(), sent[1].body_text.as_deref(), sent[1].header("authorization")), ("PUT", Some("payload"), Some("k")));
+        // So does a 302 of anything but a POST.
+        let rig = FakeRig::new();
+        rig.respond_to(Route::new("PUT", "/a"), Answer::redirect(302, "/b"));
+        rig.respond("PUT", "/b", json!("kept"));
+        rig.state.canned_client().put("https://a.example/a").body("payload").send().await.expect("followed");
+        assert_eq!(rig.requests()[1].body_text.as_deref(), Some("payload"));
+        // A loop ends as the client ends one.
+        let rig = FakeRig::new();
+        rig.respond_to(Route::new("GET", "/loop"), Answer::redirect(302, "/loop"));
+        let looped = rig_get(&rig, "https://a.example/loop").await.expect_err("a loop");
+        assert!(looped.contains("redirected more than 10 times"), "{looped}");
+    }
+
+    /// A private address is refused before any route is looked at, on
+    /// the first request and on a redirect's hop, with the line to add;
+    /// the rig's own list opens it, and so does declaring an endpoint
+    /// there.
+    #[tokio::test]
+    async fn a_private_address_is_refused_until_the_rig_allows_it() {
+        let rig = FakeRig::new();
+        rig.respond("GET", "/v1/models", json!("served"));
+        let refused = rig_get(&rig, "http://localhost:11434/v1/models").await.expect_err("this machine");
+        assert!(refused.contains("private_hosts = [\"localhost:11434\"]"), "{refused}");
+        assert!(refused.contains("rig.allow_private_host(\"localhost:11434\")"), "the lever a fake test has: {refused}");
+        assert!(rig.requests().is_empty(), "nothing was sent");
+        rig.respond_to(Route::new("GET", "https://cdn.example/file"), Answer::redirect(302, "http://169.254.169.254/latest/meta-data/"));
+        let hop = rig_get(&rig, "https://cdn.example/file").await.expect_err("the hop is private");
+        assert!(hop.contains("169.254.169.254"), "{hop}");
+        assert_eq!(rig.requests().len(), 1, "only the first hop was sent");
+        rig.allow_private_host("localhost:11434");
+        assert_eq!(rig_get(&rig, "http://localhost:11434/v1/models").await, Ok((200, json!("served"))));
+        rig.declare_endpoint("api", "http://10.0.0.7:8080");
+        assert_eq!(rig_get(&rig, "http://10.0.0.7:8080/v1/models").await, Ok((200, json!("served"))));
+    }
+
+    /// A connection's requests go through its recipe's own steps before
+    /// they reach the canned routes: the path prefix, the header, the
+    /// base address. A value the test did not declare stands in visibly.
+    #[tokio::test]
+    async fn a_connection_sends_through_its_recipes_steps() {
+        let spec: crate::access::spec::AccessSpec = serde_json::from_value(json!({
+            "service": "probe",
+            "acquisition": { "kind": "static", "ways": [{ "fields": [
+                { "name": "token" }, { "name": "endpoint", "secret": false }
+            ]}]},
+            "auth": [
+                { "kind": "base_url", "value": "{endpoint}" },
+                { "kind": "path_prefix", "value": "/bot{token}" },
+                { "kind": "header", "name": "X-Key", "value": "Key {token}" }
+            ]
+        }))
+        .expect("the probe recipe parses");
+        let rig = FakeRig::for_package(Arc::new(PublishedServices::new([spec])));
+        rig.respond("POST", "/botfake-token/api/send", json!({"ok": 1}));
+        rig.run(&ProbeNode, json!({"account": rig.access("probe")})).await.ok().expect("sent through the steps");
+        let sent = rig.requests();
+        assert_eq!(sent[0].url, "https://fake-endpoint.test/botfake-token/api/send");
+        assert_eq!(sent[0].header("x-key"), Some("Key fake-token"));
+        // Declared values take the stand-ins' place.
+        let rig = rig.fresh();
+        rig.connection_value("probe", "token", "t1");
+        rig.connection_value("probe", "endpoint", "http://127.0.0.1:9000/store");
+        // The steps apply in the order the recipe lists them, as in
+        // production: the base's own path first, then the prefix in
+        // front of it.
+        rig.respond("POST", "/bott1/store/api/send", json!({"ok": 2}));
+        rig.run(&ProbeNode, json!({"account": rig.access("probe")})).await.ok().expect("the typed address needs no allowance");
+        assert_eq!(rig.requests()[0].url, "http://127.0.0.1:9000/bott1/store/api/send");
+        // A rig that knows no recipe sends the request as the node wrote it.
+        let bare = FakeRig::new();
+        bare.respond("POST", "/api/send", json!({"ok": 3}));
+        bare.run(&ProbeNode, json!({"account": bare.access("probe")})).await.ok().expect("bare");
+        assert_eq!(bare.requests()[0].url, "https://provider.example/api/send");
+        // A route written as the node wrote the path matches nothing, and
+        // the failure says why.
+        let rig = rig.fresh();
+        rig.respond("POST", "/api/send", json!({"ok": 4}));
+        let why = rig.run(&ProbeNode, json!({"account": rig.access("probe")})).await.result.expect_err("no route").to_string();
+        assert!(why.contains("own recipe has been applied"), "{why}");
+        let plain = rig_get(&rig, "https://provider.example/other").await.expect_err("no route");
+        assert!(!plain.contains("recipe"), "a plain call went through none: {plain}");
+    }
+
+    /// A file that lives at a URL reads from the canned routes: whole,
+    /// a part of it, and through a redirect.
+    #[tokio::test]
+    async fn a_url_backed_file_reads_from_the_canned_routes() {
+        let rig = FakeRig::new();
+        rig.respond_to(Route::new("GET", "https://files.example/doc"), Answer::redirect(302, "https://cdn.example/doc.txt"));
+        rig.respond_raw("GET", "/doc.txt", 200, "text/plain", b"hello world".to_vec());
+        let (handle, _ctx, _feeds) = rig.build_ctx(&ProbeNode, RUN_BODY, json!({})).expect("a ctx");
+        let CaptureBox::Fake(handle) = handle else { panic!("a fake handle") };
+        let (meta, stream) = handle.storage_get_url("https://files.example/doc", "application/octet-stream", "doc", 0, None).await.expect("reads");
+        assert_eq!((meta.mime_type.as_str(), meta.size_bytes), ("text/plain", 11));
+        assert_eq!(crate::storage::collect_stream(stream).await.unwrap(), bytes::Bytes::from_static(b"hello world"));
+        let part = crate::storage::ByteRange { start: 6, end: Some(11) };
+        let (_, stream) = handle.storage_get_url("https://cdn.example/doc.txt", "text/plain", "doc.txt", 0, Some(part)).await.expect("a part");
+        assert_eq!(crate::storage::collect_stream(stream).await.unwrap(), bytes::Bytes::from_static(b"world"));
+        assert_eq!(rig.requests().last().unwrap().header("range"), Some("bytes=6-10"));
+        let gone = handle.storage_get_url("https://cdn.example/none", "text/plain", "none", 0, None).await.err().expect("no route").to_string();
+        assert!(gone.contains("no canned response for GET /none"), "{gone}");
+    }
+
+    /// A node whose metadata refuses a combination of values.
+    struct RuledNode;
+    impl crate::node::NodeManifest for RuledNode {
+        fn manifest(&self) -> &'static NodeMetadata {
+            static MANIFEST: std::sync::OnceLock<NodeMetadata> = std::sync::OnceLock::new();
+            MANIFEST.get_or_init(|| {
+                serde_json::from_value(json!({
+                    "type": "Ruled", "label": "Ruled", "description": "test-only node",
+                    "inputs": [
+                        {"name": "url", "type": "String", "required": false},
+                        {"name": "mode", "type": "String", "required": false}
+                    ],
+                    "outputs": [{"name": "done", "type": "Boolean"}, {"name": "error", "type": "String"}],
+                    "validate": [
+                        { "when": { "kind": "all", "of": [
+                              { "kind": "value", "field": "url" },
+                              { "kind": "not", "of": { "kind": "value", "field": "url", "matches": "(?i)^https?://" } } ] },
+                          "then": { "severity": "error", "field": "url", "message": "{field} of {id} must start with http:// or https://" } },
+                        { "when": { "kind": "all", "of": [
+                              { "kind": "value", "field": "mode", "equals": "strict" },
+                              { "kind": "not", "of": { "kind": "output_wired", "port": "error" } } ] },
+                          "then": { "severity": "error", "message": "strict mode needs the error output wired" } },
+                        { "when": { "kind": "input_wired", "port": "mode" },
+                          "then": { "severity": "error", "message": "a question about the program, which a test cannot answer" } }
+                    ]
+                }))
+                .expect("ruled manifest")
+            })
+        }
+    }
+    #[async_trait::async_trait]
+    impl Node for RuledNode {
+        async fn run(&self, ctx: RunContext) -> WeftResult<()> {
+            ctx.pulse_downstream(NodeOutput::new().set("done", true)).await
+        }
+    }
+
+    /// The node type's own rules are checked on the values a test hands
+    /// it, before the body, with the rule's own message; a rule about
+    /// the program around the node says nothing.
+    #[tokio::test]
+    async fn the_node_types_rules_are_checked_before_the_body() {
+        let rig = FakeRig::new();
+        rig.run(&RuledNode, json!({"url": "https://example.com", "mode": "loose"})).await.ok().expect("nothing is refused");
+        let refused = rig.run(&RuledNode, json!({"url": "ftp://example.com"})).await;
+        assert!(refused.outputs.is_empty(), "the body did not run");
+        let why = refused.result.expect_err("refused").to_string();
+        assert!(why.contains(&format!("url of {NODE_UNDER_TEST_ID} must start with http:// or https://")), "{why}");
+        assert!(!why.contains("wire_output"), "this rule asks nothing about the wiring: {why}");
+        let why = rig.run(&RuledNode, json!({"mode": "strict"})).await.result.expect_err("error is not wired").to_string();
+        assert!(why.contains("strict mode needs the error output wired"), "{why}");
+        assert!(why.contains("rig.wire_output(\"error\")"), "how a test wires it: {why}");
+        rig.wire_output("error");
+        rig.run(&RuledNode, json!({"mode": "strict"})).await.ok().expect("wired, the rule is quiet");
     }
 
     /// A node polling a long job: asks for the status until it is done,
@@ -5754,7 +6471,7 @@ mod tests {
         let err = basic
             .run_live(LiveRig::new(
                 Arc::new(|_, _| Err(WeftError::Config("unused".into()))),
-                Access::new("c", "svc", None),
+                [Access::new("c", "svc", None)],
                 Default::default(),
             ))
             .await
@@ -5776,7 +6493,7 @@ mod tests {
     /// A canned 3xx would hand the node a raw redirect production's
     /// client never surfaces (it follows them); refused at declaration.
     #[test]
-    #[should_panic(expected = "does not model redirects")]
+    #[should_panic(expected = "a redirect is declared with rig.respond_to")]
     fn canned_redirect_statuses_are_refused() {
         let rig = FakeRig::new();
         rig.respond_status("GET", "/page", 302, json!({}));

@@ -560,13 +560,22 @@
 						<label class="wc-muted" for={`wc-${spec.service}-${f.name}`}>
 							{f.label ?? f.name}{#if group}<span class="wc-faint"> ({group.label})</span>{/if}
 						</label>
-						<input
-							id={`wc-${spec.service}-${f.name}`}
-							type={(f.secret ?? true) ? 'password' : 'text'}
-							class="wc-input wc-mono"
-							placeholder={f.placeholder}
-							bind:value={formValues[f.name]}
-						/>
+						{#if f.options?.length}
+							<select id={`wc-${spec.service}-${f.name}`} class="wc-input" bind:value={formValues[f.name]}>
+								<option value="">{f.optional ? 'None' : 'Pick one...'}</option>
+								{#each f.options as option (option.value)}
+									<option value={option.value}>{option.label ?? option.value}</option>
+								{/each}
+							</select>
+						{:else}
+							<input
+								id={`wc-${spec.service}-${f.name}`}
+								type={(f.secret ?? true) ? 'password' : 'text'}
+								class="wc-input wc-mono"
+								placeholder={f.placeholder}
+								bind:value={formValues[f.name]}
+							/>
+						{/if}
 					</div>
 				{/each}
 				{#if isConsent}
@@ -583,13 +592,22 @@
 					{#each spec.ownPage.paste.fields as f (f.name)}
 						<div class="wc-field">
 							<label class="wc-muted" for={`wc-${spec.service}-paste-${f.name}`}>{f.label ?? f.name}</label>
-							<input
-								id={`wc-${spec.service}-paste-${f.name}`}
-								type={(f.secret ?? true) ? 'password' : 'text'}
-								class="wc-input wc-mono"
-								placeholder={f.placeholder}
-								bind:value={pasteValues[f.name]}
-							/>
+							{#if f.options?.length}
+								<select id={`wc-${spec.service}-paste-${f.name}`} class="wc-input" bind:value={pasteValues[f.name]}>
+									<option value="">{f.optional ? 'None' : 'Pick one...'}</option>
+									{#each f.options as option (option.value)}
+										<option value={option.value}>{option.label ?? option.value}</option>
+									{/each}
+								</select>
+							{:else}
+								<input
+									id={`wc-${spec.service}-paste-${f.name}`}
+									type={(f.secret ?? true) ? 'password' : 'text'}
+									class="wc-input wc-mono"
+									placeholder={f.placeholder}
+									bind:value={pasteValues[f.name]}
+								/>
+							{/if}
 						</div>
 					{/each}
 					<button type="button" class="wc-primary" disabled={busy} onclick={(e) => connectDirect(e, 'own', true)}>Connect</button>

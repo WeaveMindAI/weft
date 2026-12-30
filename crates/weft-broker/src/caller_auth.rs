@@ -206,10 +206,8 @@ pub async fn verify_caller(
     // Signature, issuer, audience and expiry. The claims ARE the
     // identity: the program reads `sub`, `email`, roles, whatever the
     // issuer put there, off the request's `caller`.
-    let mut validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
-    validation.set_issuer(&issuers.iter().map(|t| t.0.as_str()).collect::<Vec<_>>());
-    validation.set_audience(&[audience]);
-    let claims: Value = crate::events::decode_jwt(token, &validation, &jwks_url.0, connected_by.as_ref()).await?;
+    let issuers: Vec<&str> = issuers.iter().map(|t| t.0.as_str()).collect();
+    let claims: Value = crate::events::decode_jwt(token, &issuers, &[audience], &jwks_url.0, connected_by.as_ref()).await?;
     Ok(verified(claims))
 }
 

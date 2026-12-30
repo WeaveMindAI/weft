@@ -55,6 +55,9 @@
         ) -> anyhow::Result<Option<weft_core::infra::EndpointAddress>> {
             Ok(None)
         }
+        async fn own_address(&self, _: RunId, _: &str) -> anyhow::Result<Option<weft_task_wire::infra::OwnAddress>> {
+            Ok(None)
+        }
         async fn baked_outputs(
             &self,
             _: RunId,

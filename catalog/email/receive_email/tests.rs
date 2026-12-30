@@ -429,7 +429,8 @@ impl Node for Scripted {
             });
         }
         let (all, servers) = (self.heard.clone(), self.servers.clone());
-        receive(ctx, move |_address| {
+        let conn = ctx.open(&ctx.inputs.get("account")?).await?;
+        receive(ctx, &conn, move |_address| {
             let heard: Arc<Mutex<Vec<String>>> = Arc::default();
             all.lock().unwrap().push(heard.clone());
             let (ours, theirs) = tokio::io::duplex(64 * 1024);

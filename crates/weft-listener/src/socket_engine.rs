@@ -11,7 +11,6 @@
 //! are single-use, so the mint must re-run per reconnect), and
 //! `on_event` receives each inbound payload after the reply rules ran.
 
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use futures_util::future::BoxFuture;
@@ -19,13 +18,11 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, Duration, MissedTickBehavior};
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
-use tokio_tungstenite::{client_async_tls, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
-use weft_core::access::client::run_connect_call;
+use weft_core::access::client::{connect_call_hosts, run_connect_call_on, RecipeFrom};
 use weft_core::access::spec::{lookup_path, MintedSocket, ReplyRule};
-use weft_core::outside::services::Outside;
 
 use crate::kinds::event_source::{Backoff, Said};
 use crate::kinds::ServingReport;
@@ -34,8 +31,6 @@ use crate::kinds::ServingReport;
 pub struct CyclePlan {
     /// The ws(s) address to dial this cycle.
     pub url: String,
-    /// Whom the socket is opened for.
-    pub outside: Outside,
     /// Sent once right after the socket opens.
     pub handshake: Option<Message>,
     /// Resent every `heartbeat_secs`; `None` = protocol ping/pong only.
@@ -44,6 +39,41 @@ pub struct CyclePlan {
     /// Declarative acks, applied to every inbound frame before
     /// `on_event` sees it.
     pub replies: Vec<ReplyRule>,
+    /// The private addresses the dial may reach: the signal's
+    /// (`crate::kinds::SpawnCtx::hosts`), and the one its connection's
+    /// owner typed (`crate::listener_access::Stored::socket_hosts`).
+    pub hosts: std::sync::Arc<weft_core::outside::PrivateHosts>,
+}
+
+/// Open the plan's socket through its list of private hosts, so a
+/// socket reaches no address a request of the same signal could not.
+async fn dial(
+    plan: &CyclePlan,
+) -> anyhow::Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let request = plan.url.as_str().into_client_request()?;
+    let uri = request.uri();
+    let tls = match uri.scheme_str() {
+        Some("wss") => true,
+        Some("ws") => false,
+        other => anyhow::bail!("a socket address starts with ws:// or wss://, and this one starts with {other:?}"),
+    };
+    let host = uri.host().ok_or_else(|| anyhow::anyhow!("the socket address names no host"))?;
+    // A bracketed IPv6 host is dialed without its brackets.
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+    let pipe = plan.hosts.connect(&host, port).await.map_err(|e| match weft_core::outside::Refused::in_error(&e) {
+        Some(refused) => anyhow::anyhow!("{refused}"),
+        None => anyhow::Error::new(e),
+    })?;
+    // weft's one TLS setup (`weft_core::net::tls_config`), as the pipe
+    // engine dials with.
+    let connector = match tls {
+        true => Some(tokio_tungstenite::Connector::Rustls(weft_core::net::tls_config().map_err(anyhow::Error::msg)?)),
+        false => None,
+    };
+    let (stream, _) = tokio_tungstenite::client_async_tls_with_config(request, pipe, None, connector).await?;
+    Ok(stream)
 }
 
 /// How `prepare` failed, which decides whether the engine retries.
@@ -77,14 +107,15 @@ impl PrepareError {
 }
 
 /// Mint one cycle's socket address from a [`MintedSocket`]: run the
-/// connect call with the resolved values and read the capture named
-/// by `urlFrom`. Shared by every kind that dials a minted address;
+/// connect call with what the connection stores, checked against the
+/// signal's list `hosts` and what `recipe`'s owner may open
+/// ([`connect_call_hosts`]), and read the capture named by `urlFrom`. Shared by every kind that dials a minted address;
 /// these addresses are single-use, so callers run this per cycle.
-/// `outside` is whom the call is made for.
 pub async fn mint_socket_url(
-    outside: &Outside,
     minted: &MintedSocket,
-    values: &BTreeMap<String, String>,
+    recipe: RecipeFrom,
+    stored: &crate::listener_access::Stored,
+    hosts: &std::sync::Arc<weft_core::outside::PrivateHosts>,
 ) -> Result<String, PrepareError> {
     let Some(call) = &minted.connect else {
         // Validation refuses a recipe without the call; one landing
@@ -93,7 +124,8 @@ pub async fn mint_socket_url(
             "the socket recipe declares no connect call to mint the address"
         )));
     };
-    let resp = run_connect_call(outside, call, values).await.map_err(mint_failed)?;
+    let hosts = connect_call_hosts(hosts, call, &stored.values, stored.typed_by, recipe);
+    let resp = run_connect_call_on(&hosts, call, &stored.values).await.map_err(mint_failed)?;
     let capture = call
         .captures
         .iter()
@@ -140,20 +172,19 @@ fn refused(e: &anyhow::Error) -> bool {
     )
 }
 
-/// [`mint_socket_url`] with `values` resolved from the signal's
-/// connection (`fresh` when fetched just now). A refusal of credentials
+/// [`mint_socket_url`] with what the signal's connection stores. A
+/// refusal of credentials
 /// kept from before drops them, so the next cycle fetches them again; a
 /// refusal of ones fetched just now cannot heal by asking again, so it is
 /// fatal.
 pub async fn mint_signed_in(
-    outside: &Outside,
     minted: &MintedSocket,
-    values: &BTreeMap<String, String>,
-    fresh: bool,
+    recipe: RecipeFrom,
+    stored: &crate::listener_access::Stored,
     ctx: &crate::kinds::SpawnCtx,
 ) -> Result<String, PrepareError> {
-    mint_socket_url(outside, minted, values).await.map_err(|e| match e {
-        PrepareError::Transient(e) if refused(&e) && fresh => {
+    mint_socket_url(minted, recipe, stored, &ctx.hosts).await.map_err(|e| match e {
+        PrepareError::Transient(e) if refused(&e) && stored.fresh => {
             PrepareError::Fatal(e.context("the connection's credential, fetched just now, was refused"))
         }
         PrepareError::Transient(e) if refused(&e) => {
@@ -162,22 +193,6 @@ pub async fn mint_signed_in(
         }
         e => e,
     })
-}
-
-/// Open the WebSocket at `url` (`ws://` or `wss://`), over a connection
-/// weft may make for whom `outside` stands ([`weft_core::outside::services`]).
-async fn open(outside: &Outside, url: &str) -> anyhow::Result<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>> {
-    let request = url.into_client_request()?;
-    let uri = request.uri();
-    let default_port = match uri.scheme_str() {
-        Some("ws") => 80,
-        Some("wss") => 443,
-        _ => anyhow::bail!("the socket's address starts with neither ws:// nor wss://"),
-    };
-    let host = uri.host().ok_or_else(|| anyhow::anyhow!("the socket's address names no host"))?;
-    let tcp = outside.dial(&format!("{host}:{}", uri.port_u16().unwrap_or(default_port))).await?;
-    let (stream, _answer) = client_async_tls(request, tcp).await?;
-    Ok(stream)
 }
 
 type Prepare = Box<dyn FnMut() -> BoxFuture<'static, Result<CyclePlan, PrepareError>> + Send>;
@@ -214,15 +229,15 @@ pub fn spawn(
                 }
             };
 
-            let stream = match open(&plan.outside, &plan.url).await {
+            let stream = match dial(&plan).await {
                 Ok(s) => {
                     info!(target: "weft_listener::socket_engine", kind = target, "socket connected");
                     said.up("connected");
                     s
                 }
                 Err(e) => {
-                    warn!(target: "weft_listener::socket_engine", kind = target, error = %e, "connect failed; retrying");
-                    said.down(format!("connect failed: {e}"));
+                    warn!(target: "weft_listener::socket_engine", kind = target, error = %format!("{e:#}"), "connect failed; retrying");
+                    said.down(format!("connect failed: {e:#}"));
                     backoff.wait_then_climb().await;
                     continue;
                 }
@@ -310,14 +325,14 @@ pub fn inbound_payload(msg: Message) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{mint_failed, open, PrepareError};
+    use super::{dial, mint_failed, CyclePlan, PrepareError};
     use weft_core::access::client::{ConnectCallError, RefusalKind};
-    use weft_core::outside::services::for_owner;
+    use weft_core::outside::opening_nothing;
 
-    /// A socket is opened at any address weft's services may call, by
+    /// A socket is opened at a private address its signal's list opens, by
     /// name or in numbers, and at no other.
     #[tokio::test]
-    async fn a_socket_opens_only_where_services_may_call() {
+    async fn a_socket_opens_only_where_its_list_says() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -325,14 +340,25 @@ mod tests {
                 tokio_tungstenite::accept_async(tcp).await.unwrap();
             }
         });
+        let plan = |url: String, listed: &[String]| CyclePlan {
+            url,
+            handshake: None,
+            heartbeat: None,
+            heartbeat_secs: 30,
+            replies: Vec::new(),
+            hosts: opening_nothing().opening_written(listed.iter().map(String::as_str)).unwrap(),
+        };
         for host in ["127.0.0.1", "localhost"] {
-            open(for_owner(), &format!("ws://{host}:{port}/feed?x=1")).await.unwrap();
+            let (url, listed) = (format!("ws://{host}:{port}/feed?x=1"), [format!("{host}:{port}")]);
+            dial(&plan(url.clone(), &listed)).await.unwrap();
+            let why = dial(&plan(url.clone(), &[])).await.expect_err(&url).to_string();
+            assert!(why.contains("private_hosts"), "{url}: {why}");
         }
         for url in ["ws://169.254.0.1/feed", "wss://[fe80::1]/feed"] {
-            let why = open(for_owner(), url).await.expect_err(url).to_string();
+            let why = dial(&plan(url.into(), &[])).await.expect_err(url).to_string();
             assert!(why.contains("weft did not call"), "{url}: {why}");
         }
-        assert!(open(for_owner(), "https://example.com/feed").await.is_err());
+        assert!(dial(&plan("https://example.com/feed".into(), &[])).await.is_err());
     }
 
     /// A mint the service said a definite no to gives the signal up; one

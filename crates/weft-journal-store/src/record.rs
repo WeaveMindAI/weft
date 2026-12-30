@@ -361,6 +361,9 @@ pub struct Locked {
     pub epoch: i32,
     pub keep_for: Option<i64>,
     pub definition_hash: Option<String>,
+    /// The registered program it was cut from (`run.cut_from`), for a run
+    /// of a cut.
+    pub cut_from: Option<String>,
     /// Its workers failed its delivery since it was last claimed, which
     /// only a queued run carries (`run.waited_on_workers`): read when it
     /// leaves the queue, never for whether it still waits on them now.
@@ -384,6 +387,7 @@ impl FromRow for Locked {
             epoch: row.try_get("epoch")?,
             keep_for: row.try_get("keep_for")?,
             definition_hash: row.try_get("definition_hash")?,
+            cut_from: row.try_get("cut_from")?,
             waited_on_workers: row.try_get("waited_on_workers")?,
             cancel_requested: row.try_get("cancel_requested")?,
         })
@@ -396,8 +400,8 @@ impl FromRow for Locked {
 pub async fn lock_in(db: &impl Client, run_id: RunId) -> anyhow::Result<Option<Locked>> {
     Ok(db
         .opt(
-            "SELECT project_id, tenant_id, state, keeping, owner, last_seq, epoch, keep_for, definition_hash, waited_on_workers, \
-             cancel_requested FROM run WHERE run_id = $1 FOR UPDATE",
+            "SELECT project_id, tenant_id, state, keeping, owner, last_seq, epoch, keep_for, definition_hash, cut_from, \
+             waited_on_workers, cancel_requested FROM run WHERE run_id = $1 FOR UPDATE",
             &[&run_id],
         )
         .await?)

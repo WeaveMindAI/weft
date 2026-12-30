@@ -100,7 +100,14 @@ static DOCUMENTS: &[Document] = &[
     // saved spec file.
     Document::of(&weft_core::run_spec::RunSpec::STORED, "run", "spec", Encoding::Json, &[], None),
     // A signal's spec and the program it was registered by.
-    Document::of(&weft_core::primitive::SignalSpec::STORED, "signal", "spec_json", Encoding::Json, &[], None),
+    Document::of(
+        &weft_core::primitive::SignalSpec::STORED,
+        "signal",
+        "spec_json",
+        Encoding::Json,
+        weft_dispatcher::store::SIGNAL_SPEC_FILLS,
+        None,
+    ),
     Document::of(&weft_core::project::hash::ProgramIdentity::STORED, "signal", "program_json", Encoding::Json, &[], None),
     // A trigger's last bake.
     Document::of(&weft_dispatcher::store::TriggerBake::STORED, "trigger_bake", "bake_json", Encoding::Json, &[], None),

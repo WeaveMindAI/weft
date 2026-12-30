@@ -52,6 +52,7 @@ use weft_core::access::spec::{Acquisition, AppRegistration};
 use weft_core::node::{MetadataCatalog, NodeMetadata};
 
 mod spelling;
+mod verify_examples;
 mod ways_outside;
 
 /// Entry names that are never part of a node's source tree: build
@@ -2078,6 +2079,11 @@ fn load_node_entry(
         path: meta_path.clone(),
         error,
     })?;
+    // The example pushes beside a `verify` block, run here so a block
+    // that refuses the provider's own request fails where it is written.
+    if let Some(failure) = metadata.service.as_ref().and_then(verify_examples::first_failure) {
+        return Err(CatalogError::Parse { path: meta_path.clone(), error: failure });
+    }
     // Codegen interpolates the node type into generated Rust source
     // (registry match arms, `{type}Node` struct paths), so a name that
     // is not a plain identifier must fail HERE, naming this file,

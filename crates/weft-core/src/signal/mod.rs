@@ -210,7 +210,7 @@ pub fn to_spec<K: Signal>(kind: K) -> SignalSpec {
         settings: crate::run_settings::RunSettings::default(),
         on_cancel: None,
         branch_of: None,
-        written_hosts: Vec::new(),
+        private_hosts: Vec::new(),
     }
 }
 

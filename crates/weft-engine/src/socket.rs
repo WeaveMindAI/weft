@@ -45,12 +45,15 @@ pub struct ConnectionSocketDial {
     /// directly, same pattern as the HTTP middleware's rig).
     meter: Option<&'static dyn ProviderMeter>,
     sink: Arc<CostSink>,
+    /// What the pipe may reach: the connection's own list, as its HTTP
+    /// client's is.
+    reach: weft_core::outside::Reach,
 }
 
 impl ConnectionSocketDial {
-    pub fn new(steps: Vec<AppliedStep>, relay_url: Option<String>, sink: Arc<CostSink>) -> Self {
+    pub fn new(steps: Vec<AppliedStep>, relay_url: Option<String>, sink: Arc<CostSink>, reach: weft_core::outside::Reach) -> Self {
         let meter = weft_providers::meter_for(&sink.service);
-        Self { steps, relay_url, meter, sink }
+        Self { steps, relay_url, meter, sink, reach }
     }
 }
 
@@ -211,10 +214,21 @@ impl SocketDial for ConnectionSocketDial {
             )),
             _ => None,
         };
-        let (stream, _) =
-            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-                .await
-                .map_err(|e| dial_err(service, format!("the session was refused: {e}")))?;
+        // The pipe is opened through the connection's own list of
+        // private hosts, as its HTTP client's are, so a socket reaches
+        // no address a request could not.
+        let hosts = self.reach.hosts_for(&target).await.map_err(|refused| dial_err(service, refused))?;
+        let (host, port) = match (target.host_str(), target.port_or_known_default()) {
+            (Some(host), Some(port)) => (host.to_string(), port),
+            _ => return Err(dial_err(service, format!("'{target}' names no host and port to dial"))),
+        };
+        let pipe = hosts.connect(&host, port).await.map_err(|e| match weft_core::outside::Refused::in_error(&e) {
+            Some(refused) => dial_err(service, refused.to_string()),
+            None => dial_err(service, format!("the session was refused: {e}")),
+        })?;
+        let (stream, _) = tokio_tungstenite::client_async_tls_with_config(request, pipe, None, connector)
+            .await
+            .map_err(|e| dial_err(service, format!("the session was refused: {e}")))?;
 
         Ok(ProviderSocket::new(Box::new(MeteredSocket {
             stream,
@@ -581,6 +595,7 @@ mod tests {
         let dial = ConnectionSocketDial {
             steps: vec![],
             relay_url: None,
+            reach: weft_core::outside::Reach::of(weft_core::outside::process()),
             meter: Some(meter),
             sink: sink_ours,
         };
@@ -619,6 +634,7 @@ mod tests {
         let dial = ConnectionSocketDial {
             steps,
             relay_url: None,
+            reach: weft_core::outside::Reach::of(weft_core::outside::process()),
             meter: Some(meter),
             sink: sink(tasks.clone(), pending.clone()),
         };
@@ -664,6 +680,7 @@ mod tests {
             let dial = ConnectionSocketDial {
                 steps: Vec::new(),
                 relay_url: None,
+                reach: weft_core::outside::Reach::of(weft_core::outside::process()),
                 meter: Some(meter),
                 sink: sink(tasks.clone(), pending.clone()),
             };
@@ -683,6 +700,7 @@ mod tests {
             let dial = ConnectionSocketDial {
                 steps: Vec::new(),
                 relay_url: None,
+                reach: weft_core::outside::Reach::of(weft_core::outside::process()),
                 meter: Some(meter),
                 sink: sink(tasks.clone(), pending.clone()),
             };
@@ -721,6 +739,7 @@ mod tests {
         let dial = ConnectionSocketDial {
             steps: Vec::new(),
             relay_url: None,
+            reach: weft_core::outside::Reach::of(weft_core::outside::process()),
             meter: Some(meter),
             sink: sink(tasks.clone(), pending.clone()),
         };
@@ -775,6 +794,7 @@ mod tests {
         let dial = ConnectionSocketDial {
             steps: Vec::new(),
             relay_url: None,
+            reach: weft_core::outside::Reach::of(weft_core::outside::process()),
             meter: Some(meter),
             sink: sink(tasks.clone(), pending.clone()),
         };
@@ -811,6 +831,7 @@ mod tests {
         let dial = ConnectionSocketDial {
             steps: Vec::new(),
             relay_url: None,
+            reach: weft_core::outside::Reach::of(weft_core::outside::process()),
             meter: Some(meter),
             sink: sink(tasks.clone(), pending.clone()),
         };

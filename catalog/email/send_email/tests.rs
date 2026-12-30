@@ -11,7 +11,7 @@ use lettre::transport::smtp::extension::ClientId;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use weft::{fixture_spec, FakeRig, LiveRig, Node, NodeManifest, NodeTest, RunContext, WeftResult};
+use weft::{fixture_spec, FakeRig, LiveRig, Node, NodeManifest, NodeTest, RunContext, WeftError, WeftResult};
 
 use super::{send, SendEmailNode};
 
@@ -252,10 +252,11 @@ impl NodeManifest for Scripted {
 impl Node for Scripted {
     async fn run(&self, ctx: RunContext) -> WeftResult<()> {
         let port = self.port;
-        send(ctx, move |_host, _port| async move {
+        let conn = ctx.open(&ctx.inputs.get("account")?).await?;
+        send(ctx, &conn, move |_host, _port| async move {
             AsyncSmtpConnection::connect_tokio1(("127.0.0.1", port), Some(Duration::from_secs(5)), &ClientId::default(), None, None)
                 .await
-                .map_err(|e| format!("connecting to the SMTP server: {e}"))
+                .map_err(|e| WeftError::NodeFailed(format!("connecting to the SMTP server: {e}")))
         })
         .await
     }

@@ -1,4 +1,5 @@
 import { getAudioWaveform } from 'baileys';
+import { readDataUrl } from './data-url.js';
 import { extractTextContent } from './message-store.js';
 
 /**
@@ -85,10 +86,10 @@ export function createActionRouter(bridge, messageStore) {
       // decoded here and sent as bytes.
       let buffer;
       if (mediaUrl.startsWith('data:')) {
-        const m = mediaUrl.match(/^data:([^;]*);base64,(.*)$/s);
-        if (!m) return { error: 'data: URL without a base64 payload' };
-        mimetype = mimetype || m[1];
-        buffer = Buffer.from(m[2], 'base64');
+        const inline = readDataUrl(mediaUrl);
+        if (!inline) return { error: 'data: URL without a base64 payload' };
+        mimetype = mimetype || inline.mime;
+        buffer = inline.bytes;
         mediaUrl = undefined;
       }
       const resolvedMime = whatsappMime(mimetype || (buffer ? '' : mimeFromUrl(mediaUrl)));

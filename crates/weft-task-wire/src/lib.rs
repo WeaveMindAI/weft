@@ -19,6 +19,7 @@
 //!   - `throttle`: counting what holds a process back.
 
 pub mod held_copy;
+pub mod infra;
 pub mod infra_command;
 pub mod kinds;
 pub mod parked_fires;

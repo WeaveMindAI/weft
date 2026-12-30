@@ -598,7 +598,8 @@ fn print_status(name: &str, id: &str, status: &InfraStatus) {
             Some(instance) => format!("{} (instance {instance})", n.node),
             None => n.node.clone(),
         };
-        let url = n.endpoint_url.as_deref().unwrap_or("(no endpoint)");
+        let up = matches!(n.status.as_str(), "running" | "flaky");
+        let url = n.endpoint_url.as_deref().unwrap_or(if up { "(no endpoint)" } else { "(not answering)" });
         println!("  {node} [{}] -> {url}", n.status);
         if let Some(progress) = &n.progress {
             println!("    {}", progress.describe(progress.as_of_unix));
@@ -606,11 +607,11 @@ fn print_status(name: &str, id: &str, status: &InfraStatus) {
         // A public endpoint's outside address: what to hand to whoever
         // calls in (the node declared only its own path).
         for (endpoint, address) in &n.public_urls {
-            println!("    {endpoint} is public at {address}");
+            let answers = if up { "" } else { ", and answers once it is up" };
+            println!("    {endpoint} is public at {address}{answers}");
         }
     }
 }
-
 
 
 #[cfg(test)]

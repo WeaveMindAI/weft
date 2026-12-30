@@ -356,9 +356,9 @@ mod reading;
 #[cfg(feature = "runtime")]
 pub use effects::{current, in_a_body, of_answer, of_busy_answer, of_unanswered, watched, Effects, Paid};
 #[cfg(feature = "runtime")]
-pub(crate) use effects::{acting, acting_unless, note_unplaced, watch, watch_whoever_calls, OnceStep, Seen};
+pub(crate) use effects::{acting, acting_unless, marks_whoever_calls, note_unplaced, watch, watch_whoever_calls, OnceStep, Seen};
 #[cfg(feature = "runtime")]
-pub(crate) use reading::{of_code, of_outside, read, UNSEEN_CALL};
+pub(crate) use reading::{follow, note_followed, of_code, of_outside, read, UNSEEN_CALL};
 #[cfg(feature = "runtime")]
 pub use reading::{failed_answer, failed_call, follow_redirects, is_read, of_transport, retry_after, with_hops, Lost, SafeToRepeat};
 

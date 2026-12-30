@@ -38,6 +38,9 @@ pub fn tests() -> Vec<NodeTest> {
 const AGENT: &str = "http://agent.example:9000";
 
 fn agent(rig: &FakeRig) -> Value {
+    // An AskAgent whose `question` goes nowhere is refused by the node
+    // type's own rule, in a program and in the rig alike.
+    rig.wire_output("question");
     rig.declare_infra("claude", "api", AGENT)
 }
 
@@ -150,6 +153,7 @@ async fn tool_call(rig: FakeRig) -> WeftResult<()> {
     // The next firing hands the result over: the same turn carries on.
     // It reads on after the call, which the firing before it already sent.
     let rig = rig.fresh();
+    rig.wire_output("question");
     let agent = rig.declare_infra("claude", "api", AGENT);
     let (_bus, stream) = rig.seed_bus(BusOptions::default())?;
     answers(&rig, EndpointMethod::Post, "/turns", json!({ "turn": "t1", "after": 1 }));
@@ -293,6 +297,7 @@ async fn crash_after_post(rig: FakeRig) -> WeftResult<()> {
     assert_eq!(posts[0].1.len(), 64, "a fixed-length key: {}", posts[0].1);
 
     let other = rig.fresh();
+    other.wire_output("question");
     let agent = other.declare_infra("claude", "api", AGENT);
     other.answer_infra("claude", "api", EndpointMethod::Post, "/turns", json!({ "turn": "t2", "after": 0 }));
     other.answer_infra("claude", "api", EndpointMethod::Get, &read("t2", 0), json!({ "turn": "t2", "status": "done", "events": [], "pending": null, "reply": "ok" }));

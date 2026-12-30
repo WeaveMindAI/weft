@@ -83,13 +83,14 @@ pub struct SignalSpec {
     /// node. Kind-independent like `onCancel`, and a run's wait only.
     #[serde(default, rename = "branchOf", skip_serializing_if = "Option::is_none")]
     pub branch_of: Option<crate::signal::first_of::BranchOf>,
-    /// The hosts its addresses name that the program's author wrote
-    /// ([`Self::note_written`]): an instance's connection signs in there
-    /// as the author's program does, on a private network too. Set by the
-    /// worker as an instance's signal is registered, never by a node; a
-    /// signal without them reaches what its connection's owner may.
-    #[serde(default, rename = "writtenHosts", skip_serializing_if = "Vec::is_empty")]
-    pub written_hosts: Vec<crate::outside::HostEntry>,
+    /// The private addresses its program opens, and the ones of its
+    /// program's own infra it names (`crate::outside`), so whatever holds
+    /// this signal sends under its own program's list. Set by the
+    /// dispatcher from the program as it files the signal, never by a
+    /// node: what a worker sends here is overwritten. Only a node test's
+    /// run has no program, and sends what the test opened.
+    #[serde(default, rename = "privateHosts", skip_serializing_if = "Vec::is_empty")]
+    pub private_hosts: Vec<String>,
 }
 
 /// Preparing an entry captures it; waiting on a signal registers a live
@@ -108,8 +109,56 @@ pub enum RegisterSignalResult {
 /// The steps a stored [`SignalSpec`] takes from the shape an older weft
 /// wrote; `crate::stored` says how they run. A document holding specs
 /// elsewhere (a trigger's bake, a run's record) applies
-/// [`SIGNAL_SPEC_V2`] where each sits.
-pub const SIGNAL_SPEC_UPGRADES: &[&[crate::stored::Op]] = &[SIGNAL_SPEC_V2];
+/// [`SIGNAL_SPEC_V2`] where each sits; version 3 is for a wait's row
+/// alone, the one spec something is sent from as it is stored.
+pub const SIGNAL_SPEC_UPGRADES: &[&[crate::stored::Op]] =
+    &[SIGNAL_SPEC_V2, &[crate::stored::Op::Code { at: "", run: name_private_hosts }, crate::stored::Op::DropKey { at: "", key: "writtenHosts" }]];
+
+/// Version 3: a wait says which private addresses it may reach
+/// ([`SignalSpec::private_hosts`]). One an older weft filed reached
+/// whatever it named, so it keeps the private ones it names, each at its
+/// port. An instance's, sent as a connection, reached only those of them
+/// its program's author wrote (`writtenHosts`, which the boot adds empty
+/// where such a wait noted none: `weft_dispatcher::store::SIGNAL_SPEC_FILLS`),
+/// so an address its visitor typed stays closed. (A trigger's row skips
+/// this: it is registered again.)
+fn name_private_hosts(spec: &mut Value) -> Result<(), String> {
+    let Value::Object(fields) = spec else { return Err(format!("a signal's spec should be an object, and is {spec}")) };
+    if fields.contains_key("privateHosts") {
+        return Ok(());
+    }
+    let last_call = fields.get("onCancel").and_then(|call| call.get("url")).and_then(Value::as_str);
+    let written = fields.get("access").and(fields.get("writtenHosts")).and_then(Value::as_array);
+    // One that no longer reads as a host (a metadata address) opens nothing.
+    let authors: Option<Vec<crate::hosts::HostEntry>> =
+        written.map(|hosts| hosts.iter().filter_map(|host| crate::hosts::HostEntry::parse(host.as_str()?).ok()).collect());
+    let named: std::collections::BTreeSet<String> = private_addresses(fields.get("config").unwrap_or(&Value::Null), last_call)
+        .iter()
+        .filter(|host| authors.as_ref().is_none_or(|authors| authors.iter().any(|author| author.covers(host))))
+        .map(ToString::to_string)
+        .collect();
+    if !named.is_empty() {
+        fields.insert("privateHosts".into(), named.into_iter().collect());
+    }
+    Ok(())
+}
+
+/// The private addresses a signal writes, in its kind's own settings and
+/// in its last call's address ([`crate::hosts::HostEntry::written_private`]).
+fn private_addresses(config: &Value, last_call: Option<&str>) -> Vec<crate::hosts::HostEntry> {
+    fn texts(value: &Value, found: &mut Vec<crate::hosts::HostEntry>) {
+        match value {
+            Value::String(text) => found.extend(crate::hosts::HostEntry::written_private(text)),
+            Value::Array(items) => items.iter().for_each(|item| texts(item, found)),
+            Value::Object(fields) => fields.values().for_each(|field| texts(field, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    texts(config, &mut found);
+    found.extend(last_call.and_then(crate::hosts::HostEntry::written_private));
+    found
+}
 
 /// Version 2: a live caller's gate names its check
 /// (`crate::signal::auth::auth_to_v2`); only a live-caller kind's config
@@ -120,6 +169,11 @@ pub const SIGNAL_SPEC_V2: &[crate::stored::Op] =
 impl SignalSpec {
     /// A registered signal's spec, as its row stores it (`signal.spec_json`).
     pub const STORED: crate::stored::Kind<SignalSpec> = crate::stored::Kind::new("signal spec", SIGNAL_SPEC_UPGRADES);
+
+    /// The private addresses this signal writes itself.
+    pub fn private_addresses(&self) -> Vec<crate::hosts::HostEntry> {
+        private_addresses(&self.config, self.on_cancel.as_ref().map(|call| call.url.as_str()))
+    }
 
     /// A spec carrying only a kind tag and its config: no connection,
     /// no filter, no consumer label. The shape most callers building a
@@ -136,23 +190,8 @@ impl SignalSpec {
             settings: crate::run_settings::RunSettings::default(),
             on_cancel: None,
             branch_of: None,
-            written_hosts: Vec::new(),
+            private_hosts: Vec::new(),
         }
-    }
-
-    /// Note which of the hosts this signal's addresses name are in
-    /// `written`, on each branch of a wait on the first of several.
-    #[cfg(feature = "runtime")]
-    pub fn note_written(&mut self, written: &crate::outside::written::Written) {
-        if let Ok(mut first) = crate::signal::FirstOf::read(self) {
-            first.branches.iter_mut().for_each(|branch| branch.note_written(written));
-            self.config = serde_json::to_value(&first).expect("a FirstOf always serializes");
-        }
-        let mut hosts = written.hosts_in(&self.config);
-        if let Some(call) = &self.on_cancel {
-            hosts.extend(written.hosts_in(&Value::String(call.url.clone())));
-        }
-        self.written_hosts = if self.access.is_some() { hosts.into_iter().collect() } else { Vec::new() };
     }
 }
 

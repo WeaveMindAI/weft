@@ -1042,6 +1042,11 @@ pub const METADATA_PLACES: &[(&[&str], MetadataPlace, &str)] = {
             "dotted paths into the PROVIDER's list items (`can_do_text_to_speech`): the provider's names",
         ),
         (&["service", "**", "body"], Data, "the request body sent to the provider as written: the provider's names"),
+        (
+            &["service", "**", "verifyExamples", "[]", "request", "headers"],
+            Data,
+            "the headers of an example request, as the provider sends them: the provider's names",
+        ),
         (&["service", "**", "form"], Data, "a form body sent to the provider as written: the provider's parameter names"),
         (&["service", "ownPage", "mint", "payload"], Data, "the app-creation payload sent to the provider as written"),
         (

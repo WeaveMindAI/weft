@@ -80,6 +80,7 @@ fn validate_scoped(
     check_type_bounds(project, &mut d);
     check_placeholders(project, catalog, &mut d);
     check_name_casing(project, catalog, &mut d);
+    check_never_reached(project, &mut d);
     check_level_sizes(project, &mut d);
     check_declarative_rules(project, catalog, mode, &mut d);
     check_reserved_names(project, catalog, &mut d);
@@ -4396,6 +4397,44 @@ fn check_name_casing(project: &ProjectDefinition, catalog: &dyn MetadataCatalog,
         for port in &group.metadata_ports {
             warn(d, &group.id, file, span, &mut seen_ports, "metadata port", &port.name);
         }
+    }
+}
+
+/// never-reached-address: an address written in the program that names a
+/// cloud's metadata service or another link-local address. Weft never
+/// calls one and no setting opens it, so the call it is written for fails
+/// every time. Every other private address a program writes is open to it
+/// (`ProjectDefinition::open_written_hosts`), so none of those warns. A
+/// warning: the text may be one the program only shows or stores.
+fn check_never_reached(project: &ProjectDefinition, d: &mut Vec<Diagnostic>) {
+    use weft_core::project::WrittenOn;
+    for (on, key, text) in project.written_strings() {
+        let Some(host) = weft_core::hosts::HostEntry::whole_address(text) else { continue };
+        if !host.never_reached() {
+            continue;
+        }
+        let (part, name, file, span) = match on {
+            WrittenOn::Node(node) => {
+                let (file, span) = cfg_anchor(node, key);
+                (node.part(), author_name(node).to_string(), file, span)
+            }
+            WrittenOn::Group(group) => {
+                let (span, file) = group_literal_anchor(group, key);
+                (group.id.as_str(), weft_core::project::plain_id(&group.id).to_string(), file, span)
+            }
+        };
+        push(
+            d,
+            &[part],
+            file,
+            span,
+            Severity::Warning,
+            "never-reached-address",
+            format!(
+                "'{name}.{key}' names '{host}', an address where a cloud keeps its metadata service. Weft never \
+                 calls one, and no `private_hosts` entry opens it, so a node that calls this address fails"
+            ),
+        );
     }
 }
 

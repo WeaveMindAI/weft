@@ -124,6 +124,11 @@ pub fn retry_after(headers: &http::HeaderMap, now: chrono::DateTime<chrono::Utc>
 /// could not be built, a redirect loop, an answer that does not read as
 /// what was asked) would fail the same way again.
 pub(crate) fn passes(error: &reqwest::Error) -> bool {
+    // An address weft refuses fails as a connection that was not made, and
+    // is refused again next time.
+    if crate::outside::Refused::in_error(error).is_some() {
+        return false;
+    }
     // The library calls a body that stopped arriving "decode" too, so
     // what tells an answer that came whole and does not read is the
     // parser's own error behind it.
@@ -252,10 +257,19 @@ tokio::task_local! {
 /// The redirects every client of weft's follows: the library's standard
 /// ones (ten at most), noted for the call under way ([`with_hops`]).
 pub fn follow_redirects() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        let _ = FOLLOWED.try_with(|followed| followed.set(true));
-        reqwest::redirect::Policy::default().redirect(attempt)
-    })
+    reqwest::redirect::Policy::custom(follow)
+}
+
+/// Follow one redirect, as [`follow_redirects`] does: for a client whose
+/// policy checks where it leads first.
+pub(crate) fn follow(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
+    note_followed();
+    reqwest::redirect::Policy::default().redirect(attempt)
+}
+
+/// A redirect was followed for the call under way ([`with_hops`]).
+pub(crate) fn note_followed() {
+    let _ = FOLLOWED.try_with(|followed| followed.set(true));
 }
 
 /// Run `send`, one send on a client of weft's: what it answered, and

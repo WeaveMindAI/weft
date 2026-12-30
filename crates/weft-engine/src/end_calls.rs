@@ -71,8 +71,9 @@ impl Sender<'_> {
 
     async fn send_one(&self, owed: &OwedCall, node_type: &str) -> Result<(), String> {
         owed.call.validate()?;
+        let reach = crate::own_addresses::reach_of(&self.clients.infra, self.run_id, self.instance);
         let client = match &owed.access {
-            None => weft_core::access::client::plain_client(),
+            None => weft_core::access::client::client_in(&reach, Vec::new()),
             Some(access) => {
                 let req = weft_broker_client::protocol::ResolveConnectionRequest {
                     run_id: self.run_id,
@@ -94,7 +95,13 @@ impl Sender<'_> {
                     .map_err(|e| format!("open the '{}' connection: {e:#}", access.service))?;
                 let steps = weft_core::access::client::resolve_steps(&resp.auth, &resp.values)
                     .map_err(|e| format!("the '{}' connection's auth steps do not resolve: {e}", access.service))?;
-                let client = weft_core::access::client::authed_client(steps);
+                let typed_by = weft_core::access::client::TypedBy::of_connection(&resp.owner, resp.published_by.as_deref());
+                let hosts = weft_core::access::client::connection_hosts(reach.hosts(), &steps, typed_by);
+                let client = weft_core::access::client::signed_in(
+                    &reach.over(hosts),
+                    Vec::new(),
+                    weft_core::access::client::AuthMiddleware::new(steps),
+                );
                 // A credential the runtime lent goes back once the call is
                 // made, as a node's does when its body ends.
                 if resp.owner.is_platform() {
@@ -123,7 +130,12 @@ impl Sender<'_> {
             Some(body) => request.json(body),
             None => request,
         };
-        let resp = request.timeout(CALL_TIMEOUT).send().await.map_err(|e| format!("it did not reach the service: {e}"))?;
+        // `send_error`: the raw one quotes the address as signed in.
+        let resp = request
+            .timeout(CALL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("it did not reach the service: {}", weft_core::access::client::send_error(e)))?;
         let status = resp.status();
         // A 404: what the call ends or removes is gone already.
         if status.is_success() || status == weft_core::reqwest::StatusCode::NOT_FOUND {

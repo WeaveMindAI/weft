@@ -564,19 +564,56 @@ pub fn app_by_label<'a>(apps: &'a [RegisteredApp], label: &str) -> Option<&'a Re
 /// than the ones pinned beside the app in the file: a registered app's
 /// credentials are only ever sent where the operator wrote, full stop.
 /// (A user's own app has no pin; its addresses are theirs to point.)
+///
+/// What is compared is the address the connect will really use: the
+/// recipe's template with THIS app's values placed in it (a tenant in
+/// the path), exactly as the token call resolves it. So a pin is one
+/// whole address, and a recipe whose template would send this app's
+/// secret anywhere else is refused.
+///
+/// The recipe comes from whoever connects, and the refusal goes back to
+/// them, so only the app's PUBLIC values are placed (its `client_id`
+/// and the registration fields the recipe declares not secret) and no
+/// refusal prints an address made from them: it names the recipe's
+/// template as it was sent. A template naming anything else (the app's
+/// secret) is refused by name, so it cannot be read back out of a
+/// mismatch.
 pub fn check_endpoints(spec: &AccessSpec, app: &RegisteredApp) -> anyhow::Result<()> {
-    let weft_core::access::spec::Acquisition::OAuth2 { grant, token_url, after_exchange, refresh, .. } =
+    let weft_core::access::spec::Acquisition::OAuth2 { grant, token_url, after_exchange, refresh, registration_fields, .. } =
         &spec.acquisition
     else {
         anyhow::bail!("a registered app only serves an oauth2 service");
     };
-    if token_url != &app.token_url {
+    let mut public: std::collections::BTreeMap<String, String> = registration_fields
+        .iter()
+        .filter(|field| !field.secret)
+        .filter_map(|field| Some((field.name.clone(), app.app.extra.get(&field.name)?.clone())))
+        .collect();
+    public.insert("client_id".to_string(), app.app.client_id.clone());
+    let address = |what: &str, template: &weft_core::access::spec::Template| {
+        template.resolve_url_typed(&public).map_err(|e| match e {
+            weft_core::access::spec::TemplateError::Missing(name)
+                if !registration_fields.iter().any(|field| field.name == name && !field.secret) =>
+            {
+                anyhow::anyhow!(
+                    "the '{}' service's `{what}` names '{{{name}}}', which is not a public value of the registered '{}' \
+                     app: a pinned address is made of the app's `client_id` and its registration fields that are not secret",
+                    spec.service,
+                    app.app.label
+                )
+            }
+            other => anyhow::anyhow!("the '{}' service's `{what}` for the registered '{}' app: {other}", spec.service, app.app.label),
+        })
+    };
+    if address("tokenUrl", token_url)? != app.token_url {
         anyhow::bail!(
             "the registered '{}' app for '{}' signs in against {} (pinned in the apps \
-             file), not {token_url}; the one-click door only talks to its pinned addresses",
+             file), and the recipe's `tokenUrl` ({}) is another address for this app; the one-click door \
+             only talks to its pinned addresses",
             app.app.label,
             spec.service,
-            app.token_url
+            app.token_url,
+            token_url.0
         );
     }
     // A declared call (the swap after the exchange, a renewal) runs with
@@ -601,13 +638,16 @@ pub fn check_endpoints(spec: &AccessSpec, app: &RegisteredApp) -> anyhow::Result
         }
     }
     if let weft_core::access::spec::OAuthGrant::AuthorizationCode { auth_url, .. } = grant {
+        let resolved = address("authUrl", auth_url)?;
         match &app.auth_url {
-            Some(pinned) if pinned == auth_url => {}
+            Some(pinned) if *pinned == resolved => {}
             Some(pinned) => anyhow::bail!(
                 "the registered '{}' app for '{}' consents at {pinned} (pinned in the apps \
-                 file), not {auth_url}; the one-click door only talks to its pinned addresses",
+                 file), and the recipe's `authUrl` ({}) is another address for this app; the one-click door \
+                 only talks to its pinned addresses",
                 app.app.label,
                 spec.service,
+                auth_url.0,
             ),
             None => anyhow::bail!(
                 "the registered '{}' app for '{}' pins no `authUrl` in the apps file, but \
@@ -634,6 +674,9 @@ pub async fn resolve_shared_app(
     spec: &AccessSpec,
     label: &str,
 ) -> anyhow::Result<RegisteredApp> {
+    // The recipe is whatever the connect sent: it is held to the rules
+    // every recipe is held to before an app's values go near it.
+    spec.validate().map_err(|e| anyhow::anyhow!("the '{}' service's recipe is not valid: {e}", spec.service))?;
     let apps = provider.apps(&spec.service).await?;
     check_covers(spec, &apps)?;
     check_events(spec, &apps)?;
@@ -735,6 +778,82 @@ mod tests {
         assert!(err.contains("`authUrl`"), "{err}");
     }
 
+    /// A templated address is compared as the connect will use it: the
+    /// recipe's template with the registered app's own values in it. The
+    /// app of one tenant passes its own pin; pinned to another tenant's
+    /// address, or missing the value, it is refused.
+    #[test]
+    fn a_templated_address_is_pinned_as_it_resolves_for_the_app() {
+        let spec: AccessSpec = serde_json::from_value(serde_json::json!({
+            "service": "entra",
+            "acquisition": { "kind": "oauth2",
+                "grant": { "kind": "authorization_code", "authUrl": "https://login.example.com/{tenant}/authorize" },
+                "tokenUrl": "https://login.example.com/{tenant}/token",
+                "registrationFields": [{ "name": "tenant", "secret": false }] },
+        }))
+        .unwrap();
+        let mut ours = app("Ours", &[]);
+        ours.app.extra.insert("tenant".into(), "t-1".into());
+        ours.token_url = "https://login.example.com/t-1/token".into();
+        ours.auth_url = Some("https://login.example.com/t-1/authorize".into());
+        check_endpoints(&spec, &ours).expect("the app's own tenant resolves to its pins");
+
+        let mut other_tenant = ours.clone();
+        other_tenant.app.extra.insert("tenant".into(), "t-2".into());
+        let err = check_endpoints(&spec, &other_tenant).unwrap_err().to_string();
+        assert!(err.contains("https://login.example.com/t-1/token") && err.contains("https://login.example.com/{tenant}/token"), "{err}");
+        assert!(!err.contains("t-2"), "the refusal prints the template, never what it resolved to: {err}");
+
+        // A value cannot climb out of its path segment to reach the pin.
+        let mut climbing = ours.clone();
+        climbing.app.extra.insert("tenant".into(), "x/../t-1".into());
+        assert!(check_endpoints(&spec, &climbing).is_err(), "an encoded value is not the pinned address");
+
+        let mut no_tenant = ours;
+        no_tenant.app.extra.clear();
+        let err = check_endpoints(&spec, &no_tenant).unwrap_err().to_string();
+        assert!(err.contains("tenant") && err.contains("`tokenUrl`"), "{err}");
+    }
+
+    /// The recipe comes from whoever connects, so a pin never reads the
+    /// app's secret back to them: a template naming the secret, or a
+    /// registration field that is one, is refused by the name, and no
+    /// refusal holds a value of the app.
+    #[test]
+    fn the_pins_refusal_never_holds_a_secret_of_the_app() {
+        let recipe = |token_url: &str, auth_url: &str| -> AccessSpec {
+            serde_json::from_value(serde_json::json!({
+                "service": "entra",
+                "acquisition": { "kind": "oauth2",
+                    "grant": { "kind": "authorization_code", "authUrl": auth_url },
+                    "tokenUrl": token_url,
+                    "registrationFields": [{ "name": "tenant", "secret": false }, { "name": "signing_key" }] },
+            }))
+            .unwrap()
+        };
+        let mut ours = app("Ours", &[]);
+        ours.app.client_secret = Some("s3cret-of-the-app".into());
+        ours.app.extra.insert("tenant".into(), "t-1".into());
+        ours.app.extra.insert("signing_key".into(), "k3y-of-the-app".into());
+        ours.token_url = "https://login.example.com/t-1/token".into();
+        ours.auth_url = Some("https://login.example.com/t-1/authorize".into());
+        let fine = "https://login.example.com/{tenant}/authorize";
+        for (token_url, auth_url, named) in [
+            ("https://login.example.com/{client_secret}/token", fine, "{client_secret}"),
+            ("https://login.example.com/{tenant}/token?k={signing_key}", fine, "{signing_key}"),
+            ("https://login.example.com/{tenant}/token", "https://login.example.com/{client_secret}", "{client_secret}"),
+            // Public values only, and still another address than the pin.
+            ("https://login.example.com/{tenant}/{client_id}", fine, "{client_id}"),
+        ] {
+            let err = check_endpoints(&recipe(token_url, auth_url), &ours).unwrap_err().to_string();
+            assert!(err.contains(named), "{err}");
+            // The secret is never placed at all, so whether a guess of it
+            // matches the pin cannot be told either.
+            assert_eq!(err.contains("not a public value"), named != "{client_id}", "{err}");
+            assert!(!err.contains("s3cret-of-the-app") && !err.contains("k3y-of-the-app") && !err.contains("cid-Ours"), "{err}");
+        }
+    }
+
     /// A declared call (the swap after the exchange, a renewal) runs with
     /// the app's credentials in scope, so on a registered app it may only
     /// address an origin the file pins: the token endpoint's, or one the
@@ -813,6 +932,23 @@ mod tests {
 
         let err = resolve_shared_app(&provider, &spec, "no-such-app").await.unwrap_err();
         assert!(format!("{err:#}").contains("labelled 'no-such-app'"), "{err:#}");
+    }
+
+    /// The recipe is whatever a connect sent, so it is held to every
+    /// recipe's rules before the apps are even read.
+    #[tokio::test]
+    async fn a_recipe_that_is_not_valid_reaches_no_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider: Arc<dyn AppProvider> = Arc::new(FileAppProvider::at(write(dir.path(), "apps.json", "{}")));
+        let spec: AccessSpec = serde_json::from_value(serde_json::json!({
+            "service": "entra",
+            "acquisition": { "kind": "oauth2",
+                "grant": { "kind": "client_credentials" },
+                "tokenUrl": "https://login.example.com/{client_secret}/token" },
+        }))
+        .unwrap();
+        let err = format!("{:#}", resolve_shared_app(&provider, &spec, "Ours").await.unwrap_err());
+        assert!(err.contains("recipe is not valid") && err.contains("client_secret"), "{err}");
     }
 
     #[tokio::test]

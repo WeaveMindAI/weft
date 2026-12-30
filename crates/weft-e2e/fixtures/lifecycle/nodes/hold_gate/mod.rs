@@ -29,11 +29,17 @@ impl Node for HoldGateNode {
             // Transient errors (fake not yet up, connection blip) just poll
             // again: the gate's contract is "held until released", and the
             // rig's release is the only exit. A genuinely dead fake shows up
-            // as the TEST timing out on the run, loudly.
-            if let Ok(resp) = client.get(&url).send().await {
-                if let Ok(body) = resp.text().await {
-                    if body.contains("release") {
+            // as the TEST timing out on the run, loudly. An address weft
+            // refuses stays refused, so that one fails the node.
+            match client.get(&url).send().await {
+                Ok(resp) => {
+                    if resp.text().await.is_ok_and(|body| body.contains("release")) {
                         break;
+                    }
+                }
+                Err(e) => {
+                    if let Some(refused) = weft::access::client::refusal_in(&e) {
+                        return Err(weft::error::node_error(format!("HoldGate: {refused}")));
                     }
                 }
             }

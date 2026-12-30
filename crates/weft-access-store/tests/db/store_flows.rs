@@ -433,6 +433,76 @@ async fn static_connect_runs_the_test_call_and_stores_identity(pool: Pool) {
     assert_eq!(list_grants(&pool, TENANT_A, Some("fakestatic"), weft_access_store::GrantOwnerScope::Author).await.unwrap().len(), 1);
 }
 
+/// A way whose fields are traded for a token (a `renewal` with no
+/// `paste`): the trade is made at the connect, so the token is there on
+/// the first open, and made again from the same fields when it is due.
+/// An answer naming no expiry is refused at the connect, since weft
+/// would never know to ask again.
+#[weft_db_macros::test]
+async fn fields_traded_for_a_token_connect_with_one_and_trade_again_when_due(pool: Pool) {
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
+    let fake = FakeProvider::new();
+    let base = fake.serve().await;
+    let spec: AccessSpec = serde_json::from_value(json!({
+        "service": "faketrade",
+        "acquisition": { "kind": "static", "ways": [{
+            "fields": [{ "name": "accountId", "secret": false }, { "name": "clientId", "secret": false },
+                       { "name": "clientSecret" }],
+            "renewal": { "call": {
+                "url": format!("{base}/token"), "method": "POST",
+                "form": { "grant_type": "account_credentials", "account_id": "{accountId}" },
+                "auth": [{ "kind": "basic", "username": "{clientId}", "password": "{clientSecret}" }]
+            } }
+        }] },
+        "auth": [{ "kind": "header", "name": "Authorization", "value": "Bearer {token}" }]
+    }))
+    .unwrap();
+    spec.validate().expect("the recipe is one weft loads");
+    let connect = |spec: AccessSpec| {
+        connect_direct(
+            &pool,
+            InstallKind::Local,
+            TENANT_A,
+            ConnectDirect {
+                paste: false,
+                way: None,
+                spec,
+                door: Door::Own,
+                registration: None,
+                values: [("accountId", "acc-1"), ("clientId", "id-1"), ("clientSecret", "s3cret")]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                label: None,
+                permissions: Vec::new(),
+                project_id: Some(PROJECT_1),
+                instance: None,
+            },
+        )
+    };
+
+    // No expiry in the answer: refused, and nothing is stored.
+    let err = connect(spec.clone()).await.unwrap_err();
+    assert!(err.to_string().contains("names no expiry"), "{err}");
+    assert!(list_grants(&pool, TENANT_A, Some("faketrade"), weft_access_store::GrantOwnerScope::Author).await.unwrap().is_empty());
+
+    *fake.expires_in.lock().unwrap() = Some(3600);
+    let done = connect(spec).await.expect("the fields trade for a token");
+    let trade = fake.calls.lock().unwrap().iter().rfind(|c| c.starts_with("/token")).cloned().unwrap();
+    assert!(trade.contains("grant_type=account_credentials") && trade.contains("account_id=acc-1"), "{trade}");
+    let open = || resolve_for_worker(&pool, InstallKind::Local, TENANT_A, GrantUser::Author, done.grant.id, "faketrade", &[], &[]);
+    assert_eq!(open().await.unwrap().values.get("token").map(String::as_str), Some("tok-1"));
+
+    // Due: the same trade again, from the fields the connection kept.
+    let before = fake.token_requests.load(Ordering::SeqCst);
+    expire_now(&pool, done.grant.id).await;
+    *fake.next_token.lock().unwrap() = "tok-2".into();
+    assert_eq!(open().await.unwrap().values.get("token").map(String::as_str), Some("tok-2"));
+    assert_eq!(fake.token_requests.load(Ordering::SeqCst) - before, 1);
+    let again = fake.calls.lock().unwrap().iter().rfind(|c| c.starts_with("/token")).cloned().unwrap();
+    assert!(again.contains("account_id=acc-1"), "{again}");
+}
+
 #[weft_db_macros::test]
 async fn the_tenant_wall_holds_on_every_surface(pool: Pool) {
     weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;

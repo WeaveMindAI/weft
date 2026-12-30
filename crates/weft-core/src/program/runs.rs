@@ -33,8 +33,16 @@ pub enum RunCall {
     /// that run's record. `node` is spelled the way `--from` takes it; a
     /// node inside a loop is refused, a loop itself is read.
     NodeState { run: RunId, node: String },
-    /// What calls cost, filtered.
-    Costs { filter: CostFilter },
+    /// What calls cost, filtered ([`super::CostPage`]): `limit` records
+    /// (1 to [`super::MAX_COSTS_PAGE`]), the first ones or the ones
+    /// `after` the last record of the page before
+    /// ([`super::CostPage::next`]).
+    Costs {
+        filter: CostFilter,
+        limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<super::CostMark>,
+    },
     /// Stop a run, as `weft stop` does ([`RunStopped`]). Naming the
     /// calling run stops it: the call does not return.
     Stop { run: RunId },

@@ -16,6 +16,8 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("reads_the_document_from_its_link_and_emits_the_pages_markdown", ocr),
         NodeTest::fake("an_image_is_sent_as_an_image_url", image_ocr),
         NodeTest::fake("a_document_heavier_than_a_wire_is_stored_whole", heavy_document),
+        NodeTest::fake("an_answer_that_is_no_document_fails_instead_of_storing_an_empty_one", no_document),
+        NodeTest::fake("the_model_asked_for_is_the_model_sent", model_sent),
         NodeTest::fake("a_refused_ocr_fails_the_run_when_error_is_unwired", refused_ocr),
         NodeTest::fake("a_refused_ocr_comes_out_on_error_when_it_is_wired", refused_ocr_wired),
         NodeTest::live("one_real_page_ocr", "mistral", live_ocr),
@@ -84,6 +86,46 @@ async fn heavy_document(rig: FakeRig) -> WeftResult<()> {
     assert_eq!(stored.len(), 40 * 5 * 1024 + 39 * 2, "every page, joined by a blank line, uncut");
     assert!(stored.len() > weft::storage::MAX_WIRE_VALUE_BYTES);
     assert_eq!(outcome.outputs["pageCount"], json!(40.0));
+    Ok(())
+}
+
+/// A 200 answer with no `pages` list, or a page with no markdown, is a
+/// failure naming what is missing: stored as an empty file it would
+/// read downstream as a document with nothing in it.
+async fn no_document(rig: FakeRig) -> WeftResult<()> {
+    let file = rig.store_file("doc.pdf", "application/pdf", TINY_PDF.to_vec());
+    rig.respond("POST", "/v1/ocr", json!({ "model": "mistral-ocr-latest", "usage_info": {} }));
+    let err = rig
+        .run(&MistralParseDocumentNode, json!({ "account": rig.access("mistral"), "file": file.clone() }))
+        .await
+        .failure()?;
+    assert!(err.contains("no `pages` list") && err.contains("`usage_info`"), "{err}");
+
+    let rig = rig.fresh();
+    let file = rig.store_file("doc.pdf", "application/pdf", TINY_PDF.to_vec());
+    rig.respond("POST", "/v1/ocr", json!({ "pages": [{ "index": 0, "markdown": "one" }, { "index": 1 }] }));
+    let err = rig
+        .run(&MistralParseDocumentNode, json!({ "account": rig.access("mistral"), "file": file }))
+        .await
+        .failure()?;
+    assert!(err.contains("page 1 with no `markdown`"), "{err}");
+    Ok(())
+}
+
+/// `model` is a lever: left alone the node asks for the newest OCR
+/// model, and a program that pins one sends that one.
+async fn model_sent(rig: FakeRig) -> WeftResult<()> {
+    rig.respond("POST", "/v1/ocr", json!({ "pages": [{ "index": 0, "markdown": "one" }] }));
+    let file = rig.store_file("doc.pdf", "application/pdf", TINY_PDF.to_vec());
+    rig.run(&MistralParseDocumentNode, json!({ "account": rig.access("mistral"), "file": file.clone() })).await.ok()?;
+    rig.run(
+        &MistralParseDocumentNode,
+        json!({ "account": rig.access("mistral"), "file": file, "model": "mistral-ocr-2505" }),
+    )
+    .await
+    .ok()?;
+    let sent: Vec<_> = rig.requests().iter().map(|r| r.body.as_ref().expect("ocr body")["model"].clone()).collect();
+    assert_eq!(sent, vec![json!("mistral-ocr-latest"), json!("mistral-ocr-2505")]);
     Ok(())
 }
 
