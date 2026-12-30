@@ -795,7 +795,7 @@ pub async fn hand_over_held(
     let now = crate::lease::now_unix();
     let (token, waiting) = (&head.token, &head.waiting);
     let turn = match landed {
-        Ok(Landed::Done) => {
+        Ok(Landed::Done | Landed::Dropped { .. }) => {
             return Ok(match weft_task_store::parked_fires::remove_in(pool, head).await? {
                 Some(kept_back) => Settled::Gone { kept_back },
                 None => {
@@ -934,7 +934,7 @@ pub async fn offer_by(
                 ParkRefusal::QueueFull => Ok(Landed::NoRoom { reason }),
                 ParkRefusal::RowGone | ParkRefusal::NotHeld | ParkRefusal::ResumeAlreadyAnswered => {
                     tracing::warn!(target: "weft_dispatcher::parked_drain", %token, %fire_id, ?refusal, "an event whose worker was slow has no trigger to wait for any more; it is dropped");
-                    Ok(Landed::Done)
+                    Ok(Landed::Dropped { reason: "its trigger takes no work any more".into() })
                 }
             });
             // The offer is with the worker and cannot be taken back: it

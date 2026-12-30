@@ -685,10 +685,8 @@ async fn removed_to_take_down(
     }
     let still = StillThere::read(state, id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("held work: {e:#}")))?;
     if take_down.held == weft_core::take_down::Held::Keep {
-        // One that is off with nothing held takes no dated event any more,
-        // so what waits for it is no reason to refuse.
-        let going: Vec<weft_core::activation::ActivationKey> = gone.iter().filter(|a| still.to_take_down(a)).map(|a| a.key.clone()).collect();
-        let holding = crate::api::project::holding(state, id, &going)
+        let gone: Vec<weft_core::activation::ActivationKey> = gone.iter().map(|a| a.key.clone()).collect();
+        let holding = crate::api::project::holding(state, id, &gone)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("held work: {e:#}")))?;
         if !holding.is_empty() {

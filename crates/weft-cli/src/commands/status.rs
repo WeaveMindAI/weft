@@ -496,6 +496,13 @@ fn gone_words(entry: &weft_core::projects::TriggerEntry, copy: &weft_core::proje
         format!(" and it is off; `weft deactivate --trigger {}{instance} --held drop` drops what it holds", entry.node)
     } else if matches!(copy.mode, ActivationMode::Down(weft_core::Door::Take | weft_core::Door::Hide)) {
         format!(" and it is off; once every file compiles, `weft resync{instance}` shuts its door")
+    } else if copy.dated.is_some() && copy.down_with.is_some() {
+        " and it is off".to_string()
+    } else if copy.dated.is_some() {
+        format!(
+            " and it is off, so each dated event is dropped as its date comes; `weft deactivate --trigger {}{instance} --held drop` drops them now",
+            entry.node
+        )
     } else {
         " and it is off, holding nothing".to_string()
     };
@@ -646,6 +653,12 @@ mod tests {
             .ends_with("it is off; `weft deactivate --trigger old --held drop` drops what it holds)"));
         let done = line(off(Door::Refuse));
         assert!(done.ends_with("(the program has it no more and it is off, holding nothing)"), "{done}");
+        let dated = Some(weft_core::projects::DatedEvents { count: 1, next_unix: Some(0), due: 0 });
+        let waited_for = line(TriggerCopy { dated, ..off(Door::Refuse) });
+        assert!(
+            waited_for.ends_with("it is off, so each dated event is dropped as its date comes; `weft deactivate --trigger old --held drop` drops them now)"),
+            "{waited_for}"
+        );
     }
 
     /// A trigger that went on past a place it could no longer use says

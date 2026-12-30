@@ -392,9 +392,15 @@ impl ResyncPlan {
     /// took it down and has yet to bring it back, or it shut its door to
     /// look at what it holds, which opens again if the resync ends there.
     pub fn brings_back(&self, key: &ActivationKey) -> bool {
-        self.given_up.is_none()
-            && (self.remaining().iter().any(|owner| owner.owner == key.owner && owner.down.contains(&key.trigger))
-                || self.shut.iter().any(|door| door.key() == *key))
+        self.opens_again(key)
+            || (self.given_up.is_none() && self.remaining().iter().any(|owner| owner.owner == key.owner && owner.down.contains(&key.trigger)))
+    }
+
+    /// Whether this resync shut the door of `key`, a trigger its build no
+    /// longer has, which took or held what arrives and does again if the
+    /// resync ends there.
+    pub fn opens_again(&self, key: &ActivationKey) -> bool {
+        self.given_up.is_none() && self.shut.iter().any(|door| door.key() == *key && door.took(crate::lease::now_unix()))
     }
 
     /// What its task answers once every owner is back.

@@ -331,7 +331,7 @@ async fn ready(state: &DispatcherState, project: uuid::Uuid, sender: &Sender, to
     match standing(&entry) {
         Standing::Takes => {}
         Standing::AnswersACaller => return Err((StatusCode::CONFLICT, answers_a_caller(&to.trigger))),
-        Standing::Off => return Err((StatusCode::CONFLICT, off(&to.trigger))),
+        Standing::Off => return Err((StatusCode::CONFLICT, why_off(state, project, to, &entry).await?)),
     }
     let program = armed_program(state, project, &to.trigger, &entry).await.map_err(|e| unavailable_or_internal("read the program the trigger runs", e))?;
     let payload = match event_payload(state, &entry.token, payload, at).await.map_err(|e| unavailable_or_internal("ask the trigger what it wakes with", e))? {
@@ -372,6 +372,19 @@ fn answers_a_caller(trigger: &str) -> String {
 
 fn off(trigger: &str) -> String {
     format!("trigger '{trigger}' is off and takes nothing, so the event was not sent: turn it on with `weft activate --trigger {trigger}`")
+}
+
+/// Why the trigger `to` names, whose door refuses, takes no event: it is
+/// off, or the program no longer has it (never said while a part that does
+/// not compile may hide it).
+async fn why_off(state: &DispatcherState, project: uuid::Uuid, to: &SendTo, entry: &TriggerEntrySignal) -> Result<String, Refused> {
+    let registered = state.registered(project).await.map_err(|e| unavailable_or_internal("read the project's program", e))?;
+    let key = ActivationKey::new(to.trigger.clone(), Owner::from_instance(entry.instance.clone()));
+    let gone = registered.is_some_and(|registered| !registered.program.hides_nodes() && !crate::api::project::still_has(&registered.program, &key));
+    Ok(match gone {
+        false => off(&to.trigger),
+        true => format!("the program no longer has trigger {key}, and its door takes nothing any more, so the event was not sent"),
+    })
 }
 
 /// Why `to` has nothing registered, against the program the project runs:
@@ -554,7 +567,11 @@ fn sent(trigger: &str, landed: Landed) -> Result<(), Refused> {
                 weft_task_store::parked_fires::MAX_PARKED_ENTRY_FIRES
             ),
         )),
-        Landed::Refused { reason, .. } => Err((StatusCode::CONFLICT, format!("trigger '{trigger}' did not take the event: {reason}"))),
+        // Dropped: the worker's door did not take it (its door shut since it
+        // was looked at, say).
+        Landed::Refused { reason, .. } | Landed::Dropped { reason } => {
+            Err((StatusCode::CONFLICT, format!("trigger '{trigger}' did not take the event: {reason}")))
+        }
         // An earlier try of this very call is still at the door: asked
         // again once it said what became of the event.
         Landed::BeingTaken => Err((StatusCode::SERVICE_UNAVAILABLE, "the event is still being handed to its worker".into())),
@@ -897,13 +914,16 @@ pub async fn look_again_in(db: &impl Client, project: uuid::Uuid, keys: Option<&
 /// Have the dated events of `keys` (every one of `project`, without) that
 /// `which` (SQL) picks looked at now. The sweep is told in the same
 /// transaction, the way a parked event tells it; the caller commits, then
-/// flushes the announcement (`weft_task_store::announce::committed`).
+/// flushes the announcement (`weft_task_store::announce::committed`). The
+/// rows are locked in one order, so two of these over the same ones (a
+/// resync given up while a trigger of it lands) wait rather than deadlock.
 async fn look_now_in(db: &impl Client, project: uuid::Uuid, keys: Option<&[ActivationKey]>, which: &str) -> anyhow::Result<()> {
     let (triggers, instances) = keys.map(crate::activation_store::key_arrays).unzip();
     db.execute(
         &format!(
-            "WITH due AS (UPDATE dated_send SET look_unix = $4, failing_since = NULL WHERE project_id = $1 AND {which} \
-                 AND ($2::text[] IS NULL OR (trigger, instance_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))) RETURNING 1) \
+            "WITH picked AS MATERIALIZED (SELECT fire_id FROM dated_send WHERE project_id = $1 AND {which} \
+                 AND ($2::text[] IS NULL OR (trigger, instance_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))) ORDER BY fire_id FOR UPDATE), \
+             due AS (UPDATE dated_send SET look_unix = $4, failing_since = NULL WHERE fire_id IN (SELECT fire_id FROM picked) RETURNING 1) \
              SELECT weft_announce($5, $6) WHERE EXISTS (SELECT 1 FROM due)"
         ),
         &[
@@ -962,10 +982,27 @@ pub async fn waiting_by_activation(pool: &Pool, project: uuid::Uuid) -> anyhow::
         .collect()
 }
 
-/// How many dated events wait in `project`, for their date or their
-/// trigger, by the activation they are for.
-pub(crate) async fn count_by_activation(pool: &Pool, project: uuid::Uuid) -> anyhow::Result<BTreeMap<ActivationKey, u64>> {
-    Ok(waiting_by_activation(pool, project).await?.into_iter().map(|(key, waiting)| (key, waiting.count + waiting.due)).collect())
+/// How many dated events of `project` wait for a trigger the program no
+/// longer has and may still go through, by the activation they are for:
+/// its door takes or holds what arrives, or refuses for a resync alone. The
+/// ones waiting for any other are dropped as their date comes, whatever is
+/// done about it.
+pub(crate) async fn held_for_gone(state: &DispatcherState, project: uuid::Uuid) -> anyhow::Result<BTreeMap<ActivationKey, u64>> {
+    let waiting = waiting_by_activation(&state.pg_pool, project).await?;
+    if waiting.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let resync = crate::project_store::resync_under_way(&state.pg_pool, project).await?;
+    let now = crate::lease::now_unix();
+    let opens: std::collections::BTreeSet<ActivationKey> = state
+        .activations
+        .list(project)
+        .await?
+        .into_iter()
+        .filter(|a| a.lifecycle.standing().arrival(now) != Arrival::Refused || resync.as_ref().is_some_and(|plan| plan.opens_again(&a.key)))
+        .map(|a| a.key)
+        .collect();
+    Ok(waiting.into_iter().filter(|(key, _)| opens.contains(key)).map(|(key, waiting)| (key, waiting.count + waiting.due)).collect())
 }
 
 /// Every activation of `project` with a dated event waiting, or told of as
@@ -1193,7 +1230,10 @@ enum Off {
 /// this looked has it look again.
 async fn when_off(state: &DispatcherState, event: &Dated, why: &str, now: i64) -> anyhow::Result<Off> {
     let registered = state.registered(event.project).await?;
-    let in_program = registered.as_ref().is_some_and(|registered| place_of(&registered.program, &event.trigger).is_some());
+    let key = ActivationKey::new(event.trigger.clone(), Owner::from_instance(event.instance.clone()));
+    // For that owner: a shared trigger that is one per instance now never
+    // comes back as it was.
+    let in_program = registered.as_ref().is_some_and(|registered| crate::api::project::still_has(&registered.program, &key));
     let mut conn = state.pg_pool.get().await?;
     let tx = conn.transaction().await?;
     // The project's row before the activation's, the order every take-down
@@ -1215,7 +1255,6 @@ async fn when_off(state: &DispatcherState, event: &Dated, why: &str, now: i64) -
         tx.commit().await?;
         return Ok(Off::Settled);
     }
-    let key = ActivationKey::new(event.trigger.clone(), Owner::from_instance(event.instance.clone()));
     let resynced = match resync {
         Some(json) => ResyncPlan::stored(event.project, json.as_str(), version, driver)?.brings_back(&key),
         None => false,
@@ -1236,7 +1275,9 @@ async fn when_off(state: &DispatcherState, event: &Dated, why: &str, now: i64) -
     };
     let off = match row {
         Some((standing, _)) if standing.status == ProjectStatus::Active => Off::Takes,
-        Some((_, marked)) if resynced || (marked && in_program) => {
+        // An activation that failed as the resync turned the trigger on may
+        // have taken its row with it: the resync tries again.
+        row if resynced || row.as_ref().is_some_and(|(_, marked)| *marked && in_program) => {
             tx.execute("UPDATE dated_send SET look_unix = NULL, failing_since = NULL WHERE fire_id = $1", &[&event.fire_id]).await?;
             Off::Settled
         }
@@ -1381,11 +1422,16 @@ mod db_tests {
 
     /// [`project`], with these `defaults`.
     async fn project_with(state: &DispatcherState, defaults: Value) -> uuid::Uuid {
+        project_whose(state, defaults, None).await
+    }
+
+    /// [`project_with`], whose triggers are `per_instance`.
+    async fn project_whose(state: &DispatcherState, defaults: Value, per_instance: Option<weft_core::instance::PerInstance>) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         let node = |name: &str, fires_with: Value| {
             json!({
                 "id": name, "nodeType": "Box", "position": { "x": 0.0, "y": 0.0 }, "inputs": [], "outputs": [],
-                "features": { "isTrigger": true }, "firesWith": fires_with,
+                "features": { "isTrigger": true }, "firesWith": fires_with, "perInstance": per_instance,
             })
         };
         let nodes = [node("followUp", json!({ "chatId": "String" })), node("tick", json!({ "scheduledTime": "String" }))];
@@ -1905,6 +1951,7 @@ mod db_tests {
         queue_due(&state).await.unwrap();
         assert!(dated(&state).await.is_empty(), "the lift has nothing to bring back");
 
+        let project = project_whose(&state, json!({}), Some(weft_core::instance::PerInstance::Marked)).await;
         let ada = InstanceId::new("ada").unwrap();
         let adas = ActivationKey::new("followUp", Owner::from_instance(Some(ada)));
         signal(&state, project, "t-ada", "followUp", Some("ada")).await;
@@ -2001,7 +2048,7 @@ mod db_tests {
             async move {
                 let unreadable = crate::task_kinds::resync::UnreadablePlan { error: String::new(), document: Value::Null, version: ResyncPlan::STORED.version() };
                 let plan = ResyncPlan {
-                    owners: vec![ResyncOwner { owner: Owner::Shared, on: down.clone(), down }],
+                    owners: vec![ResyncOwner { owner: Owner::Shared, on: down.clone(), down, tried: None }],
                     given_up: None,
                     ..ResyncPlan::given_up_unreadable(unreadable, 0)
                 };
@@ -2036,6 +2083,53 @@ mod db_tests {
         queue_due(&state).await.unwrap();
         assert!(dated(&state).await.is_empty(), "this resync never had it");
         assert_eq!(lost(&state, project).await.expect("told").count, 3);
+
+        // An activation that failed as the resync turned it on took its row
+        // with it: the resync tries again.
+        let last = remind().await;
+        resyncing(&["followUp"]).await;
+        pool.execute("DELETE FROM trigger_activation", &[]).await.unwrap();
+        pool.execute("DELETE FROM signal", &[]).await.unwrap();
+        queue_due(&state).await.unwrap();
+        assert!(waits_for_its_trigger(&state, last).await);
+    }
+
+    /// A resync that shut the door of `followUp`, which the program no
+    /// longer has, to look at what it holds: the event waiting for it is
+    /// held work and stays for the door to open again, and one sent
+    /// meanwhile fails, saying why. An event for a trigger whose door
+    /// refused before the resync holds nothing up.
+    #[weft_db_macros::test]
+    async fn a_resync_that_shuts_a_door_keeps_what_waits_behind_it(pool: Pool) {
+        let state = dispatcher(&pool).await;
+        let project = project(&state, 5).await;
+        signal(&state, project, "t-follow", "followUp", None).await;
+        let shared = ActivationKey::new("followUp", Owner::Shared);
+        turn_on(&state, project, shared.clone()).await;
+        let by = run(&state, project, None).await;
+        let call = uuid::Uuid::new_v4();
+        send_at(&state, project, by, call, &to("followUp"), ahead(3600), "k", Some(&json!({ "chatId": "c1" }))).await.unwrap();
+        let held = || async { held_for_gone(&state, project).await.unwrap().get(&shared).copied() };
+        let looks = || async {
+            let unreadable = crate::task_kinds::resync::UnreadablePlan { error: String::new(), document: Value::Null, version: ResyncPlan::STORED.version() };
+            let plan = ResyncPlan { given_up: None, nothing_down: true, ..ResyncPlan::given_up_unreadable(unreadable, 0) };
+            let sql = format!("UPDATE project SET transition = 'resyncing', {} WHERE id = $1", ResyncPlan::ROW);
+            assert_eq!(plan.row_write(&pool, project, &sql, &[]).await.unwrap(), 1);
+            state.activations.shut_doors(project, std::slice::from_ref(&shared), plan.driver).await.unwrap().expect("its own to shut");
+        };
+        looks().await;
+        assert_eq!(held().await, Some(1));
+        dates_come(&state).await;
+        queue_due(&state).await.unwrap();
+        assert!(waits_for_its_trigger(&state, call).await);
+        let (status, _) = send(&state, project, by, uuid::Uuid::new_v4(), &to("followUp"), Some(&json!({ "chatId": "c1" }))).await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        state.projects.give_up_resync(project).await.unwrap().expect("under way");
+
+        turn_off(&state, None).await;
+        assert_eq!(held().await, None, "it is dropped on its date whatever is done");
+        looks().await;
+        assert_eq!(held().await, None, "its door refused before the resync shut it");
     }
 
     /// Send `followUp` an event under `call` whose date then comes, with

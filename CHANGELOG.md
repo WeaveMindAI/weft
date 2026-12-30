@@ -26,7 +26,9 @@ has, once every file compiles, with the same `--door`, `--held` and `--running`
 as the others. If one still holds arrivals, paused runs or events your program
 sent it for a later date, the resync refuses before taking anything down and
 names it. Run `weft resync --held drop` if you want that work gone, or put the
-trigger back in the program if you want it to run.
+trigger back in the program if you want it to run. If the trigger was already
+off and refusing, its dated events do not stop the resync: each is dropped when
+its date comes, and `weft status` says so.
 
 **If a project deploys with the workflow `weft ci add` wrote, run `weft ci add`
 again in it.** The workflow now runs `weft resync --check` before `weft infra

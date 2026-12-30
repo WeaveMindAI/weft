@@ -914,19 +914,32 @@ async fn a_renewed_token_is_written_once_a_connection_can_be_had(pool: Pool) {
     let fake = FakeProvider::new();
     let base = fake.serve().await;
     let grant = due_for_renewal(&pool, &fake, &base).await;
-    let one = one_connection(&pool, std::time::Duration::from_millis(100));
+    let wait = std::time::Duration::from_millis(250);
+    let one = one_connection(&pool, wait);
+    // Opened now: on a busy machine that alone can outlast the wait, which
+    // is here for the connection being taken.
+    for _ in 0..100 {
+        if one.get().await.is_ok() {
+            break;
+        }
+    }
 
     let gate = fake.hold_tokens().await;
-    let resolve = {
+    let mut resolve = {
         let one = one.clone();
         tokio::spawn(async move { resolve_for_worker(&one, InstallKind::Local, TENANT_A, GrantUser::Author, grant.id, "fakeoauth", &[], &[]).await })
     };
-    fake.token_arrived.acquire().await.unwrap().forget();
+    // One that fails before it asks the provider says why, where waiting for
+    // the provider alone would never end.
+    tokio::select! {
+        arrived = fake.token_arrived.acquire() => arrived.unwrap().forget(),
+        ended = &mut resolve => panic!("the renewal ended before it reached the provider: {:?}", ended.unwrap().err()),
+    }
     // The answer arrives while the one connection is taken, for several
     // of the pool's waits.
     let taken = one.get().await.unwrap();
     drop(gate);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(wait * 3).await;
     drop(taken);
     let resolved = resolve.await.unwrap().expect("the renewal is written once the connection is free");
     assert_eq!(resolved.values.get("token").map(String::as_str), Some("tok-fresh"));

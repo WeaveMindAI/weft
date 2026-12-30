@@ -2319,7 +2319,7 @@ pub(crate) async fn holding(
         return Ok(Vec::new());
     }
     let held = crate::store::postgres::held_by_activation(&state.pg_pool, id).await?;
-    let dated = crate::sent_events::count_by_activation(&state.pg_pool, id).await?;
+    let dated = crate::sent_events::held_for_gone(state, id).await?;
     let holding = |key| weft_core::activation::GoneHolding::of(key, held.get(key).copied().unwrap_or_default(), dated.get(key).copied().unwrap_or_default());
     Ok(gone.iter().filter_map(holding).collect())
 }

@@ -103,6 +103,16 @@ impl ShutDoor {
     pub fn key(&self) -> ActivationKey {
         ActivationKey::new(self.trigger.clone(), self.owner.clone())
     }
+
+    /// Whether, as it stood, it takes or holds what arrives at `now_unix`.
+    pub fn took(&self, now_unix: i64) -> bool {
+        let stood = weft_core::arrival::Standing {
+            status: self.status,
+            accepting_fires: self.accepting_fires,
+            fires_deadline_unix: self.fires_deadline_unix,
+        };
+        stood.arrival(now_unix) != weft_core::arrival::Arrival::Refused
+    }
 }
 
 /// Outcome of a guarded lifecycle write. `Rejected` names the state

@@ -23,9 +23,11 @@ pub use weft_task_wire::parked_fires::{park_backoff_secs, Waiting};
 /// What became of an entry's event handed to the worker's door.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Landed {
-    /// It is dealt with: a run started (or had already), or it was dropped
-    /// (and why is logged).
+    /// A run started, or had already.
     Done,
+    /// Its trigger takes no work or is gone, so nothing brings the event
+    /// back.
+    Dropped { reason: String },
     /// It waits in its trigger's queue on `on`: the trigger is parked, its
     /// runs at once are all going, what it reads is not ready, or its
     /// worker was out of reach.
@@ -298,7 +300,7 @@ pub(crate) fn entry_fire(token: &str, payload: Value, caller: Option<String>, fi
 /// What the sender of an entry's event is answered, by what became of it.
 fn sender_answer(landed: anyhow::Result<Landed>) -> Result<StatusCode, GateRefusal> {
     match landed.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("hand the event to its worker: {e:#}")))? {
-        Landed::Done | Landed::Waits { .. } => Ok(StatusCode::OK),
+        Landed::Done | Landed::Dropped { .. } | Landed::Waits { .. } => Ok(StatusCode::OK),
         // Said as it is, so a sender that tries again (most
         // webhook senders do on a 503) keeps the event.
         Landed::NoRoom { reason } => Err(GateRefusal {
@@ -697,7 +699,7 @@ pub(crate) async fn fire_entry(state: &DispatcherState, routing: &FireGateInfo, 
         {
             tracing::error!(target: "weft_dispatcher::signal", token = %fire.token, %project_id, error = %format!("{e:#}"), "a dropped fire could not be counted");
         }
-        return Ok(Landed::Done);
+        return Ok(Landed::Dropped { reason: reason.into() });
     };
     let (reason, on) = match crate::worker_fire::fire(state, &routing.tenant_id, project_id, binary_hash, &fire).await {
         Ok(answer) => return answered(answer, &fire.token, project_id),
@@ -727,7 +729,7 @@ fn answered(answer: Fired, token: &impl std::fmt::Display, project_id: impl std:
         // The worker's door counted it with its reason (`weft status`).
         Fired::Dropped { reason } => {
             tracing::warn!(target: "weft_dispatcher::signal", %token, %project_id, "fire dropped: {reason}");
-            Landed::Done
+            Landed::Dropped { reason }
         }
         Fired::Refused { reason, retry_after_secs } => Landed::Refused { reason, retry_after_secs },
         // It had to wait and its queue is full: it is not taken.
@@ -2375,7 +2377,7 @@ mod gated_entry_tests {
         let made = |answer| answered(answer, &"t1", "p1").unwrap();
         assert_eq!(made(Fired::QueueFull { reason: "its runs at once are all going".into() }), Landed::NoRoom { reason: "its runs at once are all going".into() });
         assert_eq!(made(Fired::AlreadyBorn), Landed::Done);
-        assert_eq!(made(Fired::Dropped { reason: "the trigger is gone".into() }), Landed::Done);
+        assert_eq!(made(Fired::Dropped { reason: "the trigger is gone".into() }), Landed::Dropped { reason: "the trigger is gone".into() });
         assert_eq!(made(Fired::Parked { reason: "full".into(), on: WaitsOn::Room }), Landed::Waits { reason: "full".into(), on: WaitsOn::Room });
         // A second hand-over of an event still at the door leaves it in
         // its queue: no run stands behind it yet.
@@ -2391,6 +2393,7 @@ mod gated_entry_tests {
     fn an_event_only_being_handed_over_elsewhere_is_not_said_taken() {
         use weft_core::door_fire::WaitsOn;
         assert_eq!(sender_answer(Ok(Landed::Done)).unwrap(), StatusCode::OK);
+        assert_eq!(sender_answer(Ok(Landed::Dropped { reason: "gone".into() })).unwrap(), StatusCode::OK);
         assert_eq!(sender_answer(Ok(Landed::Waits { reason: "full".into(), on: WaitsOn::Room })).unwrap(), StatusCode::OK);
         let refused = sender_answer(Ok(Landed::BeingTaken)).unwrap_err();
         assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);

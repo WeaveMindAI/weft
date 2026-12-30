@@ -1739,6 +1739,7 @@ pub(crate) mod db_tests {
             fire_id: uuid::Uuid::new_v4(),
             payload: json!({}),
             caller: None,
+            sender_instance: None,
             attempts: 0,
             not_before: 0,
             waits_for: None,

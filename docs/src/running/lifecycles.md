@@ -322,9 +322,9 @@ each try if it does not.
 **If you deleted a trigger from the source**, the resync takes it down for
 good, with the same three answers. It does this only when every file compiles,
 since a file that does not could be the one the trigger is in. If that trigger
-still holds arrivals, paused runs or events the program sent it for a later
-date, there is nothing left to run them, so the resync refuses before it takes
-anything down:
+still holds arrivals or paused runs, there is nothing left to run them, so the
+resync refuses before it takes anything down. The same goes for events the
+program sent it for a later date, unless its door already refused what arrives:
 
 ```text
 the program no longer has these triggers, and they still hold work: 'old' (2 arrivals and 1 paused run). That work can only go through the trigger it came in on.
@@ -340,7 +340,8 @@ that check. So before anything else goes down, the resync shuts the deleted
 trigger's door, waits for the runs it started (or cancels them, with `--running
 cancel`), and looks again. If it holds something now, its door goes back to how
 it was and the resync ends with the same message. While it waits, a caller on
-that trigger's route is refused.
+that trigger's route is refused, and so is an event the program sends it, which
+fails the node that sent it.
 
 `weft activate`, and a resync that names other triggers, leave that work where
 it is and tell you about it:

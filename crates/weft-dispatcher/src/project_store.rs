@@ -574,6 +574,15 @@ pub(crate) async fn held_resync(conn: &impl Client, id: uuid::Uuid) -> anyhow::R
     row.map(|(json, version, driver)| ResyncPlan::stored(id, json.as_str(), version, driver)).transpose()
 }
 
+/// The resync project `id` is in, read without holding anything: for a
+/// caller whose write decides again under the project's lock.
+pub(crate) async fn resync_under_way(conn: &impl Client, id: uuid::Uuid) -> anyhow::Result<Option<ResyncPlan>> {
+    let row: Option<(String, weft_core::stored::Version, Option<uuid::Uuid>)> = conn
+        .opt("SELECT resync, resync_version, resync_driver FROM project WHERE id = $1 AND transition = 'resyncing' AND resync IS NOT NULL", &[&id])
+        .await?;
+    row.map(|(json, version, driver)| ResyncPlan::stored(id, json.as_str(), version, driver)).transpose()
+}
+
 /// Project `id`'s registered program `hash`, read on `conn` (a caller's
 /// transaction, or a connection of its own): `None` when it never
 /// registered that program; a program that no longer reads is a

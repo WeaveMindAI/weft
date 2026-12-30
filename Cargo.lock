@@ -5294,7 +5294,6 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "hashbrown 0.14.5",
  "hashbrown 0.17.1",
