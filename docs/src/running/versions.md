@@ -123,6 +123,13 @@ they already are, so ten runs of unchanged code record one.
 | `examples/**`, so going back restores the examples that existed then | |
 | `layouts/**`, so going back puts the boxes where they were | |
 
+If a folder in the "In it" column is a link to a folder somewhere else, or
+holds one, recording the version stops and names the link, since a version
+never follows a link out of the project. A linked folder anywhere else (a
+package manager's `.symlinks`, say) is passed over. If your program reads a
+file through one, with `@include` or `@file`, it is refused with the link's
+name: put the real file in the project instead.
+
 A file identical to one an earlier version held costs nothing to store, so
 the standard library is stored once and every later version reuses it. An
 install builds a version from exactly the files it holds and nothing of its

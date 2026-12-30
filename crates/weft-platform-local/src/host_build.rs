@@ -42,10 +42,107 @@ pub trait Toolchain: Send + Sync {
     /// followed while it runs. Answers its exit code. The command stops
     /// when the caller stops waiting (a released build).
     async fn run(&self, cmd: &HostCommand, log: &Path) -> anyhow::Result<i32>;
+
+    /// What `cargo --version` answers from `dir`, a build's own folder
+    /// (`crate::toolchain_check`).
+    async fn cargo(&self, dir: &Path) -> crate::toolchain_check::CargoAnswer;
 }
 
-/// The person's own toolchain, through the `PATH` the runtime has.
-pub struct MachineToolchain;
+/// Says how much of the machine a build may take from everything else:
+/// `low` (the default) or `normal`. Read by every weft process that
+/// compiles from its own environment, the way [`crate::lanes::COMPILE_LANES_ENV`] is.
+pub const BUILD_PRIORITY_ENV: &str = "WEFT_BUILD_PRIORITY";
+
+/// How a build's commands share the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BuildPriority {
+    /// Every core, behind everything else: a build yields the processor
+    /// and the disk to whatever else wants them (the runtime, its
+    /// database, running workers), and takes the whole machine when
+    /// nothing does.
+    #[default]
+    Low,
+    /// As any other program.
+    Normal,
+}
+
+impl BuildPriority {
+    /// From [`BUILD_PRIORITY_ENV`] in this process's environment.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::parse(std::env::var(BUILD_PRIORITY_ENV).ok().as_deref())
+    }
+
+    /// [`Self::from_env`] from the variable's value.
+    pub fn parse(raw: Option<&str>) -> anyhow::Result<Self> {
+        match raw.map(str::trim) {
+            None | Some("low") => Ok(Self::Low),
+            Some("normal") => Ok(Self::Normal),
+            Some(other) => anyhow::bail!("{BUILD_PRIORITY_ENV}={other:?}: expected `low` (builds yield to everything else, the default) or `normal`"),
+        }
+    }
+}
+
+/// The niceness a [`BuildPriority::Low`] command runs at.
+#[cfg(unix)]
+const LOW_NICENESS: libc::c_int = 10;
+
+/// Make the process this runs in (a build command, between fork and exec)
+/// yield the processor and the disk to everything else. It never raises a
+/// priority: a runtime already running lower keeps its own.
+#[cfg(unix)]
+fn lower_priority() -> std::io::Result<()> {
+    // SAFETY: plain system calls on the calling process, with no memory
+    // shared with the parent touched.
+    unsafe {
+        if libc::getpriority(libc::PRIO_PROCESS, 0) < LOW_NICENESS && libc::setpriority(libc::PRIO_PROCESS, 0, LOW_NICENESS) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // The disk's lowest ordinary priority (best effort, level 7),
+            // never the idle class: a build must still finish beside a
+            // busy database.
+            const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+            const IOPRIO_CLASS_BEST_EFFORT: libc::c_int = 2;
+            const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
+            // Its answer is not read: where the call is not allowed (some
+            // containers), the build runs at the disk priority it had,
+            // which is no reason to refuse it.
+            let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, (IOPRIO_CLASS_BEST_EFFORT << IOPRIO_CLASS_SHIFT) | 7);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // `<sys/resource.h>`: the disk policy of this process, set to
+            // "utility" (behind interactive work, not throttled).
+            extern "C" {
+                fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+            }
+            const IOPOL_TYPE_DISK: libc::c_int = 0;
+            const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
+            const IOPOL_UTILITY: libc::c_int = 4;
+            // Its answer is not read, as on Linux.
+            let _ = setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY);
+        }
+    }
+    Ok(())
+}
+
+/// The person's own toolchain, through the `PATH` the runtime has, each
+/// command at the priority it was made with.
+pub struct MachineToolchain {
+    priority: BuildPriority,
+}
+
+impl MachineToolchain {
+    pub fn new(priority: BuildPriority) -> Self {
+        Self { priority }
+    }
+
+    /// At the priority this process's environment asks for ([`BUILD_PRIORITY_ENV`]).
+    pub fn from_env() -> anyhow::Result<Self> {
+        Ok(Self::new(BuildPriority::from_env()?))
+    }
+}
 
 #[async_trait]
 impl Toolchain for MachineToolchain {
@@ -58,25 +155,29 @@ impl Toolchain for MachineToolchain {
             Some(path) => std::fs::File::create(path).map_err(|e| anyhow::anyhow!("create {}: {e}", path.display()))?,
             None => stderr.try_clone().map_err(|e| anyhow::anyhow!("open {} twice: {e}", log.display()))?,
         };
-        let status = tokio::process::Command::new(&cmd.program)
+        let mut command = tokio::process::Command::new(&cmd.program);
+        command
             .args(&cmd.args)
             .envs(cmd.env.iter().map(|(k, v)| (k, v)))
             .current_dir(&cmd.cwd)
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
-            .kill_on_drop(true)
-            .status()
-            .await
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound if cmd.program == Path::new("cargo") => anyhow::anyhow!(
-                    "`cargo` is not on the PATH weft's runtime has, and a local install compiles each project's worker on this machine; \
-                     install Rust with rustup (https://rustup.rs), which picks the toolchain weft's rust-toolchain.toml pins, \
-                     then start the install again (`./setup.sh`) so its runtime gets the new PATH"
-                ),
-                _ => anyhow::anyhow!("run {} in {}: {e}", cmd.program.display(), cmd.cwd.display()),
-            })?;
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        if self.priority == BuildPriority::Low {
+            // SAFETY: `lower_priority` makes system calls only, which is
+            // all a child may do between fork and exec.
+            unsafe {
+                command.pre_exec(lower_priority);
+            }
+        }
+        let status = command.status().await.map_err(|e| anyhow::anyhow!("run {} in {}: {e}", cmd.program.display(), cmd.cwd.display()))?;
         Ok(status.code().unwrap_or(-1))
+    }
+
+    async fn cargo(&self, dir: &Path) -> crate::toolchain_check::CargoAnswer {
+        crate::toolchain_check::ask(dir).await
     }
 }
 
@@ -411,6 +512,21 @@ pub enum HostBuilt {
 /// and by a rename, so a folder holding it always holds its record too.
 async fn build(toolchain: &dyn Toolchain, machine: &MachineLayout, held: &Held, b: HostBuild<'_>) -> anyhow::Result<HostBuilt> {
     let r = b.recipe;
+    // A build with no cargo, or with one of another version than weft's
+    // pin, is refused by name before anything is compiled or copied.
+    let channel = crate::toolchain_check::channel_for(&r.crate_dir);
+    let cargo = crate::toolchain_check::judge(&channel, &toolchain.cargo(&r.crate_dir).await);
+    if let Some(problem) = cargo.problem(&channel) {
+        anyhow::bail!("{problem}");
+    }
+    if cargo == crate::toolchain_check::Cargo::Downloads {
+        // Said in the build's log, where whoever waits on the build reads:
+        // the first step below is rustup fetching the toolchain.
+        use std::io::Write as _;
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(b.log).map_err(|e| anyhow::anyhow!("open {}: {e}", b.log.display()))?;
+        writeln!(log, "Rust {channel} is not on this machine yet: rustup downloads it first, which takes a few minutes once")
+            .map_err(|e| anyhow::anyhow!("write {}: {e}", b.log.display()))?;
+    }
     let target_dir = held.target_dir(machine, r.cache_tag.as_deref());
     for crate_dir in [&r.crate_dir, &r.isolate_dir] {
         let lock = crate_dir.join("Cargo.lock");
@@ -466,17 +582,32 @@ async fn build(toolchain: &dyn Toolchain, machine: &MachineLayout, held: &Held, 
     place(&b.out_dir, LEFT_OUT_FILE, &r.left_out_record).await?;
     place(&b.out_dir, PROGRAM_FILE, &release.join(&r.binary_name)).await?;
     // The sweep only bounds the cache: the build is done whatever it did.
-    if let Err(e) = sweep(machine, &release) {
+    // It walks and deletes folders of a compile cache, so it runs off the
+    // async threads, which the install's every other call is answered on.
+    let swept = {
+        let machine = machine.clone();
+        off_async(move || sweep(&machine, &release)).await
+    };
+    if let Err(e) = swept {
         tracing::warn!(target: "weft_platform_local::host_build", error = %format!("{e:#}"), "the compile cache sweep failed; the build is unaffected");
     }
     Ok(HostBuilt::Built(record))
 }
 
+/// Run `f`, which reads or walks files, off the async threads.
+async fn off_async<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow::anyhow!("a file step of a build stopped: {e}"))?
+}
+
 /// What a build used, off the cargo messages it wrote: its units in
 /// `release`, and the folders of `shared` its units were compiled from.
 async fn used(messages: &Path, release: &Path, shared: &Path) -> anyhow::Result<Used> {
-    let bytes = tokio::fs::read(messages).await.map_err(|e| anyhow::anyhow!("read the build's cargo messages {}: {e}", messages.display()))?;
-    Ok(Used { units: crate::cargo_cache::used_units(&bytes, release)?, crates: crate::cargo_cache::source_folders(&bytes, shared) })
+    let (messages, release, shared) = (messages.to_path_buf(), release.to_path_buf(), shared.to_path_buf());
+    off_async(move || {
+        let bytes = std::fs::read(&messages).map_err(|e| anyhow::anyhow!("read the build's cargo messages {}: {e}", messages.display()))?;
+        Ok(Used { units: crate::cargo_cache::used_units(&bytes, &release)?, crates: crate::cargo_cache::source_folders(&bytes, &shared) })
+    })
+    .await
 }
 
 /// Keep in the cache `release` just built in, and in the seed when no
@@ -634,6 +765,73 @@ mod tests {
 }
 
 #[cfg(test)]
+mod toolchain_tests {
+    use super::*;
+
+    fn recipe(ctx: &Path) -> HostRecipe {
+        HostRecipe {
+            crate_dir: ctx.join("crate"),
+            isolate_dir: ctx.join("isolate"),
+            isolate_candidates: ctx.join("crate/isolate.json"),
+            left_out_record: ctx.join("crate/left-out.json"),
+            seed_lock: ctx.join("seed.lock"),
+            binary_name: "weft-worker".into(),
+            build_env: Default::default(),
+            build_env_set_by: Default::default(),
+            cache_tag: None,
+        }
+    }
+
+    /// A build whose cargo is not the pinned one (another version, or
+    /// none at all) is refused by name before it runs anything.
+    #[tokio::test]
+    async fn a_build_with_another_cargo_is_refused_by_name() {
+        use crate::toolchain_check::CargoAnswer;
+        for (answer, names) in [(CargoAnswer::Said("cargo 1.0.0 (Homebrew)".into()), "cargo 1.0.0 (Homebrew)"), (CargoAnswer::Missing, "not on the PATH")] {
+            let dir = tempfile::tempdir().unwrap();
+            let machine = MachineLayout::new(dir.path().join("data"));
+            let ctx = dir.path().join("ctx");
+            std::fs::create_dir_all(&ctx).unwrap();
+            std::fs::write(ctx.join(weft_core::builds::HOST_RECIPE_FILE), serde_json::to_vec(&recipe(&ctx)).unwrap()).unwrap();
+            let toolchain = fake::FakeToolchain::default();
+            *toolchain.cargo.lock() = Some(answer);
+            let refused = compile(&toolchain, &machine, CompileIn::Seed, &ctx, dir.path().join("out"), &dir.path().join("build.log"), || {})
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains(names) && refused.contains("rustup") && refused.contains("./setup.sh"), "{refused}");
+            assert!(toolchain.calls.lock().is_empty(), "nothing ran");
+        }
+    }
+
+    #[test]
+    fn the_build_priority_lever_reads_low_and_normal() {
+        assert_eq!(BuildPriority::parse(None).unwrap(), BuildPriority::Low);
+        assert_eq!(BuildPriority::parse(Some("low")).unwrap(), BuildPriority::Low);
+        assert_eq!(BuildPriority::parse(Some(" normal ")).unwrap(), BuildPriority::Normal);
+        let e = BuildPriority::parse(Some("high")).unwrap_err().to_string();
+        assert!(e.contains(BUILD_PRIORITY_ENV) && e.contains("`low`") && e.contains("`normal`"), "{e}");
+    }
+
+    /// A build command runs behind everything else by default, never
+    /// above where this process already is, and as this process does
+    /// under `normal`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_build_command_runs_at_low_priority_unless_told_normal() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: a read of this process's own niceness.
+        let here = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        for (priority, expected) in [(BuildPriority::Low, here.max(LOW_NICENESS)), (BuildPriority::Normal, here)] {
+            let out = dir.path().join("niceness");
+            let cmd = HostCommand { program: "nice".into(), args: Vec::new(), cwd: dir.path().to_path_buf(), env: Vec::new(), stdout: Some(out.clone()) };
+            assert_eq!(MachineToolchain::new(priority).run(&cmd, &dir.path().join("log")).await.unwrap(), 0);
+            assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), expected.to_string(), "{priority:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 pub mod fake {
     use super::*;
     use parking_lot::Mutex;
@@ -643,6 +841,8 @@ pub mod fake {
     #[derive(Default)]
     pub struct FakeToolchain {
         pub calls: Mutex<Vec<HostCommand>>,
+        /// What `cargo --version` answers; the pinned cargo when unset.
+        pub cargo: Mutex<Option<crate::toolchain_check::CargoAnswer>>,
         fails: Mutex<Vec<PathBuf>>,
         makes: Mutex<Vec<(PathBuf, PathBuf, Vec<u8>)>>,
     }
@@ -674,6 +874,11 @@ pub mod fake {
                 }
             }
             Ok(if self.fails.lock().contains(&cmd.program) { 1 } else { 0 })
+        }
+
+        async fn cargo(&self, _dir: &Path) -> crate::toolchain_check::CargoAnswer {
+            let pinned = || crate::toolchain_check::CargoAnswer::Said(format!("cargo {} (fake)", crate::toolchain_check::pinned_channel()));
+            self.cargo.lock().clone().unwrap_or_else(pinned)
         }
     }
 }

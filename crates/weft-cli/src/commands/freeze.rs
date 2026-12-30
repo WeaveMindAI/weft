@@ -9,7 +9,7 @@
 use anyhow::{bail, Context};
 use weft_core::run_spec::{FrozenFrom, RunSpec};
 
-use super::versions::{fetch_tree, outside_facts, read_spec_if_present, resolve_run, short, write_spec};
+use super::versions::{fetch_tree, outside_facts, read_spec_if_present, resolve_run, write_spec};
 use super::Ctx;
 
 pub async fn run(ctx: Ctx, name: String, run_id: Option<String>, expect: Vec<String>) -> anyhow::Result<()> {
@@ -36,7 +36,7 @@ pub async fn run(ctx: Ctx, name: String, run_id: Option<String>, expect: Vec<Str
     if status != Some(weft_core::program::RunStatus::Completed) {
         bail!(
             "run {} is {}; only a completed run freezes (`{}`, fix, run again)",
-            short(&run.run_id.to_string()),
+            weft_core::run_id::short(run.run_id),
             status.map_or("unknown", |s| s.as_str()),
             ctx.weft("stop")
         );
@@ -85,7 +85,7 @@ pub async fn run(ctx: Ctx, name: String, run_id: Option<String>, expect: Vec<Str
     println!(
         "froze {} from run {} ({} wires, {} answers)",
         path.display(),
-        short(&run.run_id.to_string()),
+        weft_core::run_id::short(run.run_id),
         spec.expected.as_ref().map(|e| e.wires.len()).unwrap_or(0),
         spec.answers.len()
     );

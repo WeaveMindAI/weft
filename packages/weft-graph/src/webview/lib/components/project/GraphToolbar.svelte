@@ -2,6 +2,7 @@
   import { ArrowLeft, Eye, EyeOff, Info, Lock } from '@lucide/svelte';
   import type { Snippet } from 'svelte';
   import type { FollowMode } from '../../../../protocol';
+  import { shortRunId } from '../../../../run-id';
 
   let {
     mode,
@@ -47,7 +48,7 @@
     below?: Snippet;
   } = $props();
 
-  const shortRunId = $derived(runId ? runId.slice(0, 8) : '');
+  const shortRun = $derived(runId ? shortRunId(runId) : '');
 
   /// The three choices of the follow toggle, in the order drawn. Only
   /// the active one shows its word; the others show their icon, and
@@ -139,7 +140,7 @@
              tooltip, and the hover text is what says why Locked is greyed. -->
         <choice.icon class="w-3 h-3" />
         {#if active}
-          {choice.label}{choice.mode !== 'off' && shortRunId ? ` · ${shortRunId}` : ''}
+          {choice.label}{choice.mode !== 'off' && shortRun ? ` · ${shortRun}` : ''}
         {/if}
       </button>
     {/each}

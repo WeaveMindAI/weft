@@ -278,6 +278,13 @@ pub async fn tenant_usage(state: &DispatcherState, tenant: &str) -> Result<Tenan
     .await
 }
 
+/// Try once the removals of `tenant`'s stored files the bucket had refused
+/// (`weft files retry-removals`). No limit: it takes as long as the
+/// removals do.
+pub async fn tenant_retry_removals(state: &DispatcherState, tenant: &str) -> Result<weft_core::storage::RemovalsRetried> {
+    post_admin(state, "/v1/storage/admin/retry-removals", "retry-removals", None, &TenantScopeRequest { tenant: tenant.to_string() }).await
+}
+
 /// Publish current source references without changing node-created files' TTLs.
 pub async fn set_asset_references(
     state: &DispatcherState,

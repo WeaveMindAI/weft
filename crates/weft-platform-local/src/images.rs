@@ -1329,6 +1329,10 @@ mod tests {
             self.seen.lock().push((cmd.program.display().to_string(), lane_held, seed_held));
             self.inner.run(cmd, log).await
         }
+
+        async fn cargo(&self, dir: &std::path::Path) -> crate::toolchain_check::CargoAnswer {
+            self.inner.cargo(dir).await
+        }
     }
 
     /// A build holds its lane from the seed copy through the compile, and
@@ -1365,6 +1369,10 @@ mod tests {
                 return Ok(1);
             }
             Ok(code)
+        }
+
+        async fn cargo(&self, dir: &std::path::Path) -> crate::toolchain_check::CargoAnswer {
+            self.inner.cargo(dir).await
         }
     }
 
@@ -1407,6 +1415,10 @@ mod tests {
     impl Toolchain for NeverEnds {
         async fn run(&self, _cmd: &host_build::HostCommand, _log: &std::path::Path) -> anyhow::Result<i32> {
             std::future::pending().await
+        }
+
+        async fn cargo(&self, _dir: &std::path::Path) -> crate::toolchain_check::CargoAnswer {
+            crate::toolchain_check::CargoAnswer::Said(format!("cargo {} (fake)", crate::toolchain_check::pinned_channel()))
         }
     }
 

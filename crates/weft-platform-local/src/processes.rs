@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use async_trait::async_trait;
+use weft_process::worker::{WAIT_FOR_WORD_ENV, WORD};
 
 /// One program to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,10 @@ pub struct Spawn {
     /// Where everything it prints goes, stdout and stderr together,
     /// appended.
     pub log: PathBuf,
+    /// Whether it does nothing until it hears weft's word
+    /// ([`Spawned::word`]): a worker, which asks for it first
+    /// (`weft_process::worker::name`).
+    pub waits_for_word: bool,
 }
 
 /// How a process ended.
@@ -37,6 +42,18 @@ pub struct Spawned {
     pub pid: u32,
     /// `Some` once it ended.
     pub exit: tokio::sync::watch::Receiver<Option<Exit>>,
+    /// Weft's word to go on, for one that waits for it.
+    pub word: Option<Word>,
+}
+
+/// Weft's word that it wrote a process down, for the process to go on.
+/// Dropped before it is given, by weft dying too, it ends the process.
+pub struct Word(Box<dyn FnOnce() + Send>);
+
+impl Word {
+    pub fn give(self) {
+        (self.0)()
+    }
 }
 
 /// What a process is told.
@@ -73,6 +90,9 @@ pub trait Processes: Send + Sync {
     /// A loopback port nothing listens on right now.
     fn free_port(&self) -> anyhow::Result<u16>;
 
+    /// The same for a worker to be asked on (`weft_process::ask`), over UDP.
+    fn free_ask_port(&self) -> anyhow::Result<u16>;
+
     /// Whether another program holds the loopback port `port` right now:
     /// binding it there is refused as an address in use.
     fn port_taken(&self, port: u16) -> anyhow::Result<bool>;
@@ -90,7 +110,7 @@ const KILLED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// Kill the process group of `pid` ([`Signal::Kill`]) and answer once
 /// none of it is left, so whatever starts next (the same unit again, on
 /// its kept ports) never finds the killed one still holding them.
-async fn kill_group(processes: &dyn Processes, pid: u32) -> anyhow::Result<()> {
+pub(crate) async fn kill_group(processes: &dyn Processes, pid: u32) -> anyhow::Result<()> {
     processes.signal(pid, Signal::Kill)?;
     let killed = std::time::Instant::now();
     while processes.group_left(pid)? {
@@ -171,18 +191,28 @@ impl Processes for MachineProcesses {
             .open(&spec.log)
             .map_err(|e| anyhow::anyhow!("open {}: {e}", spec.log.display()))?;
         let both = log.try_clone().map_err(|e| anyhow::anyhow!("open {} twice: {e}", spec.log.display()))?;
-        let mut child = tokio::process::Command::new(&spec.program)
-            .args(&spec.args)
-            .env_clear()
-            .envs(&spec.env)
+        let mut command = tokio::process::Command::new(&spec.program);
+        command.args(&spec.args).env_clear().envs(&spec.env).stdin(Stdio::null());
+        if spec.waits_for_word {
+            command.env(WAIT_FOR_WORD_ENV, "1").stdin(Stdio::piped());
+        }
+        let mut child = command
             .current_dir(&spec.cwd)
-            .stdin(Stdio::null())
             .stdout(log)
             .stderr(both)
             .process_group(0)
             .spawn()
             .map_err(|e| anyhow::anyhow!("start {} in {}: {e}", spec.program.display(), spec.cwd.display()))?;
         let pid = child.id().ok_or_else(|| anyhow::anyhow!("{} ended before its pid could be read", spec.program.display()))?;
+        let word = match child.stdin.take() {
+            None => None,
+            Some(pipe) => {
+                let mut pipe = std::fs::File::from(pipe.into_owned_fd().map_err(|e| anyhow::anyhow!("open the pipe to process {pid}: {e}"))?);
+                // A few bytes on an empty pipe: written at once. It fails
+                // only on a process that ended already, which its exit says.
+                Some(Word(Box::new(move || drop(std::io::Write::write_all(&mut pipe, WORD)))))
+            }
+        };
         let (tx, rx) = tokio::sync::watch::channel(None);
         let program = spec.program.clone();
         // Waited on for as long as it runs, so it never lingers as a zombie
@@ -197,7 +227,7 @@ impl Processes for MachineProcesses {
             };
             let _ = tx.send(Some(exit));
         });
-        Ok(Spawned { pid, exit: rx })
+        Ok(Spawned { pid, exit: rx, word })
     }
 
     fn signal(&self, pid: u32, signal: Signal) -> anyhow::Result<()> {
@@ -225,6 +255,11 @@ impl Processes for MachineProcesses {
     fn free_port(&self) -> anyhow::Result<u16> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| anyhow::anyhow!("find a free loopback port: {e}"))?;
         Ok(listener.local_addr()?.port())
+    }
+
+    fn free_ask_port(&self) -> anyhow::Result<u16> {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| anyhow::anyhow!("find a free loopback port: {e}"))?;
+        Ok(socket.local_addr()?.port())
     }
 
     fn port_taken(&self, port: u16) -> anyhow::Result<bool> {
@@ -283,8 +318,22 @@ async fn started_mark(pid: u32) -> anyhow::Result<Option<String>> {
 /// The start time `ps` prints for `pid` (macOS has no `/proc`).
 #[cfg(not(target_os = "linux"))]
 async fn started_mark(pid: u32) -> anyhow::Result<Option<String>> {
-    let out = tokio::process::Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
+    started_by_ps(pid).await
+}
+
+/// The `ps` that prints when `pid` started: in UTC and in English whatever
+/// the machine is set to, since a person who travels, or changes their
+/// language, would otherwise change the mark of a process that still runs.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn ps_start(pid: u32) -> tokio::process::Command {
+    let mut ps = tokio::process::Command::new("ps");
+    ps.args(["-o", "lstart=", "-p", &pid.to_string()]).env("TZ", "UTC").env("LC_ALL", "C");
+    ps
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+async fn started_by_ps(pid: u32) -> anyhow::Result<Option<String>> {
+    let out = ps_start(pid)
         .stdin(Stdio::null())
         .output()
         .await
@@ -307,13 +356,18 @@ fn start_of_stat(stat: &str) -> Option<&str> {
 #[cfg(test)]
 pub mod fake {
     use super::*;
+    use crate::worker_process::{answer_in_time, AskWorker, NoReply, ANSWER_WITHIN};
     use parking_lot::Mutex;
     use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use weft_process::ask::{Answer, Ask, NotTaken};
+    use weft_process::worker::{ASK_KEY_ENV, ASK_LISTEN_ENV, NAME_ENV};
 
     /// How the next spawned process behaves.
     #[derive(Debug, Clone)]
     pub enum Behaviour {
-        /// Serves `/_weft/healthz` on its `PORT`, answering `driving`.
+        /// Serves `/_weft/healthz` on its `PORT`, and answers what weft
+        /// asks a worker ([`AskWorker`]).
         Serves,
         /// Serves the same on the port its variable `0` holds.
         ServesOn(String),
@@ -324,12 +378,16 @@ pub mod fake {
     }
 
     /// A dumb machine: every process lives in a map until a signal ends
-    /// it, and a serving one answers its health check on its `PORT`
-    /// through a real loopback listener.
+    /// it, a serving one listens on its `PORT` for real, and what weft asks
+    /// a worker is answered here with no socket in between.
     pub struct FakeProcesses {
         next_pid: Mutex<u32>,
         alive: Mutex<HashMap<u32, String>>,
         servers: Mutex<HashMap<u32, tokio::task::AbortHandle>>,
+        /// What says each process ended.
+        exits: Mutex<HashMap<u32, tokio::sync::watch::Sender<Option<Exit>>>>,
+        /// The project's port of each process started as a front.
+        fronts: Mutex<HashMap<u32, std::sync::Arc<FakeFront>>>,
         spawns: Mutex<Vec<Spawn>>,
         signals: Mutex<Vec<(u32, Signal)>>,
         behaviour: Mutex<Behaviour>,
@@ -337,14 +395,39 @@ pub mod fake {
         deaf: Mutex<HashSet<u32>>,
         /// Pids no signal can be sent to: `signal` fails.
         refusing: Mutex<HashSet<u32>>,
+        /// Pids that listen and never answer.
+        silent: Arc<Mutex<HashSet<u32>>>,
+        /// Pids told to stop that finish their runs: they say so.
+        draining: Mutex<HashSet<u32>>,
+        /// For how many seconds a pid's nodes have held all its threads.
+        threads_held: Mutex<HashMap<u32, u64>>,
+        /// Pids that hear the next order about the project's port only
+        /// after weft gave up on an answer.
+        late: Mutex<HashSet<u32>>,
+        /// The process weft asks at each address, and its key.
+        asked_at: Mutex<HashMap<String, (u32, String)>>,
+        next_ask_port: std::sync::atomic::AtomicU16,
+        /// The ports the next worker is given, whoever has them.
+        drawn_again: Mutex<Option<(u16, u16)>>,
+        /// The pids still waiting for weft's word.
+        waiting: Arc<Mutex<HashSet<u32>>>,
+        /// How many looks at a killed pid's group still find it there, its
+        /// ports held meanwhile.
+        lingering: Mutex<HashMap<u32, u32>>,
+        /// Told of every spawn, and of every signal.
+        pub spawned: tokio::sync::Notify,
+        pub signalled: tokio::sync::Notify,
+        /// Whether the next front started can never take the project's
+        /// port.
+        next_front_takes_nothing: std::sync::atomic::AtomicBool,
         /// What every serving process says it drives.
         pub driving: std::sync::Arc<std::sync::atomic::AtomicU64>,
-        /// The worker key presented on the last health check.
-        pub seen_key: std::sync::Arc<Mutex<Option<String>>>,
-        /// The ports `free_port` handed out, each still bound until a
-        /// process serves on it, so no other test on the machine takes it
-        /// in between.
-        reserved: Mutex<HashMap<u16, std::net::TcpListener>>,
+        /// How many questions were asked, whatever came of them.
+        pub questions: std::sync::atomic::AtomicUsize,
+        /// The ports `free_port` handed out that no process listens on now,
+        /// each still bound, so no other test on the machine is given one
+        /// before a process of this fake takes it.
+        reserved: Reserved,
         /// Ports a test listens on in place of this fake's processes.
         stand_ins: Mutex<HashSet<u16>>,
     }
@@ -355,14 +438,28 @@ pub mod fake {
                 next_pid: Mutex::new(1000),
                 alive: Mutex::default(),
                 servers: Mutex::default(),
+                exits: Mutex::default(),
+                fronts: Mutex::default(),
                 spawns: Mutex::default(),
                 signals: Mutex::default(),
                 behaviour: Mutex::new(Behaviour::Serves),
                 deaf: Mutex::default(),
                 refusing: Mutex::default(),
+                silent: Arc::default(),
+                draining: Mutex::default(),
+                threads_held: Mutex::default(),
+                late: Mutex::default(),
+                next_ask_port: std::sync::atomic::AtomicU16::new(1),
+                drawn_again: Mutex::default(),
+                waiting: Default::default(),
+                asked_at: Mutex::default(),
+                lingering: Mutex::default(),
+                spawned: Default::default(),
+                signalled: Default::default(),
+                next_front_takes_nothing: Default::default(),
                 driving: Default::default(),
-                seen_key: Default::default(),
-                reserved: Mutex::default(),
+                questions: Default::default(),
+                reserved: Reserved::default(),
                 stand_ins: Mutex::default(),
             }
         }
@@ -418,9 +515,183 @@ pub mod fake {
 
         fn end(&self, pid: u32) {
             self.alive.lock().remove(&pid);
+            if !self.lingering.lock().contains_key(&pid) {
+                self.stop_serving(pid);
+            }
+            if let Some(exit) = self.exits.lock().remove(&pid) {
+                let _ = exit.send(Some(Exit::Signal(9)));
+            }
+        }
+
+        /// `pid` goes on running with nothing listening at its address.
+        pub fn stop_serving(&self, pid: u32) {
             if let Some(server) = self.servers.lock().remove(&pid) {
                 server.abort();
             }
+            if let Some(front) = self.fronts.lock().remove(&pid) {
+                front.close();
+            }
+        }
+
+        /// Whether `pid`, started as a front, listens on the project's
+        /// port now.
+        pub fn holds_port(&self, pid: u32) -> bool {
+            self.fronts.lock().get(&pid).is_some_and(|front| front.listening.lock().is_some())
+        }
+
+        /// `pid`, a front, no longer gives its port up when told to.
+        pub fn keeps_port(&self, pid: u32) {
+            if let Some(front) = self.fronts.lock().get(&pid) {
+                front.gives_up.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        /// `pid` goes on listening and answers nothing from now on, the
+        /// way a hung worker does.
+        pub fn goes_silent(&self, pid: u32) {
+            self.silent.lock().insert(pid);
+        }
+
+        /// `pid`, silent until now, answers again.
+        pub fn speaks_again(&self, pid: u32) {
+            self.silent.lock().remove(&pid);
+        }
+
+        /// `pid` takes no new call and finishes its runs, saying so: the
+        /// project's port is closed.
+        pub fn drains(&self, pid: u32) {
+            self.draining.lock().insert(pid);
+            if let Some(front) = self.fronts.lock().get(&pid) {
+                front.close();
+            }
+        }
+
+        /// Killed, `pid` is still there, and holds its ports, for the next
+        /// `looks` at its group.
+        pub fn lingers(&self, pid: u32, looks: u32) {
+            self.lingering.lock().insert(pid, looks);
+        }
+
+        /// The next front started answers that another program holds the
+        /// project's port whenever it is told to take it.
+        pub fn next_front_takes_nothing(&self) {
+            self.next_front_takes_nothing.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// `pid`'s nodes have held every one of its threads for `secs`.
+        pub fn holds_its_threads(&self, pid: u32, secs: u64) {
+            self.threads_held.lock().insert(pid, secs);
+        }
+
+        /// `pid` is held up at the next order about the project's port: it
+        /// carries it out only a while after weft stopped waiting for the
+        /// answer, and answers nothing until then.
+        pub fn hears_late(&self, pid: u32) {
+            self.late.lock().insert(pid);
+        }
+
+        /// The next worker is given the ports `pid` was, as if it had not
+        /// listened on them yet.
+        pub fn draws_the_ports_of(&self, pid: u32) {
+            let env = &self.spawns.lock()[(pid - 1000) as usize].env;
+            let asked: std::net::SocketAddr = env[ASK_LISTEN_ENV].parse().unwrap();
+            *self.drawn_again.lock() = Some((env["PORT"].parse().unwrap(), asked.port()));
+        }
+
+        /// The name `pid`'s lease is under, which weft gave it.
+        pub fn replica_of(&self, pid: u32) -> String {
+            self.spawns.lock()[(pid - 1000) as usize].env[NAME_ENV].clone()
+        }
+
+        fn answer_of(&self, pid: u32, not_taken: Option<NotTaken>) -> Answer {
+            Answer {
+                driving: self.driving.load(std::sync::atomic::Ordering::SeqCst),
+                stopping: self.draining.lock().contains(&pid),
+                holds_port: self.holds_port(pid),
+                threads_held_secs: self.threads_held.lock().get(&pid).copied().unwrap_or(0),
+                not_taken,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AskWorker for FakeProcesses {
+        async fn ask(&self, address: &str, key: &str, ask: Ask) -> Result<Answer, NoReply> {
+            self.questions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            let there = self.asked_at.lock().get(address).cloned();
+            let (pid, its_key) = there.filter(|(pid, _)| self.servers.lock().contains_key(pid) && !self.waiting.lock().contains(pid)).ok_or(NoReply::Refused)?;
+            let front = self.fronts.lock().get(&pid).cloned();
+            let order = move || match (ask, &front) {
+                (Ask::HowAreYou, _) | (Ask::GiveUpPort, None) => None,
+                (Ask::GiveUpPort, Some(front)) => {
+                    front.release();
+                    None
+                }
+                (Ask::TakePort, None) => Some(NotTaken::failed("no front")),
+                (Ask::TakePort, Some(front)) => front.take(),
+            };
+            if ask != Ask::HowAreYou && self.late.lock().remove(&pid) {
+                let silent = self.silent.clone();
+                silent.lock().insert(pid);
+                tokio::spawn(async move {
+                    tokio::time::sleep(ANSWER_WITHIN + std::time::Duration::from_secs(1)).await;
+                    order();
+                    silent.lock().remove(&pid);
+                });
+                return answer_in_time(std::future::pending()).await;
+            }
+            answer_in_time(async {
+                // Another's question gets no answer, nor does any while it
+                // is silent.
+                while its_key != key || self.silent.lock().contains(&pid) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let not_taken = order();
+                Ok(self.answer_of(pid, not_taken))
+            })
+            .await
+        }
+    }
+
+    type Reserved = Arc<Mutex<HashMap<u16, std::net::TcpListener>>>;
+
+    /// The project's port of a fake front: not held as it starts, held
+    /// by a listener that takes no call once taken, and given up the way
+    /// a worker does it (`weft_engine::front_port`).
+    pub struct FakeFront {
+        addr: std::net::SocketAddr,
+        listening: Mutex<Option<std::net::TcpListener>>,
+        /// Where the port is taken from, and goes back to when closed.
+        reserved: Reserved,
+        gives_up: std::sync::atomic::AtomicBool,
+        takes: bool,
+    }
+
+    impl FakeFront {
+        fn close(&self) {
+            if let Some(listener) = self.listening.lock().take() {
+                self.reserved.lock().insert(self.addr.port(), listener);
+            }
+        }
+
+        fn release(&self) {
+            if self.gives_up.load(std::sync::atomic::Ordering::SeqCst) {
+                self.close();
+            }
+        }
+
+        fn take(&self) -> Option<NotTaken> {
+            let mut listening = self.listening.lock();
+            if listening.is_some() {
+                return None;
+            }
+            if !self.takes {
+                return Some(NotTaken::HeldElsewhere);
+            }
+            let reserved = self.reserved.lock().remove(&self.addr.port());
+            *listening = reserved.or_else(|| std::net::TcpListener::bind(self.addr).ok());
+            listening.is_none().then_some(NotTaken::HeldElsewhere)
         }
     }
 
@@ -428,12 +699,20 @@ pub mod fake {
     impl Processes for FakeProcesses {
         fn spawn(&self, spec: &Spawn) -> anyhow::Result<Spawned> {
             self.spawns.lock().push(spec.clone());
+            self.spawned.notify_one();
             let pid = {
                 let mut next = self.next_pid.lock();
                 *next += 1;
                 *next - 1
             };
             let (tx, rx) = tokio::sync::watch::channel(None);
+            let word = spec.waits_for_word.then(|| {
+                self.waiting.lock().insert(pid);
+                let waiting = self.waiting.clone();
+                Word(Box::new(move || {
+                    waiting.lock().remove(&pid);
+                }))
+            });
             match self.behaviour.lock().clone() {
                 Behaviour::Ends { printed, exit } => {
                     std::fs::write(&spec.log, printed)?;
@@ -441,45 +720,63 @@ pub mod fake {
                 }
                 Behaviour::Runs => {
                     self.alive.lock().insert(pid, format!("t{pid}"));
-                    // Held, never sent: the process has not ended.
-                    std::mem::forget(tx);
+                    self.exits.lock().insert(pid, tx);
                 }
                 behaviour @ (Behaviour::Serves | Behaviour::ServesOn(_)) => {
+                    // A front is told the project's address and takes
+                    // the port once weft says so.
+                    let front = match spec.env.get(weft_process::worker::FRONT_LISTEN_ENV) {
+                        None => None,
+                        Some(addr) => {
+                            let addr: std::net::SocketAddr = addr.parse()?;
+                            Some(std::sync::Arc::new(FakeFront {
+                                addr,
+                                listening: Mutex::new(None),
+                                reserved: self.reserved.clone(),
+                                gives_up: std::sync::atomic::AtomicBool::new(true),
+                                takes: !self.next_front_takes_nothing.swap(false, std::sync::atomic::Ordering::SeqCst),
+                            }))
+                        }
+                    };
                     self.alive.lock().insert(pid, format!("t{pid}"));
                     let variable = match &behaviour {
                         Behaviour::ServesOn(variable) => variable.as_str(),
                         _ => "PORT",
                     };
                     let port: u16 = spec.env[variable].parse()?;
+                    if spec.waits_for_word && self.asked_at.lock().contains_key(&spec.env[ASK_LISTEN_ENV]) {
+                        // Another has its port: it ends like a real one,
+                        // a moment after weft began to ask.
+                        std::fs::write(&spec.log, format!("{} 127.0.0.1:{port}\n", weft_process::WORKER_PORT_TAKEN_LINE))?;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            let _ = tx.send(Some(Exit::Code(weft_process::WORKER_PORT_TAKEN_EXIT)));
+                        });
+                        self.alive.lock().remove(&pid);
+                        return Ok(Spawned { pid, exit: rx, word });
+                    }
                     let reserved = self.reserved.lock().remove(&port);
                     let listener = match reserved {
                         Some(listener) => listener,
                         None => std::net::TcpListener::bind(("127.0.0.1", port))?,
                     };
                     listener.set_nonblocking(true)?;
-                    let (driving, seen) = (self.driving.clone(), self.seen_key.clone());
-                    let app = axum::Router::new().route(
-                        "/_weft/healthz",
-                        axum::routing::get(move |headers: axum::http::HeaderMap| {
-                            let (driving, seen) = (driving.clone(), seen.clone());
-                            async move {
-                                *seen.lock() = headers
-                                    .get(weft_process::WORKER_AUTH_HEADER)
-                                    .and_then(|v| v.to_str().ok())
-                                    .map(str::to_string);
-                                axum::Json(serde_json::json!({ "driving": driving.load(std::sync::atomic::Ordering::SeqCst) }))
-                            }
-                        }),
-                    );
+                    if let Some(addr) = spec.env.get(ASK_LISTEN_ENV) {
+                        self.asked_at.lock().insert(addr.clone(), (pid, spec.env[ASK_KEY_ENV].clone()));
+                    }
+                    let app = axum::Router::new().route("/_weft/healthz", axum::routing::get(|| async { axum::http::StatusCode::OK }));
                     let server = tokio::spawn(async move {
                         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                         axum::serve(listener, app).await.unwrap();
-                        drop(tx);
                     });
                     self.servers.lock().insert(pid, server.abort_handle());
+                    self.exits.lock().insert(pid, tx);
+                    if let Some(front) = front {
+                        self.fronts.lock().insert(pid, front);
+                    }
                 }
             }
-            Ok(Spawned { pid, exit: rx })
+            Ok(Spawned { pid, exit: rx, word })
         }
 
         fn signal(&self, pid: u32, signal: Signal) -> anyhow::Result<()> {
@@ -487,6 +784,7 @@ pub mod fake {
                 anyhow::bail!("signal process {pid} ({signal:?}): operation not permitted");
             }
             self.signals.lock().push((pid, signal));
+            self.signalled.notify_one();
             if signal == Signal::Kill || !self.deaf.lock().contains(&pid) {
                 self.end(pid);
             }
@@ -500,7 +798,18 @@ pub mod fake {
             Ok(self.alive.lock().get(&pid).cloned())
         }
 
+        /// Counted up, since nothing is ever bound on one here.
+        fn free_ask_port(&self) -> anyhow::Result<u16> {
+            if let Some((_, asked)) = self.drawn_again.lock().take() {
+                return Ok(asked);
+            }
+            Ok(self.next_ask_port.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+        }
+
         fn free_port(&self) -> anyhow::Result<u16> {
+            if let Some((calls, _)) = *self.drawn_again.lock() {
+                return Ok(calls);
+            }
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             let port = listener.local_addr()?.port();
             self.reserved.lock().insert(port, listener);
@@ -517,8 +826,18 @@ pub mod fake {
             super::loopback_taken(port)
         }
 
-        /// A process of this fake is its whole group, gone once it ended.
+        /// A process of this fake is its whole group, gone once it ended,
+        /// or a few looks later ([`Self::lingers`]).
         fn group_left(&self, pid: u32) -> anyhow::Result<bool> {
+            if let Some(looks) = self.lingering.lock().get_mut(&pid) {
+                if *looks > 0 {
+                    *looks -= 1;
+                    return Ok(true);
+                }
+            }
+            if self.lingering.lock().remove(&pid).is_some() {
+                self.stop_serving(pid);
+            }
             Ok(self.alive.lock().contains_key(&pid))
         }
     }
@@ -566,6 +885,19 @@ mod tests {
         assert_eq!(MachineProcesses.started(u32::MAX / 2).await.unwrap(), None);
     }
 
+    /// The mark `ps` gives is the start in UTC, whatever time zone and
+    /// language this machine is set to.
+    #[tokio::test]
+    async fn the_mark_of_ps_does_not_follow_the_machines_time_zone() {
+        let set: Vec<_> = ps_start(1).as_std().get_envs().map(|(name, value)| (name.to_owned(), value.map(|v| v.to_owned()))).collect();
+        assert_eq!(set, [("LC_ALL".into(), Some("C".into())), ("TZ".into(), Some("UTC".into()))]);
+        let mark = started_by_ps(std::process::id()).await.unwrap().expect("this process runs");
+        let started = chrono::NaiveDateTime::parse_from_str(&mark, "%a %b %e %H:%M:%S %Y").expect("English, whatever the machine speaks");
+        let ago = chrono::Utc::now().naive_utc() - started;
+        assert!((-5..600).contains(&ago.num_seconds()), "{mark} is not the start of a test that just began, in UTC");
+        assert_eq!(started_by_ps(u32::MAX / 2).await.unwrap(), None);
+    }
+
     /// A stop answers only once the whole group is gone, the program its
     /// process started included, so nothing of it still holds a port the
     /// next start binds.
@@ -581,6 +913,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             env: BTreeMap::from([("PATH".to_string(), "/bin:/usr/bin".to_string())]),
             log: dir.path().join("log"),
+            waits_for_word: false,
         };
         let spawned = MachineProcesses.spawn(&spec).unwrap();
         let started = MachineProcesses.started(spawned.pid).await.unwrap().unwrap();

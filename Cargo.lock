@@ -4897,6 +4897,7 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "hyper-util",
  "inferno",
  "libc",
  "parking_lot 0.13.0",

@@ -329,12 +329,11 @@ pub trait RunStore: Send + Sync {
         run_ids: &[RunId],
     ) -> anyhow::Result<std::collections::HashMap<RunId, RunSummary>>;
 
-    /// Every run of `tenant`'s that starts with `prefix`
-    /// (the first characters of a uuid, as a person types them). At most
-    /// two come back: the caller only needs to know whether the prefix
-    /// names one run, none, or several. Node-test runs never
-    /// match, the way they never list.
-    async fn run_ids_with_prefix(&self, tenant: &str, prefix: &str) -> anyhow::Result<Vec<RunId>>;
+    /// The runs of `tenant`'s that `reference` may mean: how many there
+    /// are (counted up to [`RUNS_NAMED_COUNTED`], [`RunsNamed::total`]),
+    /// and the `shown` newest with when each started (unix seconds).
+    /// Node-test runs never match, the way they never list.
+    async fn runs_named(&self, tenant: &str, reference: &weft_core::run_id::RunRef, shown: usize) -> anyhow::Result<RunsNamed>;
 
     /// Every run of `project_id` going right now (queued for a worker, or
     /// being driven), each with its phase (a run, or the setup an `infra
@@ -1355,6 +1354,21 @@ mod bake_tests {
         }
         assert!(TriggerBake::from_events(&rows, &program()).unwrap_err().to_string().contains("conflicting program"));
     }
+}
+
+/// How many runs [`RunStore::runs_named`] counts under one reference
+/// before it stops: a short reference covers weeks of runs, and nobody
+/// reads past "more than a thousand".
+pub const RUNS_NAMED_COUNTED: u64 = 1000;
+
+/// What [`RunStore::runs_named`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsNamed {
+    /// The runs the reference may mean, counted up to one past
+    /// [`RUNS_NAMED_COUNTED`]: that one more says there are more.
+    pub total: u64,
+    /// The newest of them, each with its start (unix seconds).
+    pub newest: Vec<(RunId, u64)>,
 }
 
 #[cfg(test)]

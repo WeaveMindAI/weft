@@ -5,6 +5,7 @@
 
 import * as vscode from 'vscode';
 import type { CancelCause } from '../../../packages/weft-graph/src/protocol';
+import { shortRunId } from '../../../packages/weft-graph/src/run-id';
 
 /// The words a row shows beside its name: the status, and for a
 /// cancelled run who ended it, for a completed one how many firings
@@ -24,7 +25,7 @@ export function describeOutcome(
         case 'caller_gone':
           return 'cancelled  ·  caller left';
         case 'run':
-          return `cancelled  ·  stopped by run ${cancelCause.by.slice(0, 8)} (tag ${cancelCause.tag})`;
+          return `cancelled  ·  stopped by run ${shortRunId(cancelCause.by)} (tag ${cancelCause.tag})`;
         case 'runtime':
           return `cancelled  ·  ${cancelCause.detail}`;
         case 'limit':

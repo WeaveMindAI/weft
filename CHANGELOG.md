@@ -4,6 +4,42 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What breaks after this update:**
+
+**On your own machine, a run left going through this update may be cut, this
+one time.** weft now moves a project's address from one worker to the next
+without stopping either, but a worker started by the weft you have now does
+not know how. When its project's address is set up again, that worker is told
+to stop and is killed 10 seconds later. A durable run that can pause carries
+on in the new worker. A run that cannot pause ends. If you run `weft
+maintenance on` before you update, it waits for your runs to finish, and
+nothing is cut.
+
+**On a Mac, run `weft daemon stop` before this update**, after `weft
+maintenance on`. weft recognizes the processes it started by when they
+started, and it used to write that down in your Mac's own time zone. It now
+writes it in UTC, so a worker still running from before the update would be
+taken for another program and left running.
+
+**`weft daemon start` no longer installs anything.** It starts weft exactly as
+your last `./setup.sh` left it, so it is safe to run whenever weft is down. Run
+`./setup.sh` once for this update before you use it. If you passed it
+`--rebuild`, `--public-url` or `--no-public-url`, pass those to `./setup.sh`
+now. `weft daemon restart` stops weft and starts it again the same way.
+
+**Run ids are printed longer**, as `0195a3b2-7c4d-7a1f` where it was the first
+eight characters. Any start of an id, from four characters on, still names a run
+when only one matches.
+
+**What is new:**
+
+- If the bucket refused to delete some stored files (`weft status` names them),
+  `weft files retry-removals` tries them again.
+- If you want to know whether a run with `--seed` could start, add `--check`: it
+  checks the seeded run and starts nothing.
+
 ## 2026-12-29 (0.2.296)
 
 **What you need to do:**

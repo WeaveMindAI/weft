@@ -170,11 +170,11 @@ describe('version tree', () => {
     const [root] = buildVersionTree(clean);
     expect(versionMarks(root.children[0])).toEqual(['HEAD']);
     expect(versionMarks(root.children[1])).toEqual([]);
-    expect(folderDescription(thisCopy(clean))).toBe('at run c2000000 on version v2000000');
+    expect(folderDescription(thisCopy(clean))).toBe('at run c200000000 on version v2000000');
   });
 
   it("describes this folder's head, its changes, and a copy with no version yet", () => {
-    expect(folderDescription(mine)).toBe('at run c2000000 on version v2000000, changed since');
+    expect(folderDescription(mine)).toBe('at run c200000000 on version v2000000, changed since');
     expect(folderDescription({ ...mine, headRun: null })).toBe('at version v2000000, changed since');
     expect(folderDescription(copy('new', {}))).toBe('at no version yet, changed since');
   });
@@ -216,7 +216,7 @@ describe('version tree', () => {
     const [root] = buildVersionTree(tree);
     expect(versionLabel(root)).toBe('v1000000 (base) root');
     expect(versionLabel(root.children[0])).toBe('v2000000 ~main.weft');
-    expect(runDescription(root.children[0].runs[0], tree)).toBe('completed  ·  seed c1000000 (1 stale)  ·  HEAD run');
+    expect(runDescription(root.children[0].runs[0], tree)).toBe('completed  ·  seed c100000000 (1 stale)  ·  HEAD run');
     expect(runDescription(root.runs[0], tree)).toBe('completed  ·  head run of program');
     const saved = run('c5', 'v2', 6, { spec: { name: 'angry' }, example: 'angry' });
     expect(runDescription(saved, tree)).toBe('completed  ·  spec angry  ·  example angry');

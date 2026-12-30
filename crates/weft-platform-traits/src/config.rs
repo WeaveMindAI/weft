@@ -1,6 +1,6 @@
 //! The install's configuration: one file every role reads at boot.
 //!
-//! `weft daemon start` writes it for a local install; the cloud install
+//! `./setup.sh` writes it for a local install (`weft daemon reconcile`); the cloud install
 //! writes it for a cloud one. It holds every setting that is not a secret
 //! (secrets reach the process through its environment, which the host
 //! injects: see `SECRET_ENV`). Every size and placement in it is a lever:
@@ -179,7 +179,7 @@ impl InternetAddress {
                 .await
                 .map_err(|e: reqwest::Error| {
                     anyhow::anyhow!(
-                        "weft's quick tunnel does not say its address at {asked} ({e}); `weft daemon start` opens it again"
+                        "weft's quick tunnel does not say its address at {asked} ({e}); `./setup.sh --public-url` opens it again"
                     )
                 })?;
                 anyhow::ensure!(

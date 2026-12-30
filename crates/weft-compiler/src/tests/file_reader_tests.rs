@@ -171,9 +171,9 @@ fn a_catalog_path_that_climbs_out_of_nodes_is_refused_on_both_backings() {
 #[test]
 fn a_catalog_path_reads_what_its_nodes_spelling_reads() {
     // `__catalog/x` and `nodes/x` are one file in every marker: a link
-    // under `nodes/` into the project is followed like any link in it
-    // (an `@file("nodes/linked/x.weft")` reads it too), and one out of the
-    // project is refused like any read out of it.
+    // under `nodes/` into the project is refused like any link in it (a
+    // version holds no link, so the build would not find the file), and
+    // one out of the project is refused like any read out of it.
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("project");
     std::fs::create_dir_all(root.join("src")).unwrap();
@@ -182,10 +182,16 @@ fn a_catalog_path_reads_what_its_nodes_spelling_reads() {
     std::fs::write(dir.path().join("outside.weft"), "Group {}").unwrap();
     std::os::unix::fs::symlink(root.join("src"), root.join("nodes/linked")).unwrap();
     std::os::unix::fs::symlink(dir.path(), root.join("nodes/away")).unwrap();
+    std::fs::create_dir_all(root.join("nodes/real")).unwrap();
+    std::fs::write(root.join("nodes/real/x.weft"), "Group {}").unwrap();
     let read = DiskFileReader
-        .resolve_and_read(&root, &root.join("src"), Path::new("__catalog/linked/x.weft"))
+        .resolve_and_read(&root, &root.join("src"), Path::new("__catalog/real/x.weft"))
         .unwrap();
     assert_eq!(read.content, "Group {}");
+    for written in ["__catalog/linked/x.weft", "../nodes/linked/x.weft"] {
+        let err = DiskFileReader.resolve_and_read(&root, &root.join("src"), Path::new(written)).unwrap_err();
+        assert!(err.contains("goes through a symlink: 'nodes/linked' is a symlink"), "{err}");
+    }
     let err = DiskFileReader
         .resolve_and_read(&root, &root.join("src"), Path::new("__catalog/away/outside.weft"))
         .unwrap_err();

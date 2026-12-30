@@ -27,7 +27,7 @@ const WORKER_CRATES: [&str; 8] = [
 /// The outside crates the generated worker and its workspace crates name
 /// in their own manifests. It changes only when one of those manifests
 /// gains or loses a dependency, never on a version bump.
-const DIRECT_OUTSIDE_CRATES: [&str; 53] = [
+const DIRECT_OUTSIDE_CRATES: [&str; 54] = [
     "anyhow",
     "async-trait",
     "axum",
@@ -45,6 +45,7 @@ const DIRECT_OUTSIDE_CRATES: [&str; 53] = [
     "http",
     "http-body",
     "http-body-util",
+    "hyper-util",
     "indexmap",
     "inferno",
     "inventory",

@@ -220,7 +220,7 @@ fn ready_group_at(
         return None;
     }
 
-    let received = firing_input(node, group_pulses, wired, frames, given);
+    let received = firing_input(node, group_pulses, wired, frames, given, Texts::PutBack);
 
     // A loop's `LoopOut` takes whatever came through: only its `LoopIn`
     // can skip.
@@ -268,13 +268,14 @@ pub fn kicked_group(
     project: &ProjectDefinition,
     program_idx: &ProgramIndex,
     given: &crate::project::Given,
+    texts: Texts,
 ) -> ReadyGroup {
     let wired = wired_inputs(project, program_idx, &node.id, frames);
     let received = if kick.firing {
-        let (input, errors) = build_kicked_input(node, frames, kick.port_snapshot.as_ref());
+        let (input, errors) = build_kicked_input(node, frames, kick.port_snapshot.as_ref(), texts);
         FiringInput { input, type_errors: errors, ..Default::default() }
     } else {
-        firing_input(node, &[], &wired, frames, given)
+        firing_input(node, &[], &wired, frames, given, texts)
     };
     let skip = match &kick.scope_skipped {
         Some(scope) => Some(SkipReason::ScopeSkipped { scope: scope.clone() }),
@@ -348,6 +349,16 @@ impl FiringInput {
     }
 }
 
+/// Whether the program a firing's ports are built from holds the text of
+/// its files, or still the markers that name them (`crate::content`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Texts {
+    /// A worker's program: every text was put back before it ran.
+    PutBack,
+    /// The program as a build leaves it: what shows a run reads.
+    Named,
+}
+
 /// Build a firing's view of its ports from the pulses it sees. THE
 /// one derivation, shared by readiness (over the pending pulses at the
 /// firing's exact key) and the journal fold (over the pulses a record
@@ -359,6 +370,7 @@ pub fn firing_input(
     wired: &HashSet<&str>,
     frames: &LoopFrames,
     given: &crate::project::Given,
+    texts: Texts,
 ) -> FiringInput {
     let mut obj = InputBag::new();
 
@@ -391,7 +403,7 @@ pub fn firing_input(
     // (see `check_input`). A mismatch on a required port aggregates
     // into `type_errors` (the node fails loudly); a mismatch on an
     // optional port nulls the port and the node proceeds.
-    let type_errors = check_bag(node, frames, wired, &mut obj);
+    let type_errors = check_bag(node, frames, wired, texts, &mut obj);
 
     let mut closed_ports: Vec<String> = wired
         .iter()
@@ -444,7 +456,7 @@ pub fn firing_input(
 /// not data: `_should_flow` takes any value and only a `false` says
 /// no (`check_flow_permission` is its one rule), so it is never held
 /// to a type here.
-fn check_bag(node: &NodeDefinition, frames: &LoopFrames, wired: &HashSet<&str>, obj: &mut InputBag) -> Vec<String> {
+fn check_bag(node: &NodeDefinition, frames: &LoopFrames, wired: &HashSet<&str>, texts: Texts, obj: &mut InputBag) -> Vec<String> {
     let mut errors = Vec::new();
     // Each port held to its type at the place this firing runs (a node
     // inside an included file has the types its site gave it).
@@ -462,10 +474,9 @@ fn check_bag(node: &NodeDefinition, frames: &LoopFrames, wired: &HashSet<&str>, 
             }
             _ => port,
         };
-        match check_input(port, value, wired.contains(port.name.as_str())) {
+        match check_input(port, value, wired.contains(port.name.as_str()), texts) {
             InputCheck::Ok => {}
             InputCheck::Fail(err) => {
-                tracing::error!(target: "weft::run::ready", node = %node.id, "{err}");
                 errors.push(err);
                 obj.insert(port.name.clone(), Arc::new(Value::Null));
             }
@@ -634,6 +645,7 @@ pub fn build_kicked_input(
     node: &NodeDefinition,
     frames: &LoopFrames,
     port_snapshot: Option<&Value>,
+    texts: Texts,
 ) -> (InputBag, Vec<String>) {
     let mut obj = InputBag::new();
     // A firing trigger's ports replay the setup-time snapshot: seed the
@@ -657,13 +669,13 @@ pub fn build_kicked_input(
     // poll interval of zero, a fractional one that would truncate), and
     // skipping the check here meant those rules bound nothing on the
     // one path that uses them.
-    let errors = check_bag(node, frames, &HashSet::new(), &mut obj);
+    let errors = check_bag(node, frames, &HashSet::new(), texts, &mut obj);
     (obj, errors)
 }
 
 /// Check one incoming value against its input port type. THE single
 /// place input type enforcement lives.
-fn check_input(port: &crate::project::InputDefinition, value: &Value, wired: bool) -> InputCheck {
+fn check_input(port: &crate::project::InputDefinition, value: &Value, wired: bool, texts: Texts) -> InputCheck {
     // A generator port's pulses carry ITEMS: each value is checked
     // against the ELEMENT type, never against `Generator[T]` itself
     // (the whole-port handle only exists in the consumer's bag, built
@@ -689,6 +701,20 @@ fn check_input(port: &crate::project::InputDefinition, value: &Value, wired: boo
         return InputCheck::Ok;
     }
     let declared = port.port_type.port_value_type();
+    // A program as a build leaves it holds a marker where the text of a
+    // file was written (`@file`, `crate::content`). Whoever builds a
+    // firing's ports from that program (the fold that shows a run) meets
+    // the marker on the port the text was written on, and it is the
+    // stand-in for a value of the type it names, which the compiler held
+    // to the port. Only a written constant can be one: a value a wire
+    // delivered is held to the port's type. A worker put every text back
+    // ([`Texts::PutBack`]), so a marker there is a value like any other.
+    if texts == Texts::Named
+        && !wired
+        && crate::content::ContentRef::from_value(value).is_some_and(|content| WeftType::is_compatible(content.ty(), declared))
+    {
+        return InputCheck::Ok;
+    }
     if declared.accepts_runtime_value(value) {
         // The type fits. What is left is the widget's declared domain (a
         // number's range and step), and a value outside it FAILS whether
@@ -723,7 +749,7 @@ fn check_input(port: &crate::project::InputDefinition, value: &Value, wired: boo
 #[cfg(test)]
 mod tests {
     use crate::frames::{Frame, Located};
-    use super::{build_kicked_input, check_input, resolve_port_value, InputCheck};
+    use super::{build_kicked_input, check_input, resolve_port_value, InputCheck, Texts};
     use serde_json::Value;
     use crate::project::{ProgramIndex, InputDefinition, NodeDefinition, Position, ProjectDefinition};
     use super::firing_input;
@@ -863,8 +889,8 @@ mod tests {
         // gate once had its own infer-based check beside
         // `accepts_runtime_value` and failed every Named input.
         let p = port("Profile={ name: String, age: Number, nickname?: String }", true);
-        assert_eq!(check_input(&p, &json!({"name": "Ada", "age": 36}), false), InputCheck::Ok);
-        match check_input(&p, &json!({"name": "Ada"}), false) {
+        assert_eq!(check_input(&p, &json!({"name": "Ada", "age": 36}), false, Texts::PutBack), InputCheck::Ok);
+        match check_input(&p, &json!({"name": "Ada"}), false, Texts::PutBack) {
             InputCheck::Fail(msg) => assert!(msg.contains("Profile"), "names the type: {msg}"),
             other => panic!("missing required field must fail, got {other:?}"),
         }
@@ -872,15 +898,15 @@ mod tests {
 
     #[test]
     fn matching_value_is_ok_regardless_of_required() {
-        assert_eq!(check_input(&port("String", true), &json!("ok"), false), InputCheck::Ok);
-        assert_eq!(check_input(&port("String", false), &json!("ok"), false), InputCheck::Ok);
+        assert_eq!(check_input(&port("String", true), &json!("ok"), false, Texts::PutBack), InputCheck::Ok);
+        assert_eq!(check_input(&port("String", false), &json!("ok"), false, Texts::PutBack), InputCheck::Ok);
     }
 
     #[test]
     fn null_is_data_only_where_the_type_admits_it() {
-        assert_eq!(check_input(&port("String | Null", true), &json!(null), false), InputCheck::Ok);
-        assert_eq!(check_input(&port("String", false), &json!(null), false), InputCheck::Ok, "optional: absent");
-        match check_input(&port("String", true), &json!(null), false) {
+        assert_eq!(check_input(&port("String | Null", true), &json!(null), false, Texts::PutBack), InputCheck::Ok);
+        assert_eq!(check_input(&port("String", false), &json!(null), false, Texts::PutBack), InputCheck::Ok, "optional: absent");
+        match check_input(&port("String", true), &json!(null), false, Texts::PutBack) {
             InputCheck::Fail(msg) => assert!(msg.contains("expected String, got Null"), "{msg}"),
             other => panic!("a required String has nothing to run with on null, got {other:?}"),
         }
@@ -893,7 +919,7 @@ mod tests {
             serde_json::from_value(json!({ "name": "plain", "portType": "String", "required": false })).unwrap(),
         ];
         let node = kicked_node("X", inputs, json!({ "maybe": null, "plain": null }));
-        let (input, _) = build_kicked_input(&node, &vec![], None);
+        let (input, _) = build_kicked_input(&node, &vec![], None, Texts::PutBack);
         assert_eq!(input.get("maybe").map(|v| &**v), Some(&json!(null)), "null is data on a nullable port");
         assert!(!input.contains_key("plain"), "null on a plain port is no value");
     }
@@ -904,9 +930,9 @@ mod tests {
             "name": "count", "portType": "Number", "required": true,
             "widget": { "kind": "number", "min": 1, "max": 8, "step": 1 }
         })).unwrap();
-        assert_eq!(check_input(&count, &json!(3), false), InputCheck::Ok);
+        assert_eq!(check_input(&count, &json!(3), false, Texts::PutBack), InputCheck::Ok);
         for bad in [json!(0), json!(9), json!(2.5)] {
-            match check_input(&count, &bad, false) {
+            match check_input(&count, &bad, false, Texts::PutBack) {
                 InputCheck::Fail(msg) => assert!(msg.contains("'count'"), "{msg}"),
                 other => panic!("{bad} must be refused by the widget, got {other:?}"),
             }
@@ -917,8 +943,8 @@ mod tests {
             "name": "mode", "portType": "String", "required": false,
             "widget": { "kind": "select", "options": ["added", "removed", "both"] }
         })).unwrap();
-        assert_eq!(check_input(&mode, &json!("both"), false), InputCheck::Ok);
-        match check_input(&mode, &json!("sideways"), false) {
+        assert_eq!(check_input(&mode, &json!("both"), false, Texts::PutBack), InputCheck::Ok);
+        match check_input(&mode, &json!("sideways"), false, Texts::PutBack) {
             InputCheck::Fail(msg) => assert!(msg.contains("'mode'") && msg.contains("'added'"), "{msg}"),
             other => panic!("a value outside the options must be refused, got {other:?}"),
         }
@@ -930,8 +956,8 @@ mod tests {
         let at: InputDefinition = serde_json::from_value(json!({
             "name": "at", "portType": "String", "required": true, "widget": { "kind": "datetime" }
         })).unwrap();
-        assert_eq!(check_input(&at, &json!("2026-09-03T11:00:00+02:00"), false), InputCheck::Ok);
-        assert!(matches!(check_input(&at, &json!("next tuesday"), false), InputCheck::Fail(msg) if msg.starts_with("'at': ")));
+        assert_eq!(check_input(&at, &json!("2026-09-03T11:00:00+02:00"), false, Texts::PutBack), InputCheck::Ok);
+        assert!(matches!(check_input(&at, &json!("next tuesday"), false, Texts::PutBack), InputCheck::Fail(msg) if msg.starts_with("'at': ")));
     }
 
     /// A blank text is no value on the node type's own optional String
@@ -962,7 +988,7 @@ mod tests {
         let node = kicked_node("X", vec![optional.clone()], json!({ "title": " " }));
         assert!(!super::literal_is_data(&node, "title", &json!(" ")));
         assert!(super::literal_is_data(&node, "title", &json!("t")));
-        let (kicked, _) = build_kicked_input(&node, &vec![], None);
+        let (kicked, _) = build_kicked_input(&node, &vec![], None, Texts::PutBack);
         assert!(!kicked.contains_key("title"), "a blank constant fills nothing");
 
         let mut delivered = json!({ "title": "", "other": "", "kept": "x" }).as_object().unwrap().clone();
@@ -979,23 +1005,23 @@ mod tests {
             "name": "n", "portType": "Number", "required": true,
             "widget": { "kind": "number", "min": 1, "step": 2 }
         })).unwrap();
-        assert_eq!(check_input(&every_two, &json!(3), false), InputCheck::Ok);
-        assert_eq!(check_input(&every_two, &json!(4), false), InputCheck::Ok);
-        assert!(matches!(check_input(&every_two, &json!(2.5), false), InputCheck::Fail(_)));
+        assert_eq!(check_input(&every_two, &json!(3), false, Texts::PutBack), InputCheck::Ok);
+        assert_eq!(check_input(&every_two, &json!(4), false, Texts::PutBack), InputCheck::Ok);
+        assert!(matches!(check_input(&every_two, &json!(2.5), false, Texts::PutBack), InputCheck::Fail(_)));
         let tenths: InputDefinition = serde_json::from_value(json!({
             "name": "temperature", "portType": "Number", "required": false,
             "widget": { "kind": "number", "min": 0, "max": 2, "step": 0.1 }
         })).unwrap();
         for fine in [json!(0.85), json!(1.0), json!(0.07)] {
-            assert_eq!(check_input(&tenths, &fine, false), InputCheck::Ok, "{fine}");
+            assert_eq!(check_input(&tenths, &fine, false, Texts::PutBack), InputCheck::Ok, "{fine}");
         }
-        assert!(matches!(check_input(&tenths, &json!(2.5), false), InputCheck::Fail(_)), "the range still binds");
+        assert!(matches!(check_input(&tenths, &json!(2.5), false, Texts::PutBack), InputCheck::Fail(_)), "the range still binds");
     }
 
     #[test]
     fn mismatch_on_required_fails() {
         let p = port("String", true);
-        match check_input(&p, &json!(42), false) {
+        match check_input(&p, &json!(42), false, Texts::PutBack) {
             InputCheck::Fail(msg) => assert!(msg.contains("expected")),
             other => panic!("expected Fail, got {other:?}"),
         }
@@ -1006,11 +1032,11 @@ mod tests {
     /// bug on any port, and the firing fails.
     #[test]
     fn mismatch_on_optional_fails_too() {
-        match check_input(&port("String", false), &json!(42), false) {
+        match check_input(&port("String", false), &json!(42), false, Texts::PutBack) {
             InputCheck::Fail(msg) => assert!(msg.contains("type mismatch"), "{msg}"),
             other => panic!("expected Fail, got {other:?}"),
         }
-        assert_eq!(check_input(&port("String", false), &json!(null), false), InputCheck::Ok, "a null on an optional port is nothing arrived");
+        assert_eq!(check_input(&port("String", false), &json!(null), false, Texts::PutBack), InputCheck::Ok, "a null on an optional port is nothing arrived");
     }
 
     /// A required nullable port used to swallow a wrong-typed value as
@@ -1018,12 +1044,12 @@ mod tests {
     /// "arrived wrong". Only an OPTIONAL port drops a value.
     #[test]
     fn a_wrong_type_on_a_required_nullable_port_fails() {
-        match check_input(&port("String | Null", true), &json!(42), false) {
+        match check_input(&port("String | Null", true), &json!(42), false, Texts::PutBack) {
             InputCheck::Fail(msg) => assert!(msg.contains("type mismatch"), "{msg}"),
             other => panic!("expected Fail, got {other:?}"),
         }
         // A null itself is still data there.
-        assert_eq!(check_input(&port("String | Null", true), &json!(null), false), InputCheck::Ok);
+        assert_eq!(check_input(&port("String | Null", true), &json!(null), false, Texts::PutBack), InputCheck::Ok);
     }
 
     /// A connection picked in the source is a stored handle until the
@@ -1037,7 +1063,7 @@ mod tests {
             "widget": { "kind": "access", "service": "slack" }
         })).unwrap();
         let handle = json!({ "id": "11111111-1111-1111-1111-111111111111", "identity": "someone" });
-        assert_eq!(check_input(&account, &handle, false), InputCheck::Ok);
+        assert_eq!(check_input(&account, &handle, false, Texts::PutBack), InputCheck::Ok);
         // A resource pick is stored the same way, on a port typed for
         // the id the node ends up reading.
         let sheet: InputDefinition = serde_json::from_value(json!({
@@ -1045,14 +1071,14 @@ mod tests {
             "widget": { "kind": "remote_select", "access": "account", "sources": [] }
         })).unwrap();
         assert_eq!(
-            check_input(&sheet, &json!({ "id": "1AbC", "label": "Budget" }), false),
+            check_input(&sheet, &json!({ "id": "1AbC", "label": "Budget" }), false, Texts::PutBack),
             InputCheck::Ok
         );
         // A pasted raw id is the port's own type and still checked.
-        assert_eq!(check_input(&sheet, &json!("1AbC"), false), InputCheck::Ok);
-        assert!(matches!(check_input(&sheet, &json!(7), false), InputCheck::Fail(_)));
+        assert_eq!(check_input(&sheet, &json!("1AbC"), false, Texts::PutBack), InputCheck::Ok);
+        assert!(matches!(check_input(&sheet, &json!(7), false, Texts::PutBack), InputCheck::Fail(_)));
         let node = kicked_node("SlackAccess", vec![account], json!({ "account": handle.clone() }));
-        let (input, refusals) = build_kicked_input(&node, &vec![], None);
+        let (input, refusals) = build_kicked_input(&node, &vec![], None, Texts::PutBack);
         assert!(refusals.is_empty(), "{refusals:?}");
         assert_eq!(input.get("account").map(|v| &**v), Some(&handle), "the handle reaches the bag intact");
     }
@@ -1068,8 +1094,8 @@ mod tests {
             "widget": { "kind": "access", "service": "fal" }
         })).unwrap();
         let to = |service: &str| crate::access::Access::new("11111111-1111-1111-1111-111111111111", service, None).to_value();
-        assert_eq!(check_input(&account, &to("fal"), true), InputCheck::Ok);
-        match check_input(&account, &to("slack"), true) {
+        assert_eq!(check_input(&account, &to("fal"), true, Texts::PutBack), InputCheck::Ok);
+        match check_input(&account, &to("slack"), true, Texts::PutBack) {
             InputCheck::Fail(why) => assert!(why.contains("Access[fal]") && why.contains("Access[slack]"), "{why}"),
             other => panic!("a slack connection on a fal picker was {other:?}"),
         }
@@ -1082,7 +1108,7 @@ mod tests {
     fn an_instance_filled_literal_waits_for_the_instances_value() {
         let marker = crate::instance::instance_filled_literal(Some(json!("0 0 3 * * *")));
         let node = kicked_node("Cron", vec![port("String", true)], json!({ "p": marker }));
-        let (input, refusals) = build_kicked_input(&node, &vec![], None);
+        let (input, refusals) = build_kicked_input(&node, &vec![], None, Texts::PutBack);
         assert!(refusals.is_empty(), "{refusals:?}");
         assert!(!input.contains_key("p"));
     }
@@ -1100,7 +1126,7 @@ mod tests {
             "widget": { "kind": "number", "min": 1, "step": 1 }
         })).unwrap();
         let node = kicked_node("Poll", vec![interval], json!({ "intervalSecs": 1.5 }));
-        let (input, refusals) = build_kicked_input(&node, &vec![], None);
+        let (input, refusals) = build_kicked_input(&node, &vec![], None, Texts::PutBack);
         assert_eq!(refusals.len(), 1, "{refusals:?}");
         assert!(refusals[0].contains("intervalSecs"), "{refusals:?}");
         assert_eq!(input.get("intervalSecs").map(|v| &**v), Some(&json!(null)));
@@ -1166,7 +1192,7 @@ mod tests {
         given.inputs.insert(Located::top("k"), [("p".into(), json!("handed"))].into());
         project.given = given.places();
         let index = ProgramIndex::build(&project);
-        let received = firing_input(&node, &[], &HashSet::new(), &vec![], &given);
+        let received = firing_input(&node, &[], &HashSet::new(), &vec![], &given, Texts::PutBack);
         assert_eq!(*received.input["p"], json!("handed"));
         assert_eq!(received.provided_ports, vec!["p".to_string()]);
         assert!(index.get_incoming(&project, "k", &vec![]).is_empty(), "nothing lands on a handed port");
@@ -1188,7 +1214,7 @@ mod tests {
         };
         let index = ProgramIndex::build(&project);
         let kick = crate::primitive::KickedNode::new(false, None, None, None);
-        let group = super::kicked_group(&node, &kick, &vec![], project.id, &project, &index, &Default::default());
+        let group = super::kicked_group(&node, &kick, &vec![], project.id, &project, &index, &Default::default(), Texts::PutBack);
         assert!(group.skip.is_none(), "{:?}", group.skip);
         assert!(!group.received.input.contains_key("p"), "the marker waits for the instance's value");
     }
@@ -1214,7 +1240,7 @@ mod tests {
         project.given = given.places();
         let index = ProgramIndex::build(&project);
         let kick = crate::primitive::KickedNode::new(false, None, None, None);
-        let group = super::kicked_group(&node, &kick, &vec![], project.id, &project, &index, &given);
+        let group = super::kicked_group(&node, &kick, &vec![], project.id, &project, &index, &given, Texts::PutBack);
         assert!(group.skip.is_none(), "{:?}", group.skip);
         assert_eq!(*group.received.input["a"], json!("handed in"));
     }
@@ -1242,7 +1268,7 @@ mod tests {
             })).unwrap(),
         ];
         let node = kicked_node("Range", inputs, json!({ "from": 0, "to": 10, "step": 2 }));
-        let (input, _) = build_kicked_input(&node, &vec![], None);
+        let (input, _) = build_kicked_input(&node, &vec![], None, Texts::PutBack);
         assert_eq!(Value::Object(super::owned_bag(&input)), json!({ "from": 0, "to": 10, "step": 2 }));
     }
 
@@ -1263,7 +1289,7 @@ mod tests {
         ];
         let node = kicked_node("Recv", inputs, json!({ "mode": "media" }));
         let snapshot = json!({ "endpointUrl": "http://bridge", "ghost": 1 });
-        let (input, _) = build_kicked_input(&node, &vec![], Some(&snapshot));
+        let (input, _) = build_kicked_input(&node, &vec![], Some(&snapshot), Texts::PutBack);
         assert_eq!(Value::Object(super::owned_bag(&input)), json!({ "endpointUrl": "http://bridge", "mode": "media" }));
     }
 
@@ -1280,12 +1306,36 @@ mod tests {
         ];
         let node = kicked_node("Recv", inputs, json!({ "endpointUrl": "http://from-the-body" }));
         let snapshot = json!({ "endpointUrl": "http://registered" });
-        let (input, errors) = build_kicked_input(&node, &vec![], Some(&snapshot));
+        let (input, errors) = build_kicked_input(&node, &vec![], Some(&snapshot), Texts::PutBack);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
             Value::Object(super::owned_bag(&input)),
             json!({ "endpointUrl": "http://registered" })
         );
+    }
+
+    /// A program as a build leaves it holds a content marker where an
+    /// `@file` text was written. Whoever builds the firing's ports from
+    /// that program (the fold that shows a run) takes the marker as the
+    /// stand-in it is: no type error, and the port keeps it instead of
+    /// showing null. A marker a wire delivered, or one standing for a
+    /// type the port does not take, is held to the port's type.
+    #[test]
+    fn a_written_content_marker_stands_in_for_its_value() {
+        let port = |name: &str, ty: &str| serde_json::from_value::<InputDefinition>(json!({ "name": name, "portType": ty, "required": true })).unwrap();
+        let (content, _) = crate::content::ContentRef::of_text("select 1", &serde_json::from_value(json!("String")).unwrap(), "sql/q.sql").unwrap();
+        let marker = content.to_value();
+        let node = kicked_node("X", vec![port("query", "String"), port("count", "Number")], json!({ "query": marker.clone(), "count": marker.clone() }));
+        let received = firing_input(&node, &[], &HashSet::new(), &vec![], &Default::default(), Texts::Named);
+        assert_eq!(*received.input["query"], marker, "shown as the file it names, not null");
+        assert_eq!(received.type_errors.len(), 1, "{:?}", received.type_errors);
+        assert!(received.type_errors[0].contains("'count'"), "a text file's marker is no Number: {:?}", received.type_errors);
+
+        let wired = check_input(&port("query", "String"), &marker, true, Texts::Named);
+        assert!(matches!(wired, InputCheck::Fail(_)), "a marker a wire delivered is a Dict on a String port");
+        // A worker put every text back: a marker it meets is a Dict.
+        let in_a_worker = firing_input(&node, &[], &HashSet::new(), &vec![], &Default::default(), Texts::PutBack);
+        assert_eq!(in_a_worker.type_errors.len(), 2, "{:?}", in_a_worker.type_errors);
     }
 
     /// Wires are authoritative: a WIRED port whose pulse resolved to a

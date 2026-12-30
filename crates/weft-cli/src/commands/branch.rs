@@ -168,7 +168,7 @@ fn copy_name(copy: &WorkingCopy) -> String {
 fn moved_lines(done: &Switched, weft: &dyn Fn(&str) -> String) -> Vec<String> {
     let at = done.copy.head.head_version.as_deref().map(short).unwrap_or("no version");
     let here = match done.copy.head.head_run {
-        Some(run) => format!("this folder is now at run {} on version {at}", short(&run.to_string())),
+        Some(run) => format!("this folder is now at run {} on version {at}", weft_core::run_id::short(run)),
         None => format!("this folder is now at version {at}"),
     };
     let mut lines = vec![here];
@@ -212,7 +212,7 @@ mod tests {
         );
         let run: uuid::Uuid = "c2000000-0000-0000-0000-000000000000".parse().unwrap();
         let lines = moved_lines(&switched(Some(run), &["main.weft-conflict-1"]), &weft);
-        assert_eq!(lines[0], "this folder is now at run c2000000 on version 11112222");
+        assert_eq!(lines[0], "this folder is now at run c2000000-0000-0000 on version 11112222");
         assert_eq!(lines[1], "conflict copies to look at: main.weft-conflict-1");
         let empty = Switched { saved: None, ..switched(None, &[]) };
         assert_eq!(moved_lines(&empty, &weft), vec!["this folder is now at version 11112222"], "nothing was kept, so there is nothing to come back to");

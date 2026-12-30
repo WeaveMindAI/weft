@@ -58,13 +58,25 @@ pub(crate) async fn serve(state: &DispatcherState, project: uuid::Uuid, port: Op
                 Ok(Served { address: Some(address), failed: None, changed })
             }
             Err(e) => {
-                let address = ProjectAddress::Unavailable { why: format!("{e:#}") };
+                let address = ProjectAddress::Unavailable { why: unavailable_why(&e) };
                 let changed = keep(state, project, Some(&address)).await?;
                 Ok(Served { address: Some(address), failed: Some(e), changed })
             }
         }
     })
     .await
+}
+
+/// Why the project's callers cannot reach it, as its row keeps it. A
+/// build whose worker cannot start at all (its program is gone from this
+/// machine, it exits as it starts) never comes back by waiting, so the
+/// line names the command that does bring the project back.
+fn unavailable_why(e: &anyhow::Error) -> String {
+    if weft_platform_traits::WorkerWontStart::is(e) {
+        format!("{e:#}. `weft resync` builds the project again and puts its triggers that are on onto that build")
+    } else {
+        format!("{e:#}")
+    }
 }
 
 /// [`serve`]'s work, under its lock. The front runs the settings the
@@ -268,4 +280,21 @@ async fn keep(state: &DispatcherState, project: uuid::Uuid, address: Option<&Pro
         .execute("UPDATE project SET api_address = $2 WHERE id = $1 AND api_address IS DISTINCT FROM $2", &[&project, &kept])
         .await?;
     Ok(changed > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unavailable_why;
+
+    /// A program gone from the machine never comes back by waiting: the
+    /// kept line names the command that brings the project back. Any
+    /// other failure is kept as it reads.
+    #[test]
+    fn a_front_whose_program_cannot_start_names_resync() {
+        let gone = anyhow::Error::new(weft_platform_traits::WorkerWontStart { why: "its program is no longer on this machine".into() })
+            .context("put the front in place");
+        let why = unavailable_why(&gone);
+        assert!(why.contains("no longer on this machine") && why.contains("`weft resync`"), "{why}");
+        assert!(!unavailable_why(&anyhow::anyhow!("pool timed out")).contains("weft resync"));
+    }
 }

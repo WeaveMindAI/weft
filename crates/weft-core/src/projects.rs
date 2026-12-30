@@ -171,6 +171,9 @@ pub struct ProjectStatusResponse {
     /// activation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<ProjectAddress>,
+    /// The project's workers that are stuck (a local install only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck_workers: Vec<StuckWorker>,
     /// True when live `infra_node` rows exist whose node is NOT in the
     /// current source (the node was deleted while deployed, or it sits
     /// behind a part that does not compile). Never gates
@@ -315,6 +318,34 @@ pub struct Quiesced {
 pub struct ProjectRemoved {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<String>,
+}
+
+/// A worker process whose nodes hold every one of its threads and have not
+/// let go for a while: code that computes without a pause, or that never
+/// ends. Weft leaves it alone, since it cannot tell the two apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StuckWorker {
+    pub pid: u32,
+    /// For how long already, when weft last asked it.
+    pub for_secs: u64,
+}
+
+impl StuckWorker {
+    /// What it means and what to do, one line each; `weft` writes a weft
+    /// command in full.
+    pub fn describe(&self, weft: impl Fn(&str) -> String) -> [String; 4] {
+        [
+            format!("WARNING: a worker (pid {}) is stuck: for {}s its nodes have held every thread it has, so its runs do not move", self.pid, self.for_secs),
+            "if one of them is computing, it goes on by itself once that is done".to_string(),
+            format!("if one of them never ends, fix it and `{}`: the new version takes the project's calls at once", weft("resync")),
+            format!(
+                "to end this worker, `{}` for each run you do not want carried on, then `kill -9 {}`: its other durable runs carry on in another worker, its fast ones end",
+                weft("stop <run>"),
+                self.pid
+            ),
+        ]
+    }
 }
 
 /// One image build the project waits on, running on the install's

@@ -263,7 +263,7 @@ base64:
 openssl rand -base64 32
 ```
 
-Once an install has a key it keeps it, and a start that finds a different one
+Once an install has a key it keeps it, and a `./setup.sh` that finds a different one
 in your shell changes nothing and tells you where the kept one is. There is no
 rotation: no key opens what another sealed.
 

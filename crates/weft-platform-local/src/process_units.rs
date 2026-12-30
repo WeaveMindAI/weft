@@ -461,8 +461,7 @@ impl ProcessUnits {
         anyhow::bail!(
             "unit '{unit}' of '{}' runs `{program}`, which is not on its PATH ({path}); install it, or name it in the \
              process's needs so its absence is refused saying how to install it, then start the infra again. A program \
-             installed since weft's runtime started is found once it starts again from a shell that finds it \
-             (`weft daemon start`)",
+             installed since weft was set up is found once `./setup.sh` runs again from a shell that finds it",
             weft_core::project::plain_id(&node.node)
         )
     }
@@ -669,6 +668,7 @@ fn agent_spawn(cfg: &ProcessUnitsConfig, held: &Held, ports: &BTreeMap<String, u
         cwd: work.to_path_buf(),
         env: process_env(&cfg.machine_env, &held.process, ports),
         log: agent_log.to_path_buf(),
+        waits_for_word: false,
     }
 }
 

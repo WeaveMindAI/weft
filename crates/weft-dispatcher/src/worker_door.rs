@@ -11,7 +11,7 @@ use weft_task_store::db::Client as _;
 /// How far past its lease a worker's runs are left alone before they are
 /// read as lost: a worker that missed a few ticks under load is not gone.
 pub(crate) fn lost_margin_secs() -> i64 {
-    weft_core::time_scale::scaled_secs(weft_task_wire::worker_door::WORKER_LEASE_SECS)
+    weft_task_store::worker_door::lost_margin_secs()
 }
 
 /// How many lost runs one read of a sweep finds; a full read is followed

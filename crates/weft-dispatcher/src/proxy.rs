@@ -59,6 +59,14 @@ pub enum Forwarding {
     ToWorker { caller: IpAddr, route_prefix: String },
 }
 
+/// On an answer this door made itself because the upstream gave none:
+/// `connect` is whether its address could not be reached at all. What a
+/// caller that reports its calls reads (`weft_platform_traits::WorkerCall`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Unreached {
+    pub connect: bool,
+}
+
 /// Pass `request` on to `upstream` at `path_and_query`.
 pub async fn forward(http: &reqwest::Client, upstream: Upstream, path_and_query: String, request: Request, forwarding: Forwarding) -> Response {
     let to_worker = matches!(forwarding, Forwarding::ToWorker { .. });
@@ -231,7 +239,9 @@ async fn forward_http(
         Ok(answer) => answer,
         Err(e) => {
             tracing::warn!(target: "weft_dispatcher::proxy", upstream = %upstream.what, error = %e, "could not reach the upstream");
-            return (StatusCode::BAD_GATEWAY, format!("{} could not be reached: {e}", upstream.what)).into_response();
+            let mut answer = (StatusCode::BAD_GATEWAY, format!("{} could not be reached: {e}", upstream.what)).into_response();
+            answer.extensions_mut().insert(Unreached { connect: e.is_connect() });
+            return answer;
         }
     };
     let mut response = Response::builder().status(answer.status());
@@ -300,7 +310,10 @@ async fn forward_socket(
         }
         Err(e) => {
             tracing::warn!(target: "weft_dispatcher::proxy", upstream = %upstream.what, error = %e, "could not open the upstream socket");
-            return (StatusCode::BAD_GATEWAY, format!("the socket of {} could not be opened: {e}", upstream.what)).into_response();
+            let connect = matches!(&e, tungstenite::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused);
+            let mut answer = (StatusCode::BAD_GATEWAY, format!("the socket of {} could not be opened: {e}", upstream.what)).into_response();
+            answer.extensions_mut().insert(Unreached { connect });
+            return answer;
         }
     };
     // The caller gets the subprotocol the upstream picked, if any.

@@ -7,12 +7,29 @@
 use serde::{Deserialize, Serialize};
 
 /// How long a local install's runtime gets to stop once its service manager
-/// tells it to, before it is killed: what `weft daemon start` writes into
+/// tells it to, before it is killed: what a setup (`weft daemon reconcile`) writes into
 /// the service it makes (systemd's `TimeoutStopSec`, launchd's
 /// `ExitTimeOut`). The runtime holds what it does while stopping to less
 /// (`weft_runtime`): its holder hands on the events it read, then its work
 /// in flight ends or is given back.
 pub const RUNTIME_STOPS_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// How many files a local install's runtime, and the workers it starts,
+/// may have open at once, as the service that runs it is told (systemd's
+/// `LimitNOFILE`, launchd's `NumberOfFiles`). A connection is a file: the
+/// runtime's database connections, and two for every call it carries to a
+/// worker. A service manager's own default is far lower (launchd's is
+/// 256), which a few dozen calls at once use up. The runtime also raises
+/// its own limit to this as it starts, as far as the machine lets it
+/// (`weft_runtime::open_files`), for a start no service manager made.
+pub const RUNTIME_OPEN_FILES: u64 = 65536;
+
+/// What a launchd job asks for instead, as its soft limit only: a Mac
+/// refuses a limit above `kern.maxfilesperproc`, which is 10240 on the
+/// ones that have it lowest, and what launchd does with a job that asks
+/// for more is not something weft should find out on a person's machine.
+/// The runtime raises itself the rest of the way as it starts.
+pub const LAUNCHD_OPEN_FILES: u64 = 10240;
 
 /// The request header carrying the commit the calling weft CLI was built
 /// from, sent on every call when the build knew it.

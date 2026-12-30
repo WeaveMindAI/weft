@@ -78,7 +78,7 @@ pub fn kept(records: &[Recorded], field: fn(&ImageRefs) -> Vec<&str>, what: &str
         return Kept::Only(records.iter().filter_map(|r| r.refs.as_ref()).flat_map(field).map(str::to_string).collect());
     }
     let names: Vec<String> = unrecorded.iter().map(|i| format!("'{}'", i.label_value())).collect();
-    let starts: Vec<String> = unrecorded.iter().map(|i| format!("`WEFT_INSTALL={} weft daemon start`", i.env_value())).collect();
+    let starts: Vec<String> = unrecorded.iter().map(|i| format!("`WEFT_INSTALL={} ./setup.sh`", i.env_value())).collect();
     let removes: Vec<String> =
         unrecorded.iter().filter(|i| i.name().is_some()).map(|i| format!("`WEFT_INSTALL={} weft daemon remove`", i.env_value())).collect();
     let or_remove = match removes.is_empty() {
@@ -139,7 +139,7 @@ mod tests {
         ];
         let Kept::Unknown(why) = kept(&records, |r| vec![r.runtime.as_str()], "runtime image") else { panic!("nothing may go") };
         assert!(why.starts_with("no runtime image removed"), "{why}");
-        assert!(why.contains("'default'") && why.contains("`WEFT_INSTALL=default weft daemon start`"), "{why}");
+        assert!(why.contains("'default'") && why.contains("`WEFT_INSTALL=default ./setup.sh`"), "{why}");
         assert!(why.contains("./setup.sh in its checkout") && !why.contains("deploy") && !why.contains("weft daemon remove"), "{why}");
 
         let named = [Recorded { install: Install::named("half").unwrap(), refs: None }];

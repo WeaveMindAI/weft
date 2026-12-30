@@ -1,4 +1,4 @@
-//! `weft daemon start|stop|status|logs|remove|which`: a local install.
+//! `weft daemon start|restart|stop|status|logs|remove|which`: a local install.
 //!
 //! A machine holds the default install and any number of named ones
 //! beside it, each with names, ports and files of its own: one per weft
@@ -14,13 +14,26 @@
 //! workers itself, as processes compiled on the machine, and their infra
 //! units as containers.
 //!
-//! `start` is one reconcile: whatever exists is left as it is, whatever is
-//! missing or out of date is made, and the runtime is (re)started on the
+//! Two things bring an install up, and only one of them changes it.
+//!
+//! `./setup.sh` runs the reconcile (`weft daemon reconcile`, hidden, its
+//! only caller besides the e2e rig): whatever exists is left as it is,
+//! whatever is missing or out of date is made (the images, the standard
+//! worker, the sealing key, the ports, the tunnel), the levers of the
+//! shell and the `.env` are read, and the runtime is restarted on the
 //! config it wrote. The config and the secrets live in the install's
-//! directory (`config.json`, `secrets.env`). The runtime's own start line
-//! runs `weft daemon prepare` first (hidden), which brings the containers
-//! back to what that start made, so a start the service manager makes on
-//! its own (a reboot) finds them right too.
+//! directory (`config.json`, `secrets.env`), and so does how the runtime
+//! is started (`start.json`, [`Started`]).
+//!
+//! `weft daemon start` only brings up what the last reconcile wrote
+//! ([`start`]): it reads no `.env`, builds nothing, writes no config, no
+//! secret and no key, and a runtime that already answers is left alone,
+//! its workers with it. Safe for anyone to run at any time. `weft daemon
+//! restart` stops the runtime first and starts it the same way.
+//!
+//! The runtime's own start line runs `weft daemon prepare` first (hidden),
+//! which brings the containers back to what the reconcile made, so a start
+//! the service manager makes on its own (a reboot) finds them right too.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -60,9 +73,14 @@ const OBJECT_STORE_IMAGE: &str = "chrislusf/seaweedfs:4.59";
 const TUNNEL_IMAGE: &str = "cloudflare/cloudflared:2026.12.2";
 
 pub enum DaemonAction {
-    /// One verb for boot AND refresh (`restart` is a CLI alias): the
-    /// reconcile below is idempotent.
-    Start { rebuild: bool, public_url: Option<bool> },
+    /// Bring the install to what this weft and the shell's levers say,
+    /// and restart its runtime on it: `./setup.sh`'s last step.
+    Reconcile { rebuild: bool, public_url: Option<bool> },
+    /// Start the runtime as the last reconcile wrote it, when it is not
+    /// running; change nothing.
+    Start,
+    /// Stop the runtime and start it as the last reconcile wrote it.
+    Restart,
     Stop,
     /// Take a named install off this machine.
     Remove,
@@ -84,7 +102,9 @@ pub enum DaemonAction {
 pub async fn run(ctx: Ctx, action: DaemonAction, wanted: Wanted) -> Result<()> {
     let install = Install::of(wanted.install.clone());
     match action {
-        DaemonAction::Start { rebuild, public_url } => start(&install, rebuild, public_url).await,
+        DaemonAction::Reconcile { rebuild, public_url } => reconcile(&install, rebuild, public_url).await,
+        DaemonAction::Start => start(&install, false).await,
+        DaemonAction::Restart => start(&install, true).await,
         DaemonAction::Stop => stop(&install).await,
         DaemonAction::Remove => remove(&install).await,
         DaemonAction::Status => status(&ctx, &install).await,
@@ -1083,7 +1103,7 @@ async fn remove_old_host_config(cfg_dir: &Path) -> Result<()> {
 /// then carry.
 async fn ensure_object_store(port: u16) -> Result<(String, String)> {
     let _turn =
-        images::hold_file_lock(data_dir().join("object-store.lock"), "another weft daemon start is setting up the object store; waiting for it")
+        images::hold_file_lock(data_dir().join("object-store.lock"), "another weft setup is setting up the object store; waiting for it")
             .await?;
     let (access, secret) = object_store_keys()?;
     let s3_config = object_store_s3_config(&access, &secret);
@@ -1232,6 +1252,12 @@ fn secrets(
         weft_platform_local::lanes::parse_lane_count(Some(&count))?;
         env.insert(lanes.to_string(), count);
     }
+    // How its builds share the machine, handed on the same way.
+    let priority = weft_platform_local::host_build::BUILD_PRIORITY_ENV;
+    if let Ok(asked) = std::env::var(priority) {
+        weft_platform_local::host_build::BuildPriority::parse(Some(&asked))?;
+        env.insert(priority.to_string(), asked);
+    }
     Ok(env)
 }
 
@@ -1251,7 +1277,7 @@ const FORGET_ASKS_EXIT: i32 = 3;
 /// across a build, so a start waiting on it holds nothing else up for
 /// long.
 async fn hold_secrets(install: &Install) -> Result<std::fs::File> {
-    images::hold_file_lock(install.dir.join("secrets.lock"), "another weft daemon start is writing this install's secrets; waiting for it").await
+    images::hold_file_lock(install.dir.join("secrets.lock"), "another weft setup is writing this install's secrets; waiting for it").await
 }
 
 /// The first thing a start does: settle the install's sealing key
@@ -1705,7 +1731,7 @@ async fn reconcile_tunnel(install: &Install, ports: Ports) -> Result<Option<Tunn
     // would otherwise both pass the check. Held to the end of this call.
     let _turn = match &named {
         Some(_) => Some(
-            images::hold_file_lock(data_dir().join("tunnels.lock"), "another weft daemon start is opening its tunnel; waiting for it")
+            images::hold_file_lock(data_dir().join("tunnels.lock"), "another weft setup is opening its tunnel; waiting for it")
                 .await?,
         ),
         None => None,
@@ -1897,6 +1923,67 @@ async fn manager() -> Result<Manager> {
     }
 }
 
+impl Manager {
+    fn as_str(self) -> &'static str {
+        match self {
+            Manager::Systemd => "systemd",
+            Manager::Launchd => "launchd",
+            Manager::Detached => "detached",
+        }
+    }
+}
+
+/// How the last reconcile started the runtime, kept in the install's
+/// folder (`start.json`): what `weft daemon start` starts it with again,
+/// so it needs neither the shell's levers nor the `.env` the reconcile
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Started {
+    /// `systemd`, `launchd` or `detached` ([`Manager::as_str`]).
+    manager: String,
+    /// The shell line that runs the runtime ([`runtime_command`]).
+    line: String,
+}
+
+const STARTED_FILE: &str = "start.json";
+
+impl Started {
+    fn path(install: &Install) -> PathBuf {
+        install.dir.join(STARTED_FILE)
+    }
+
+    /// What the last reconcile of `install` kept; `None` when none ran
+    /// yet, or the last one was a weft from before this file.
+    fn read(install: &Install) -> Result<Option<Self>> {
+        let path = Self::path(install);
+        match std::fs::read(&path) {
+            Ok(raw) => Ok(Some(serde_json::from_slice(&raw).with_context(|| format!("{} is not what a setup writes; run ./setup.sh", path.display()))?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    fn manager(&self, install: &Install) -> Result<Manager> {
+        match self.manager.as_str() {
+            "systemd" => Ok(Manager::Systemd),
+            "launchd" => Ok(Manager::Launchd),
+            "detached" => Ok(Manager::Detached),
+            other => anyhow::bail!("{} names the service manager '{other}', which this weft does not know; run ./setup.sh", Self::path(install).display()),
+        }
+    }
+}
+
+/// The service manager that runs `install`'s runtime: the one its last
+/// reconcile used, else the one this shell names or this machine has
+/// ([`manager`]).
+async fn manager_of(install: &Install) -> Result<Manager> {
+    match Started::read(install)? {
+        Some(started) => started.manager(install),
+        None => manager().await,
+    }
+}
+
 /// The `weft-runtime` binary: `WEFT_RUNTIME_BIN`, or the one installed
 /// next to this CLI.
 fn runtime_binary() -> Result<PathBuf> {
@@ -1953,7 +2040,7 @@ fn remove_files(files: &[PathBuf]) -> Result<()> {
 /// and systemd reads its units again so it forgets this one. The runtime
 /// is stopped already ([`stop_runtime`]).
 async fn take_off_service_manager(install: &Install) -> Result<()> {
-    let systemd = manager().await? == Manager::Systemd;
+    let systemd = manager_of(install).await? == Manager::Systemd;
     if systemd && systemd_unit_path(install).exists() {
         let name = format!("{}.service", install.service_name());
         run_checked(Command::new("systemctl").args(["--user", "disable", &name]), "systemctl --user disable").await?;
@@ -1980,10 +2067,13 @@ fn launchd_plist_path(install: &Install) -> PathBuf {
 /// before the runtime's own redirect takes over (a secrets file it cannot
 /// read, a binary gone) goes to `log` through `StandardErrorPath`.
 /// `ExitTimeOut` is how long a stop leaves the runtime before launchd
-/// kills it.
+/// kills it. The two resource limits are how many files the runtime and
+/// the workers it starts may have open at once: launchd's own default is
+/// 256, which a few dozen calls at once use up.
 fn launchd_plist(label: &str, line: &str, log: &str) -> String {
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{line}</string></array>\n<key>StandardErrorPath</key><string>{log}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ExitTimeOut</key><integer>{stops_within}</integer>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{line}</string></array>\n<key>StandardErrorPath</key><string>{log}</string>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ExitTimeOut</key><integer>{stops_within}</integer>\n<key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>{open_files}</integer></dict>\n</dict></plist>\n",
+        open_files = weft_core::install::LAUNCHD_OPEN_FILES,
         stops_within = weft_core::install::RUNTIME_STOPS_WITHIN.as_secs(),
         label = xml_text(label),
         line = xml_text(line),
@@ -2066,9 +2156,16 @@ fn failed(what: &str, out: &std::process::Output) -> String {
     }
 }
 
+/// Put `install`'s runtime under the service manager and (re)start it:
+/// the reconcile's last step. The unit is written from this weft and this
+/// shell (the binaries, the PATH), and how it was started is kept
+/// ([`Started`]) for every `weft daemon start` after it.
 async fn start_runtime(install: &Install) -> Result<()> {
     let line = runtime_command(install, &cli_binary()?, &runtime_binary()?);
-    match manager().await? {
+    let manager = manager().await?;
+    let started = Started { manager: manager.as_str().to_string(), line: line.clone() };
+    weft_core::infra::write_whole(&install.dir, STARTED_FILE, &serde_json::to_vec_pretty(&started)?, 0o600)?;
+    match manager {
         Manager::Systemd => {
             let unit = systemd_unit_path(install);
             std::fs::create_dir_all(unit.parent().expect("a unit path has a directory"))?;
@@ -2079,16 +2176,19 @@ async fn start_runtime(install: &Install) -> Result<()> {
             // limit ends a crash loop (a runtime or a prepare that fails at
             // once, every time) after ten tries in five minutes instead of
             // retrying forever; its log says why, and the next `weft
-            // daemon start` clears the limit (`reset-failed` below).
+            // daemon start` clears the limit (`reset-failed`).
             // `TimeoutStopSec`: how long a stop leaves the runtime, which
             // it needs to hand on what it holds and wind down.
+            // `LimitNOFILE`: how many files the runtime and the workers it
+            // starts may have open at once.
             std::fs::write(
                 &unit,
                 format!(
-                    "[Unit]\nDescription=weft runtime ({})\nAfter=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=10\n\n[Service]\nExecStart=/bin/sh -c \"{}\"\nRestart=always\nRestartSec=2\nKillMode=process\nTimeoutStopSec={}\n\n[Install]\nWantedBy={SYSTEMD_WANTED_BY}\n",
+                    "[Unit]\nDescription=weft runtime ({})\nAfter=network-online.target\nStartLimitIntervalSec=300\nStartLimitBurst=10\n\n[Service]\nExecStart=/bin/sh -c \"{}\"\nRestart=always\nRestartSec=2\nKillMode=process\nTimeoutStopSec={}\nLimitNOFILE={}\n\n[Install]\nWantedBy={SYSTEMD_WANTED_BY}\n",
                     install.id.label_value(),
                     systemd_quoted(&line),
-                    weft_core::install::RUNTIME_STOPS_WITHIN.as_secs()
+                    weft_core::install::RUNTIME_STOPS_WITHIN.as_secs(),
+                    weft_core::install::RUNTIME_OPEN_FILES
                 ),
             )?;
             run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]), "systemctl --user daemon-reload").await?;
@@ -2096,14 +2196,16 @@ async fn start_runtime(install: &Install) -> Result<()> {
             run_checked(Command::new("systemctl").args(["--user", "enable", &name]), "systemctl --user enable").await?;
             // A unit that hit its start limit refuses a restart until this.
             run_checked(Command::new("systemctl").args(["--user", "reset-failed", &name]), "systemctl --user reset-failed").await?;
-            run_checked(Command::new("systemctl").args(["--user", "restart", &name]), "systemctl --user restart").await
+            run_checked(Command::new("systemctl").args(["--user", "restart", &name]), "systemctl --user restart").await?;
+            say_if_gone_after_a_reboot().await;
+            Ok(())
         }
         Manager::Launchd => {
             let plist = launchd_plist_path(install);
             std::fs::create_dir_all(plist.parent().expect("a plist path has a directory"))?;
             let label = launchd_label(install);
             std::fs::write(&plist, launchd_plist(&label, &line, &install.log_path().display().to_string()))?;
-            // Booted out already: the start stops the runtime before it
+            // Booted out already: the reconcile stops the runtime before it
             // gets here (`stop_runtime`, which waits until launchd has let
             // go of the job), and says so when it could not.
             let domain = format!("gui/{}", current_uid().await?);
@@ -2111,18 +2213,97 @@ async fn start_runtime(install: &Install) -> Result<()> {
         }
         Manager::Detached => {
             stop_detached(install).await?;
-            let child = std::process::Command::new("/bin/sh")
-                .args(["-c", &line])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .context("start weft-runtime")?;
-            std::fs::write(pid_path(install), child.id().to_string())?;
-            Ok(())
+            start_detached(install, &line)
         }
     }
 }
+
+/// Run the start line as a process of its own, and keep its pid.
+fn start_detached(install: &Install, line: &str) -> Result<()> {
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", line])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("start weft-runtime")?;
+    std::fs::write(pid_path(install), child.id().to_string())?;
+    Ok(())
+}
+
+/// Start `install`'s runtime again exactly as the last reconcile put it
+/// under `manager` ([`Started`]): the unit, the plist or the line as
+/// written, nothing rewritten. A runtime the manager already runs is left
+/// running. A unit that hit its start limit is cleared first, since it
+/// refuses a start until then.
+async fn start_as_installed(install: &Install, started: &Started) -> Result<()> {
+    let setup = "run ./setup.sh in your weft checkout, which writes it";
+    match started.manager(install)? {
+        Manager::Systemd => {
+            let unit = systemd_unit_path(install);
+            anyhow::ensure!(unit.is_file(), "the runtime's systemd unit {} is gone; {setup}", unit.display());
+            let name = format!("{}.service", install.service_name());
+            // Its answer is not read: a unit systemd has not loaded yet has
+            // no failed state to clear and says so as an error, and a unit
+            // that could not be cleared fails the start below by itself.
+            let _ = Command::new("systemctl").args(["--user", "reset-failed", &name]).output().await;
+            run_checked(Command::new("systemctl").args(["--user", "start", &name]), "systemctl --user start").await
+        }
+        Manager::Launchd => {
+            let plist = launchd_plist_path(install);
+            anyhow::ensure!(plist.is_file(), "the runtime's launchd job {} is gone; {setup}", plist.display());
+            let domain = format!("gui/{}", current_uid().await?);
+            let target = format!("{domain}/{}", launchd_label(install));
+            match launchd_loaded(&target).await? {
+                // Loaded and not running (it gave up): started again.
+                // One that runs is left as it is.
+                true => run_checked(Command::new("launchctl").args(["kickstart", &target]), "launchctl kickstart").await,
+                false => run_checked(Command::new("launchctl").args(["bootstrap", &domain, &plist.display().to_string()]), "launchctl bootstrap").await,
+            }
+        }
+        Manager::Detached => {
+            let running = match std::fs::read_to_string(pid_path(install)) {
+                Ok(pid) => runs_this_runtime(install, pid.trim()).await?,
+                Err(_) => false,
+            };
+            match running {
+                // Still coming up: waited on, never started twice.
+                true => Ok(()),
+                false => start_detached(install, &started.line),
+            }
+        }
+    }
+}
+
+/// Whether this person's systemd units start with the machine, or only
+/// once they log in (`loginctl`'s lingering): `None` when it cannot be
+/// read.
+async fn lingers() -> Option<bool> {
+    let user = current_uid().await.ok()?;
+    let out = Command::new("loginctl").args(["show-user", &user, "--property=Linger", "--value"]).output().await.ok()?;
+    match (out.status.success(), String::from_utf8_lossy(&out.stdout).trim()) {
+        (true, "yes") => Some(true),
+        (true, "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// A systemd user unit starts when its person logs in, unless the account
+/// lingers. On a server nobody logs in to, a reboot would leave weft down
+/// until somebody does, so a reconcile run over SSH (how a server is set
+/// up; a laptop's owner logs in anyway) says how to change that. Changing
+/// it is the machine owner's call (it lets every unit of the account run
+/// with nobody logged in, and may ask for a password), so weft only says
+/// so.
+async fn say_if_gone_after_a_reboot() {
+    let over_ssh = std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty());
+    if over_ssh && lingers().await == Some(false) {
+        eprintln!("{LINGER_NOTE}");
+    }
+}
+
+const LINGER_NOTE: &str = "note: after a reboot, weft's runtime starts when you log in. On a machine nobody logs in to (a server), \
+                           run `sudo loginctl enable-linger \"$USER\"` once so it starts with the machine";
 
 async fn current_uid() -> Result<String> {
     let out = Command::new("id").arg("-u").output().await?;
@@ -2203,7 +2384,7 @@ fn is_runtime_command_line(install: &Install, command: &str) -> bool {
 /// Stop the runtime, however this machine's service manager runs it, and
 /// fail when it is still running afterwards.
 async fn stop_runtime(install: &Install) -> Result<()> {
-    match manager().await? {
+    match manager_of(install).await? {
         Manager::Systemd => {
             let name = format!("{}.service", install.service_name());
             let out = Command::new("systemctl").args(["--user", "stop", &name]).output().await.context("run systemctl")?;
@@ -2331,11 +2512,10 @@ fn look(healthy: bool, ended: Option<Duration>, waited: Duration, restarts: bool
 /// or a panic, whose last words are in the log) is not seen, and is
 /// waited on to the end.
 async fn wait_for_runtime(install: &Install, public: u16, restarts: bool) -> Result<()> {
-    let client = weft_core::net::http_client().timeout(Duration::from_secs(3)).build()?;
     let began = std::time::Instant::now();
     let mut ended: Option<Duration> = None;
     loop {
-        let healthy = client.get(format!("http://127.0.0.1:{public}/health")).send().await.is_ok_and(|r| r.status().is_success());
+        let healthy = runtime_answers(public).await;
         let why = if healthy { None } else { why_it_ended(install)? };
         if why.is_some() && ended.is_none() {
             ended = Some(began.elapsed());
@@ -2366,7 +2546,50 @@ fn did_not_start(why: &str, log: &Path, restarts: bool) -> String {
 
 // ----- the verbs ---------------------------------------------------------
 
-async fn start(install: &Install, rebuild: bool, public_url: Option<bool>) -> Result<()> {
+/// `weft daemon start` and `restart`: bring up what the last reconcile
+/// wrote, and change nothing ([`Started`], the saved ports, the unit).
+/// A runtime that answers is left alone by `start`, its workers with it;
+/// `restart` (`stop_first`) stops the runtime before, and its workers
+/// finish what they run for its next life to let go, as at any restart.
+async fn start(install: &Install, stop_first: bool) -> Result<()> {
+    let not_set_up = || {
+        format!(
+            "install '{}' is not set up for this weft: run ./setup.sh in your weft checkout. `weft daemon start` only starts what a setup wrote, and changes nothing",
+            install.id.label_value()
+        )
+    };
+    let started = Started::read(install)?.ok_or_else(|| anyhow::anyhow!(not_set_up()))?;
+    anyhow::ensure!(install.config_path().is_file(), "{}", not_set_up());
+    let saved = Ports::path(&install.dir);
+    let ports: Ports = std::fs::read_to_string(&saved)
+        .map_err(anyhow::Error::from)
+        .and_then(|raw| Ok(serde_json::from_str(&raw)?))
+        .with_context(|| format!("read the ports the last setup saved in {}; {}", saved.display(), not_set_up()))?;
+    let at = format!("http://127.0.0.1:{} (install '{}')", ports.public, install.id.label_value());
+    if stop_first {
+        stop_runtime(install).await?;
+    } else if runtime_answers(ports.public).await {
+        println!("weft is already running at {at}; nothing was changed. `weft daemon restart` restarts its runtime, and ./setup.sh applies a new weft or new settings");
+        return Ok(());
+    }
+    // Whatever an earlier start line left there is not this one's.
+    forget_why_it_ended(install)?;
+    start_as_installed(install, &started).await?;
+    let restarts = started.manager(install)? != Manager::Detached;
+    wait_for_runtime(install, ports.public, restarts).await?;
+    println!("weft is running at {at}");
+    Ok(())
+}
+
+/// Whether the runtime answers on its public port now.
+async fn runtime_answers(public: u16) -> bool {
+    let Ok(client) = weft_core::net::http_client().timeout(Duration::from_secs(3)).build() else {
+        return false;
+    };
+    client.get(format!("http://127.0.0.1:{public}/health")).send().await.is_ok_and(|r| r.status().is_success())
+}
+
+async fn reconcile(install: &Install, rebuild: bool, public_url: Option<bool>) -> Result<()> {
     let repo_root = weft_compiler::build::resolve_weft_root().map_err(|e| anyhow::anyhow!("resolve weft repo root: {e}"))?;
     std::fs::create_dir_all(&install.dir)?;
     // The install's sealing key, before anything else is touched: a
@@ -2498,12 +2721,12 @@ async fn ensure_stores(install: &Install, postgres_port: u16, object_store_port:
 /// person logs in.
 async fn prepare(install: &Install) -> Result<()> {
     let config = InstallConfig::load(&install.config_path())
-        .with_context(|| format!("install '{}' has no config to prepare from; run `weft daemon start`", install.id.label_value()))?;
+        .with_context(|| format!("install '{}' has no config to prepare from; run ./setup.sh", install.id.label_value()))?;
     let saved = Ports::path(&install.dir);
     let ports: Ports = std::fs::read_to_string(&saved)
         .map_err(anyhow::Error::from)
         .and_then(|raw| Ok(serde_json::from_str(&raw)?))
-        .with_context(|| format!("read the ports the last start saved in {}; run `weft daemon start`", saved.display()))?;
+        .with_context(|| format!("read the ports the last setup saved in {}; run ./setup.sh", saved.display()))?;
     let store_port = object_store_port_of(&config)?;
     // The shell that runs the start line is what a stop signals, and only
     // it: a prepare left running after it would bring the stores back
@@ -2520,7 +2743,7 @@ async fn prepare(install: &Install) -> Result<()> {
     let held = read_env_file(&install.secrets_path())?;
     anyhow::ensure!(
         held.get(OBJECT_STORE_ACCESS_KEY_ENV) == Some(&access) && held.get(OBJECT_STORE_SECRET_KEY_ENV) == Some(&secret),
-        "the object store runs on keys {} does not hold; run `weft daemon start` to hand them to install '{}'",
+        "the object store runs on keys {} does not hold; run ./setup.sh to hand them to install '{}'",
         install.secrets_path().display(),
         install.id.label_value()
     );
@@ -2677,7 +2900,7 @@ fn forget_command(install: &Install) -> Result<Command> {
 /// the key in the shell.
 fn forget_env(install: &Install, given: Option<&str>) -> Result<(String, String)> {
     let path = install.secrets_path();
-    let no_start_yet = || format!("run `weft daemon start` first: it gives install '{}' what {} lacks", install.id.label_value(), path.display());
+    let no_start_yet = || format!("run ./setup.sh first: it gives install '{}' what {} lacks", install.id.label_value(), path.display());
     let kept = sealing_key_in(&read_env_text(&path)?, &path)?;
     anyhow::ensure!(kept.is_some(), "{} holds no {SEALING_KEY_ENV}; {}", path.display(), no_start_yet());
     let (key, _) = sealing_key(kept.as_deref(), given, &path)?;
@@ -3153,6 +3376,36 @@ mod tests {
         assert!(plist.contains("<string>a &amp;&amp; b &lt; c &gt; d</string>"), "{plist}");
         assert!(plist.contains("<key>StandardErrorPath</key><string>/Users/x/R&amp;D &lt;1&gt;/runtime.log</string>"), "{plist}");
         assert!(!plist.contains("R&D"), "{plist}");
+    }
+
+    /// The job raises how many files the runtime may open: launchd's own
+    /// default is 256.
+    #[test]
+    fn the_launchd_job_raises_the_open_files_limit() {
+        let plist = launchd_plist("ai.weavemind.weft", "run", "/tmp/log");
+        let limit = format!("<dict><key>NumberOfFiles</key><integer>{}</integer></dict>", weft_core::install::LAUNCHD_OPEN_FILES);
+        assert!(plist.contains(&format!("<key>SoftResourceLimits</key>{limit}")), "{plist}");
+        assert!(!plist.contains("HardResourceLimits"), "the hard limit is left to the machine, so the runtime can raise itself: {plist}");
+    }
+
+    /// How a setup started the runtime is read back as written, and a
+    /// folder no setup of this weft wrote in has none.
+    #[test]
+    fn what_a_setup_started_is_read_back_for_a_later_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = Install { id: weft_core::infra::Install::default_install(), dir: dir.path().to_path_buf() };
+        assert_eq!(Started::read(&install).unwrap(), None);
+        let started = Started { manager: Manager::Detached.as_str().into(), line: "exec weft-runtime serve".into() };
+        weft_core::infra::write_whole(&install.dir, STARTED_FILE, &serde_json::to_vec_pretty(&started).unwrap(), 0o600).unwrap();
+        let read = Started::read(&install).unwrap().unwrap();
+        assert_eq!(read, started);
+        assert_eq!(read.manager(&install).unwrap(), Manager::Detached);
+        for manager in [Manager::Systemd, Manager::Launchd, Manager::Detached] {
+            let named = Started { manager: manager.as_str().into(), line: String::new() };
+            assert_eq!(named.manager(&install).unwrap(), manager);
+        }
+        let unknown = Started { manager: "upstart".into(), line: String::new() };
+        assert!(format!("{:#}", unknown.manager(&install).unwrap_err()).contains("./setup.sh"));
     }
 
     /// A service manager's failure keeps its status and what it printed on
@@ -3690,7 +3943,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let install = Install { id: weft_core::infra::Install::default_install(), dir: dir.path().to_path_buf() };
         let none = forget_env(&install, None).unwrap_err().to_string();
-        assert!(none.contains("holds no CREDENTIAL_ENCRYPTION_KEY") && none.contains("weft daemon start"), "{none}");
+        assert!(none.contains("holds no CREDENTIAL_ENCRYPTION_KEY") && none.contains("./setup.sh"), "{none}");
         assert!(!install.secrets_path().exists(), "nothing is written by it");
 
         let kept = random_sealing_key();

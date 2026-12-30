@@ -100,6 +100,20 @@ Type 'yes' to confirm:
 
 `--yes` skips the question, and is required when there is no terminal to ask.
 
+A removal has two halves: the file's bytes in the bucket, then weft's record
+of it. If the bucket refuses to delete, weft tries twice more, then keeps the
+record, marked, and `weft status` says so (`could not remove stored files
+from the bucket`). Weft tries those again by itself only when something needs
+it: you remove that file or its space again, another expired file is removed,
+or an upload is short of room. If you want them tried now:
+
+```bash
+weft files retry-removals
+```
+
+It tries each one once and says how many went and how many are left, with the
+bucket's own words for the first that was refused again.
+
 ## Links
 
 A node hands out a link when somebody outside the install has to open a file:

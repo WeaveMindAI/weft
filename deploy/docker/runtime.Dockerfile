@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.6
 # The weft runtime image: the one binary every install runs
 # (`weft-runtime`), every role in it, plus the agent beside every infra
-# unit (`weft-runtime unit-agent`). Built by `weft daemon start` for a
+# unit (`weft-runtime unit-agent`). Built by `./setup.sh` for a
 # local install (where it runs the unit agents) and by the release
 # workflow for a cloud one (where it runs the machine, the serverless
 # roles and the agents).
@@ -49,7 +49,7 @@ COPY crates ./crates
 # SYNC: WEFT_TARGET_CACHE, weft-cargo-target-runtime- <-> crates/weft-cli/src/images.rs (TARGET_CACHE_ARG, RUNTIME_CACHE_MOUNT_ID_PREFIX)
 # SYNC: the sweep's path <-> crates/weft-compiler/src/hash.rs (CACHE_GC_SCRIPT_PATH)
 ARG WEFT_TARGET_CACHE
-RUN test -n "$WEFT_TARGET_CACHE" || { echo "WEFT_TARGET_CACHE is not set: build this image through weft (weft daemon start, weft build-images)" >&2; exit 1; }
+RUN test -n "$WEFT_TARGET_CACHE" || { echo "WEFT_TARGET_CACHE is not set: build this image through weft (./setup.sh, weft build-images)" >&2; exit 1; }
 RUN --mount=type=cache,id=weft-cargo-registry,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,id=weft-cargo-target-runtime-${WEFT_TARGET_CACHE},target=/build/target,sharing=locked \
     cargo build --release -p weft-runtime --bin weft-runtime --message-format=json-render-diagnostics > /tmp/cargo-messages.json \

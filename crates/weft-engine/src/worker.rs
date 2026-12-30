@@ -42,7 +42,7 @@ use anyhow::{Context as _, Result};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use axum::{Json, Router};
 
 use weft_core::cancellation::CancellationFlag;
@@ -1231,12 +1231,10 @@ async fn fire_handler(State(state): State<ServerState>, headers: HeaderMap, Json
         .expect("a fire's answer builds")
 }
 
-/// Up, and how many runs it drives: what tells a platform that stops idle
-/// workers itself (a local install) that one with no call open is still at
-/// work.
-// SYNC: the health answer <-> crates/weft-platform-local/src/runner.rs (driving)
-async fn healthz(State(state): State<ServerState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "driving": state.worker.cancels.count() }))
+/// How many runs `worker` drives, and whether it is stopping: what weft
+/// hears when it asks a local worker how it is (`crate::ask_port`).
+fn at_work(worker: &Worker) -> (u64, bool) {
+    (worker.cancels.count() as u64, worker.stopping.is_cancelled())
 }
 
 // SYNC: the run call <-> weft_core::door_fire::RunDelivery, crates/weft-dispatcher/src/delivery.rs (run_on_worker)
@@ -1268,6 +1266,9 @@ pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config
     // The port first: a worker that cannot have it ends here, before it
     // takes anything on.
     let listener = crate::listen::bind(config.port).await?;
+    // A local project's front takes the project's own port once weft
+    // says so (`crate::front_port`).
+    let front_address = crate::front_port::FrontPort::address_from_env()?;
     let budget = crate::busy::Budget::of_cgroup();
     tracing::info!(target: "weft_engine::worker", ?budget, "this worker's memory budget");
     let memory = Arc::new(crate::busy::MemoryGuard::default());
@@ -1302,7 +1303,6 @@ pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config
     let own = Router::new()
         .route("/_weft/run/{run_id}", post(run_handler))
         .route("/_weft/fire", post(fire_handler))
-        .route("/_weft/healthz", get(healthz))
         .with_state(ServerState { worker: worker.clone(), weft_credential: WeftCredential::of(&config.secret) });
     let app = own.merge(crate::caller_conn::connection_router(crate::caller_conn::ConnServerState {
         door,
@@ -1325,12 +1325,17 @@ pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config
     stop_on_signal(&worker);
     keep_ahead_of_line_cut(&worker);
     let stopping = worker.stopping.clone();
-    crate::caller_conn::serve(
-        app.layer(axum::middleware::map_response(mark_worker_answer)),
-        listener,
-        async move { stopping.cancelled().await },
-    )
-    .await?;
+    let app = app.layer(axum::middleware::map_response(mark_worker_answer));
+    let front = front_address.map(|addr| crate::front_port::FrontPort::at(addr, app.clone(), worker.stopping.clone()));
+    // Open until this function returns: while the worker winds down, weft
+    // still hears that it is finishing its runs.
+    let answering = worker.clone();
+    let asked = crate::ask_port::Asked::new(Box::new(move || at_work(&answering)), front.clone());
+    let _asked = crate::ask_port::AskPort::open_from_env(&worker.clients.io, asked).await?;
+    crate::caller_conn::serve(app, listener, async move { stopping.cancelled().await }).await?;
+    if let Some(front) = &front {
+        front.drained().await;
+    }
     wind_down(&worker).await;
     Ok(())
 }
@@ -1397,10 +1402,12 @@ async fn overdue_after_grace(overdue: &tokio_util::sync::CancellationToken) {
 }
 
 /// Stop the worker once the platform says to. A run that cannot be
-/// suspended carries on until the platform ends the process.
+/// suspended carries on until the platform ends the process. Heard on the
+/// io thread, so a node that holds every other one does not keep the worker
+/// from being told.
 fn stop_on_signal(worker: &Worker) {
     let worker = worker.clone();
-    tokio::spawn(async move {
+    worker.clients.io.clone().spawn(async move {
         shutdown_signal().await;
         tracing::info!(target: "weft_engine::worker", "told to stop: every run that can be suspended is handed back once its running nodes end; the others carry on until the process goes");
         worker.stopping.cancel();
@@ -2284,6 +2291,39 @@ mod tests {
         assert_eq!(woken.last().unwrap().vouch_until, None, "a run that moves: one lease length at a time again");
         assert!(!woken.last().unwrap().shortens, "which rings nothing: only a stop does");
         drop((waiting, quiet));
+    }
+
+    /// Weft hears how many runs a worker drives and that it was told to
+    /// stop, which is what keeps one finishing its runs from being taken
+    /// for idle. The word to stop is heard while nodes hold every thread
+    /// they run on.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_worker_told_to_stop_says_it_is_finishing_its_runs() {
+        let mut worker = worker_firing(|_, _| {}).0;
+        worker.clients.io = crate::context::io_runtime().unwrap();
+        let _run = worker.cancels.claim(uuid::Uuid::from_u128(1)).expect("a fresh run");
+        assert_eq!(at_work(&worker), (1, false));
+
+        // This test's one thread is the one the nodes run on: held from
+        // here to the end.
+        stop_on_signal(&worker);
+        let me = std::process::id().to_string();
+        let listening = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let caught = status.lines().find_map(|line| line.strip_prefix("SigCgt:")).unwrap().trim().to_string();
+            u64::from_str_radix(&caught, 16).unwrap() & (1 << (libc::SIGTERM - 1)) != 0
+        };
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let since = std::time::Instant::now();
+            while !what() {
+                assert!(since.elapsed() < std::time::Duration::from_secs(20), "the word to stop waited for the held thread");
+                std::thread::yield_now();
+            }
+        };
+        wait_for(&listening);
+        assert!(std::process::Command::new("kill").args(["-TERM", &me]).status().unwrap().success());
+        wait_for(&|| at_work(&worker) == (1, true));
     }
 
     /// A worker told to stop while its only run waits vouches for nothing

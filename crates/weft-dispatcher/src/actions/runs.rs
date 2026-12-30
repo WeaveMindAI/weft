@@ -34,6 +34,28 @@ fn refused(refusal: &Refusal) -> Refused {
     crate::api::project::refusal_error(refusal)
 }
 
+/// The gate a seed named by id passes: any settled run of the project
+/// (one a trigger started, one that failed, one of any version). The
+/// start and `weft run --check --seed=<run>` both ask it.
+fn seed_named(run_id: RunId, settled: &std::collections::HashSet<RunId>) -> Result<RunId, Refused> {
+    if settled.contains(&run_id) {
+        return Ok(run_id);
+    }
+    Err((
+        StatusCode::CONFLICT,
+        format!("run {run_id} is not a settled run of this project (it is still going, or it is not this project's): `weft stop {run_id}` or wait, then run again"),
+    ))
+}
+
+/// The run a `--seed=<reference>` of `project` names, held to the gate
+/// its start holds it to ([`seed_named`]), with nothing started.
+pub async fn seed(state: &DispatcherState, actor: &Actor, project: uuid::Uuid, reference: &str) -> Result<weft_core::program::ResolvedRun, Refused> {
+    actor.may_act_on(state, project).await?;
+    let named = super::run_admin::resolve(state, actor, reference).await?;
+    let run_id = seed_named(named.run_id, &settled_run_ids(state, project).await?)?;
+    Ok(weft_core::program::ResolvedRun { run_id })
+}
+
 /// Every settled run of a project: ended, or parked on a wait. Asked
 /// once per project, never per run.
 async fn settled_run_ids(
@@ -286,15 +308,7 @@ pub(crate) async fn run(
     let seed_run: Option<RunId> = match (body.seed, body.seed_run) {
         // Any settled run of the project: one a trigger started, one that
         // failed, one of any version.
-        (_, Some(run_id)) => {
-            if !settled_run_ids(state, id).await?.contains(&run_id) {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!("run {run_id} is not a settled run of this project (it is still going, or it is not this project's): `weft stop {run_id}` or wait, then run again"),
-                ));
-            }
-            Some(run_id)
-        }
+        (_, Some(run_id)) => Some(seed_named(run_id, &settled_run_ids(state, id).await?)?),
         (true, None) => {
             let versions = state.versions.versions(id).await.map_err(|e| internal("versions", e))?;
             let runs = state.versions.runs(id).await.map_err(|e| internal("runs", e))?;
@@ -736,7 +750,7 @@ async fn started_before(
     };
     if let Some(copy) = copy {
         if copy.head.head_run != Some(run_id) {
-            let short = &run_id.to_string()[..8];
+            let short = weft_core::run_id::short(run_id);
             started.warnings.push(format!(
                 "this run was started by this same request before, and its first answer was lost; head is not on it \
                  now, because it moved on since or because the first start stopped before moving it. `weft branch \
@@ -751,7 +765,7 @@ async fn started_before(
 /// What a run's first answer says when head was not moved to it: why that
 /// happens, and the way through.
 fn head_not_moved(version: &str, run_id: RunId) -> String {
-    let short = &run_id.to_string()[..8];
+    let short = weft_core::run_id::short(run_id);
     format!(
         "this run started and is recorded under version {version} (`weft tree` shows it), but head \
          could not be moved to it: head changed under this call, which happens when the run head pointed \
@@ -982,5 +996,23 @@ mod stand_in_caller_tests {
             .expect_err("the gate's header typed by hand");
         assert!(why.contains("`X-Api-Key`") && why.contains("Call the route for real"), "{why}");
         assert_eq!(refuse_typed_credential(&request, &[], "me.door"), Ok(()), "no gate reads it");
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+
+    /// A seed named by id is a settled run of the project or it is
+    /// refused, for the check as for the start: a run still going and a
+    /// run of another project are both outside the settled set.
+    #[test]
+    fn a_named_seed_must_be_a_settled_run_of_the_project() {
+        let (settled, other) = (RunId::from_u128(1), RunId::from_u128(2));
+        let runs = std::collections::HashSet::from([settled]);
+        assert_eq!(seed_named(settled, &runs), Ok(settled));
+        let (status, why) = seed_named(other, &runs).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(why.contains("not a settled run of this project") && why.contains(&other.to_string()), "{why}");
     }
 }

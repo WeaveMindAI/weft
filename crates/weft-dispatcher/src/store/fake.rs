@@ -555,17 +555,18 @@ impl RunStore for FakeStore {
         Ok(run_ids.iter().filter_map(|run_id| Self::summary(&g, *run_id).map(|s| (*run_id, s))).collect())
     }
 
-    async fn run_ids_with_prefix(&self, tenant: &str, prefix: &str) -> anyhow::Result<Vec<RunId>> {
+    async fn runs_named(&self, tenant: &str, reference: &weft_core::run_id::RunRef, shown: usize) -> anyhow::Result<super::RunsNamed> {
         let g = self.inner.lock().unwrap();
-        let mut out: Vec<RunId> = g
+        let mut found: Vec<(RunId, u64)> = g
             .runs
             .iter()
-            .filter(|(c, row)| row.tenant_id == tenant && row.kind == "project" && c.to_string().starts_with(prefix))
-            .map(|(c, _)| *c)
+            .filter(|(c, row)| row.tenant_id == tenant && row.kind == "project" && reference.names(**c))
+            .map(|(c, row)| (*c, row.started_at))
             .collect();
-        out.sort();
-        out.truncate(2);
-        Ok(out)
+        found.sort_by_key(|a| std::cmp::Reverse((a.1, a.0)));
+        let total = (found.len() as u64).min(super::RUNS_NAMED_COUNTED + 1);
+        found.truncate(shown);
+        Ok(super::RunsNamed { total, newest: found })
     }
 
     async fn going_run_ids_for_project(
