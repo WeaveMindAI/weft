@@ -3,6 +3,12 @@
 A value on a wire is capped at 100 KB. Anything bigger goes into storage, and
 what travels the wire is a small marker saying where it is.
 
+If what your node makes is a text, a list or an object that is only sometimes
+big, you do not need storage for it. Emit it as it is, and a program that wants
+all of it [declares the output
+`File`](../language/types.md#getting-a-big-output-whole). Use storage for real
+files (an image, a PDF, a download), and for something that grows.
+
 ```rust
 let storage = ctx.storage(StorageScope::Run);
 let stored = storage.put(bytes, "image/png", "chart.png", None).await?;

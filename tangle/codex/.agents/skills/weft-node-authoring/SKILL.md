@@ -17,7 +17,7 @@ Three terms hold across the file:
 
 A node is missing only after the catalog says so: `weft describe-nodes --list` for the whole vocabulary, then `weft describe-nodes --node <Type> --compact` on anything close. If the catalog already holds a node that does the job, you go straight to the weft code. Otherwise:
 
-1. **Design [the contract].** The node-smith implements it and never invents it. One job per node, and the permissions it needs are fixed by that job: when the permission would depend on WHICH input arrives (a post that needs one scope for a person and another for a company page), that is two nodes, each declaring its own `requiresScopes`, never one node with the rule in prose. Every value a node emits on a port is at most 100 KB (the wire limit, see the manual's "The wire limit"); a contract whose output could be bigger (page text, a long listing, a file's bytes) says how the node bounds it, or hands the bytes to storage and emits the file value.
+1. **Design [the contract].** The node-smith implements it and never invents it. One job per node, and the permissions it needs are fixed by that job: when the permission would depend on WHICH input arrives (a post that needs one scope for a person and another for a company page), that is two nodes, each declaring its own `requiresScopes`, never one node with the rule in prose. For every output that can grow past the 100 KB a wire carries, the contract says what a value too big for it means: cut to its start (the default), its end kept, a page at a time, or never cut (the manual's "The wire limit").
 2. **Dispatch one node-smith per package.** [the brief] is [the contract] plus the project context the node-smith cannot see (what [stage] this node feeds, what the upstream types are). Nodes that share a package (one service's access node and the nodes that use it, `nodes/linkedin/`) go to ONE node-smith with every contract in the brief, because two smiths writing into one package trip over each other's half-written files and one of them ends up creating a `package.toml` over the other's folder. Packages that share nothing go out in parallel, one node-smith each; nodes that depend on each other's types go out in sequence.
 3. **Run [the review]** on [the report] against the checklist below. A report that fails goes back as a redispatch whose brief carries the previous attempt's folder, the specific finding (never "do better"), and what to keep. You never fix the node-smith's node yourself unless the fix is one line and obvious, because the next dispatch needs to know the pattern anyway. If you catch yourself editing the node-smith's `mod.rs` or `tests.rs`, stop and write: "Wait. Redispatch." Then write the finding into the brief.
 4. **Wire it.** With the node green and in the catalog, read its `metadata.json` once more as delivered, and write the weft code.
@@ -53,7 +53,7 @@ You never trust a report you can re-verify for the cost of one command. If you c
 - **stale versions**: an API or dependency version taken from memory or an old example instead of the service's current docs, or one the service no longer serves; the rule is under deps.toml.
 - **empty rig**: `tests()` returns an empty vec, or `tests.rs` does not exist, and [the report] did not say so. An access node is the one exception: its body is the `access_node!` macro, there is nothing of the smith's to test, and it ships with no `tests.rs` at all.
 - **flaky-dismissed**: an intermittently failing test waved off as flaky instead of chased to its race. A race in the node is the node's bug; a test made tolerant of it (a retry, a sleep, a longer timeout) fails [the review] on both counts.
-- **an output with no bound**: a port whose value grows with what the service answers or what the node is given (a list of results, a page of text, a response body, a transcript) and nothing that keeps it under the 100 KB wire limit: no cap input or `LIMIT`, no paging, no stored file in its place. [the report] names each such port and its bound, and a `fake` test emits the largest value the bound allows; a port missing from that list is the finding. The rule is under The wire limit.
+- **a growing output nobody thought about**: a port whose value grows with what the service answers (a list of results, a page of text, a response body, a transcript), and [the report] does not say what happens past 100 KB. The usual miss is a page of a list whose next page starts after what was cut, so nobody ever sees it: that one pages with `ctx.wire_page` or declares `"trim": "never"`. The rule is under The wire limit.
 - **body smells**: `.ok()` discarding an error, a default value standing in for a missing input, a retry loop, orchestration inside the node, a database client or a process opened fresh on every run where `ctx.pool` would hold one, a hand `tokio::select!` on the cancel flag, a Rust copy of a rule the metadata states, a blank filter on an optional text, heavy work (a big parse, image or audio work, compression, hashing a large file) done inline instead of in `tokio::task::spawn_blocking`.
 - **an infra output left unbaked**: an infra node's output that holds as long as the infra does (an address, a connection, a handle) with no `"baked": true`, so every run that reads it runs the node to make it again.
 - **a dead end in an image**: a state an infra container can sit in (a dead pairing, a lost credential, a revoked session) with no button on its display that leaves it, so the user's only way out is restarting or terminating the infra. Every such state gets an action, offered in every state; the rule is under Infra node.
@@ -62,7 +62,7 @@ You never trust a report you can re-verify for the cost of one command. If you c
 
 ## The manual
 
-A node does one thing: calls an API, transcribes audio, writes a row. It never orchestrates: looping, retrying, branching and waiting for a person are the graph's job. It never does plumbing (transport, credentials,
+A node does one thing: calls an API, transcribes audio, writes a row. It never orchestrates: looping, branching and waiting for a person are the graph's job, and trying again is `_retry`, written by the program. It never does plumbing (transport, credentials,
 acknowledgement protocols, subscriptions, retry bookkeeping are the
 language's).
 
@@ -218,7 +218,7 @@ any other word fails to load. `json` also fits a `JsonDict` input
 (`"step": 1`) takes whole numbers only: the compiler checks a written value
 and the runtime a wired one, so your body can cast it to an integer. A `datetime`
 is checked the same way, so read it as `ctx.inputs.get::<chrono::DateTime<chrono::Utc>>("at")?`.
-Output entry: `name`, `type`, `description` (an output has no `required`), `narrowable`, and on an infra node `baked` (see Infra node). If only the program knows an output's shape (a model's JSON answer, a request's body, a query's rows), type it broadly and set `"narrowable": true` (any type that fits inside `type`), or a type string (anything that fits inside that type, which may be wider than `type`): the program then declares what it holds (`-> (response: Verdict)`), and each value is checked against that at run time. Without it, a program can only restate the output's own type.
+Output entry: `name`, `type`, `description` (an output has no `required`), `narrowable`, `trim` (`"keepEnd"` or `"never"`, see The wire limit), and on an infra node `baked` (see Infra node). If only the program knows an output's shape (a model's JSON answer, a request's body, a query's rows), type it broadly and set `"narrowable": true` (any type that fits inside `type`), or a type string (anything that fits inside that type, which may be wider than `type`): the program then declares what it holds (`-> (response: Verdict)`), and each value is checked against that at run time. Without it, a program can only restate the output's own type.
 
 A `validate` rule's `when` is a closed set of conditions, combined with
 `all`, `any` and `not`: the input and config checks (`input_satisfied`,
@@ -515,7 +515,9 @@ this run too. Tag first, then stop: a stop only reaches runs that put the
 tag on before this one did, so when two runs race, the later one survives.
 Both calls are safe to repeat when the body runs again after a pause (a
 repeated tag keeps its place in the order, a repeated stop finds its targets
-already ended), so neither needs `state.once`. Pass any non-empty string
+already ended), so neither needs `state.once` for that. Under
+`_retry`, though, a stop ends the tries: put it in `state.once` if a call after
+it can fail. Pass any non-empty string
 as a tag, a chat id or an email included: the ctx keeps a valid tag
 (`[A-Za-z0-9_-]{1,64}`) as it is and turns anything else into one (other
 characters become `_`, plus a short fingerprint of the original), the same
@@ -540,7 +542,8 @@ and end in one call:
 | `ctx.values().instance(id).set(node, field, value).clear(node, field).apply()` | `Vec<String>`, the instance's triggers set up again; each value is checked against its node first, all or none |
 | `ctx.values().instance(id).forget()` | `Vec<String>`, as `apply()` |
 | `ctx.connections().instance(id).list()` / `.forget()` | `Vec<GrantSummary>` / `u64` forgotten |
-| `ctx.costs().instance(id).service(s).node(n).paid_by(p).since(unix).list()` | `Vec<CostRecord>`: `{ run, instance, node, service, model, amount_usd: Option<f64>, paid_by, at_unix }` |
+| `ctx.costs().instance(id).service(s).node(n).paid_by(p).since(unix).list(limit)` | a page of 1 to 200 records, newest run first: `{ run, instance, node, service, model, amount_usd: Option<f64>, paid_by, at_unix }`, with `next` for the page after it (`.after(mark)`) and, on the first page only, `totals` over every matching record |
+| `ctx.picks().list()` / `.set(..)` / `.set_service(service, connection)`, then `.apply()` | the connections picked on this install, `nodes` by node and `services` for the whole project's |
 | `ctx.runs().instance(id).status(s).older_than(d).clean(running, stop_self)` | what was cleaned |
 | `ctx.tokens().mint_for_instance(id, expires_in)` / `.instance(id).revoke()` | `MintedInstanceToken { id, token, expires_at_unix }` / `()` |
 
@@ -567,13 +570,28 @@ code and any one run:
 | `ctx.project(id).code()`, or `ctx.code()` on its own project | a working copy's code: `.state()` (the working copy and its files, `path -> sha256`), `.file(path)`, `.read_text(path)`, `.write_text(path, text)`, `.remove(path)`, `.edit().text(..).stored(..).blob(path, hash)?.remove(..).expecting(hash).apply()` (every file lands or none does; `.blob` puts a file the owner already holds, by the sha256 `.state()` gave, with nothing downloaded, so copying another project's files, such as its `nodes/base_catalog/`, is one `.state()` and one `.apply()`; a hash that is no sha256 fails `.blob`, one the install does not hold refuses the write), `.checkpoint(label)`, `.switch_to(version)` / `.switch_to_run(run)` (what `weft branch` does, but `.switch_to` takes a full version id, never a label or a prefix; `.tree()` on the project gives a label's id), `.build().start(&mut state)`, and `.run()` with a setter named after most `weft run` flags (`.example`, `.from`, `.emit`, `.target`, `.before`, `.group`, `.feed`, `.fire`, `.instance(id)?` (it checks the id's form), `.seed`, `.seed_run`, `.seed_until`, `.seed_before`, `.durable`, `.fast`, `.keep_for`, `.referenced`, `.root`; none for `--check`, `--save`, `--clear`, `--hold-secs` or `--detach`, and `.start(&mut state)` returns once the run has started; `.example(name)` is the example name `weft run` takes), then `.start(&mut state)`, which builds and starts the run. If you name no working copy with `.working_copy(id)`, it acts on the project's most recently changed folder: on a local install the files are written into that folder, and on a cloud install they reach it with the person's next `weft` command; a project with no folder uses the copy programs write into. `ctx.project(id).forget_working_copy(copy)` is `weft forget-copy`: the copy's files become a version (`saved`) and the copy is removed |
 | `ctx.run_by_id(run)` | one run of any of the owner's projects: `.stop()`, `.wake(node)`, `.logs(n)`, `.events()...read()`, `.outputs(focus)`, `.detail()`, `.node_state(node)`, `.delete()` |
 
-On its own project a program cannot start a run (every run would start the
-next, with nothing to end the chain; reach the part you want with a trigger
-instead), resync it (the resync waits for the runs on the old version to
+On its own project a program cannot start a run directly (send an event to one
+of its triggers instead, below), resync it (the resync waits for the runs on the old version to
 end, this run among them, so it would wait on itself) or remove it (the
 removal cancels every run of it, this one included, before it finishes).
 Each refusal says why. A run's refusal comes before anything is recorded as a version or built. From another project, or with `weft run`, `weft
 resync` and `weft rm`, all three work.
+
+**To start another part of the same program**, now or later, send an event to
+one of its triggers:
+
+```rust
+ctx.trigger("followUp").send(json!({ "chatId": chat })).await?;
+ctx.trigger("followUp").send_at(tomorrow, format!("chat-{chat}"), json!({ "chatId": chat })).await?;
+let was_waiting: bool = ctx.trigger("followUp").cancel(format!("chat-{chat}")).await?;
+```
+
+The payload is held to what that trigger fires with; for a `Cron`, send `None`.
+A dated event waits under its key, and the same key replaces it. A route or a
+socket cannot be sent to. In a body that also waits, the send goes in
+`state.once`, or the body sends it again each time it runs again from its top.
+`SendToTrigger`, `CancelSend` and `ProgramEvent` in the catalog already wrap
+these.
 
 ## The special shapes
 
@@ -624,7 +642,7 @@ each value sits in the token answer (`tokenPath`, `refreshTokenPath`,
 `200` shows (`errorPath`, `okPath`), and `{{`/`}}` writes a literal brace in a
 template. A token that renews must say where its expiry is, or declare
 `neverExpires`; connecting refuses it otherwise. A provider's signed pushes
-are checked by a `verify` block in the topic's `webhook`.
+are checked by a `verify` block in the topic's `webhook`, with a real signed request beside it in `verifyExamples`, which `weft test-node` checks.
 For every key and its rules, go and read
 https://weavemindai.github.io/weft/connections/declaring-a-service.html and
 https://weavemindai.github.io/weft/connections/verifying-requests.html, and
@@ -1088,23 +1106,37 @@ description says that too.
 A trigger's display is NOT yours to write: the signal KIND serves it, inside
 weft. "The display" below says what that means for you.
 
-**The wire limit**: a value emitted on a port is at most 100 KB, checked on
-every emission (and on every yielded item of a stream), and a bigger one
-fails the node right there: `port 'results' of 'search' carries 107 KB, and a wire carries at most 100 KB. Return less: one page of it with where the next one starts, or a part that says it was cut. Or store the data and send the stored file instead, whose value weighs a few hundred bytes whatever the file holds`. Nothing downstream can trim
-it, because the check is on what YOU emit, so you decide the bound when you
-write the node, one of three ways. Page it: a start in, where the next page
-starts and whether there is more out (`GoogleSheetsRead` takes `offset` and
-`maxRows` and gives `nextOffset` and `hasMore`). Cap it: a size setting with
-a default and an output saying it cut (`FetchPage`'s `maxChars`, 50,000 by
-default, with `truncated`). Or store it, for anything that is bytes rather
-than a value: `ctx.storage(scope).put(..)` and emit the file value, which
-weighs a few hundred bytes whatever the file does. For the cap,
-`weft::storage::cap_text(text, max_chars)` cuts to that many characters and
-further to the wire limit, and tells you whether it cut;
-`weft::storage::wire_weight(&value)` measures a value the way the check
-does, and `cut_to_weight(text, budget)` cuts a text to a weight. A node whose
-output CAN exceed the limit on a bad day (a long article, a big listing) and
-does none of these is a node that fails on that day.
+**The wire limit**: a wire carries at most 100 KB, counted as JSON, and weft
+deals with a bigger value for you. A text or a list is cut to its start and the
+run's log says so; an object, a list whose first item alone is too big, and an
+item of a stream fail the call; an output the program declared `File` is stored
+whole, with your node emitting the same value as always. An output nothing reads
+never fails the node. So you do not measure anything. You decide what a cut
+means for each output that can grow, and say it in `metadata.json`:
+
+- The start is the useful part (a page of text): nothing to write.
+- The end is (a log): `"trim": "keepEnd"`.
+- A cut would lose something nobody can ask for again: `"trim": "never"`. The
+  usual case is a page of a list whose next page starts after what was cut.
+
+When the node has a size setting, a page or a `truncated` output of its own, ask
+the ctx, which also knows when the program declared the output `File` and the
+limit is off:
+
+| You want | Call |
+|---|---|
+| a text cut to `max` characters, and whether less than all of it goes on | `ctx.cap_text("markdown", text, max)` |
+| the page of a list that fits, at most `max` items (1 or more) from `offset`: the range to send, or `Err(index)` when that item alone is too big | `ctx.wire_page("rows", &items, offset, max)` |
+| whether a value is too big for that output, and what it weighs | `ctx.over_wire("rows", &value)` |
+| whether the program declared the output `File` | `ctx.stores_whole("text")` |
+| whether anything reads the output | `ctx.is_output_read("rows")` |
+
+A value that could fill the worker's memory is written as it is read: when
+`ctx.stores_whole("text")` says yes, `ctx.storage(StorageScope::Run).put_stream(..)`,
+then `NodeOutput::new().set_stored("text", file)`; when nothing reads the output,
+stop holding it and call `.leave_out("rows", bytes)` with what it weighed. Bytes
+that are no value at all (a picture, an archive) go to
+`ctx.storage(scope).put(..)` and you emit the file.
 
 Every `put` makes a new stored file. A value that grows with use (a
 conversation, a log, a document the node keeps adding to) passes 100 KB one
@@ -1119,8 +1151,37 @@ keeps its key, so every reference already handed out reads the new content,
 and every edit is recorded on the run as a readable diff the graph shows
 under "Files edited". `ctx.storage(scope).replace(&file, bytes)` overwrites
 whatever is there without reading it. A one-shot answer (a reply, a fetched
-page, a query's rows) stays a value, since it does not grow through use, but
-it is still paged or capped as above.
+page, a query's rows) is still a value, since it does not grow through use.
+
+**A call that may fail for a moment**: the program writes `_retry: 3` on your
+node and weft runs your whole body again, so you write no retry and no sleep.
+Three things are yours:
+
+- Emit after the call that can fail. A body that already sent on an output, used
+  a bus or took a stream item is never run again.
+- Errors from a client made by `ctx` already say whether they may pass. For a
+  library of your own, say it. When the service did nothing:
+  `Err(weft::error::temporary("why"))`. When it also said how long to wait:
+  `Err(weft::retry::Temporary::nothing_done().after(wait).failure("why"))`. When
+  you cannot know whether it was done: `Temporary::maybe_done().failure("why")`,
+  which is tried again only with `features.safeToRepeat`.
+- weft does not run a body again when a try did something outside that would
+  happen twice, a `POST` included. If your whole body is safe to repeat, set
+  `features.safeToRepeat`. If one step is not, put that step in `state.once`: the
+  next try finds its result and carries on after it. A library that reaches
+  outside where weft cannot see needs `features.declaresOutsideWork` and
+  `ctx.done_outside(..)`.
+
+For the full table of what counts, go and read
+https://weavemindai.github.io/weft/nodes/values-and-emission.html#failures-that-may-pass.
+
+**A private address** (this machine, `10.x`, `192.168.x`) is refused on every call
+made through `ctx`, unless the program's author wrote it in the program, listed
+it or typed it into their own connection, or it is the program's own infra. A
+cloud's metadata address is always refused. A library that opens its own socket skips
+that check, so give it the addresses a connection already checked
+(`conn.addresses`) or open the socket with `weft::net::tls_connect` /
+`conn.tls_connect`, never the host name on its own.
 
 **A file input**: the value on an `Image` / `Audio` / `Video` / `Blob` port
 is the stored-file marker (`__weft_image__`, `__weft_video__`,
@@ -1472,10 +1533,26 @@ check it builds and starts is fine too.
      if no route on that path has a query. As soon as one does, an
      unmatched query fails the test, and the message lists the queries
      declared on that path.
-  A route gives the same answer to every call that reaches it. You can
-  declare each route only once (a second `respond` on the same route
-  panics), so if the node calls one path several times and needs a
-  different answer each time, tell the calls apart by their query:
+  A route gives the same answer to every call that reaches it. When the
+  answer changes call after call (a job polled until it is done, a 429 and
+  then a 200), give them in order; when it depends on what was sent, match on
+  the body or the host:
+
+  ```rust
+  use weft::{Answer, Route};
+  rig.respond_in_order(
+      Route::new("GET", "/v1/jobs/7"),
+      [Answer::json(json!({ "state": "running" })), Answer::json(json!({ "state": "done" }))],
+  );
+  rig.respond_to(
+      Route::new("POST", "/v1/chat").when_body(json!({ "model": "small" })),
+      Answer::json(json!({ "text": "hi" })),
+  );
+  ```
+
+  `Answer` also has `status(code, body)`, `raw(..)`, `redirect(code, location)`
+  and `connection_failure()`. Calls of one path that differ by their query are
+  told apart by it:
 
   ```rust
   rig.respond("GET", "/items?page=1", json!({ "items": [1, 2], "next": 2 }));
@@ -1491,10 +1568,18 @@ check it builds and starts is fine too.
   // because no route on `/status` has a query.
   ```
 
-  The one place a repeated call gets a different answer each
-  time is the node's own infrastructure (`answer_endpoint` below),
-  whose answers are a queue. To check order, `rig.requests()` lists every
+  The answers of the node's own infrastructure (`answer_endpoint` below) are
+  always in order. To check order, `rig.requests()` lists every
   request in the order the node sent it, matched or not.
+- What a program does around the node: `rig.unread_output(port)` for an output
+  nothing reads, `rig.output_type(port, ty)` with `File` to have it stored whole
+  (then `rig.stored_bytes(key)`), `rig.with_retry()` before the run, after which
+  `outcome.result.unwrap_err().temporary()` is `Some` for a failure that may pass
+  and `rig.would_repeat()` is `None` when nothing would be done twice.
+- Private addresses are refused in a test as in a run.
+  `rig.allow_private_host("localhost:11434")` opens one, and
+  `rig.visitor_connection(service)` is a connection a visitor typed, whose
+  private address must be refused.
 - What the node sent: `rig.requests()` is a list of `SentRequest`, with
   `method`, `path`, `query`, `body_text`, `body`, `body_streamed` and
   `headers`, and `.header(name)` reads one header whatever its case.

@@ -228,6 +228,7 @@ async fn worker_writes_unrecorded(pool: &Pool, project: Uuid, then: impl FnOnce(
         }],
         programs: Vec::new(),
         events_version: weft_journal::stored::STORED_EVENTS.version(),
+        weighed: Vec::new(),
     };
     let batch = Batch { head, rows: rows.iter().map(Vec::as_slice).collect() };
     let answers = weft_journal_store::record::record_batch(&pool.get().await.unwrap(), "w1", TENANT, "w1:0", &batch, &weft_access_store::seal_json)

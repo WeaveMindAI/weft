@@ -10,20 +10,25 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use weft::storage::{StorageScope, StoredFile};
 use weft::{FakeRig, Node, NodeManifest, NodeMetadata, NodeTest, RunContext, WeftError, WeftResult, WeftType};
 
 use tokio_postgres::config::Host;
 use tokio_postgres::types::{Kind, Type};
 
 use super::super::postgres::{
-    carry, controls_transaction, dial_config, dialed_at, leaves_a_transaction_open, moment_from_bytes, numeric_from_bytes,
-    only_outside_a_transaction, opens_transaction, params_of, placeholders, plan, plan_files, quote_ident, readable, single, spell_parameters, vector_from_bytes, Carry, Commits, Plan, Scalar,
+    self, carry, controls_transaction, dial_config, dialed_at, leaves_a_transaction_open, moment_from_bytes, numeric_from_bytes,
+    only_outside_a_transaction, opens_transaction, params_of, placeholders, plan, plan_files, quote_ident, readable, single, spell_parameters, store_rows_given, vector_from_bytes, Carry, Commits, NoRow, Plan, Scalar,
     Statement, WrittenBy,
 };
 use super::{answer, emit, PostgresExecuteQueryNode};
 
 pub fn tests() -> Vec<NodeTest> {
     vec![
+        NodeTest::fake("rows_nothing_reads_never_fail_the_node", rows_nothing_reads),
+        NodeTest::fake("a_first_row_too_heavy_is_said", heavy_first_row),
+        NodeTest::fake("rows_declared_file_are_stored_as_they_arrive", rows_stored),
+        NodeTest::fake("rows_that_cannot_be_stored_store_nothing", rows_not_stored),
         NodeTest::basic("params_map_every_json_shape", params_map),
         NodeTest::basic("a_json_list_binds_as_jsonb_or_as_its_text_by_the_placeholder", json_params),
         NodeTest::basic("only_the_columns_a_node_reads_are_carried", carried_types),
@@ -991,21 +996,28 @@ fn pattern_agrees() -> WeftResult<()> {
     Ok(())
 }
 
+/// What reading `rows` off the server one at a time leaves.
+fn of(rows: Vec<Value>) -> postgres::Answered {
+    let mut answered = postgres::Answered::default();
+    rows.into_iter().for_each(|row| answered.take(row));
+    answered
+}
+
 fn answers() -> WeftResult<()> {
     let ada = json!({ "id": "1", "name": "ada" });
     let bo = json!({ "id": "2", "name": "bo" });
 
-    let none = answer(Vec::new(), false).outputs;
+    let none = answer(of(Vec::new()), false).outputs;
     assert_eq!(none.get("rows"), Some(&json!([])), "no rows is an empty list, sent");
     assert_eq!(none.get("count"), Some(&json!(0.0)));
     assert!(!none.contains_key("row"), "no rows leaves `row` out, which closes it");
-    assert_eq!(answer(Vec::new(), true).outputs.get("row"), Some(&Value::Null), "unless it takes null");
+    assert_eq!(answer(of(Vec::new()), true).outputs.get("row"), Some(&Value::Null), "unless it takes null");
 
-    let one = answer(vec![ada.clone()], false).outputs;
+    let one = answer(of(vec![ada.clone()]), false).outputs;
     assert_eq!(one.get("row"), Some(&ada));
     assert_eq!(one.get("rows"), Some(&json!([ada.clone()])));
 
-    let several = answer(vec![ada.clone(), bo.clone()], true).outputs;
+    let several = answer(of(vec![ada.clone(), bo.clone()]), true).outputs;
     assert_eq!(several.get("row"), Some(&ada), "the FIRST row, whatever `row` takes");
     assert_eq!(several.get("rows"), Some(&json!([ada, bo])), "and every row on `rows`");
     assert_eq!(several.get("count"), Some(&json!(2.0)));
@@ -1031,7 +1043,7 @@ impl NodeManifest for Answered {
 #[async_trait]
 impl Node for Answered {
     async fn run(&self, ctx: RunContext) -> WeftResult<()> {
-        emit(&ctx, self.0.clone()).await
+        emit(&ctx, of(self.0.clone())).await
     }
 }
 
@@ -1079,5 +1091,100 @@ async fn declared_misfits(rig: FakeRig) -> WeftResult<()> {
         .await
         .failure()?;
     assert!(err.contains("missing required field 'email'"), "{err}");
+    Ok(())
+}
+
+/// Two rows of 60 KB are more than a wire carries together. Read, `rows`
+/// fails the node; nothing reading it, `row` and `count` still go on.
+async fn rows_nothing_reads(rig: FakeRig) -> WeftResult<()> {
+    let heavy: Vec<Value> = (0..2).map(|id| json!({ "id": id, "note": "x".repeat(60 * 1024) })).collect();
+    let why = rig.run(&Answered(heavy.clone()), json!({ "query": ASKED })).await.failure()?;
+    assert!(why.contains("answered 2 rows") && why.contains("`-> (rows: File)`"), "{why}");
+
+    rig.unread_output("rows");
+    let outcome = rig.run(&Answered(heavy.clone()), json!({ "query": ASKED })).await.ok()?;
+    assert_eq!(outcome.output("row")?, &heavy[0]);
+    assert_eq!(outcome.output("count")?, &json!(2.0));
+    assert!(!outcome.outputs.contains_key("rows"), "left out");
+    Ok(())
+}
+
+/// A first row over a wire by itself is refused on `row`, and never left
+/// out quietly as if the query answered none.
+async fn heavy_first_row(rig: FakeRig) -> WeftResult<()> {
+    rig.unread_output("rows");
+    let heavy = vec![json!({ "note": "x".repeat(120 * 1024) })];
+    let why = rig.run(&Answered(heavy.clone()), json!({ "query": ASKED })).await.failure()?;
+    assert!(why.contains("port 'row'") && why.contains("carries"), "{why}");
+    rig.unread_output("row");
+    let outcome = rig.run(&Answered(heavy), json!({ "query": ASKED })).await.ok()?;
+    assert_eq!(outcome.output("count")?, &json!(1.0));
+    Ok(())
+}
+
+/// The rows a query answers, stored as they arrive and sent as the node
+/// sends them, in the scope the case names.
+struct Stores {
+    rows: Vec<Result<Value, NoRow>>,
+    scope: StorageScope,
+}
+
+impl NodeManifest for Stores {
+    fn manifest(&self) -> &'static NodeMetadata {
+        PostgresExecuteQueryNode.manifest()
+    }
+}
+
+#[async_trait]
+impl Node for Stores {
+    async fn run(&self, ctx: RunContext) -> WeftResult<()> {
+        emit(&ctx, store_rows_given(&ctx.storage(self.scope.clone()), self.rows.clone()).await?).await
+    }
+}
+
+/// `rows` declared `File`: every row is in the file, whatever they weigh
+/// together, and `row` and `count` still go on.
+async fn rows_stored(rig: FakeRig) -> WeftResult<()> {
+    rig.output_type("rows", WeftType::file());
+    for count in [0, 1, 3, 400] {
+        let rows: Vec<Value> = (0..count).map(|id| json!({ "id": id, "note": "é".repeat(500) })).collect();
+        let node = Stores { rows: rows.iter().cloned().map(Ok).collect(), scope: StorageScope::Run };
+        let outcome = rig.run(&node, json!({ "query": ASKED })).await.ok()?;
+        let file = StoredFile::from_value(outcome.output("rows")?).expect("a stored file");
+        assert_eq!((file.filename.as_str(), file.mime_type.as_str()), ("rows.json", "application/json"));
+        let read: Vec<Value> = serde_json::from_slice(&rig.stored_bytes(&file.key)?).expect("a JSON list");
+        assert_eq!(read, rows);
+        assert_eq!(outcome.output("count")?, &json!(count as f64));
+        assert_eq!(outcome.outputs.get("row"), rows.first());
+    }
+    Ok(())
+}
+
+/// A row that cannot be read stores no part of the answer, and storage
+/// failing is the node's failure, said with what became of the write.
+async fn rows_not_stored(rig: FakeRig) -> WeftResult<()> {
+    rig.output_type("rows", WeftType::file());
+    let row = || Ok(json!({ "note": "x".repeat(200 * 1024) }));
+    let broken = Stores { rows: vec![row(), Err(NoRow::Unread("the cell broke".into()))], scope: StorageScope::Run };
+    let why = rig.run(&broken, json!({ "query": ASKED })).await.failure()?;
+    assert!(why.contains("the cell broke"), "the cell's own words, never the store's: {why}");
+    assert!(rig.stored_files(&StorageScope::Run)?.is_empty(), "nothing is stored");
+
+    // A run of no instance has no instance storage, so the store fails.
+    let nowhere = Stores { rows: vec![row(), row()], scope: StorageScope::Instance { of: None } };
+    let why = rig.run(&nowhere, json!({ "query": ASKED })).await.failure()?;
+    assert!(why.contains("store the rows (the transaction was rolled back)"), "{why}");
+
+    // Once storing failed, a value that cannot be read changes nothing,
+    // and a statement that fails is the failure: the server undid it, so
+    // nothing of what it changed may be said to stay.
+    let mut rows = vec![row(), row(), row(), row(), Err(NoRow::Unread("the cell broke".into())), row()];
+    let nowhere = Stores { rows: rows.clone(), scope: StorageScope::Instance { of: None } };
+    let why = rig.run(&nowhere, json!({ "query": ASKED })).await.failure()?;
+    assert!(why.contains("store the rows"), "{why}");
+    rows.push(Err(NoRow::StatementFailed));
+    let nowhere = Stores { rows, scope: StorageScope::Instance { of: None } };
+    let why = rig.run(&nowhere, json!({ "query": ASKED })).await.failure()?;
+    assert!(why.contains("the statement failed") && !why.contains("store the rows"), "{why}");
     Ok(())
 }

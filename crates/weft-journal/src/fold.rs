@@ -311,6 +311,15 @@ impl Fold {
         self
     }
 
+    /// The outputs the node at `place` sent and weft left out
+    /// (`NodeFiring::left_out_ports`), in any iteration it ran in.
+    pub fn left_out(&self, place: &Located) -> BTreeSet<String> {
+        self.snap.firings.get(&place.id).into_iter().flat_map(|firings| firings.values())
+            .filter(|record| Located::at(&record.node_id, &record.frames) == *place)
+            .flat_map(|record| record.left_out_ports.iter().cloned())
+            .collect()
+    }
+
     /// Complete review evidence, including finite stream termination and unused ports.
     pub fn output_wires(&self) -> anyhow::Result<Vec<weft_core::run_spec::OutputWire>> {
         let history = self.output_history.as_ref()
@@ -653,6 +662,14 @@ impl Fold {
                             .expect("`firing_record_id` found this record and nothing removes records");
                         record.mentioned_ports.extend(mentioned);
                         record.count_stream_item(*emission_id);
+                        // Left out by an earlier try and sent by this one:
+                        // the record holds it. An item of a stream says
+                        // nothing of the one left out before it.
+                        if record.left_out_ports.contains(port) && !streams(&self.project, node_id, port) {
+                            if let Some(record) = self.record_at_mut(node_id, frames) {
+                                record.left_out_ports.remove(port);
+                            }
+                        }
                         // A firing's emissions merge into one output
                         // bag, later wins per port: an ordinary port is
                         // mentioned once per firing (the runner refuses
@@ -1138,6 +1155,14 @@ impl Fold {
                     bus.end.get_or_insert_with(|| end.clone());
                 }
             }
+            // What a node sent and nothing read is not in its outputs, so a
+            // run that reads it now cannot take them for the node's. A
+            // firing this fold forgot has nobody left to ask.
+            RunEvent::OutputWeighed { node_id, frames, port, weight, .. } if weight.left_out => {
+                if let Some(record) = self.record_at_mut(node_id, frames) {
+                    record.left_out_ports.insert(port.clone());
+                }
+            }
             // Observability-only events: they carry no state the resume
             // fold needs. Caller-exchange replay is read straight from the
             // row stream by the inspector, not from the snapshot. Caller
@@ -1151,6 +1176,7 @@ impl Fold {
             | RunEvent::EndCallsSettled { .. }
             | RunEvent::LogLine { .. }
             | RunEvent::FileEdited { .. }
+            | RunEvent::OutputWeighed { .. }
             | RunEvent::TriggerCaptured { .. }
             | RunEvent::RunTagged { .. }
             | RunEvent::RunCompleted { .. }
@@ -1260,8 +1286,7 @@ impl Fold {
         for (place, stand_in) in &given.outputs {
             if matches!(stand_in.origin, GivenOrigin::Inherited { .. }) { continue; }
             let frames = self.program_idx.frames_at(&project, place);
-            let generator = |port: &str| project.nodes.iter().find(|node| node.id == place.id)
-                .and_then(|node| node.outputs.iter().find(|output| output.name == port)).is_some_and(|output| output.is_generator());
+            let generator = |port: &str| streams(&project, &place.id, port);
             for (port, given) in &stand_in.ports {
                 let at = |id: Uuid, value: Option<Arc<Value>>, error: Option<Failure>| OutputEmission {
                     id, node: place.id.clone(), frames: frames.clone(), port: port.clone(), value, error,
@@ -1618,7 +1643,7 @@ impl Fold {
 
     /// The record a row about `(node, frames)` is about: the same
     /// `firing_at` the live engine ends and sweeps by.
-    fn record_at(&self, node_id: &str, frames: &LoopFrames) -> Option<&NodeFiring> {
+    pub fn record_at(&self, node_id: &str, frames: &LoopFrames) -> Option<&NodeFiring> {
         firing_at(&self.snap.firings, node_id, self.snap.run_id, frames)
     }
 
@@ -1645,6 +1670,13 @@ impl Fold {
         );
         self.snap.corruptions.push(JournalCorruption { site, reason });
     }
+}
+
+/// Whether output `port` of node `node_id` is a stream (`Generator[T]`).
+fn streams(project: &ProjectDefinition, node_id: &str, port: &str) -> bool {
+    project.nodes.iter().find(|node| node.id == node_id)
+        .and_then(|node| node.outputs.iter().find(|output| output.name == port))
+        .is_some_and(|output| output.is_generator())
 }
 
 /// A row named in a corruption report: its kind and the firing it is
@@ -2600,6 +2632,67 @@ mod tests {
         let kick = snap.kicked.get(&FiringLocation::new("inner", vec![])).expect("inner told");
         assert_eq!(kick.scope_skipped.as_deref(), Some("g"));
         assert!(pending(&snap, "inner").is_empty());
+    }
+
+    /// An output nothing read, too heavy for a wire, is in no history, and
+    /// the fold says which it was; one only cut is not one of them.
+    #[test]
+    fn an_output_left_out_is_remembered_by_place() {
+        use weft_core::storage::fit::OutputWeight;
+        let mut fold = Fold::new(run_id(), fan_out_project()).with_output_history();
+        let weighed = |port: &str, left_out: bool| RunEvent::OutputWeighed {
+            run_id: run_id(),
+            node_id: "src".into(),
+            frames: vec![],
+            port: port.into(),
+            weight: OutputWeight { bytes: 200_000, cut: None, left_out },
+            at_unix: 1,
+        };
+        for event in [started_run(), kicked("src"), started("src", vec![], 0), weighed("rows", true), weighed("text", false)] {
+            assert!(!fold.apply(&event).rejected());
+        }
+        assert_eq!(fold.left_out(&Located::at("src", &Vec::new())), ["rows".to_string()].into());
+        assert!(fold.output_wires().unwrap().is_empty());
+
+        // Left out by one try and sent by a later one, it is in the history.
+        assert!(!fold.apply(&weighed("out", true)).rejected());
+        assert!(!fold.apply(&emitted(Uuid::new_v4(), "src", vec![], "out", json!(1))).rejected());
+        assert_eq!(fold.left_out(&Located::at("src", &Vec::new())), ["rows".to_string()].into());
+
+        // On a stream, the items after it do not bring back the one left out.
+        let streaming = project(
+            vec![node("src", "T", &[], &[("items", "Generator[Number]")], &[], Value::Null, Value::Null)],
+            vec![],
+        );
+        let mut stream = Fold::new(run_id(), streaming).with_output_history();
+        for event in [
+            started_run(),
+            kicked("src"),
+            started("src", vec![], 0),
+            weighed("items", true),
+            emitted(weft_core::run::emission::stream_emission("src", &Vec::new(), 0), "src", vec![], "items", json!(1)),
+        ] {
+            assert!(!stream.apply(&event).rejected());
+        }
+        assert_eq!(stream.left_out(&Located::at("src", &Vec::new())), ["items".to_string()].into());
+
+        // A fold that forgets keeps it while the firing is open, for the
+        // body resumed after a pause, and no longer; one a seed reads keeps
+        // it for the places handed down.
+        let rows = [started_run(), kicked("src"), started("src", vec![], 0), weighed("rows", true)];
+        let place = Located::top("src");
+        for (mut fold, kept) in [
+            (Fold::new(run_id(), fan_out_project()).driving(), false),
+            (Fold::new(run_id(), fan_out_project()).keeping([place.clone()].into()), true),
+        ] {
+            for event in &rows {
+                assert!(!fold.apply(event).rejected());
+            }
+            assert_eq!(fold.left_out(&place), ["rows".to_string()].into());
+            fold.apply(&completed("src", vec![], 1));
+            fold.read_to_the_end();
+            assert_eq!(!fold.left_out(&place).is_empty(), kept);
+        }
     }
 
     /// The history says what the wire said: a node skipped because its

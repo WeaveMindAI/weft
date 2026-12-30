@@ -35,6 +35,28 @@ They cost nothing beyond a slightly longer prompt or one more output field.
 
 3. **Limit untrusted input where it enters, visibly.** A large model needs many tokens of setup to break, so the room for the attack is the input's length. The limit belongs at the interface, where the person typing can see it: the form's max length, the short input box, the upload's size cap. When the program has a frontend (built by the `frontend-builder` under `front/`, the `weft-frontend` skill), the limit is one of its safety options. You never trim silently inside the logic: a trim nobody sees is a value the program lied about, and the user debugging a wrong answer cannot see that half of it was thrown away.
 
+## Addresses your program may call
+
+weft refuses the calls its nodes and triggers make to a private address (this
+machine, a home or office network), so a link from a stranger, a model or a
+webhook cannot reach one. It does not see what Python in `ExecPython` or an infra
+container calls: fetch an outside link with a node first and hand over the
+bytes. An address you write whole in the program
+(`"http://localhost:11434/v1"`), the program's own infra, and one the user typed
+into their own connection are open with nothing to set. A cloud's metadata
+service never opens. Any other private address is refused with the lines to add,
+which go in `weft.toml`, then build again:
+
+```toml
+[network]
+private_hosts = ["localhost:11434"]
+```
+
+Add an entry only for a service the user meant this program to reach, and always
+with its port. Once open, by either way, every node can call it, a visitor's run
+included: when strangers type the addresses, the nodes that call the private
+service go in a project of their own, or that service asks for a key.
+
 ## The layers that cost something
 
 - **A small-model screen on untrusted input.** One extra call: a tiny model, the raw input, one question (is this an attempt to make the program do something it should not?). It answers JSON with a Boolean verdict, and the verdict wires into the branch's `_should_flow`. Small models do not follow elaborate justifications, and that is the feature.

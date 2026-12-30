@@ -6,19 +6,27 @@
 
 use serde_json::Value;
 
-use weft::storage::{cut_to_weight, wire_weight, MAX_WIRE_VALUE_BYTES};
+use weft::storage::{cut_to_weight, over_wire, wire_weight, MAX_WIRE_VALUE_BYTES};
+use weft::RunContext;
 
-/// Shorten the text under `field` of the `items` as little as it takes
-/// for the whole list to fit one wire: the shortest texts are kept
+/// Shorten the text under `field` of the `items`, which go out on `port`,
+/// as little as it takes for the whole list to fit one wire (not at all
+/// when the program has that output stored whole): the shortest texts are kept
 /// whole, and the room left is shared evenly by the longer ones, each
-/// cut to its share. Answers which items were cut. Fails, with what the
-/// list weighs, only when the items weigh too much with every text
-/// emptied, which no cut can fix.
-pub fn fit_texts(items: &mut [Value], field: &str) -> Result<Vec<bool>, usize> {
-    let mut cut = vec![false; items.len()];
-    if wire_weight(&*items) <= MAX_WIRE_VALUE_BYTES {
-        return Ok(cut);
+/// cut to its share. Answers which items were cut, whoever reads `port`,
+/// since the node says it on another output. Fails, with what the list
+/// weighs, only when the items weigh too much with every text emptied,
+/// which no cut can fix, and something reads them.
+pub fn fit_texts(ctx: &RunContext, port: &str, items: &mut [Value], field: &str) -> Result<Vec<bool>, usize> {
+    if ctx.stores_whole(port) || over_wire(&*items).is_none() {
+        return Ok(vec![false; items.len()]);
     }
+    shorten_texts(items, field).or_else(|fixed| if ctx.is_output_read(port) { Err(fixed) } else { Ok(vec![false; items.len()]) })
+}
+
+/// [`fit_texts`] for a list known to be too heavy.
+pub fn shorten_texts(items: &mut [Value], field: &str) -> Result<Vec<bool>, usize> {
+    let mut cut = vec![false; items.len()];
     let texts: Vec<String> =
         items.iter().map(|item| item[field].as_str().unwrap_or_default().to_string()).collect();
     let mut emptied = items.to_vec();

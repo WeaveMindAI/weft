@@ -819,8 +819,7 @@ pub const MAX_COSTS_PAGE: u32 = MAX_RUNS_PAGE;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CostPage {
-    /// The page: oldest run first, each run's costs in the order it
-    /// booked them.
+    /// The page: newest run first, and each run's last cost first.
     pub costs: Vec<CostRecord>,
     /// What every record the filters reach adds up to, the ones outside
     /// the page included. Only on the first page: a page asked for with
@@ -850,8 +849,8 @@ pub struct CostTotals {
 /// (the runs listing's `runs::PageMark`, for a record inside a run). A
 /// walk that hands each page's mark back reaches every record that was
 /// booked when it began exactly once. The order is the runs' and not the
-/// booking's, so a cost booked during the walk by a run the walk is
-/// already past is in none of its pages. Its fields are the listing's
+/// booking's, so a cost booked during the walk by a run newer than the
+/// walk has reached is in none of its later pages. Its fields are the listing's
 /// order and mean nothing else to a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

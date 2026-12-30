@@ -26,7 +26,12 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("method_headers_and_body_ride_the_request", request_shape),
         NodeTest::fake("a_binary_body_is_stored_whole_as_a_file", binary_body),
         NodeTest::fake("a_text_body_too_big_for_a_wire_is_stored_whole_as_a_file", oversize_text_body),
+        NodeTest::fake("a_text_body_too_big_for_a_wire_goes_on_file_wired_alone", oversize_text_body_file_alone),
         NodeTest::fake("a_text_body_too_big_for_a_wire_fails_when_only_body_is_wired", oversize_text_body_unwired_file),
+        NodeTest::fake("a_body_declared_file_is_stored_whole_whatever_it_weighs", body_declared_file),
+        NodeTest::fake("a_body_declared_file_is_the_bytes_the_server_sent", body_declared_file_is_untouched),
+        NodeTest::fake("a_body_too_big_for_a_wire_that_nobody_reads_fails_nobody", oversize_body_nobody_reads),
+        NodeTest::fake("a_stored_file_object_in_a_padded_response_is_refused", padded_file_marker_body),
         NodeTest::fake("the_recipe_sets_the_named_header", connection_header),
         NodeTest::fake("a_header_set_twice_is_refused", header_set_twice),
         NodeTest::fake("a_secret_header_is_revealed_into_the_request", secret_header),
@@ -306,6 +311,27 @@ async fn oversize_text_body(rig: FakeRig) -> WeftResult<()> {
     Ok(())
 }
 
+/// `file` wired alone: the big answer goes there though nothing reads
+/// `body`, one holding a stored-file object as well, which is only bytes
+/// there.
+async fn oversize_text_body_file_alone(rig: FakeRig) -> WeftResult<()> {
+    rig.wire_output("file");
+    rig.unread_output("body");
+    let marker = json!({
+        "items": "x".repeat(weft::storage::MAX_WIRE_VALUE_BYTES),
+        "picture": { "__weft_image__": { "key": "another/run/key", "mimeType": "image/png" } },
+    });
+    for (path, sent) in [("/export.json", oversize_json()), ("/marker.json", serde_json::to_vec(&marker).expect("json"))] {
+        rig.respond_raw("GET", path, 200, "application/json", sent.clone());
+        let outcome =
+            rig.run(&HttpRequestNode, json!({ "url": format!("https://api.example{path}"), "method": "GET" })).await.ok()?;
+        assert!(outcome.outputs.get("body").is_none(), "{path}");
+        let file = weft::StoredFile::from_value(outcome.output("file")?)?;
+        assert_eq!(&rig.stored_bytes(&file.key)?[..], &sent[..], "{path}: the whole answer");
+    }
+    Ok(())
+}
+
 async fn oversize_text_body_unwired_file(rig: FakeRig) -> WeftResult<()> {
     rig.respond_raw("GET", "/export.json", 200, "application/json", oversize_json());
     rig.wire_output("body");
@@ -314,7 +340,78 @@ async fn oversize_text_body_unwired_file(rig: FakeRig) -> WeftResult<()> {
         .await
         .failure()?;
     assert!(err.contains("121 KB") && err.contains("at most 100 KB"), "it says the weight and the limit: {err}");
-    assert!(err.contains("Wire `file`"), "it names the fix: {err}");
+    assert!(err.contains("`-> (body: File)`"), "it names the fix: {err}");
+    Ok(())
+}
+
+/// `body` declared `File`: the whole response comes out there, however
+/// small, and `file` stays for what is not text.
+async fn body_declared_file(rig: FakeRig) -> WeftResult<()> {
+    rig.output_type("body", WeftType::file());
+    rig.wire_output("body");
+    rig.wire_output("file");
+    let small = br#"{"ok":true}"#.to_vec();
+    for (path, sent) in [("/export.json", oversize_json()), ("/small.json", small)] {
+        rig.respond_raw("GET", path, 200, "application/json", sent.clone());
+        let outcome =
+            rig.run(&HttpRequestNode, json!({ "url": format!("https://api.example{path}"), "method": "GET" })).await.ok()?;
+        assert!(outcome.outputs.get("file").is_none(), "{path}: only `body` carries a text response");
+        let file = weft::StoredFile::from_value(outcome.output("body")?)?;
+        assert_eq!((file.mime_type.as_str(), file.filename.as_str()), ("application/json", path.trim_start_matches('/')));
+        assert_eq!(&rig.stored_bytes(&file.key)?[..], &sent[..], "{path}");
+    }
+    Ok(())
+}
+
+/// `body` declared `File` holds the bytes the server sent, whatever a
+/// reading of them would have changed, under their own type and name.
+async fn body_declared_file_is_untouched(rig: FakeRig) -> WeftResult<()> {
+    rig.output_type("body", WeftType::file());
+    let marker = r#"{"__weft_image__": {"key": "another/run/key", "mimeType": "image/png"}}"#;
+    let sent: [(&str, &str, &[u8]); 4] = [
+        ("/spaced.json", "application/json", b"{\n  \"b\": 1.50,\n  \"a\": [ ]\n}\n"),
+        ("/twice.json", "application/json", br#"{"id":1,"id":2}"#),
+        ("/rows.csv", "text/csv", b"name,city\r\n\"Ann, B\",\xe9vry\r\n"),
+        ("/marker.json", "application/json", marker.as_bytes()),
+    ];
+    for (path, mime, bytes) in sent {
+        rig.respond_raw("GET", path, 200, mime, bytes.to_vec());
+        let outcome =
+            rig.run(&HttpRequestNode, json!({ "url": format!("https://api.example{path}"), "method": "GET" })).await.ok()?;
+        let file = weft::StoredFile::from_value(outcome.output("body")?)?;
+        assert_eq!(&rig.stored_bytes(&file.key)?[..], bytes, "{path}");
+        assert_eq!(file.filename, path.trim_start_matches('/'));
+        assert_eq!(file.mime_type, mime, "{path}");
+    }
+    Ok(())
+}
+
+/// Nothing in the program reads the response: too big for a wire, it fails
+/// nobody, whatever it holds, and `status` comes out.
+async fn oversize_body_nobody_reads(rig: FakeRig) -> WeftResult<()> {
+    let export = json!({ "logo": { "__weft_image__": { "key": "run/x/y" } }, "rows": "r".repeat(300_000) });
+    rig.respond_raw("GET", "/export.json", 200, "application/json", export.to_string());
+    rig.unread_output("body");
+    let outcome = rig
+        .run(&HttpRequestNode, json!({ "url": "https://api.example/export.json", "method": "GET" }))
+        .await
+        .ok()?;
+    assert_eq!(outcome.outputs["status"], json!(200));
+    assert!(outcome.outputs.get("body").is_none() && outcome.outputs.get("file").is_none());
+    Ok(())
+}
+
+/// A record type drops what it does not declare on the way out, so padding
+/// a response over the wire limit does not get a stored-file object through.
+async fn padded_file_marker_body(rig: FakeRig) -> WeftResult<()> {
+    let padded = json!({ "logo": { "__weft_image__": { "key": "another/run/key" } }, "rows": "r".repeat(300_000) });
+    rig.respond_raw("GET", "/padded.json", 200, "application/json", padded.to_string());
+    rig.output_type("body", WeftType::parse("{ logo: JsonDict, .. }").expect("parses"));
+    let err = rig
+        .run(&HttpRequestNode, json!({ "url": "https://api.example/padded.json", "method": "GET" }))
+        .await
+        .failure()?;
+    assert!(err.contains("stored-file object"), "{err}");
     Ok(())
 }
 

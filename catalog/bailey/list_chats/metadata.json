@@ -25,7 +25,8 @@
     },
     {
       "name": "count",
-      "type": "Number"
+      "type": "Number",
+      "description": "How many chats were fetched, counted before `chats` is cut to what a wire carries: when it is more than `chats` holds, the last ones were left off."
     }
   ]
 }

@@ -40,6 +40,9 @@ pub struct SeedOutcome {
     /// ([`gates_handed_around`]): they decided whether it ran.
     pub gates: BTreeMap<String, Value>,
     pub emitted_live_handle: bool,
+    /// The outputs it sent that went nowhere: too heavy for a wire, and
+    /// nothing in that run read them.
+    pub left_out: BTreeSet<String>,
     /// Original wake payload, only when this result actually fired a trigger.
     pub fire: Option<Value>,
     /// What it sent, port by port: what it sends again when it stands in.
@@ -177,6 +180,15 @@ pub fn seed_plan(
         }
         if old.emitted_live_handle {
             invalid.insert(place.clone());
+        }
+        // Read now, and not in the saved result: only the node can say it.
+        if let Some(port) = old.left_out.iter().find(|port| outgoing(&g, place).any(|(edge, _)| edge.source_port() == port.as_str())) {
+            invalid.insert(place.clone());
+            warnings.push(format!(
+                "cannot seed '{}': its output '{port}' was too heavy for a wire and nothing read it then, so the run kept \
+                 nothing of it, and something reads it now; reuse stops before it",
+                spelled()
+            ));
         }
         if authored.runs.contains(place) && !old.handed.is_empty() && !handed_now.contains_key(place) && !roots.contains(place) {
             // An old start is now an interior computation: what it was
@@ -648,7 +660,7 @@ mod tests {
     fn outcomes(project: &ProjectDefinition) -> BTreeMap<Located, SeedOutcome> {
         identity(project).slice_hashes(project).unwrap().into_iter().map(|(place, slice_hash)| {
             let outputs = [("out".to_string(), GivenPort::Value { value: json!(format!("{} out", place.id)) })].into();
-            (place, SeedOutcome { origin: RunId::nil(), slice_hash, handed: BTreeMap::new(), gates: BTreeMap::new(), emitted_live_handle: false, fire: None, outputs })
+            (place, SeedOutcome { origin: RunId::nil(), slice_hash, handed: BTreeMap::new(), gates: BTreeMap::new(), emitted_live_handle: false, left_out: BTreeSet::new(), fire: None, outputs })
         }).collect()
     }
 
@@ -878,6 +890,22 @@ mod tests {
         assert!(!planned.origins.contains_key(&top("b")));
         assert!(!planned.origins.contains_key(&top("body")));
         assert!(planned.origins.contains_key(&top("x")));
+    }
+
+    /// An output the old run left out, nothing reading it, is no part of
+    /// the saved result: once a wire reads it the node runs again, and
+    /// until then its result stands.
+    #[test]
+    fn an_output_left_out_and_read_now_runs_its_node_again() {
+        let project = program("b", WIRES);
+        let mut previous = outcomes(&project);
+        previous.get_mut(&top("a")).unwrap().left_out = ["other".to_string()].into();
+        let spec = RunSpec::whole("test");
+        assert!(plan(&project, &spec, &previous, &[], &[]).unwrap().origins.contains_key(&top("a")));
+        previous.get_mut(&top("a")).unwrap().left_out = ["out".to_string()].into();
+        let planned = plan(&project, &spec, &previous, &[], &[]).unwrap();
+        assert!(!planned.origins.contains_key(&top("a")) && !planned.origins.contains_key(&top("b")));
+        assert!(planned.warnings.iter().any(|w| w.contains("its output 'out' was too heavy")), "{:?}", planned.warnings);
     }
 
     /// History before a start is reused (it fed the start), nothing

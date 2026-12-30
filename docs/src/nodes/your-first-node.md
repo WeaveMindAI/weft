@@ -137,10 +137,11 @@ Touching one port twice is an error naming it. Anything you never mention is
 closed for you when the body returns, and that closure is what tells everything
 downstream to stop waiting.
 
-**Keep values small.** A value over 100 KB fails the emit, naming the port.
-Bytes go in [storage](storage.md), and what travels the wire is the marker
-saying where they are. If a big answer is not a file, go and read
-[emitting](values-and-emission.md#emitting) for how to send less of it.
+**Put files in storage.** Bytes go in [storage](storage.md), and what travels
+the wire is the marker saying where they are. A wire carries at most 100 KB: a
+text or a list over that is cut, and a bigger object fails the emit. For how
+that works and what you can say about it, go and read [when a value is too
+big](values-and-emission.md#when-a-value-is-too-big-for-a-wire).
 
 **If your code does heavy work, hand it to `spawn_blocking`.** Your body shares
 a few threads, one per CPU, with the calls arriving at the worker and with its

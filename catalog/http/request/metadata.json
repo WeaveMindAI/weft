@@ -108,13 +108,14 @@
       "name": "body",
       "type": "JsonDict | String",
       "narrowable": "Json",
-      "description": "A text response up to 100 KB, held to the type declared here: a JSON list or object the type takes comes out as itself (an object by default, a list or an object with `-> (body: Json)`), anything else as its raw text while the type takes text, and a type that takes no text (a record, `List[...]`, `Number`) gets the parsed JSON, checked against it. Absent when the response came out on `file`; with `file` unwired, a bigger text response fails the node instead."
+      "trim": "never",
+      "description": "A text response up to 100 KB, held to the type declared here: a JSON list or object the type takes comes out as itself (an object by default, a list or an object with `-> (body: Json)`), anything else as its raw text while the type takes text, and a type that takes no text (a record, `List[...]`, `Number`) gets the parsed JSON, checked against it. A bigger text response comes out on `file` when that is wired, and fails the node when it is not. Declare `-> (body: File)` to get every text response here whole, as a stored file: the bytes the server sent, with their type and name."
     },
     {
       "name": "file",
       "type": "File",
       "narrowable": true,
-      "description": "A response whose type is not text (or that names no type and does not read as text), or a text one over 100 KB, stored whole. Absent for a text response that fits `body`."
+      "description": "A response whose type is not text (or that names no type and does not read as text), or a text one over 100 KB that `body` cannot carry, stored whole. Absent for a text response that comes out on `body`."
     },
     {
       "name": "ok",

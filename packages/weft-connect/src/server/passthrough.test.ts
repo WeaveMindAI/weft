@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LARGEST_PART_BYTES, RUN_ID_HEADER, weftPassThrough, weftProgramPassThrough, type PlainFailure } from './passthrough';
+import { FAILURE_MESSAGE_WAIT_MS, LARGEST_PART_BYTES, RUN_ID_HEADER, weftPassThrough, weftProgramPassThrough, type FailedCall, type PlainFailure } from './passthrough';
 
 /** A dispatcher that records what reached it and echoes the body back. */
 function fakeDispatcher(answer: (req: Request) => Response | Promise<Response> = () => new Response('ok')) {
@@ -132,6 +132,189 @@ describe('the pass-through', () => {
 			expect(res.headers.get(RUN_ID_HEADER)).toBe(runId);
 			expect(await res.text()).toBe(body);
 		}
+	});
+
+	describe("the site's own words for a failed run", () => {
+		const runId = '7f3c0d2e-0000-4000-8000-000000000001';
+		const path = 'connect/local/p/bot/ask';
+		const plain = JSON.stringify({ error: 'Something went wrong', runId } satisfies PlainFailure);
+
+		/** Weft's plain failure, with whatever one case changes about it. */
+		function answered(over: { status?: number; type?: string; run?: string | null; body?: BodyInit } = {}): Response {
+			const run = over.run === undefined ? runId : over.run;
+			const body = over.body ?? plain;
+			return new Response(body, {
+				status: over.status ?? 500,
+				headers: {
+					'content-type': over.type ?? 'application/json',
+					...(run === null ? {} : { [RUN_ID_HEADER]: run }),
+					...(typeof body === 'string' ? { 'content-length': String(new TextEncoder().encode(body).length) } : {}),
+				},
+			});
+		}
+
+		/** One call through a pass-through whose dispatcher answers `answer`,
+		 *  with the failures its `failureMessage` was asked about. */
+		async function call(answer: Response, message: (failed: FailedCall) => string | Promise<string> = () => 'Pardon') {
+			const asked: FailedCall[] = [];
+			const pass = weftPassThrough({
+				dispatcher: 'http://d',
+				fetcher: fakeDispatcher(() => answer).fetcher,
+				failureMessage: (failed) => {
+					asked.push(failed);
+					return message(failed);
+				},
+			});
+			const request = new Request(`${site}/${path}`, { method: 'POST', body: '{}', headers: { 'accept-language': 'fr' } });
+			return { res: await pass(request, path), asked };
+		}
+
+		/** A body arriving in these pieces. */
+		function pieces(...texts: string[]): ReadableStream<Uint8Array> {
+			const left = texts.map((text) => new TextEncoder().encode(text));
+			return new ReadableStream({
+				pull(out) {
+					const next = left.shift();
+					if (next) out.enqueue(next);
+					else out.close();
+				},
+			});
+		}
+
+		afterEach(() => vi.restoreAllMocks());
+
+		it('replaces the sentence alone, on every status a failed run answers', async () => {
+			for (const status of [500, 503, 504]) {
+				const { res, asked } = await call(answered({ status }), async ({ request }) =>
+					request.headers.get('accept-language') === 'fr' ? 'Désolé, réessayez plus tard' : 'Sorry',
+				);
+				expect(res.status).toBe(status);
+				expect(res.headers.get(RUN_ID_HEADER)).toBe(runId);
+				expect(res.headers.get('content-type')).toBe('application/json');
+				const body = await res.text();
+				expect(JSON.parse(body)).toEqual({ error: 'Désolé, réessayez plus tard', runId });
+				expect(res.headers.get('content-length')).toBe(String(new TextEncoder().encode(body).length));
+				expect(asked).toMatchObject([{ runId, status, path }]);
+			}
+		});
+
+		it('knows the failure however its bytes are cut', async () => {
+			const { res } = await call(answered({ body: pieces(plain.slice(0, 5), plain.slice(5, 40), plain.slice(40)) }));
+			expect(await res.json()).toEqual({ error: 'Pardon', runId });
+		});
+
+		it('leaves every answer that is not that failure as it came', async () => {
+			const other = '7f3c0d2e-0000-4000-8000-000000000002';
+			for (const over of [
+				{ status: 200 },
+				{ status: 502 },
+				{ type: 'text/plain; charset=utf-8' },
+				// A refusal, or a stored file: no run answered.
+				{ run: null },
+				// A program handing on the failure of another run it called.
+				{ run: other },
+				{ body: '{"error":"Out of stock"}' },
+				{ body: '' },
+				{ body: plain.slice(0, -1) },
+				{ body: `${plain}\n` },
+				{ body: JSON.stringify({ error: 'Something went wrong', runId, status: 500 }) },
+			]) {
+				const { res, asked } = await call(answered(over));
+				expect(asked, JSON.stringify(over)).toEqual([]);
+				expect(res.status).toBe(over.status ?? 500);
+				expect(await res.text()).toBe(over.body ?? plain);
+			}
+		});
+
+		it("streams a program's own error on from its first piece, and lets go of it when the visitor leaves", async () => {
+			let feed!: ReadableStreamDefaultController<Uint8Array>;
+			let left = false;
+			const body = new ReadableStream<Uint8Array>({
+				start: (c) => void (feed = c),
+				cancel: () => void (left = true),
+			});
+			feed.enqueue(new TextEncoder().encode('{"error":"Some'));
+			feed.enqueue(new TextEncoder().encode(' stock is gone"'));
+			// Nothing ended the body, and its answer is already here.
+			const { res, asked } = await call(answered({ body }));
+			const reader = res.body!.getReader();
+			const text = async () => new TextDecoder().decode((await reader.read()).value);
+			expect(await text()).toBe('{"error":"Some');
+			expect(await text()).toBe(' stock is gone"');
+			feed.enqueue(new TextEncoder().encode('}'));
+			expect(await text()).toBe('}');
+			await reader.cancel();
+			expect(left).toBe(true);
+			expect(asked).toEqual([]);
+		});
+
+		it('hands on a body that breaks off, broken off', async () => {
+			let sent = false;
+			const body = new ReadableStream<Uint8Array>({
+				pull(out) {
+					if (sent) out.error(new Error('the connection dropped'));
+					else out.enqueue(new TextEncoder().encode(plain.slice(0, 10)));
+					sent = true;
+				},
+			});
+			const { res, asked } = await call(answered({ body }));
+			const reader = res.body!.getReader();
+			expect(new TextDecoder().decode((await reader.read()).value)).toBe(plain.slice(0, 10));
+			await expect(reader.read()).rejects.toThrow('the connection dropped');
+			expect(asked).toEqual([]);
+		});
+
+		it("passes a stream's failure on untouched: its status already went out", async () => {
+			const body = `{"token":"a"}\n\n${JSON.stringify({ error: 'Something went wrong', runId, status: 500 })}\n`;
+			const { res, asked } = await call(answered({ status: 200, type: 'application/x-ndjson', body }));
+			expect(await res.text()).toBe(body);
+			expect(asked).toEqual([]);
+		});
+
+		it("gives weft's own answer after 10 seconds of a sentence that never comes", async () => {
+			vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+			try {
+				const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+				let settled = false;
+				let ask!: () => void;
+				const asked = new Promise<void>((resolve) => (ask = resolve));
+				const answer = call(answered(), () => {
+					ask();
+					return new Promise<string>(() => {});
+				}).finally(() => (settled = true));
+				await asked;
+				await vi.advanceTimersByTimeAsync(FAILURE_MESSAGE_WAIT_MS - 1);
+				expect(settled).toBe(false);
+				await vi.advanceTimersByTimeAsync(1);
+				const { res } = await answer;
+				expect(res.status).toBe(500);
+				expect(await res.text()).toBe(plain);
+				expect(log.mock.calls).toEqual([[expect.stringContaining('had not returned after 10 seconds')]]);
+				// A sentence that came in time leaves no clock running.
+				await call(answered());
+				expect(vi.getTimerCount()).toBe(0);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it("falls back on weft's own answer, saying why in the log, when the site gives no sentence", async () => {
+			const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+			for (const [message, why] of [
+				[() => { throw new Error('no translations loaded'); }, 'no translations loaded'],
+				[() => Promise.reject(new Error('the database is away')), 'the database is away'],
+				[() => undefined as unknown as string, 'it returned no text'],
+				[() => ' ', 'it returned no text'],
+			] as const) {
+				const { res } = await call(answered(), message);
+				expect(res.status).toBe(500);
+				expect(await res.text()).toBe(plain);
+				expect(log).toHaveBeenCalledTimes(1);
+				expect(log.mock.calls[0][0]).toContain(why);
+				expect(log.mock.calls[0][0]).toContain(runId);
+				log.mockClear();
+			}
+		});
 	});
 
 	it('reaches the display doors, keeping each segment one segment', async () => {

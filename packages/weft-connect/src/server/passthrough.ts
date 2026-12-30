@@ -19,6 +19,7 @@
 // whoever reaches that route can replace the program's keys, and weft cannot
 // tell a site's admin from its visitors.
 
+import { PLAIN_FAILURE } from '../core/failure';
 import { COMPLETING_HEADER } from '../core/upload';
 import { trimTrailingSlashes } from '../core/url';
 
@@ -79,7 +80,7 @@ export const RUN_ID_HEADER = 'Weft-Run-Id';
  *  words and the run's id, never the failure itself (the owner reads that
  *  on the run). The body before anything was sent, and the item of a
  *  stream's error marker after.
- *  SYNC: PlainFailure <-> crates/weft-core/src/caller.rs PlainFailure */
+ *  SYNC: PlainFailure <-> crates/weft-core/src/caller.rs PlainFailure, packages/weft-connect/src/core/failure.ts failedRunIn */
 export interface PlainFailure {
 	error: string;
 	runId: string;
@@ -143,6 +144,33 @@ export interface PassThroughOptions {
 	 *  larger for a file past 78 GiB, so a server short on memory can set
 	 *  far less. */
 	uploadMemoryBytes?: number;
+	/** What a visitor is told when the run behind their call failed before it
+	 *  answered, in place of weft's `Something went wrong`: called for each
+	 *  such answer, it returns the sentence. The answer keeps its status and
+	 *  its shape (`PlainFailure`), run id included; only `error` changes. When
+	 *  it throws, returns no text or has not returned after 10 seconds
+	 *  (`FAILURE_MESSAGE_WAIT_MS`), the visitor gets weft's own answer and the
+	 *  server's log says why.
+	 *
+	 *  A stream that had already started passes through as it is, and a socket
+	 *  does not come through here: the page reads those failures with
+	 *  `failedRunIn`. */
+	failureMessage?: (failed: FailedCall) => string | Promise<string>;
+}
+
+/** A visitor's call whose run failed before it answered. */
+export interface FailedCall {
+	/** The run, which the program's owner opens with `weft logs <run id>`. */
+	runId: string;
+	/** `500` the program failed, `504` a time limit ran out, `503` the run
+	 *  was stopped or goes on without this caller. */
+	status: number;
+	/** What was called, after the mount point
+	 *  (`connect/<tenant>/<project id>/<path>`). */
+	path: string;
+	/** The visitor's own request, to read its headers (`accept-language`, the
+	 *  site's cookies). Its body already went on to weft. */
+	request: Request;
 }
 
 /** The bytes of upload parts one pass-through holds right now, against the
@@ -182,11 +210,12 @@ export function weftPassThrough(options: PassThroughOptions): (request: Request,
 		const refused = refusal(segments, request.method);
 		if (refused) return new Response(`weft pass-through: ${refused}`, { status: 404 });
 		const authorization = request.headers.get('authorization');
-		return passOn(fetcher, base, request, segments, authorization, isFilePut(request.method, segments) ? parts : null);
+		const answer = await passOn(fetcher, base, request, segments, authorization, isFilePut(request.method, segments) ? parts : null);
+		return options.failureMessage ? inTheSitesWords(answer, options.failureMessage, request, segments.join('/')) : answer;
 	};
 }
 
-export interface ProgramPassThroughOptions extends Omit<PassThroughOptions, 'uploadMemoryBytes'> {
+export interface ProgramPassThroughOptions extends Omit<PassThroughOptions, 'uploadMemoryBytes' | 'failureMessage'> {
 	/** The connections key (`weft token mint --connections`), read on every
 	 *  call like `dispatcher`. It lives in the server's environment only. */
 	connectionsKey: string | (() => string | undefined);
@@ -241,7 +270,7 @@ export function weftProgramPassThrough(
 }
 
 /** The dispatcher's address, or the answer saying it is not set. */
-function dispatcherOf(options: PassThroughOptions): string | Response {
+function dispatcherOf(options: Pick<PassThroughOptions, 'dispatcher'>): string | Response {
 	const base = (typeof options.dispatcher === 'function' ? options.dispatcher() : options.dispatcher)?.trim();
 	if (base) return base;
 	return new Response(
@@ -314,6 +343,88 @@ async function passOn(
 		if (value !== null) out.set(name, value);
 	}
 	return new Response(answer.body, { status: answer.status, statusText: answer.statusText, headers: out });
+}
+
+/** The statuses a run that failed before answering is told with.
+ *  SYNC: FAILURE_STATUSES <-> crates/weft-engine/src/caller_conn.rs Ending::status */
+const FAILURE_STATUSES = [500, 503, 504];
+
+/** How long a site's `failureMessage` may take. Its visitor is waiting for
+ *  the answer, and one that never returns would keep them waiting for good. */
+export const FAILURE_MESSAGE_WAIT_MS = 10_000;
+
+/** `answer`, with the sentence `message` gives in place of weft's when it is
+ *  weft's plain failure; any other answer as it came. It is weft's when the
+ *  status, the type and every byte of the body are what weft writes for the
+ *  run its `Weft-Run-Id` header names, so a failure of another run that a
+ *  program hands on as its own answer is left alone. */
+async function inTheSitesWords(
+	answer: Response,
+	message: NonNullable<PassThroughOptions['failureMessage']>,
+	request: Request,
+	path: string,
+): Promise<Response> {
+	const { status, statusText } = answer;
+	const runId = answer.headers.get(RUN_ID_HEADER);
+	if (!FAILURE_STATUSES.includes(status) || runId === null || answer.body === null) return answer;
+	if (answer.headers.get('content-type') !== 'application/json') return answer;
+	const plain: PlainFailure = { error: PLAIN_FAILURE, runId };
+	const wefts = new TextEncoder().encode(JSON.stringify(plain));
+	const headers = new Headers(answer.headers);
+	const others = await unlessExactly(answer.body, wefts);
+	if (others) return new Response(others, { status, statusText, headers });
+	let body = wefts;
+	let late: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const tooLate = new Promise<never>((_, reject) => {
+			late = setTimeout(() => reject(new Error(`it had not returned after ${FAILURE_MESSAGE_WAIT_MS / 1000} seconds`)), FAILURE_MESSAGE_WAIT_MS);
+		});
+		const said: unknown = await Promise.race([message({ runId, status, path, request }), tooLate]);
+		if (typeof said !== 'string' || said.trim() === '') throw new Error('it returned no text');
+		const told: PlainFailure = { error: said, runId };
+		body = new TextEncoder().encode(JSON.stringify(told));
+	} catch (e) {
+		console.error(`weft pass-through: failureMessage gave no sentence for run ${runId}, so the visitor got weft's own (${failureOf(e)})`);
+	} finally {
+		clearTimeout(late);
+	}
+	headers.set('content-length', String(body.byteLength));
+	return new Response(body, { status, statusText, headers });
+}
+
+/** `null` when `body` is `expected`, byte for byte; otherwise the whole body
+ *  as a stream. It reads on only while every byte so far matches, so a body
+ *  that is something else goes on from its first different byte, and at most
+ *  `expected`'s length of it was ever waited on. */
+async function unlessExactly(body: ReadableStream<Uint8Array>, expected: Uint8Array): Promise<ReadableStream<Uint8Array> | null> {
+	const reader = body.getReader();
+	const read: Uint8Array[] = [];
+	let matched = 0;
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) {
+				if (matched === expected.length) return null;
+				break;
+			}
+			read.push(value);
+			if (!value.every((byte, i) => byte === expected[matched + i])) break;
+			matched += value.length;
+		}
+	} catch {
+		// The body broke off: reading it again below breaks off the same way,
+		// after what did arrive.
+	}
+	return new ReadableStream<Uint8Array>({
+		async pull(out) {
+			const next = read.shift();
+			if (next) return out.enqueue(next);
+			const { done, value } = await reader.read();
+			if (done) out.close();
+			else out.enqueue(value);
+		},
+		cancel: (why) => reader.cancel(why),
+	});
 }
 
 /** What a failed fetch says, with every cause beneath it: Node's fetch

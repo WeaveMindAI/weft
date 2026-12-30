@@ -34,9 +34,9 @@ the project, `ffprobe` and `ffmpeg` reading an input only as `-f <format>
 `.scratch/` folder, `psql` running one SELECT, SHOW or EXPLAIN inside a read-only transaction and calling no function that acts outside it). `decide.ts` beside it makes the decision, a port
 of claude-code's `specialist_commands.py` with the same shell-aware split
 (Python's `shlex` read token by token) and the same refusals for every
-specialist: shell syntax it does not read (a `$` or a backtick, braces, `<(...)`, a `#` outside quotes) or a command written over several lines, an
-output redirection, a `cd` outside the project or not written as
-`cd ./<folder> && ...`, an input file outside the project, and `--on`
+specialist: shell syntax it does not read (a `$` or a backtick, braces, `<(...)`, a `#` outside quotes), a
+redirection to anywhere but the specialist's `.scratch/` folder, a `cd`
+outside the project, an input file outside the project, and `--on`
 or `--dispatcher` on a weft command for all but the deployer.
 `.opencode/plugins/specialist-commands.ts` runs it in OpenCode's
 `tool.execute.before` hook, which fires before the `bash` tool and its
@@ -74,9 +74,9 @@ short environment note, and the input.
 wins), so its `allow` entries grant nothing by themselves: they record which
 verbs Tangle runs and keep them working for a user whose own config is
 stricter. The rules that change something are the `ask` ones: `weft daemon
-start`, `stop`, `restart` (an alias of `start`) and `remove`, written after
-every allow so they win, since the first three re-run the weft install and
-`remove` deletes a named one. Tangle's own block lists the eight specialists
+stop`, `restart` and `remove`, written after every allow so they win, since
+the first two cut off every project on the machine and `remove` deletes a
+named install. Tangle's own block lists the eight specialists
 it may dispatch after a `"*": deny`, in that order, because OpenCode applies
 the last rule that matches: with the `"*"` written last, every dispatch is
 refused and the `task` tool disappears.

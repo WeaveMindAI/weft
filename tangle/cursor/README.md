@@ -65,8 +65,8 @@ it. Whether a call is put in front of you is your Cursor mode's
 decision, never a list here: in an automatic mode Tangle activates, resyncs,
 deactivates and starts or stops infra on its own; in a manual one it asks in
 prose. The two things it always asks about are a live-tier node test (your
-money) and any secret (yours to paste, never its to read). The daemon's
-lifecycle is left off every list because it is a reinstall of weft, never Tangle's move.
+money) and any secret (yours to paste, never its to read). `weft daemon
+stop` and `restart` are left off every list, because they cut off every project on the machine.
 
 ## What Cursor does not have, and what Tangle does instead
 

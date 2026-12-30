@@ -100,6 +100,7 @@ attaches, a signal nobody answers.
 | What it asked for | `rig.registered_signals()`, `rig.awaited_signals()`, `rig.logs()`, `rig.run_tags()`, `rig.stops()` |
 | A port's type, for a node that takes added ports | `rig.output_type(port, ty)`, `rig.input_type(port, ty)` |
 | An output something downstream reads | `rig.wire_output(port)`. Nothing is wired unless you say so. `rig.wire_output("_error")` makes a failure come out on `_error`, as it would in a run, and `outcome.output("_error")` reads it |
+| An output nothing reads | `rig.unread_output(port)`. A value too big for a wire fails the test unless you say this, so a node that sends too much is caught |
 | A server that is there and will not talk, for a node that opens its own socket | `rig.hang_up_server()`, a local port that hangs up on every connection. It is for raw socket clients (a database driver, a mail client): web calls in a fake test never reach the network, so for those use `rig.fail_connection`. If you want a refused connection, use this rather than a closed port: on some machines a closed port hangs until a timeout |
 
 Three things the rig does without being asked, so a test sees what a run
@@ -165,8 +166,9 @@ call, and a call with none left fails.
 
 The outcome gives you `.ok()` for the happy path, `.failure()` for the error
 string, `.paused()` for a run that paused in the body, `.output(port)` for one port, `.infra_spec()` for an infra run, and
-`.outputs` for the map. The rig refuses a value over 100 KB with the same error
-a run gives, so a test catches an output no wire would carry.
+`.outputs` for the map. The rig cuts a text or a list over 100 KB and refuses
+any other value that big, the way a run does, so what you read in `.outputs` is
+what the wire would carry.
 
 Note the last group: in a fake test nothing is really stopped and nothing is
 really tagged. The rig records what your node **asked for**, and that is what
@@ -248,9 +250,10 @@ Setting the run up:
 | `stored_connection_values(&self, service: &str)` | What the connection holds now, after the renewals |
 | `connection_permissions(&self, service: &str, granted: &[&str])` | What the connection has granted, checked against what the input requires |
 | `published_connection(&self, service: &str, values: &[(&str, &str)])` | Says the node already published this connection on an earlier run |
-| `output_type(&self, port: &str, ty: WeftType)` | Declares the type of an output, the way a program does on a narrowable output (`-> (response: Verdict)`) or on one it adds. If the compiler would refuse that type (an output that is not narrowable takes only its own), the run fails with `the case declares output ...` |
+| `output_type(&self, port: &str, ty: WeftType)` | Declares the type of an output, the way a program does on a narrowable output (`-> (response: Verdict)`) or on one it adds. Declare `File` to test what a program gets stored whole, and read it with `stored_bytes`. If the compiler would refuse that type (an output that is not narrowable takes only its own, or `File`), the run fails with `the case declares output ...` |
 | `input_type(&self, port: &str, ty: WeftType)` | Declares an added input port and its type |
 | `wire_output(&self, port: &str)` | Wires an output downstream. Nothing is wired unless you say so |
+| `unread_output(&self, port: &str)` | Says nothing in the program reads the output, so a value too big for a wire is left out instead of failing the node |
 | `hang_up_server(&self) -> u16` | A local port that hangs up on every connection, for raw socket clients |
 | `declare_endpoint(&self, name: &str, url: &str)` | Where the node's own infrastructure endpoint `name` answers |
 | `declare_public_url(&self, name: &str, url: &str)` | Makes a declared endpoint public at `url` |
@@ -306,6 +309,7 @@ Looking at what happened:
 | `connect_to(&self, service: &str) -> WeftResult<OpenedConnection>` (async) | The same for one of several declared services |
 | `bus(&self, opts: BusOptions) -> WeftResult<(BusHandle, Value)>` | A real bus you write into, and its marker |
 | `wire_output(&self, port: &str)` | Wires an output downstream |
+| `unread_output(&self, port: &str)` | Says nothing in the program reads the output |
 | `run(&self, node: &dyn Node, inputs: Value) -> RigOutcome` (async) | Runs the node against the real runtime |
 
 `LiveRig::new(..)` is built by the runner, never by a test.

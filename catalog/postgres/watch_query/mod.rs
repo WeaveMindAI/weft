@@ -29,7 +29,7 @@ use weft::bus::BusOptions;
 use weft::context::PendingBus;
 use weft::{Access, RunContext, Node, NodeErrExt, NodeManifest, WeftResult};
 
-use super::postgres::{connect_alone, connect_listening, plan, query_json, ListenEvent, Plan, WrittenBy};
+use super::postgres::{connect_alone, connect_listening, plan, query_json, Keep, ListenEvent, Plan, WrittenBy};
 
 #[derive(NodeManifest)]
 pub struct PostgresWatchQueryNode;
@@ -94,7 +94,7 @@ impl Node for PostgresWatchQueryNode {
         let mut last_rows: Option<Vec<Value>> = None;
         let mut last_row: Option<Value> = None;
         loop {
-            let answered = query_json(&mut client, &sql, &names, &values, WrittenBy::Author).await?;
+            let answered = query_json(&mut client, &sql, &names, &values, WrittenBy::Author, &Keep::OneWire).await?;
             // Only the rows that fit a wire were kept, and a watch
             // that sent some of a result would report changes that
             // never happened.

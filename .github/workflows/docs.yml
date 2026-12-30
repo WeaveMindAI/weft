@@ -66,8 +66,9 @@ jobs:
           path: docs/book
 
   deploy:
-    # Pull requests build the book to catch dead links, and stop there.
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    # Pull requests build the book to catch dead links, and stop there. So
+    # does a fork, which has no docs site to publish to.
+    if: github.repository == 'WeaveMindAI/weft' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     environment:

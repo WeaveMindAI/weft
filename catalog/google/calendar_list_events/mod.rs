@@ -44,12 +44,14 @@ impl Node for GoogleCalendarListEventsNode {
         // any wire, and a workflow that needs all of them pages with
         // `nextPageToken` until `hasMore` is false.
         let page = super::api::list_page(
+            &ctx,
             &http,
             base,
             "items",
             page_token.as_deref(),
             event,
             "google calendar: list events",
+            "events",
             "maxResults",
         )
         .await?;

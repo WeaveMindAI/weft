@@ -50,6 +50,35 @@ and the model reads a short note where the photo was. If you want the photo to
 last as long as the conversation, wire it through `KeepFile` before it is
 attached.
 
+## Reading a big text a part at a time
+
+`FileToText` gives you a stored text file as a `String`. When the file holds
+more than the 100 KB a wire carries, you get the first part, `hasMore` is true,
+and `nextByte` is where the next part starts. To go through the whole file, wire
+`nextByte` back into `startByte` in a loop:
+
+```weft
+parts = Loop(file: File, at: Number) -> (at: Number, sizes: List[Number | Null]) {
+  carry: ["at"]
+  part = FileToText
+  part.file = self.file
+  part.startByte = self.at
+  count = ExecPython(text: String) -> (size: Number) { code: "return {'size': len(text)}" }
+  count.text = part.text
+  last = Not
+  last.value = part.hasMore
+  self.sizes = count.size
+  self.at = part.nextByte
+  self.done = last.value
+}
+parts.file = page.markdown
+parts.at = 0
+```
+
+Put your own node where `count` is. A part ends between two characters, which
+can be in the middle of a word or a line. If you only want the newest lines of a
+log, set `keep: "end"` and you get the end of the file, with no loop.
+
 ## Looking at them
 
 ```bash

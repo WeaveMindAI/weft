@@ -121,6 +121,7 @@
     {
       "name": "cells",
       "type": "List[String]",
+      "trim": "never",
       "description": "Raw cells in order."
     },
     {

@@ -119,7 +119,10 @@ node and the wrong value.
    run, look at the top-level groups, find the first whose output is already
    wrong, descend, repeat. When you hold the concrete failing case, iterate
    on that one node (build, run, look) and feed the earlier stages' passing
-   examples through again.
+   examples through again. A text or a list that stops short was cut because
+   it was too big for a wire: `weft status` lists the outputs that were cut
+   and the ones close to it, and the `weft-language` skill has the three ways
+   out under A value too big for a wire.
 4. **Suspended.** Expected for human-in-the-loop: nothing is wrong. A
    suspended run is alive and costs nothing: the `HumanQuery` parks, the
    worker exits, and the answer resumes it. The person answers in the
@@ -148,7 +151,9 @@ node and the wrong value.
    node holding its `stream` once the loop's last turn is done). The fix is
    a `CloseBus` on that bus after the last node sending on it, its
    `_should_flow` wired to an output that arrives once they are all done.
-7. **Nothing ran.** Nothing reached the branch: check that the trigger that
+7. **Nothing ran.** An event the program sent itself for a later date that
+   never came: `weft status` says how many wait, and why any was dropped.
+   Otherwise nothing reached the branch: check that the trigger that
    should have fired is on, then walk from it down to the first
    `_should_flow` or required input that closed. If the trigger is off,
    `weft status` says on its line whether it was taken down with its infra
@@ -292,8 +297,8 @@ node and the wrong value.
      the next resync begins.
    - `weft's broker could not remove stored files from the bucket`: the
      error counts the files and names up to five, which hold their tenant's
-     quota until removed. They are tried again at the expiry loop's next
-     pass, a wipe of their files, or the tenant's next upload.
+     quota until removed. Once the bucket answers again, `weft files
+     retry-removals` removes them now.
    - `weft could not tell the install's news (a cancel or an answer
      reaching a run a worker drives); those runs hear of it late`: weft
      tried a few times, then marked that news refused. New news always
@@ -349,9 +354,5 @@ node and the wrong value.
    --trigger <node>` sets it up again. A plain `weft activate` does not: to
    it, the trigger is still on.
 11. **[the daemon] unreachable** (connection refused, an editor button that
-   does nothing). You read, never restart: `weft daemon status` and `weft
-   daemon logs --tail 50` say what [the daemon] is doing. Then you tell the
-   user the symptom (the exact refusal, and what you were running) and stop;
-   bringing [the daemon] back is their install's job. If you catch yourself
-   typing `weft daemon start`, `stop` or `restart`, stop and write: "Wait.
-   The daemon is not mine to restart." Then report the symptom.
+   does nothing). Do what your persona says for a dispatcher that does not
+   answer: one `weft daemon start`, then the logs, then the user.

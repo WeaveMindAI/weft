@@ -67,6 +67,12 @@ The flags you run:
   install; no secrets travel and no file changes. A live trigger that
   reads the node is set up again with it, and the answer names it.
   `--disconnect` forgets the pick.
+- `--service <service>` in place of a node picks one connection for the whole
+  project: every node that needs that service and has no connection of its own
+  uses it, the ones you add later included. A node's own pick wins over it. It
+  takes `--list`, `--grant` and `--disconnect` too. When several nodes use the
+  same account, pick it this way once. It does not reach a node that also runs
+  with no connection, nor an `@instance_filled` field.
 - Each listed [connection] shows its account and its name. When a service
   has several, pick the one whose name matches this project; if none
   clearly does, ask the user which one in one plain sentence that gives

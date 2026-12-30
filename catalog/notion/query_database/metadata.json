@@ -1,7 +1,7 @@
 {
   "type": "NotionQueryDatabase",
   "label": "Notion: Query Database",
-  "description": "Read rows out of a Notion database, with Notion's own filter and sort JSON. Emits the raw page objects. One call reads one page of at most `pageSize` rows; to read the next, wire `nextPageToken` into the next call's `pageToken` while `hasMore` is true. A page over the 100 KB a wire carries fails the node, catchable by `_error`: lower `pageSize`.",
+  "description": "Read rows out of a Notion database, with Notion's own filter and sort JSON. Emits the raw page objects. One call reads one page of at most `pageSize` rows; to read the next, wire `nextPageToken` into the next call's `pageToken` while `hasMore` is true. A page over the 100 KB a wire carries is read again with fewer rows, and nothing is skipped; a single row that heavy fails the node, catchable by `_error`: declare `-> (items: File)` to get it.",
   "tags": [
     "notion",
     "database",
@@ -77,7 +77,7 @@
         "step": 1
       },
       "label": "Page size",
-      "description": "The most rows one page holds (Notion sends at most 100 at once). A page that weighs more than the 100 KB a wire carries fails the node: lower this."
+      "description": "The most rows one page holds (Notion sends at most 100 at once). A page that weighs more than the 100 KB a wire carries is read again with fewer."
     },
     {
       "name": "pageToken",
@@ -90,6 +90,7 @@
     {
       "name": "items",
       "type": "List[JsonDict]",
+      "trim": "never",
       "narrowable": true,
       "description": "This page's matching rows, raw Notion page objects."
     },

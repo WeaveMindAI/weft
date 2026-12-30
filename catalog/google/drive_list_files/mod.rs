@@ -36,12 +36,14 @@ impl Node for GoogleDriveListFilesNode {
             .query("fields", "nextPageToken,files(id,name,mimeType)")
             .query_opt("q", query.as_deref().map(str::trim));
         let page = super::api::list_page(
+            &ctx,
             &drive,
             base,
             "files",
             page_token.as_deref(),
             Value::clone,
             "list the files",
+            "files",
             "pageSize",
         )
         .await?;

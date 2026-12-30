@@ -119,16 +119,28 @@ async fn write_batch(state: &BrokerState, caller: &CallerIdentity, body: &Bytes)
     let conn = state.record_pool.get().await.map_err(|e| unavailable_or_internal(e.into()))?;
     // A secret a run made is sealed here, before it is bound: its value
     // never reaches the database in the clear.
-    let recorded = weft_journal_store::record::record_batch(&conn, replica, tenant, &lane, &batch, &weft_access_store::seal_json)
-        .await
-        .map_err(|e| unavailable_or_internal(e.context("write a batch of records")))?;
-    drop(conn);
+    // A batch of no run carries only outputs that came out too heavy.
+    let recorded = match batch.head.runs.is_empty() {
+        true => Vec::new(),
+        false => weft_journal_store::record::record_batch(&conn, replica, tenant, &lane, &batch, &weft_access_store::seal_json)
+            .await
+            .map_err(|e| unavailable_or_internal(e.context("write a batch of records")))?,
+    };
     state.notices.tell(
         recorded.iter().filter(|run| run.fate == Fate::Accepted).filter_map(|run| run.project_id.map(|project| (project, run.run_id))),
         recorded.iter().filter(|run| run.tell_end).map(|run| run.run_id),
         recorded.iter().filter_map(|run| run.keep_until),
         recorded.iter().any(|run| run.unwatched).then_some(replica),
     );
+    // The outputs these runs saw come out too heavy, for `weft status`:
+    // nothing to do for nearly every batch, and told after the runs' own
+    // news, which waits for nothing here. One that could not be noted costs
+    // the status a line and the runs nothing.
+    let mut heavy = weft_journal_store::weights::landed(batch.head.runs.iter().map(|run| run.written.weighed.as_slice()), &recorded);
+    heavy.extend(batch.head.weighed.iter().cloned());
+    if let Err(e) = weft_journal_store::weights::note(&conn, project, &heavy).await {
+        tracing::warn!(target: "weft_broker::batch", %project, error = %format!("{e:#}"), "the outputs that came out too heavy could not be noted for `weft status`");
+    }
     Ok(BatchAnswer { fates: recorded.into_iter().map(|run| run.fate).collect() })
 }
 

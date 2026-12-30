@@ -428,6 +428,17 @@ impl RunProjector {
                     edit: edit.clone(),
                 }]
             }
+            RunEvent::OutputWeighed { node_id, frames, port, weight, .. } => {
+                vec![DispatcherEvent::OutputWeighed {
+                    run_id, at_unix,
+                    inherited_from: None,
+                    project_id,
+                    node_id: node_id.clone(),
+                    frames: frames.clone(),
+                    port: port.clone(),
+                    weight: weight.clone(),
+                }]
+            }
             // Bus events: surfaced so the inspector renders a live IRC-style
             // log per bus. The webview groups by `bus_id` and renders ONE
             // panel per bus on every node listed as a `BusParticipant`.
@@ -747,7 +758,8 @@ impl AncestorPainting {
                     out.push(event);
                 }
                 DispatcherEvent::CostReported { run_id, node_id, frames, inherited_from, .. }
-                | DispatcherEvent::FileEdited { run_id, node_id, frames, inherited_from, .. } => {
+                | DispatcherEvent::FileEdited { run_id, node_id, frames, inherited_from, .. }
+                | DispatcherEvent::OutputWeighed { run_id, node_id, frames, inherited_from, .. } => {
                     if seed.origins.get(&Located::at(node_id.as_str(), frames)) != Some(&ancestor) { continue; }
                     *run_id = child;
                     *inherited_from = Some(ancestor);
@@ -773,6 +785,7 @@ fn needs_program(ev: &RunEvent) -> bool {
             | RunEvent::CostReported { .. }
             | RunEvent::ChargeOpened { .. }
             | RunEvent::FileEdited { .. }
+            | RunEvent::OutputWeighed { .. }
             | RunEvent::LogLine { .. }
             | RunEvent::BusJoined { .. }
             | RunEvent::BusLeft { .. }

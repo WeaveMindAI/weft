@@ -124,6 +124,7 @@
     {
       "name": "rows",
       "type": "List[JsonDict]",
+      "trim": "never",
       "narrowable": true,
       "description": "This page's rows. With a header, {column: value} each; without, {c0, c1, ...}."
     },

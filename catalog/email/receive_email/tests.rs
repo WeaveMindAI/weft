@@ -235,7 +235,7 @@ async fn read_from(validity: u32, mails: Vec<Mail>, numbering: &str, number: u64
     let mut session = sign_in(ours, Q).await.expect("the scripted mailbox takes the sign-in");
     let read = read_mail(&mut session, numbering, number, &wanted)
         .await
-        .map(|read| read.mail.map(|mail| mail.bounded(50_000)))
+        .map(|read| read.mail.map(|mail| mail.ports(&mail.body, false)))
         .map_err(|unread| unread.why().to_string());
     server.abort();
     let heard = heard.lock().unwrap().clone();
@@ -270,7 +270,7 @@ async fn tries_a_busy_mailbox_again(_rig: FakeRig) -> WeftResult<()> {
         let read = match sign_in_patiently(connect, std::time::Duration::from_millis(1), Q).await {
             Ok(mut session) => read_mail(&mut session, "385", 42, &Wanted::default())
                 .await
-                .map(|read| read.mail.map(|mail| mail.bounded(50_000)))
+                .map(|read| read.mail.map(|mail| mail.ports(&mail.body, false)))
                 .map_err(|unread| unread.why().to_string()),
             Err(why) => Err(why),
         };
@@ -580,9 +580,8 @@ async fn a_cancelled_read_closes(rig: FakeRig) -> WeftResult<()> {
     Ok(())
 }
 
-/// The largest value each bound allows fits what a wire carries: a body
-/// and headers of the characters that weigh the most, far past every
-/// bound.
+/// The largest value each bound allows fits what a wire carries: headers
+/// of the characters that weigh the most, far past every bound.
 async fn the_largest_mail_fits(_rig: FakeRig) -> WeftResult<()> {
     // Four bytes each, so a bound counted in characters alone would let
     // through four times its number in bytes.
@@ -595,9 +594,9 @@ async fn the_largest_mail_fits(_rig: FakeRig) -> WeftResult<()> {
         body: heavy(1_000_000),
         message_id: heavy(MAX_HEADER_CHARS * 2),
     };
-    // The body's bound as high as a person can set it: the wire's own
-    // limit is then what cuts.
-    let ports = mail.bounded(usize::MAX);
+    // The body is cut by `maxBodyChars` and by weft; the rest is bounded
+    // here.
+    let ports = mail.ports("", true);
     for (port, value) in ports.as_object().expect("the ports") {
         let weight = weft::storage::wire_weight(value);
         assert!(weight <= weft::storage::MAX_WIRE_VALUE_BYTES, "`{port}` weighs {weight} bytes");
@@ -609,11 +608,8 @@ async fn the_largest_mail_fits(_rig: FakeRig) -> WeftResult<()> {
     assert!(to.matches("@acme.com>").count() > 100, "most of what fits is kept");
     // A mail under every bound goes out whole.
     let small = Read { from: vec!["Ada <ada@acme.com>".into()], to: people[..2].to_vec(), subject: "Hi".into(), body: "First line.".into(), message_id: "m1@acme.com".into() };
-    let ports = small.bounded(50_000);
+    let ports = small.ports(&small.body, false);
     assert_eq!(ports["to"], json!(people[..2].join(", ")));
     assert_eq!((&ports["body"], &ports["bodyTruncated"]), (&json!("First line."), &json!(false)));
-    // The body's own setting cuts first.
-    assert_eq!(small.bounded(5)["body"], json!("First"));
-    assert_eq!(small.bounded(5)["bodyTruncated"], json!(true));
     Ok(())
 }

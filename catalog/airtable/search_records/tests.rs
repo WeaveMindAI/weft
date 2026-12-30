@@ -102,6 +102,6 @@ async fn heavy_page(rig: FakeRig) -> WeftResult<()> {
         )
         .await
         .failure()?;
-    assert!(err.contains("at most 100 KB") && err.contains("lower `pageSize`"), "{err}");
+    assert!(err.contains("at most 100 KB") && err.contains("lower `pageSize`") && err.contains("`-> (records: File)`"), "{err}");
     Ok(())
 }

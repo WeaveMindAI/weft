@@ -118,12 +118,83 @@ refuses the file (too big, or a type the slot does not take), the error's
 message is its own sentence, ready to show. Pass `{ base }` if the page
 reaches weft somewhere other than `/weft`.
 
-When a route's run fails, your page gets this, and never the reason, which is
-yours to read:
+## When a run fails
+
+When a route's run fails before it answered, your page gets this, and never
+the reason, which is yours to read:
 
 ```json
 {"error": "Something went wrong", "runId": "..."}
 ```
+
+If you want visitors to read your own sentence there (their language, your
+tone, an address to write to), write it once in your site:
+
+```ts
+// front/src/lib/failed.ts
+export function failedWords(language: string, runId: string): string {
+	return language.startsWith('fr')
+		? `Désolé, cela n'a pas marché. Écrivez à help@shop.example en citant ${runId}.`
+		: `Sorry, that did not work. Write to help@shop.example and quote ${runId}.`;
+}
+```
+
+and give it to the pass-through as `failureMessage`:
+
+```ts
+// front/src/routes/weft/[...path]/+server.ts
+import { failedWords } from '$lib/failed';
+
+const pass = weftPassThrough({
+	dispatcher: () => env.WEFT_DISPATCHER_URL,
+	failureMessage: ({ runId, request }) => failedWords(request.headers.get('accept-language') ?? 'en', runId),
+});
+```
+
+Your page then gets `{"error": "Sorry, that did not work. ...", "runId":
+"..."}`, with the same status. `failureMessage` is given the `runId`, the
+`status` (`500`, `503` or `504`), the `path` that was called and the visitor's
+`request`, whose headers you can read (its body already went to weft). It may
+be `async`. If it throws, returns no text or has not returned after 10
+seconds, the visitor gets weft's own answer, and your server's log says why.
+
+It is called only for that answer. What your program answers itself, even with
+a `500`, reaches the page as the program wrote it, and so do weft's refusals
+and stored files.
+
+If an answer had already started streaming when its run failed, the failure
+is the last thing in the stream, and the pass-through leaves the stream alone.
+A socket never goes through the pass-through at all. In both, the page asks
+`failedRunIn` whether what it just read is weft's failure, which gives the
+run's id if it is and `null` if not, and shows the same sentence:
+
+```ts
+import { failedRunIn, openLiveSocket } from '@weft/connect';
+import { failedWords } from '$lib/failed';
+
+// Each line of a JSON-lines answer, as you read it (weft sends empty ones
+// to keep a quiet stream open):
+const failed = failedRunIn(line);
+if (failed) show(failedWords(navigator.language, failed));
+else if (line.trim() !== '') show(JSON.parse(line).text);
+
+// A socket says it as it closes, before openLiveSocket connects again:
+openLiveSocket({
+	url,
+	onMessage: show,
+	onDrop: ({ reason }) => {
+		const failed = failedRunIn(reason);
+		if (failed) show(failedWords(navigator.language, failed));
+	},
+});
+```
+
+`show` stands for however your page puts text on the screen. On server-sent
+events, give it the data of the `error` event; on any other stream, the last
+line. If your page calls weft without the pass-through, give it the body of a
+failed call. If your page lists an instance's runs (`/instance/runs`), a failed
+one still has `Something went wrong` as its `error`: show your own sentence for
+every run that has one, with its `runId`.
 
 If you want to show a visitor which run it was, or log it, read the `runId`,
 or the `Weft-Run-Id` header that every answer carries, failed or not.

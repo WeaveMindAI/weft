@@ -10,7 +10,6 @@ use serde_json::Value;
 
 use weft::node::NodeOutput;
 use weft::reqwest_middleware::ClientWithMiddleware;
-use weft::storage::over_wire;
 use weft::{Access, RunContext, Node, NodeManifest, WeftError, WeftResult};
 
 use super::api;
@@ -37,11 +36,11 @@ impl Node for SlackGetThreadNode {
         let client = ctx.client(&access).await?;
 
         let (messages, next) = match (page_size, page_token) {
-            (None, None) => (whole_thread(&client, channel, ts).await.map_err(say_the_limit)?, None),
+            (None, None) => (whole_thread(&ctx, &client, channel, ts).await.map_err(say_the_limit)?, None),
             (None, Some(_)) => weft::node_bail!(
                 "`pageToken` reads the next page of a paged read: set `pageSize` to what its first page used"
             ),
-            (Some(size), token) => one_page(&client, channel, ts, size, token).await.map_err(say_the_limit)?,
+            (Some(size), token) => one_page(&ctx, &client, channel, ts, size, token).await.map_err(say_the_limit)?,
         };
         let count = messages.len() as f64;
         ctx.pulse_downstream(
@@ -77,7 +76,7 @@ fn say_the_limit(err: WeftError) -> WeftError {
 /// Every message of the thread. Fails as soon as what it holds weighs
 /// more than a wire, or past the shared paging cap: never a part of the
 /// thread handed out as if it were the whole.
-async fn whole_thread(client: &ClientWithMiddleware, channel: String, ts: String) -> WeftResult<Vec<Value>> {
+async fn whole_thread(ctx: &RunContext, client: &ClientWithMiddleware, channel: String, ts: String) -> WeftResult<Vec<Value>> {
     let mut messages: Vec<Value> = Vec::new();
     api::paged::<()>(
         client,
@@ -87,9 +86,10 @@ async fn whole_thread(client: &ClientWithMiddleware, channel: String, ts: String
         PAGE_IT,
         |page| {
             messages.extend(page.iter().cloned());
-            match over_wire(&messages) {
+            match ctx.over_wire("messages", &messages) {
                 Some(weight) => Err(weft::node_error(format!(
-                    "call conversations.replies: the thread weighs more than {weight}; {PAGE_IT}"
+                    "call conversations.replies: the thread weighs more than {weight}; {PAGE_IT}, or declare \
+                     `messages` `File` (`-> (messages: File)`) to get it whole as a stored file"
                 ))),
                 None => Ok(None),
             }
@@ -102,23 +102,35 @@ async fn whole_thread(client: &ClientWithMiddleware, channel: String, ts: String
 /// One page of at most `size` messages, from `token` on (the start of
 /// the thread without one), and Slack's cursor for the next.
 async fn one_page(
+    ctx: &RunContext,
     client: &ClientWithMiddleware,
     channel: String,
     ts: String,
     size: u64,
     token: Option<String>,
 ) -> WeftResult<(Vec<Value>, Option<String>)> {
-    let mut query = vec![("channel", channel), ("ts", ts), ("limit", size.to_string())];
-    if let Some(cursor) = token {
-        query.push(("cursor", cursor));
-    }
-    let mut answer = api::get(client, "conversations.replies", &query).await?;
-    let Some(Value::Array(messages)) = answer.get_mut("messages").map(Value::take) else {
-        weft::node_bail!("call conversations.replies: the answer carries no messages array");
+    // A page too heavy for `messages` is asked for again, smaller, from the
+    // same cursor: `limit` is only the most messages one answer holds, and
+    // every answer says where the next one starts.
+    let mut size = size;
+    let (messages, answer) = loop {
+        let mut query = vec![("channel", channel.clone()), ("ts", ts.clone()), ("limit", size.to_string())];
+        query.extend(token.clone().map(|cursor| ("cursor", cursor)));
+        let mut answer = api::get(client, "conversations.replies", &query).await?;
+        let Some(Value::Array(messages)) = answer.get_mut("messages").map(Value::take) else {
+            weft::node_bail!("call conversations.replies: the answer carries no messages array");
+        };
+        let Some(weight) = ctx.over_wire("messages", &messages) else { break (messages, answer) };
+        let half = messages.len() as u64 / 2;
+        if half == 0 || half >= size {
+            weft::node_bail!(
+                "call conversations.replies: a page of {} messages weighs {weight}; declare `messages` `File` \
+                 (`-> (messages: File)`) to get it whole as a stored file",
+                messages.len()
+            );
+        }
+        size = half;
     };
-    if let Some(weight) = over_wire(&messages) {
-        weft::node_bail!("call conversations.replies: this page weighs {weight}; lower `pageSize` so a page holds fewer");
-    }
     // Slack sends an empty cursor, or none, after the last page.
     let next = answer["response_metadata"]["next_cursor"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
     Ok((messages, next))

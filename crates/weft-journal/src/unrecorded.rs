@@ -17,7 +17,9 @@
 //!   that exists has to be closed.
 //!
 //! A run that does neither leaves nothing, whether it completes or is
-//! cancelled.
+//! cancelled. An output of it that came out too heavy is told to the
+//! install beside the runs' records (`crate::frame::BatchHead::weighed`),
+//! as the program's and never as the run's: no row of the run is made.
 
 use crate::events::RunEvent;
 

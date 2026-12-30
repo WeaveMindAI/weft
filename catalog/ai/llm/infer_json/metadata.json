@@ -72,6 +72,7 @@
     {
       "name": "response",
       "type": "JsonDict",
+      "trim": "never",
       "narrowable": "Json",
       "description": "The answer parsed as JSON, holding the type declared here (`-> (response: Verdict)`, `List[String]`, or `Json` for any JSON at all), JsonDict when none is. Absent on a turn that only called tools."
     },
@@ -83,6 +84,7 @@
     {
       "name": "toolCalls",
       "type": "List[ToolCall]",
+      "trim": "never",
       "description": "Pulses only when the model called tools. Append each result with a Chat Message (role tool) and wire its `historyFile` into the next call. A call left unanswered (the run stopped before its result was appended) is answered `cancelled` by the next call."
     }
   ],

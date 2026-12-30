@@ -46,10 +46,12 @@ impl Node for WebSearchNode {
             // news happened to be long. Settings whose texts could not
             // fit even one byte a character are refused before the paid
             // search.
-            if num_results * max_text_chars > MAX_WIRE_VALUE_BYTES as u64 {
+            let on_a_wire = !ctx.stores_whole("results") && ctx.is_output_read("results");
+            if on_a_wire && num_results * max_text_chars > MAX_WIRE_VALUE_BYTES as u64 {
                 weft::input_bail!(
                     "`numResults` {num_results} times `maxTextChars` {max_text_chars} is more text than the {} KB \
-                     a wire carries; lower one of them so the two multiplied are at most {}",
+                     a wire carries; lower one of them so the two multiplied are at most {}, or declare `results` \
+                     `File` (`-> (results: File)`) to get them whole as a stored file",
                     MAX_WIRE_VALUE_BYTES / 1024,
                     MAX_WIRE_VALUE_BYTES
                 );
@@ -88,7 +90,7 @@ impl Node for WebSearchNode {
         // A page text of a script that takes several bytes a character
         // weighs more than its count of characters: the longest texts
         // are shortened further until the results fit a wire.
-        let cut = fit_texts(&mut results, "text").map_err(|fixed| {
+        let cut = fit_texts(&ctx, "results", &mut results, "text").map_err(|fixed| {
             weft::node_error(format!(
                 "the results weigh {} without any page text; lower `numResults`",
                 weft::storage::wire_weight_said(fixed)

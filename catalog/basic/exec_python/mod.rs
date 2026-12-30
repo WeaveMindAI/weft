@@ -78,11 +78,12 @@
 //!   that wants to fail on purpose raises.
 //!
 //! - A value the script returns on one port weighs at most the 100 KB
-//!   a wire carries, as JSON. The runtime refuses a heavier one at the
-//!   emission, naming the port and its weight, a failure `_error`
-//!   catches like any other that depends on what the script was given.
-//!   The refusal's first way out is the one a script has (it cannot
-//!   store a file): return less, or split it across outputs.
+//!   a wire carries, as JSON. The runtime keeps the start of a heavier
+//!   text or list and says so, and refuses a heavier dict at the emission,
+//!   naming the port and its weight, a failure `_error` catches like any
+//!   other that depends on what the script was given. An output the
+//!   program declares `File` has no such limit: the script returns its
+//!   value and weft stores it, or a file it was handed and that goes on.
 //!
 //! - A cancelled run stops its script at once: the pool lets go of a
 //!   process a cancelled run holds, which kills it (a script inside one
@@ -110,7 +111,7 @@ use weft::storage::media::{map_stored_files, media_slots, substitute_media};
 use weft::storage::StorageScope;
 use weft::weft_type::FileKind;
 use weft::context::ERROR_PORT;
-use weft::{node_error, NodeErrExt, RunContext, Node, NodeManifest, StoredFile, WeftError, WeftResult, WeftType};
+use weft::{node_error, NodeErrExt, RunContext, Node, NodeManifest, StoredFile, WeftError, WeftPrimitive, WeftResult, WeftType};
 
 #[derive(NodeManifest)]
 pub struct ExecPythonNode;
@@ -175,7 +176,9 @@ impl Node for ExecPythonNode {
         // key or type refuses the firing as the program mistake it is
         // (the engine's own refusal of an emission is a failure `_error`
         // would catch).
-        ctx.pulse_downstream(answer_output(&ctx.declared_outputs(), result, |value, ty| ctx.secret_in(value, ty))?).await
+        let output =
+            answer_output(&ctx.declared_outputs(), result, |port| ctx.stores_whole(port), |value, ty| ctx.secret_in(value, ty))?;
+        ctx.pulse_downstream(output).await
     }
 }
 
@@ -188,12 +191,15 @@ impl Node for ExecPythonNode {
 /// port is the program's to keep or not. A key that is not a declared
 /// data output, `_error` included (weft fills it with the script's
 /// failure; a script fails on purpose by raising), and a value its port
-/// does not accept are type errors naming the port. A value heavier
-/// than a wire carries is left to the runtime, which refuses the
-/// emission naming the port, its weight, and returning less.
+/// does not accept are type errors naming the port. On a port weft stores
+/// whole (`stored`) the script returns its value, any value, and a file it
+/// was handed goes on as that file. A value heavier than a wire carries is
+/// the runtime's: it cuts a text or a list, and refuses a dict naming the
+/// port, its weight and the way out.
 fn answer_output(
     outputs: &HashMap<String, WeftType>,
     result: Vec<(String, Value)>,
+    stored: impl Fn(&str) -> bool,
     seal: impl Fn(Value, &WeftType) -> WeftResult<Value>,
 ) -> WeftResult<NodeOutput> {
     let mut out = NodeOutput::new();
@@ -218,7 +224,16 @@ fn answer_output(
         if matches!(value, Value::Null) && !ty.accepts_runtime_value(&value) {
             continue;
         }
-        let value = if ty.references_file() { wrap_files(&value, ty)? } else { value };
+        let stored = stored(&port);
+        let value = if is_file_dict(&value) && (stored || ty.takes_a_file() && !ty.accepts_runtime_value(&value)) {
+            // One file, whichever kind: its own type says which marker it
+            // gets, and a port of several kinds (`File`, `Media`) takes it.
+            wrap_files(&value, &WeftType::primitive(WeftPrimitive::Blob))?
+        } else if !stored && ty.references_file() {
+            wrap_files(&value, ty)?
+        } else {
+            value
+        };
         let value = seal(value, ty)?;
         if !ty.accepts_runtime_value(&value) {
             let why = ty.validate_value(&value).err().unwrap_or_else(|| format!("expected {ty}"));
@@ -258,6 +273,15 @@ async fn script_value(ctx: &RunContext, value: Value, ty: &WeftType) -> WeftResu
         }
     })
     .await
+}
+
+/// Whether `value` is the dict a file arrives as in a script: its name,
+/// type and size, and where its bytes are.
+fn is_file_dict(value: &Value) -> bool {
+    value.as_object().is_some_and(|dict| {
+        ["filename", "mimeType", "sizeBytes"].iter().all(|field| dict.contains_key(*field))
+            && (dict.contains_key("key") || dict.contains_key("url"))
+    })
 }
 
 /// The inverse of [`script_value`] on an output typed as a file: every

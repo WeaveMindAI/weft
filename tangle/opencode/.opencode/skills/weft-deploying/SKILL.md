@@ -159,7 +159,8 @@ folder:
 3. `weft ci add --cloud gcp`: writes `.github/workflows/deploy.yml`. The
    workflow, run by hand from the repository's Actions tab, asks the
    install which weft it runs and builds that CLI, then deploys the
-   program: `weft infra upgrade --all`, then `weft resync --all`, which
+   program: `weft resync --all --check`, which stops a deploy that would be
+   refused while everything is still up, then `weft infra upgrade --all` and `weft resync --all`, which
    bring onto the new version only the [infra] already running and the
    triggers already on, the program's own and every instance's. It never
    turns anything on, so a trigger or a piece of [infra] somebody took down
@@ -336,8 +337,9 @@ what activate says when infra is down. On GCP each piece boots a machine, so it 
 few minutes; `weft status --on prod` shows each one's state.
 
 `weft activate` turns on what is off. A change to a program whose triggers
-are on goes live with `weft infra upgrade --on prod --all`, then `weft
-resync --on prod --all` (the workflow's own two steps), never a plain
+are on goes live with `weft resync --on prod --all --check`, then `weft infra
+upgrade --on prod --all`, then `weft
+resync --on prod --all` (the workflow's own steps), never a plain
 `weft resync`, which reaches only the program's own triggers. While the
 resync has a trigger down, what arrives is held and runs on the new
 version, and the runs still going finish on the old one first; for the three answers every take-down gives, and why a

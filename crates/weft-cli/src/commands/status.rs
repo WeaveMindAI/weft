@@ -300,6 +300,14 @@ pub async fn run(ctx: Ctx) -> Result<()> {
             println!("    {}: {} by {}", entry.node, entry.refused, entry.limit);
         }
     }
+    // An output that was cut lost part of what its node sent, and one
+    // close to the limit is next.
+    if !data.heavy_outputs.is_empty() {
+        println!("  outputs near or over the wire limit (the last month):");
+        for output in &data.heavy_outputs {
+            println!("    {}", output.describe(crate::progress::now_unix() as i64));
+        }
+    }
     // The same verb list the editor's action bar offers, so a terminal
     // reader sees what the project accepts right now (and that `resync`
     // is on the table when the listeners lag behind the code).

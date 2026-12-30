@@ -222,8 +222,11 @@ const HELD: &str = "(status IN ('pending', 'completing', 'reaping') AND progress
 /// store's clock), where `condition` (more `AND` clauses, or nothing) still
 /// holds. Every flip to 'reaping' goes through here, so every reap holds a
 /// claim ([`reap_lapsed`]).
+///
+/// The row gives up its identity as it is fenced: what it was a copy of can
+/// be stored again at once, however long the bucket takes to let go of it.
 fn fence_sql(condition: &str) -> String {
-    format!("UPDATE runtime_file SET status = 'reaping', progressed_at_unix = $2 WHERE key = $1 {condition}")
+    format!("UPDATE runtime_file SET status = 'reaping', progressed_at_unix = $2, identity = NULL WHERE key = $1 {condition}")
 }
 
 /// SQL condition: the row has not expired by `now_param` (a bind holding
@@ -374,7 +377,7 @@ pub struct UploadSpec<'a> {
     /// second begin naming the same identity in the same scope answers
     /// the file already there. Refused on the asset scope, which is
     /// content-addressed already.
-    pub identity: Option<&'a str>,
+    pub identity: Option<FileIdentity<'a>>,
     /// The slot a page uploads through, when it is one
     /// ([`weft_core::storage::slot`]): the upload is the slot's one, and
     /// once it lands it waits ('uploaded') for the run that receives it.
@@ -385,6 +388,16 @@ pub struct UploadSpec<'a> {
     /// over still name it. Never on the asset scope, whose id is its
     /// content.
     pub imported: Option<ImportedFile<'a>>,
+}
+
+/// What an identified upload is a copy of, and who asks.
+#[derive(Debug, Clone, Copy)]
+pub struct FileIdentity<'a> {
+    pub label: &'a str,
+    /// The worker process storing it, when the call names one. With the run
+    /// it drives, it finds the run's claim (`run.epoch`), which tells an
+    /// upload an earlier claim left behind from one still going on.
+    pub replica: Option<&'a str>,
 }
 
 /// What a file copied from another install keeps ([`UploadSpec::imported`]):
@@ -454,6 +467,14 @@ enum Reserved {
     /// A content-addressed key whose upload is part way up, with the part
     /// size it was begun with.
     Pending(String, u64),
+    /// The identity was held by an upload an earlier claim of the run left,
+    /// now fenced: reap it and begin again.
+    TakenOver(SweepEntry),
+    /// The identity is held by an upload whose parts are all there and
+    /// which is being assembled, or by an in-bucket copy: land it, and it is
+    /// the answer. A copy the bucket is still making is answered as one to
+    /// ask for again.
+    Landing(String),
 }
 
 type StoreResult<T> = Result<T, RuntimeStoreError>;
@@ -617,6 +638,13 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
             -- the scope already holds answers that file instead of minting
             -- another. NULL for a file that is its own thing.
             identity           TEXT,
+            -- On an identified upload: the epoch (`run.epoch`) of the claim
+            -- its run was driven under when it began. Every claim of a run
+            -- raises it, by another worker or by the same one, so a
+            -- 'pending' upload in a run's own scope begun under another
+            -- epoch than the run has now was left by a body that is gone,
+            -- and the one asking takes its place. NULL for every other file.
+            begun_epoch        INTEGER,
             -- On a 'pending' row only: the key of the ACTIVE file this
             -- upload will overwrite (`StorageHandle::replace`). The upload
             -- writes straight to that file's object, which the bucket swaps
@@ -1424,6 +1452,14 @@ impl RuntimeStore {
     /// transfer. A PENDING collision (another upload of this content is mid
     /// flight) stays a loud conflict.
     ///
+    /// An identified begin whose identity the scope already holds answers
+    /// that file, landing it first when all its parts are there. One still
+    /// receiving parts is a conflict, unless it is in a run's own scope and
+    /// was begun under an earlier claim of the run: the run has moved on
+    /// from the body storing it, so its upload is ended and this one takes
+    /// its place, under a key of its own that nothing the old body still
+    /// sends can reach.
+    ///
     /// An unknown-length stream (`declared_size = None`) charges nothing here;
     /// each part is charged as it is reserved in [`Self::reserve_parts`].
     pub async fn begin_upload(
@@ -1457,7 +1493,7 @@ impl RuntimeStore {
                 "an identity does not apply to the asset scope, which is addressed by content".into(),
             ));
         }
-        if identity.is_some_and(|i| i.is_empty() || i.len() > 512) {
+        if identity.is_some_and(|i| i.label.is_empty() || i.label.len() > 512) {
             return Err(RuntimeStoreError::Invalid(
                 "a file identity is a non-empty label of at most 512 characters".into(),
             ));
@@ -1526,7 +1562,7 @@ impl RuntimeStore {
         // bucket): an expired file under this identity goes, so the identity
         // is free for this upload.
         if let Some(identity) = identity {
-            self.reap_expired_identity(&key, identity).await?;
+            self.reap_expired_identity(&key, identity.label).await?;
         }
 
         // Open the bucket multipart FIRST, with NO lock held and NO row yet, so we
@@ -1670,33 +1706,86 @@ impl RuntimeStore {
                 // An identified begin: the same source stored twice in one
                 // scope is one file. Checked under the lock, like the
                 // content-addressed case: an ACTIVE row is this begin's
-                // answer, a row still uploading (or being reaped) is a
-                // conflict to retry once it settles. The scope is the key's
-                // prefix (everything before the id), the same expression the
-                // unique index is built on. A file that expired since it was
-                // reaped above is not this begin's answer: it is on its way out.
+                // answer, one an earlier claim of the run left part way (a copy
+                // cut short too) is ended, one being assembled is landed
+                // first, and one still uploading is a conflict to retry once
+                // it settles. The scope
+                // is the key's prefix (everything before the id), the same
+                // expression the unique index is built on. A file that expired
+                // since it was reaped above is not this begin's answer: it is
+                // on its way out. The epoch of the claim the caller drives
+                // its run under comes with the same read; none when the
+                // caller is not the worker the run is driven by, which then
+                // takes over nothing.
+                let mut epoch: Option<i32> = None;
                 if let Some(identity) = identity {
-                    let existing: Option<(String, String)> = tx
-                        .opt(
+                    type Held = (Option<i32>, Option<String>, Option<String>, Option<i32>, Option<String>);
+                    let run_id = match caller {
+                        CallerAuth::Worker { run_id: Some(run_id), .. } => uuid::Uuid::parse_str(run_id).ok(),
+                        _ => None,
+                    };
+                    let (claim, held_key, held_status, begun_epoch, upload_id): Held = tx
+                        .one(
                             &format!(
-                                "SELECT key, CASE WHEN status = 'active' AND NOT {live} THEN 'expired' ELSE status END \
-                                 FROM runtime_file \
-                                 WHERE regexp_replace(key, '/[^/]+$', '') = $1 AND identity = $2",
+                                "SELECT claim.epoch, held.key, \
+                                        CASE WHEN held.status = 'active' AND NOT {live} THEN 'expired' ELSE held.status END, \
+                                        held.begun_epoch, held.upload_id \
+                                 FROM (SELECT (SELECT epoch FROM run WHERE run_id = $4 AND owner = $5) AS epoch) claim \
+                                 LEFT JOIN runtime_file held \
+                                        ON regexp_replace(held.key, '/[^/]+$', '') = $1 AND held.identity = $2",
                                 live = unexpired("$3"),
                             ),
-                            &[&scope_prefix(&key), &identity, &now],
+                            &[&scope_prefix(&key), &identity.label, &now, &run_id, &identity.replica],
                         )
                         .await
                         .context("runtime begin_upload: check identity")
                     .map_err(RuntimeStoreError::Other)?;
-                    match existing {
+                    epoch = claim;
+                    // Not all there yet: parts still on their way, or an
+                    // in-bucket copy still filling it, the only 'completing'
+                    // row with no multipart ([`Self::claim_for_copy`]). A
+                    // copy fenced while it runs stops at its next piece and
+                    // clears up after itself ([`Self::end_failed_copy`]).
+                    const UNFINISHED: &str = "(status = 'pending' OR (status = 'completing' AND upload_id IS NULL))";
+                    let unfinished = match held_status.as_deref() {
+                        Some("pending") => true,
+                        Some("completing") => upload_id.is_none(),
+                        _ => false,
+                    };
+                    match held_key.zip(held_status) {
                         Some((existing_key, status)) if status == "active" => {
                             return Ok(Reserved::AlreadyActive(existing_key));
                         }
+                        Some((existing_key, _))
+                            if unfinished
+                                && matches!(scope, StorageScope::Run)
+                                && epoch.is_some()
+                                && begun_epoch != epoch =>
+                        {
+                            let fenced = tx
+                                .execute(&fence_sql(&format!("AND {UNFINISHED}")), &[&existing_key, &now])
+                                .await
+                                .context("runtime begin_upload: fence the upload an earlier claim left")
+                                .map_err(RuntimeStoreError::Other)?;
+                            tx.commit()
+                                .await
+                                .context("runtime begin_upload: commit the fence of an earlier claim's upload")
+                                .map_err(RuntimeStoreError::Other)?;
+                            // Nothing fenced: a completion sent under that
+                            // claim took the row meanwhile, or its copy landed.
+                            return Ok(match fenced {
+                                0 => Reserved::Landing(existing_key),
+                                _ => Reserved::TakenOver(SweepEntry { key: existing_key, upload_id, replaces: None }),
+                            });
+                        }
+                        Some((existing_key, status)) if status == "completing" => {
+                            return Ok(Reserved::Landing(existing_key));
+                        }
                         Some((existing_key, status)) => {
                             return Err(RuntimeStoreError::Conflict(format!(
-                                "a file with identity '{identity}' is already {status} in this scope \
-                                 ('{existing_key}'); retry once it settles"
+                                "a file with identity '{}' is already {status} in this scope \
+                                 ('{existing_key}'); retry once it settles",
+                                identity.label
                             )));
                         }
                         None => {}
@@ -1714,8 +1803,8 @@ impl RuntimeStore {
                     "INSERT INTO runtime_file \
                      (key, tenant_id, mime_type, filename, size_bytes, status, expires_at_unix, \
                       keep_ttl_secs, created_at_unix, upload_id, part_size, declared_size, \
-                      reserved_bytes, progressed_at_unix, identity, upload_slot, slot_accepts, version) \
-                     VALUES ($1, $2, $3, $4, 0, 'pending', $12, $5, COALESCE($15::BIGINT, $6), $7, $8, $9, $10, $6, $11, $13, $14, $16)",
+                      reserved_bytes, progressed_at_unix, identity, upload_slot, slot_accepts, version, begun_epoch) \
+                     VALUES ($1, $2, $3, $4, 0, 'pending', $12, $5, COALESCE($15::BIGINT, $6), $7, $8, $9, $10, $6, $11, $13, $14, $16, $17)",
                     &[
                         &key,
                         &tenant,
@@ -1727,12 +1816,13 @@ impl RuntimeStore {
                         &(part_size as i64),
                         &declared_size.map(|s| s as i64),
                         &(declared_size.unwrap_or(0) as i64),
-                        &identity,
+                        &identity.map(|i| i.label),
                         &slot.map(|s| s.ends_unix),
                         &slot.map(|s| s.sid),
                         &slot.map(|s| s.accepts),
                         &imported.map(|i| i.created_at_unix),
                         &(imported.map_or(weft_core::storage::FIRST_FILE_VERSION, |i| i.version) as i64),
+                        &epoch,
                     ],
                 )
                 .await
@@ -1776,6 +1866,30 @@ impl RuntimeStore {
             Ok(Reserved::Pending(existing, part_size)) => {
                 abort_opened_multipart().await;
                 Ok(BeginUpload::Resume { key: existing, part_size })
+            }
+            Ok(Reserved::TakenOver(left_behind)) => {
+                abort_opened_multipart().await;
+                // Ended whatever the bucket answers here: the row no longer
+                // holds the identity, and stays marked until its reap lands.
+                if let Err(e) = self.reap_fenced(&left_behind).await {
+                    tracing::warn!(
+                        target: "weft_broker::runtime_store",
+                        key = %left_behind.key, error = format!("{e:#}"),
+                        "the upload an earlier claim of the run left behind was not cleared yet"
+                    );
+                }
+                Box::pin(self.begin_upload(caller, spec, entitlements)).await
+            }
+            Ok(Reserved::Landing(existing)) => {
+                abort_opened_multipart().await;
+                match self.complete_upload(caller, &existing).await {
+                    Ok(landed) => Ok(BeginUpload::AlreadyStored { key: landed.key }),
+                    // Its bytes are lost and its row gone: store them again.
+                    Err(RuntimeStoreError::Lost(_) | RuntimeStoreError::NoUpload(_)) => {
+                        Box::pin(self.begin_upload(caller, spec, entitlements)).await
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => {
                 abort_opened_multipart().await;
@@ -2758,8 +2872,8 @@ impl RuntimeStore {
                     why: "the in-bucket copy filling it never landed".into(),
                     overwritten: false,
                 }),
-                _ => Err(RuntimeStoreError::Other(anyhow::anyhow!(
-                    "runtime complete_upload: an in-bucket copy is still filling '{key}'"
+                _ => Err(RuntimeStoreError::Completing(format!(
+                    "'{key}' is still being copied inside the bucket; ask again once the copy is made"
                 ))),
             };
         }
@@ -3450,7 +3564,7 @@ impl RuntimeStore {
         caller: &CallerAuth,
         from: &ParsedKey,
         scope: &StorageScope,
-        identity: Option<&str>,
+        identity: Option<FileIdentity<'_>>,
         keep: Option<KeepTtl>,
         entitlements: &dyn EntitlementSource,
     ) -> StoreResult<StoredFileMeta> {

@@ -248,8 +248,7 @@ A route also has `durable`, off by default, and it cannot be combined with `reco
 
 ## Pictures in and out
 
-A value a node emits weighs at most 100 KB as JSON; above that the node
-fails, naming the port. A picture a caller sends inside a JSON body lands on a field
+A picture a caller sends inside a JSON body lands on a field
 declared as its kind, and the [route] stores it on the way in:
 
 ```weft

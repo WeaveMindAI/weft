@@ -10,4 +10,5 @@ export * from './core/recipe';
 export * from './core/transport';
 export * from './core/consent';
 export * from './core/socket';
+export * from './core/failure';
 export * from './core/upload';

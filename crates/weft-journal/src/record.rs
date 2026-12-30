@@ -247,6 +247,54 @@ pub struct Written {
     pub skipped: i32,
     pub ended: Option<Ending>,
     pub resolved: Vec<String>,
+    /// The outputs that came close to what a wire carries or were cut, one
+    /// entry per output. Empty for nearly every write, and then not sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weighed: Vec<Weighed>,
+}
+
+/// One output that came close to what a wire carries, or was cut to fit
+/// it, as `output_weight` keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Weighed {
+    pub node_id: String,
+    pub port: String,
+    /// What the node sent, in bytes of JSON.
+    pub bytes: i64,
+    pub cut: bool,
+    pub at_unix: i64,
+}
+
+impl Weighed {
+    /// What `event` says of an output, when it is about one's weight.
+    /// Nothing for one that was left out: no program reads it, so there is
+    /// nothing to change about it.
+    pub fn of(event: &RunEvent) -> Option<Self> {
+        let RunEvent::OutputWeighed { node_id, port, weight, at_unix, .. } = event else { return None };
+        (!weight.left_out).then(|| Self {
+            node_id: node_id.clone(),
+            port: port.clone(),
+            bytes: weight.bytes as i64,
+            cut: weight.cut.is_some(),
+            at_unix: *at_unix as i64,
+        })
+    }
+
+    /// `all` with one entry per output, in the outputs' order: the last cut
+    /// one, or the last one when none was cut.
+    pub fn one_per_output(all: impl Iterator<Item = Self>) -> Vec<Self> {
+        let mut kept: std::collections::BTreeMap<(String, String), Self> = Default::default();
+        for weighed in all {
+            let at = (weighed.node_id.clone(), weighed.port.clone());
+            match kept.get(&at) {
+                Some(had) if (had.cut, had.at_unix) > (weighed.cut, weighed.at_unix) => {}
+                _ => {
+                    kept.insert(at, weighed);
+                }
+            }
+        }
+        kept.into_values().collect()
+    }
 }
 
 impl Written {
@@ -267,6 +315,7 @@ impl Written {
                 written.ended = Ending::of(event);
             }
         }
+        written.weighed = Weighed::one_per_output(events.iter().filter_map(Weighed::of));
         written
     }
 }
@@ -487,6 +536,26 @@ mod tests {
         assert!(mislabelled.check().unwrap_err().to_string().contains("hashes to"));
         let elsewhere = StoredProgram { project_id: uuid::Uuid::from_u128(10), ..fresh };
         assert!(elsewhere.check().unwrap_err().to_string().contains("is of project"));
+    }
+
+    /// A write says each heavy output once, a cut one over one that only
+    /// came close, and a write with none carries no key for them.
+    #[test]
+    fn a_write_says_each_heavy_output_once() {
+        use weft_core::storage::fit::{Cut, OutputWeight};
+        let weighed = |port: &str, bytes: u64, cut: bool, at_unix: u64| RunEvent::OutputWeighed {
+            run_id: run(),
+            node_id: "fetch".into(),
+            frames: Vec::new(),
+            port: port.into(),
+            weight: OutputWeight { bytes, cut: cut.then_some(Cut { kept_bytes: 100, kept_end: false, items: None, declare: None }), left_out: port == "unread" },
+            at_unix,
+        };
+        let written = Written::of(&[weighed("a", 90, false, 1), weighed("a", 300, true, 2), weighed("b", 85, false, 2), weighed("a", 95, false, 3), weighed("b", 86, false, 4), weighed("unread", 300, false, 5)]);
+        let said: Vec<(&str, i64, bool, i64)> = written.weighed.iter().map(|w| (w.port.as_str(), w.bytes, w.cut, w.at_unix)).collect();
+        assert_eq!(said, [("a", 300, true, 2), ("b", 86, false, 4)]);
+        let quiet = serde_json::to_value(Written::of(&[RunEvent::RunCompleted { run_id: run(), at_unix: 5 }])).unwrap();
+        assert!(quiet.get("weighed").is_none(), "{quiet}");
     }
 
     /// An ending with no error and no cause carries neither key: the batch

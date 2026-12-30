@@ -115,6 +115,9 @@ impl Node for HttpRequestNode {
             .and_then(storage::filename_from_disposition)
             .unwrap_or_else(|| storage::filename_from_url(&url));
         let files = ctx.storage(StorageScope::Run);
+        // `body` declared `File`: a text response is the bytes the server
+        // sent, never read here, so they come out exactly as they came.
+        let body_is_a_file = ctx.stores_whole("body");
         let out = match content_type {
             // A body that says it is not text is bytes, and decoding it
             // as text would corrupt it: it is stored whole, as a file.
@@ -124,6 +127,11 @@ impl Node for HttpRequestNode {
                     .put_stream(storage::response_stream(resp), &mime, &filename, None)
                     .await?;
                 out.set("file", file)
+            }
+            Some(ct) if body_is_a_file => {
+                let mime = storage::normalize_content_type(Some(&ct));
+                let file = files.put_stream(storage::response_stream(resp), &mime, &filename, None).await?;
+                out.set_stored("body", file)
             }
             Some(ct) => {
                 let text = resp.text().await.map_err(|e| body_error("http body read", e))?;
@@ -135,6 +143,10 @@ impl Node for HttpRequestNode {
             None => {
                 let bytes = resp.bytes().await.map_err(|e| body_error("http body read", e))?;
                 match std::str::from_utf8(&bytes) {
+                    Ok(_) if body_is_a_file => {
+                        let file = files.put(bytes, "text/plain", &filename, None).await?;
+                        out.set_stored("body", file)
+                    }
                     Ok(text) => text_out(&ctx, &files, out, text.to_string(), "text/plain", &filename).await?,
                     Err(_) => {
                         let mime = storage::sniff_mime(&bytes).unwrap_or("application/octet-stream");
@@ -147,12 +159,13 @@ impl Node for HttpRequestNode {
     }
 }
 
-/// A text response onto the output: on `body` when it fits a wire,
-/// else stored whole in `files` and sent on `file` as `mime`, the way a
-/// response that is not text always goes. Cutting
-/// it would hand on half a JSON document as if it were the answer.
-/// When `file` is not wired, a `body` that is wired has to be told why
-/// nothing came, and with neither wired nobody reads the text at all.
+/// A text response onto the output: on `body` when it fits a wire, else
+/// stored whole in `files` and sent on `file` as `mime`, the way a response
+/// that is not text always goes. Never cut: half a JSON document would read
+/// as the answer. What decides is the text's own weight, whoever reads
+/// `body`: a program that wires `file` alone gets a big answer there too.
+/// With `file` not wired it goes on `body` all the same, for weft to refuse
+/// saying how to get it, or to leave out when nothing reads it.
 async fn text_out(
     ctx: &RunContext,
     files: &StorageHandle,
@@ -162,30 +175,28 @@ async fn text_out(
     filename: &str,
 ) -> WeftResult<NodeOutput> {
     let body = text_body(&raw, &ctx.output_type("body")?);
-    let Some(weight) = storage::over_wire(&body) else {
-        // A stored-file object names a key or an address: taken from a
-        // server's answer, it would point the program at a file of this
-        // project, or have the worker fetch any URL. Stored whole on
-        // `file` below, the same text is only bytes.
-        if weft::storage::media::holds_file_marker(&body) {
-            weft::node_bail!(
-                "the response carries a stored-file object, which a response never may: a file comes back \
-                 on `file`, as the bytes it is"
-            );
-        }
-        return Ok(out.set("body", body));
-    };
-    if !ctx.is_output_wired("file") {
-        if ctx.is_output_wired("body") {
-            weft::node_bail!(
-                "the response body weighs {weight}, so `body` cannot carry it. Wire `file`: a body \
-                 that big comes out there whole, as a stored file"
-            );
-        }
-        return Ok(out);
+    let over_wire = weft::storage::over_wire(&body).is_some();
+    if over_wire && ctx.is_output_wired("file") {
+        return Ok(out.set("file", files.put(raw.into_bytes(), mime, filename, None).await?));
     }
-    let file = files.put(raw.into_bytes(), mime, filename, None).await?;
-    Ok(out.set("file", file))
+    // A stored-file object names a key or an address: taken from a
+    // server's answer, it would point the program at a file of this
+    // project, or have the worker fetch any URL. Stored whole on `file`,
+    // the same text is only bytes. Refused whatever the text weighs: a
+    // record type drops what it does not declare as it is sent, so a text
+    // over the limit here can still reach the wire. One that heavy which
+    // nothing reads is left out, as any other is.
+    if weft::storage::media::holds_file_marker(&body) {
+        if over_wire && !ctx.is_output_read("body") {
+            return Ok(out.leave_out("body", weft::storage::wire_weight(&body)));
+        }
+        weft::node_bail!(
+            "the response carries a stored-file object, which a response never may: a file comes back \
+             on `file`, as the bytes it is. If you want this response as the server sent it, declare \
+             `body` as `File`"
+        );
+    }
+    Ok(out.set("body", body))
 }
 
 /// A text body as the `body` output, read the way the type declared on

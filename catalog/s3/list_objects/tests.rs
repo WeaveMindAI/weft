@@ -32,6 +32,7 @@ pub fn tests() -> Vec<NodeTest> {
         }),
         NodeTest::fake("lists_one_page_and_says_where_the_next_starts", paged_listing),
         NodeTest::fake("a_page_stops_early_at_what_a_wire_carries", heavy_page),
+        NodeTest::fake("keys_nothing_reads_never_fail_the_node", heavy_keys),
     ]
 }
 
@@ -130,5 +131,34 @@ async fn heavy_page(rig: FakeRig) -> WeftResult<()> {
     assert!(weft::storage::wire_weight(objects) <= weft::storage::MAX_WIRE_VALUE_BYTES);
     assert_eq!(outcome.outputs["lastKey"], json!(keys[listed - 1]), "the next page starts right after it");
     assert_eq!(outcome.outputs["hasMore"], json!(true));
+    Ok(())
+}
+
+/// `objects` declared `File` holds the whole listing, and `keys`, which
+/// the program never reads, is too heavy for a wire: that fails nothing.
+/// Read, it still fails the node, naming the output.
+async fn heavy_keys(rig: FakeRig) -> WeftResult<()> {
+    let keys: Vec<String> = (0..1000).map(|i| format!("{i:04}-{}", "k".repeat(195))).collect();
+    let listing: String = keys.iter().map(|k| entry(k, 1)).collect();
+    rig.respond_raw(
+        "GET",
+        "/pics?list-type=2&max-keys=1000",
+        200,
+        "application/xml",
+        format!("<ListBucketResult><IsTruncated>false</IsTruncated>{listing}</ListBucketResult>"),
+    );
+    rig.output_type("objects", weft::WeftType::file());
+    let asked = json!({ "account": rig.access("s3"), "bucket": "pics", "maxKeys": 1000 });
+    let why = rig.run(&S3ListObjectsNode, asked.clone()).await.failure()?;
+    assert!(why.contains("'keys'"), "{why}");
+
+    rig.unread_output("keys");
+    let outcome = rig.run(&S3ListObjectsNode, asked).await.ok()?;
+    let file = weft::storage::StoredFile::from_value(outcome.output("objects")?).expect("a stored file");
+    let stored: Vec<serde_json::Value> = serde_json::from_slice(&rig.stored_bytes(&file.key)?).expect("a JSON list");
+    assert_eq!(stored.len(), 1000);
+    assert_eq!(outcome.outputs["lastKey"], json!(keys[999]));
+    assert_eq!(outcome.outputs["hasMore"], json!(false));
+    assert!(!outcome.outputs.contains_key("keys"), "left out");
     Ok(())
 }

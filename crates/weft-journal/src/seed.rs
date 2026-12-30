@@ -280,6 +280,12 @@ impl LiveFold {
     pub fn firing_output(&self, node_id: &str, frames: &weft_core::frames::LoopFrames) -> Option<&weft_core::run::postprocess::OutputBag> {
         self.fold.firing_output(node_id, frames)
     }
+
+    /// The outputs the firing at `(node, frames)` sent so far that went
+    /// nowhere (`NodeFiring::left_out_ports`).
+    pub fn firing_left_out(&self, node_id: &str, frames: &weft_core::frames::LoopFrames) -> std::collections::BTreeSet<String> {
+        self.fold.record_at(node_id, frames).map(|record| record.left_out_ports.clone()).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]

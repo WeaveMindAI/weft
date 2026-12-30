@@ -403,7 +403,7 @@ impl RunContext {
     /// mentions, neither here nor via `close_port`, get a CLOSURE marker
     /// at termination so downstream consumers learn nothing's coming.
     pub async fn pulse_downstream(&self, output: crate::node::NodeOutput) -> WeftResult<()> {
-        self.refuse_error_port(output.outputs.keys())?;
+        self.refuse_error_port(output.outputs.keys().chain(output.left_out.keys()))?;
         self.handle.pulse_downstream(output, Delivery::Sent).await
     }
 
@@ -458,7 +458,7 @@ impl RunContext {
     }
 
     async fn yield_at<P: PausePoint>(&self, output: crate::node::NodeOutput, state: &mut P, point: Point) -> WeftResult<()> {
-        self.refuse_error_port(output.outputs.keys())?;
+        self.refuse_error_port(output.outputs.keys().chain(output.left_out.keys()))?;
         state.before(&point, true)?;
         match self.handle.pulse_downstream(output, Delivery::Taken { pausable: state.pausable() }).await {
             Err(WeftError::Suspended { .. }) => Err(state.paused().await),
@@ -535,6 +535,50 @@ impl RunContext {
         self.handle.declared_output_ports().get(port).filter(|_| port != ERROR_PORT)
     }
 
+    /// Whether the program declared output `port` `File` for weft to store
+    /// whatever this node sends there, whole: no limit of a wire holds the
+    /// value then. A node that bounds a value itself to say so on another
+    /// output (a page, a text with a `truncated` beside it) asks one of
+    /// [`Self::over_wire`], [`Self::cap_text`] and [`Self::wire_page`],
+    /// which ask this.
+    pub fn stores_whole(&self, port: &str) -> bool {
+        self.handle.stores_whole(port)
+    }
+
+    /// When `value` weighs more than output `port` can send, its weight
+    /// said ([`crate::storage::over_wire`]); `None` when it goes whole, and
+    /// on an output nothing reads ([`Self::is_output_read`]), which never
+    /// fails a node for being too heavy.
+    pub fn over_wire<V: serde::Serialize + ?Sized>(&self, port: &str, value: &V) -> Option<String> {
+        if self.stores_whole(port) || !self.is_output_read(port) {
+            return None;
+        }
+        crate::storage::over_wire(value)
+    }
+
+    /// `text` cut to at most `max_chars` characters, for a node's setting
+    /// like `maxChars`, and whether what goes on from output `port` is less
+    /// than all of it. A cut that is only for the wire is left to weft,
+    /// which makes it and says so in the run's log; the flag counts it.
+    pub fn cap_text<'t>(&self, port: &str, text: &'t str, max_chars: usize) -> (&'t str, bool) {
+        let kept = crate::storage::first_chars(text, max_chars);
+        let over_wire = !self.stores_whole(port) && crate::storage::over_wire(kept).is_some();
+        (kept, kept.len() < text.len() || over_wire)
+    }
+
+    /// The page of `items` output `port` can send
+    /// ([`crate::storage::wire_page`]): `max` items from `offset`, and no
+    /// fewer when it is stored whole. An item too heavy for a wire stops
+    /// nothing on an output nothing reads ([`Self::is_output_read`]).
+    pub fn wire_page(&self, port: &str, items: &[Value], offset: usize, max: usize) -> Result<std::ops::Range<usize>, usize> {
+        let start = offset.min(items.len());
+        let all_asked = start..start.saturating_add(max).min(items.len());
+        if self.stores_whole(port) {
+            return Ok(all_asked);
+        }
+        crate::storage::wire_page(items, offset, max).or_else(|at| if self.is_output_read(port) { Err(at) } else { Ok(all_asked) })
+    }
+
     /// Every input port THIS instance declares, with its resolved
     /// type (see `ContextHandle::declared_input_ports`).
     pub fn declared_inputs(&self) -> &std::collections::HashMap<String, WeftType> {
@@ -546,6 +590,14 @@ impl RunContext {
     /// behavior depends on whether a result is consumed.
     pub fn is_output_wired(&self, port: &str) -> bool {
         self.handle.wired_output_ports().contains(port)
+    }
+
+    /// Whether anything reads output `port`: a wire out of it in this run,
+    /// or, for a value the node saves as its infra comes up, the runs that
+    /// come after. A value too heavy for a wire never fails the node on an
+    /// output nothing reads.
+    pub fn is_output_read(&self, port: &str) -> bool {
+        self.handle.is_output_read(port)
     }
 
     /// Close an output port mid-firing. The downstream subgraph attached
@@ -3139,6 +3191,11 @@ pub trait ContextHandle: Send + Sync {
     /// the engine.
     fn declared_output_ports(&self) -> &HashMap<String, WeftType>;
 
+    /// Whether weft stores what this node sends on `port` as a file,
+    /// because the program declared it `File`
+    /// ([`crate::storage::fit::OutputShape::StoredWhole`]).
+    fn stores_whole(&self, port: &str) -> bool;
+
     /// The input port names this node declares, with their resolved
     /// types: the metadata's ports plus the ones the weft source added
     /// (`ExecPython(photo: Image)`) on a node that accepts them. The
@@ -3152,6 +3209,9 @@ pub trait ContextHandle: Send + Sync {
     /// no consumer in a run of part of the program counts as unwired).
     /// Backs [`RunContext::is_output_wired`].
     fn wired_output_ports(&self) -> &std::collections::HashSet<String>;
+
+    /// See [`RunContext::is_output_read`].
+    fn is_output_read(&self, port: &str) -> bool;
 
     /// The body returned as `end` (not paused): this firing's names leave
     /// every bus it is a member of ([`crate::bus::FiringBuses::leave`]),
@@ -3664,8 +3724,10 @@ mod value_bag_tests {
         async fn mint_instance_token(&self, _: &crate::instance::InstanceId, _: u64, _: bool, _: Option<uuid::Uuid>) -> WeftResult<crate::program::MintedInstanceToken> { unreachable!() }
         fn cancellation(&self) -> Arc<CancellationFlag> { unreachable!() }
         fn declared_output_ports(&self) -> &HashMap<String, WeftType> { unreachable!() }
+        fn stores_whole(&self, _: &str) -> bool { unreachable!() }
         fn declared_input_ports(&self) -> &HashMap<String, WeftType> { unreachable!() }
         fn wired_output_ports(&self) -> &std::collections::HashSet<String> { unreachable!() }
+        fn is_output_read(&self, _: &str) -> bool { unreachable!() }
         fn leave_buses(&self, _: crate::bus::StreamEnd) { unreachable!() }
         async fn pulse_downstream(&self, _: crate::node::NodeOutput, _: Delivery) -> WeftResult<()> { unreachable!() }
         fn set_max_buffered_items(&self, _: &str, _: usize) -> WeftResult<()> { unreachable!() }
@@ -3759,8 +3821,10 @@ mod value_bag_tests {
         async fn mint_instance_token(&self, _: &crate::instance::InstanceId, _: u64, _: bool, _: Option<uuid::Uuid>) -> WeftResult<crate::program::MintedInstanceToken> { unreachable!() }
         fn cancellation(&self) -> Arc<CancellationFlag> { self.cancel.clone() }
         fn declared_output_ports(&self) -> &HashMap<String, WeftType> { unreachable!() }
+        fn stores_whole(&self, _: &str) -> bool { unreachable!() }
         fn declared_input_ports(&self) -> &HashMap<String, WeftType> { &self.inputs }
         fn wired_output_ports(&self) -> &std::collections::HashSet<String> { unreachable!() }
+        fn is_output_read(&self, _: &str) -> bool { unreachable!() }
         fn leave_buses(&self, _: crate::bus::StreamEnd) { unreachable!() }
         async fn pulse_downstream(&self, _: crate::node::NodeOutput, _: Delivery) -> WeftResult<()> { unreachable!() }
         fn set_max_buffered_items(&self, _: &str, _: usize) -> WeftResult<()> { unreachable!() }

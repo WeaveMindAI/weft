@@ -8,7 +8,7 @@ use serde_json::json;
 use weft::storage::{wire_weight, MAX_WIRE_VALUE_BYTES};
 use weft::{FakeRig, LiveRig, NodeTest, WeftResult};
 
-use super::super::wire::fit_texts;
+use super::super::wire::shorten_texts;
 use super::WebSearchNode;
 
 pub fn tests() -> Vec<NodeTest> {
@@ -143,7 +143,7 @@ fn fitting_texts() -> WeftResult<()> {
         json!({ "url": "b", "text": "x".repeat(MAX_WIRE_VALUE_BYTES) }),
         json!({ "url": "c", "text": "y".repeat(MAX_WIRE_VALUE_BYTES) }),
     ];
-    let cut = fit_texts(&mut items, "text").expect("fits once cut");
+    let cut = shorten_texts(&mut items, "text").expect("fits once cut");
     assert_eq!(cut, vec![false, true, true]);
     assert_eq!(items[0]["text"], json!("short"), "the short text stays whole");
     let total = wire_weight(&items);
@@ -153,6 +153,6 @@ fn fitting_texts() -> WeftResult<()> {
     assert!(b.abs_diff(c) <= 1, "the long ones share evenly: {b} and {c}");
 
     let mut small = vec![json!({ "text": "a" })];
-    assert_eq!(fit_texts(&mut small, "text"), Ok(vec![false]), "a list that fits is left alone");
+    assert_eq!(shorten_texts(&mut small, "text"), Ok(vec![false]), "a list that fits is left alone");
     Ok(())
 }

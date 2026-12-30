@@ -332,6 +332,9 @@ trigger with `recorded` off is being called at all, `weft status` shows how
 many runs each trigger started in the last minute or two, and how many of them
 failed.
 
+Such a run has no log either, so if one of its outputs was too big for a wire
+and was cut, `weft status` is where you see it.
+
 If you only want a key kept out of the record, you do not need `recorded`
 off. A value that arrives as a secret (a caller's `credentials`, a node's
 `Secret` output, an `ExecPython` output you declared `Secret[String]`) is
@@ -409,6 +412,25 @@ credential. If you want a caller to get a message of your own instead, wire
 `_error` on the nodes that may fail and gate a `Reply` of yours on it; the run
 then no longer fails ([when a node
 fails](how-a-program-runs.md#when-a-node-fails)).
+
+If your visitors call through your own site and you only want to change that
+sentence (their language, an address to write to), give the site's
+`weftPassThrough` a `failureMessage`:
+
+```ts
+const pass = weftPassThrough({
+	dispatcher: () => env.WEFT_DISPATCHER_URL,
+	failureMessage: ({ runId }) => `Sorry, that did not work. Write to help@shop.example and quote ${runId}.`,
+});
+```
+
+The run still fails, and the answer keeps its status and its `runId`. If
+`failureMessage` has not returned after 10 seconds, the visitor gets weft's own
+sentence, and your server's log says why. An
+answer that had already started, and a socket, reach the page with weft's
+words, and the page swaps them itself with `failedRunIn`. For both, go and
+read "When a run fails" in the README that `weft connect-lib` copies into your
+frontend with the library.
 
 A `503` here carries no `Retry-After`, because calling again would start a
 second run beside the one that may still be going. If the answer had already

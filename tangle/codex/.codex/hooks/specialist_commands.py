@@ -12,10 +12,10 @@ agent may run, each as the words a command starts with ("weft events" allows
 Codex puts `agent_id` and `agent_type` (the agent's name) on a hook's input
 only inside a subagent. A shell call from a specialist the file names is
 answered here, before it runs:
-  - every command in the line (split on &&, ||, ;, | and &) starts with one
-    of that agent's commands: this hook says nothing, and Codex goes on as
-    usual: the command rules decide whether it leaves the sandbox, and an
-    approval it would need is refused by refuse_specialist_prompts.py;
+  - every command in the call (split on &&, ||, ;, |, & and the end of a line)
+    starts with one of that agent's commands: this hook says nothing, and Codex
+    goes on as usual: the command rules decide whether it leaves the sandbox,
+    and an approval it would need is refused by refuse_specialist_prompts.py;
   - anything else: refused at once, with a message naming what that agent
     may run, so it does the thing another way or reports BLOCKED.
 This hook never allows anything by itself: Codex takes `permissionDecision:
@@ -25,21 +25,25 @@ carry no `agent_type` and are left alone, and so is an agent the file does
 not name.
 
 The shapes refused for every specialist, whatever its list says:
-  - a command written over several lines, and any shell syntax the line is
-    not read for (`shell_syntax_refusal` below): outside quotes, a `$` in any
-    use (`$NAME`, `$(...)`, `${...}`, `$'...'`, `$1`), a backtick, `<(...)`
-    and `>(...)`, an input redirection other than a plain `<`, a `{`, `}`,
-    `(`, `)`, `[` or `#`, and a word starting with `=` (zsh reads those too);
-    inside double quotes, a `$` or a backtick;
-  - an output redirection (`>`, `>>`, `2>&1`): a command's output is read
-    whole, never sent somewhere else;
-  - an input redirection from outside the project (`< /etc/x`, `< ../x`);
+  - any shell syntax the line is not read for (`shell_syntax_refusal` below):
+    outside quotes, a `$` in any use (`$NAME`, `$(...)`, `${...}`, `$'...'`,
+    `$1`), a backtick, `<(...)` and `>(...)`, an input redirection other than
+    a plain `<`, a `{`, `}`, `(`, `)`, `[` or `#`, a `\\` at the end of a line,
+    and a word starting with `=` (zsh reads those too); inside double quotes, a
+    `$` or a backtick; inside any quotes, a new line;
+  - an output redirection, except `2>&1` (it writes nowhere) and `> <file>` or
+    `>> <file>` under a folder of the project's `.scratch/`;
+  - an input redirection from outside the project (`< /etc/x`, `< ../x`) or
+    from a file that holds secrets (`SECRET_FILES`);
+  - a `weft` command piped into something and followed by `&&` or `||`: a
+    pipe's result is its last command's, so what follows would run on a weft
+    command that failed;
   - `--on` or `--dispatcher` on a weft command, unless the agent's entry has
     `"names_targets": true` (only the deployer acts on a cloud install);
-  - a `cd` out of the project, or one not written as `cd ./<folder> && ...`
-    (the `./` makes the shell skip CDPATH; the parts after it are checked
-    from that folder), or one whose folder holds a `..` or goes through a
-    link.
+  - a `cd` out of the project, or one not written `cd ./<folder> && ...` or
+    `cd <full path inside the project> && ...` (both make the shell skip
+    CDPATH; the parts after it are checked from that folder), or one whose
+    folder holds a `..` or goes through a link inside the project.
 
 An entry may be an object instead of a string:
   {"prefix": "weft test-node", "refuse": [["--tier", "live"], ["--yes"]]}
@@ -56,14 +60,27 @@ it, each as `-f <format> -i <file>` so neither guesses a file's format;
 `ffmpeg` writes only under the entry's `"writes_under"` folder. There is no
 `psql` check: a specialist's command runs in the sandbox, which has no
 network, so `psql` could reach no database.
+`ls`, `cat`, `head`, `tail` and `wc` read paths inside the project, never a
+file that holds secrets, and `tail` never follows one (`-f` does not end).
+After a pipe they, `sort` and `uniq` read the pipe and name no file (`READERS`).
+`mkdir -p` makes folders under `.scratch/`.
 
-A leading `timeout <duration>` is stripped first. What Codex hands the hook
+Codex runs a line outside the sandbox only when every command in it matches
+an `allow` rule and nothing in it is redirected. A command that needs the
+network (most `weft` verbs, `pnpm install`) is therefore refused here beside a
+pipe into `tail`, a `2>&1` or a `cat`: it would run with the network closed
+and say that weft is unreachable (`sandbox_refusal`).
+
+A leading `timeout <duration>` is stripped first, and refused before a command
+that needs the network: no rule matches a line that starts with it. What Codex hands the hook
 is the command text alone: `exec_command`'s own working folder (`workdir`)
 does not reach it, so the folder checks read paths from the session's `cwd`.
 The project is the nearest folder at or above that `cwd` holding a
 `weft.toml`. A malformed hook input is said on stderr with a non-zero exit,
-which Codex reports as a hook failure before going on: this hook never
-refuses a call it could not read.
+which Codex reports as a hook failure before going on. Once the call is known to
+be a subagent's, whatever goes wrong refuses it, a list file of the wrong shape
+included, and so does a check that takes over half a second (past the hook's
+own limit the call would go through).
 """
 
 import glob
@@ -71,12 +88,29 @@ import json
 import os
 import re
 import shlex
+import signal
 import sys
+from dataclasses import dataclass, field
 
 LISTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "specialist_commands.json")
-SEPARATORS = {"&&", "||", ";", "|", "&", "|&"}
+PIPES = ("|", "|&")
+# The site's scripts and the weft verbs that work on the project's own files
+# and call nothing.
+LOCAL_SITE_SCRIPTS = ("build", "check", "lint", "test")
+LOCAL_WEFT_VERBS = ("validate", "parse", "describe-nodes", "node-test-hash")
+PID = re.compile(r"[2-9]|[1-9][0-9]{1,9}")
+SEPARATORS = {"&&", "||", ";", "&", "\n", *PIPES}
+OPERATOR_CHARACTERS = "|&;<>"
 TARGET_FLAGS = ("--on", "--dispatcher")
 TIMEOUT_DURATION = re.compile(r"^\d+(\.\d+)?[smhd]?$")
+# A hook that runs past its own time limit lets the call through, so a check
+# reads no more than this and stops itself well before.
+LONGEST_COMMAND = 20_000
+MOST_PARTS = 50
+CHECK_SECONDS = 0.5
+TOO_LONG = f"the command is over {LONGEST_COMMAND} characters: put a long text in a file and name the file, or make several calls"
+TOO_MANY_PARTS = f"the call holds over {MOST_PARTS} commands: make several calls"
+TOO_SLOW = "checking the command took too long: make several calls, or name the files in place of a wildcard (a single plain command: send it again)"
 
 
 def main() -> int:
@@ -93,31 +127,51 @@ def main() -> int:
     if not request.get("agent_id") or not agent:
         return 0
     try:
-        with open(LISTS, encoding="utf-8") as handle:
-            lists = json.load(handle)
-    except (OSError, json.JSONDecodeError) as error:
-        print(f"specialist_commands: cannot read {LISTS}: {error}", file=sys.stderr)
-        return 1
-    entry = lists.get(agent)
-    if entry is None:
-        return 0
-
-    command = (request.get("tool_input") or {}).get("command")
-    if not isinstance(command, str):
-        print("specialist_commands: the Bash call carries no command", file=sys.stderr)
-        return 1
-
-    cwd = request.get("cwd") or os.getcwd()
-    project = project_root(cwd)
-    reason = refusal(command, entry, cwd, project)
-    if reason is not None:
-        allowed = ", ".join(prefix_of(item) for item in entry.get("commands", []))
-        decide(
-            "deny",
-            f"{reason}. As {agent} you may run only: {allowed}. "
-            "Do it another way, or report BLOCKED with the exact command.",
+        answer = answer_for(agent, request)
+    except Exception as error:
+        # A hook that crashes lets the call through, so a check that could not
+        # be made is a no. Nothing here reads the lists: they may be what broke.
+        answer = "deny", (
+            f"the command could not be checked ({type(error).__name__}): write it more simply. If a simple one is refused too, "
+            ".codex/hooks/specialist_commands.json may be broken: report BLOCKED with the exact command"
         )
+    if answer is not None:
+        decide(*answer)
     return 0
+
+
+def answer_for(agent: str, request: dict):
+    """The (decision, reason) for a specialist's call, or None to leave the call to Codex. Raises when it cannot tell."""
+    lists = load_lists()
+    if agent not in lists:
+        return None
+    entry = lists[agent]
+    command = request["tool_input"]["command"]
+    if not isinstance(command, str):
+        raise TypeError("the Bash call carries no command")
+    cwd = request.get("cwd") or os.getcwd()
+    reason = refusal(command, entry, cwd, project_root(cwd))
+    if reason is None:
+        return None
+    allowed = ", ".join(prefix_of(item) for item in entry["commands"])
+    return "deny", (
+        f"{reason}. As {agent} you may run only: {allowed}. "
+        "Do it another way, or report BLOCKED with the exact command."
+    )
+
+
+def load_lists() -> dict:
+    """The specialists' lists. Raises on a file of any other shape: an empty prefix, say, would match every command."""
+    with open(LISTS, encoding="utf-8") as handle:
+        lists = json.load(handle)
+    for agent, entry in lists.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("commands"), list):
+            raise ValueError(f"`{agent}` holds no list of commands")
+        for item in entry["commands"]:
+            prefix = item.get("prefix") if isinstance(item, dict) else item
+            if not isinstance(prefix, str) or not prefix.strip():
+                raise ValueError(f"`{agent}` holds a command with no prefix")
+    return lists
 
 
 def project_root(cwd: str) -> str:
@@ -145,48 +199,281 @@ def decide(decision: str, reason: str) -> None:
     )
 
 
+@dataclass
+class Part:
+    """One simple command of a call, as the shell runs it."""
+
+    words: list = field(default_factory=list)
+    # Each redirection as (operator, file); `2>&1` is ("2>&1", None).
+    redirects: list = field(default_factory=list)
+    # What follows it: one of SEPARATORS, or None for the last.
+    separator: str = None
+    # Whether a pipe comes into it.
+    piped: bool = False
+
+    def command(self) -> list:
+        """Its words with no leading `timeout <duration>`."""
+        if self.words[:1] == ["timeout"] and len(self.words) > 2 and TIMEOUT_DURATION.match(self.words[1]):
+            return self.words[2:]
+        return self.words
+
+
+class TooSlow(Exception):
+    """The check of one command went past CHECK_SECONDS."""
+
+
+def stop_check(*_):
+    raise TooSlow
+
+
 def refusal(command: str, entry: dict, cwd: str, project: str):
-    """Why `command` is refused for this entry, or None when it is allowed."""
-    if "\n" in command or "\r" in command:
-        return "a command on several lines is never run: one command per call"
+    """Why `command` is refused for this entry, or None when it is allowed. Answers within CHECK_SECONDS."""
+    if len(command) > LONGEST_COMMAND:
+        return TOO_LONG
+    before = signal.signal(signal.SIGALRM, stop_check)
+    signal.setitimer(signal.ITIMER_REAL, CHECK_SECONDS)
+    try:
+        return line_refusal(command, entry, cwd, project)
+    except TooSlow:
+        return TOO_SLOW
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def line_refusal(command: str, entry: dict, cwd: str, project: str):
     reason = shell_syntax_refusal(command)
     if reason is not None:
         return reason
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError as error:
-        return f"the command could not be read ({error})"
-    # Each part with the separator that follows it (None for the last).
-    parts, current = [], []
-    for token in tokens:
-        if token in SEPARATORS:
-            parts.append((current, token))
-            current = []
-        else:
-            current.append(token)
-    parts.append((current, None))
+    parts, unread = read_parts(command)
+    if unread is None and len(parts) > MOST_PARTS:
+        return TOO_MANY_PARTS
+    reason = (hidden_failure_refusal(parts) if unread is None else None) or alone_refusal(command, entry, cwd) or unread
+    if reason is not None:
+        return reason
 
-    for part, separator in parts:
-        if not part:
-            return "the command has an empty part"
-        reason = part_refusal(part, entry, cwd, project)
-        if reason is not None:
-            return reason
-        # An accepted `cd` moves where the parts after it run, so they are
-        # read from there; only `&&` makes sure they run after it, in that folder.
-        if part[0] == "cd":
-            if separator not in ("&&", None):
-                return "a `cd` is followed only by `&&`: write `cd ./<folder> && <command>`"
-            cwd = os.path.realpath(os.path.join(cwd, part[1]))
+    # The folders a part may run in. After an accepted `cd` and its `&&`, that
+    # folder alone; once anything else joins the parts, the `cd` may have run
+    # or not, so every folder the call has been in.
+    here, visited, before = [cwd], [cwd], None
+    for part in parts:
+        for folder in here:
+            reason = part_refusal(part, entry, folder, project)
+            if reason is not None:
+                return reason
+        if part.words[0] == "cd":
+            if before == "||":
+                return "a `cd` after `||` is skipped when the command before it works, and what follows runs in the old folder: start the line with the `cd`"
+            if part.piped or part.separator not in ("&&", None):
+                return "a `cd` is followed only by `&&` and never sits in a pipe: write `cd ./<folder> && <command>` on one line"
+            # Each folder once, or they double at every `cd`.
+            here = unique(os.path.realpath(os.path.join(folder, part.words[1])) for folder in here)
+            visited = unique(visited + here)
+        elif part.separator != "&&" and part.separator not in PIPES:
+            here = visited
+        before = part.separator
+    # Last, so a command on no list is refused for that, not told to run alone.
+    return sandbox_refusal(parts)
+
+
+def unique(items) -> list:
+    return list(dict.fromkeys(items))
+
+
+def read_parts(command: str):
+    """The simple commands of a call that `shell_syntax_refusal` let through,
+    as (parts, None), or (None, why it is refused)."""
+    parts, part, waiting = [], Part(), None
+    for text, operator in split_operators(command):
+        try:
+            words = shlex.split(text)
+        except ValueError as error:
+            return None, f"the command could not be read ({error})"
+        # The text after a redirection starts with its target.
+        if waiting == "2>&1":
+            if not re.match(r"1([ \t]|$)", text):
+                return None, f"of the redirections to a stream only `2>&1` is run, written just so. {OUTPUT_USAGE}"
+            words = words[1:]
+            part.redirects.append((waiting, None))
+        elif waiting is not None:
+            if waiting != "<" and text.startswith("!"):
+                return None, f"`{waiting}!` writes over a file in zsh, and to a file named `!` in bash: write `{waiting} <file>`"
+            if not words:
+                return None, f"`{waiting}` names no file"
+            part.redirects.append((waiting, words[0]))
+            words = words[1:]
+        waiting = None
+        part.words += words
+
+        if operator in ("<", ">", ">>"):
+            stream = re.search(r"(?:^|[ \t])([0-9]+)$", text)
+            if stream is not None:
+                return None, (
+                    f"`{stream.group(1)}{operator}` is never run: a command's errors already come back with its output, "
+                    "and `<command> > .scratch/<name>/<file> 2>&1` keeps both"
+                )
+            # zsh reads `<1-9>` as a pattern.
+            if operator != "<" and re.search(r"[^ \t]$", text):
+                return None, f"`{operator}` right after a word may belong to it: put a space before the `{operator}`. {OUTPUT_USAGE}"
+            waiting = operator
+        elif operator == ">&":
+            if not re.search(r"(^|[ \t])2$", text) or words[-1:] != ["2"]:
+                return None, f"of the redirections to a stream only `2>&1` is run, written just so. {OUTPUT_USAGE}"
+            part.words.pop()
+            waiting = "2>&1"
+        elif operator in SEPARATORS or operator == "":
+            before = parts[-1].separator if parts else None
+            if part.words or part.redirects:
+                part.separator = operator or None
+                parts.append(part)
+            elif before not in (None, ";", "\n") or operator not in ("", "\n"):
+                return None, (
+                    "the command has an empty part, before or after a `&&`, `||`, `|`, `;` or `&`: join two commands on one line, "
+                    "and start one in the background with your tool's own setting rather than a trailing `&`"
+                )
+            part = Part(piped=operator in PIPES)
+        elif operator.startswith("&>"):
+            return None, f"`{operator}` is never run. {OUTPUT_USAGE}"
+        else:
+            return None, f"`{operator}` is not an operator this check reads: put it in quotes if it is text, or write each operator apart"
+    if not parts:
+        return None, "the command is empty"
+    if parts[-1].separator in (";", "\n"):
+        parts[-1].separator = None
+    return parts, None
+
+
+def split_operators(command: str) -> list:
+    """The call cut at every run of operator characters and every new line
+    outside quotes: each piece of text with what follows it (`""` at the end)."""
+    pieces, text, quote, i = [], "", None, 0
+    while i < len(command):
+        c = command[i]
+        if c == "\\" and quote != "'":
+            text += command[i:i + 2]
+            i += 2
+            continue
+        if quote is None and (c == "\n" or c in OPERATOR_CHARACTERS):
+            end = i + 1
+            while c != "\n" and end < len(command) and command[end] in OPERATOR_CHARACTERS:
+                end += 1
+            pieces.append((text, command[i:end]))
+            text = ""
+            i = end
+            continue
+        if c == quote:
+            quote = None
+        elif quote is None and c in ("'", '"'):
+            quote = c
+        text += c
+        i += 1
+    pieces.append((text, ""))
+    return pieces
+
+
+def hidden_failure_refusal(parts: list):
+    """Why a call whose `&&` or `||` would read a filter's result as weft's is refused, or None."""
+    piped = None
+    for part in parts:
+        if part.separator in PIPES:
+            if part.command()[:1] == ["weft"]:
+                piped = " ".join(part.command()[:2])
+            continue
+        if piped is not None and part.separator in ("&&", "||"):
+            return (
+                f"after a pipe, `{part.separator}` looks at the result of the pipe's last command, so a `{piped}` that failed goes unseen: "
+                f"write `{piped} ... {part.separator} <next command>` with no pipe"
+            )
+        piped = None
     return None
 
 
-def shell_syntax_refusal(command: str):
-    """Why `command` holds shell syntax the tokenizer does not read the way bash does, or None.
+def sandbox_refusal(parts: list):
+    """Why a call that needs the network, in a shape Codex keeps in the sandbox, is refused, or None.
 
-    The tokenizer below (`shlex`) knows words, quotes, the separators and the
+    Seen on codex-cli 0.166: with `X` allowed by a rule, `X`, `X && X` and two
+    lines of `X` run outside the sandbox; `X 2>&1`, `X > file`, `X | tail` and
+    `X; cat file` run inside it, where even 127.0.0.1 is closed.
+    """
+    for part in parts:
+        if not needs_network(part.command()):
+            continue
+        if part.command() != part.words:
+            return (
+                f"`{part.words[0]} {part.words[1]}` keeps the line in the sandbox, with no network: run "
+                f"`{' '.join(part.command()[:2])} ...` without it, and stop it with your own tool when it takes too long"
+            )
+        if any(other.redirects or not leaves_sandbox(other.words) for other in parts if len(parts) > 1 or other.redirects):
+            return run_alone(part.command())
+    return None
+
+
+def alone_refusal(command: str, entry: dict, cwd: str):
+    """The answer of `sandbox_refusal`, given before the line's own mistakes are: their
+    fix (`> .scratch/...`, `| grep`) would be refused next, for the network. A first
+    command on no list is refused for that, and so is a later one with nothing kept in
+    the sandbox to take its place (None leaves both to `part_refusal`).
+
+    Reads the cut line rather than `read_parts`, which stops at a redirection it refuses.
+    """
+    commands, redirected, starts = [], False, True
+    for text, operator in split_operators(command):
+        try:
+            words = shlex.split(text)
+        except ValueError:
+            return None
+        if operator == ">&" and words[-1:] == ["2"]:
+            words.pop()  # the `2` of `2>&1`
+        if starts and words:
+            commands.append(Part(words).command())
+        starts = operator in SEPARATORS
+        redirected = redirected or "<" in operator or ">" in operator
+    network = next((words for words in commands if needs_network(words)), None)
+    if network is None:
+        return None
+    if redirected:
+        return run_alone(network) if on_list(commands[0], entry) else not_on_list(commands[0], entry, cwd)
+    if not on_list(commands[0], entry):
+        return None
+    for words in commands:
+        if not on_list(words, entry):
+            tool = instead_tool(words, entry)
+            return None if tool is None or tool.split()[0] in ("pnpm", "python3") else run_alone(network)
+    return run_alone(network) if any(not leaves_sandbox(words) for words in commands) else None
+
+
+def run_alone(words: list) -> str:
+    name = " ".join(words[:4 if words[0] == "pnpm" else 2])
+    return (
+        f"`{name}` may need the network, which Codex opens only for a line of allowed commands with no pipe into another tool, no redirection "
+        "(`2>&1` included) and no other command beside it: run it alone, its output and its errors both come back"
+    )
+
+
+def leaves_sandbox(words: list) -> bool:
+    """Whether .codex/rules/tangle.rules lets this command out of the sandbox, for the commands on the lists.
+
+    SYNC: leaves_sandbox <-> tangle/codex/.codex/rules/tangle.rules
+    """
+    if words[:1] == ["pnpm"]:
+        verb = words[3:] if words[1:2] == ["--dir"] else words[1:]
+        return verb[:1] in (["install"], ["add"], ["run"], ["dlx"]) or verb[:2] in (["exec", "playwright"], ["exec", "auth"])
+    return words[:1] in (["weft"], ["node"]) or (words[:1] == ["python3"] and len(words) > 1 and words[1].startswith(".codex/scripts/"))
+
+
+def needs_network(words: list) -> bool:
+    """Whether a command that leaves the sandbox fails inside it: not a verb that only
+    reads the project's files, nor one of the site's scripts known to work on its files alone."""
+    if not leaves_sandbox(words) or words[:2] in [["weft", verb] for verb in LOCAL_WEFT_VERBS]:
+        return False
+    script = words[4:5] if words[1:2] == ["--dir"] else words[2:3]
+    return words[0] != "pnpm" or "run" not in words[1:4] or script[0:1] not in [[name] for name in LOCAL_SITE_SCRIPTS]
+
+
+def shell_syntax_refusal(command: str):
+    """Why `command` holds shell syntax `read_parts` does not read the way bash does, or None.
+
+    `read_parts` below knows words, quotes, the separators and the
     redirections, and nothing else, so anything else bash would act on is
     refused here, before a word is read. The walk follows bash's quoting:
     inside '...' everything is literal up to the next `'`; inside "..." a
@@ -205,6 +492,12 @@ def shell_syntax_refusal(command: str):
     while i < len(command):
         c = command[i]
         after = command[i + 1] if i + 1 < len(command) else ""
+        if c == "\0":
+            return "a null character is never in a command"
+        if c == "\r":
+            return "a carriage return is never in a command: end each line with a plain new line"
+        if c == "\n" and quote is not None:
+            return "a new line inside quotes is never run: close the quotes on the line they open on (put a long text in a file and name the file)"
         if quote == "'":
             if c == "'":
                 quote = None
@@ -221,12 +514,14 @@ def shell_syntax_refusal(command: str):
         elif c == "=" and word_start:
             return "a word starting with `=` outside quotes is a path to a program in zsh: put it in quotes"
         elif c == "\\":
+            if after == "\n":
+                return "a `\\` that carries a command over to the next line is never run: write the command on one line"
             i += 1
         elif c in ("'", '"'):
             quote = c
         elif c == "[":
             return "`[` outside quotes is a pattern each shell reads its own way: put the pattern in quotes, or write the path out"
-        elif c in ("`", "{", "}", "#") or (c == "$" and after not in ("", " ", "\t")):
+        elif c in ("`", "{", "}", "#") or (c == "$" and after not in ("", " ", "\t", "\n")):
             return shell_syntax_message(c, after)
         elif c in ("<", ">") and after == "(":
             return f"`{c}(...)` runs a command to make a file: write the file's name out"
@@ -234,7 +529,7 @@ def shell_syntax_refusal(command: str):
             return f"`<{after}` is never run: the only input redirection here is a plain `< file` inside the project"
         elif c in ("(", ")"):
             return f"`{c}` outside quotes is shell syntax (a subshell, or in zsh a glob qualifier or `=(...)`, which run code): put it in quotes"
-        word_start = quote is None and c in (" ", "\t", ";", "|", "&", "<", ">")
+        word_start = quote is None and c in (" ", "\t", "\n", ";", "|", "&", "<", ">")
         i += 1
     return None
 
@@ -252,25 +547,16 @@ def shell_syntax_message(c: str, after: str) -> str:
     return f"`{c}` outside quotes is shell syntax (brace expansion or a group): write each word out, or put it in quotes"
 
 
-def part_refusal(words: list, entry: dict, cwd: str, project: str):
+def part_refusal(part: Part, entry: dict, cwd: str, project: str):
     """Why one simple command is refused, or None when it is allowed."""
-    part = words
-    if words[0] == "timeout" and len(words) > 2 and TIMEOUT_DURATION.match(words[1]):
-        words = words[2:]
-    cleaned = []
-    i = 0
-    while i < len(words):
-        word = words[i]
-        if word.startswith(">") or word in (">&", "&>") or (word.isdigit() and i + 1 < len(words) and words[i + 1].startswith(">")):
-            return "an output redirection is never run: read the output whole"
-        if word == "<":
-            if i + 1 >= len(words) or not inside(words[i + 1], cwd, project):
-                return "an input redirection must read a file inside the project"
-            i += 2
-            continue
-        cleaned.append(word)
-        i += 1
-    words = cleaned
+    for operator, path in part.redirects:
+        if operator == "<":
+            reason = read_refusal(path, cwd, project)
+            if reason is not None:
+                return f"an input redirection reads only a file inside the project: {reason}"
+        elif path is not None and not in_scratch(path, cwd, project):
+            return f"`{operator} {path}` is never run. {OUTPUT_USAGE}"
+    words = part.command()
     if not words:
         return "the command is empty"
 
@@ -285,27 +571,70 @@ def part_refusal(words: list, entry: dict, cwd: str, project: str):
             continue
         rest = words[len(prefix):]
         if prefix == ["cd"]:
-            folder = rest[0] if len(rest) == 1 else ""
-            if (
-                len(part) == 2
-                and folder.startswith("./")
-                and not any(c in GLOB for c in folder)
-                and ".." not in folder.split("/")
-                and not through_link(folder, cwd)
-                and os.path.isdir(os.path.join(cwd, folder))
-                and inside(folder, cwd, project)
-            ):
-                return None
-            return "`cd` goes only to a folder inside the project, written out with no `..` and no link on the way: `cd ./<folder>`"
+            return cd_refusal(part, cwd, project)
         if isinstance(item, dict):
-            if item.get("args") == "pids" and not (rest and all(word.isdigit() and int(word) > 1 for word in rest)):
+            if item.get("args") == "pids" and not (rest and all(PID.fullmatch(word) for word in rest)):
                 return f"`{prefix_of(item)}` takes only process ids"
             for banned in item.get("refuse", []):
                 if contains(rest, banned):
                     return f"`{' '.join(banned)}` is refused for `{prefix_of(item)}`"
-            return check_refusal(item, rest, cwd, project)
+            return check_refusal(item, rest, part, cwd, project)
         return None
-    return f"`{' '.join(words[:3])}` is not on your list"
+    return not_on_list(words, entry, cwd)
+
+
+def not_on_list(words: list, entry: dict, cwd: str) -> str:
+    return f"`{' '.join(words[:3])}` is not on your list{instead(words, entry, cwd)}"
+
+
+def instead(words: list, entry: dict, cwd: str) -> str:
+    """What to type in place of a command on no list, where there is something."""
+    if words[0] == "cd":
+        return " (set the command's own working folder, `workdir`, instead)"
+    if words[0] == "pwd":
+        return f" (you are in `{cwd}`)"
+    script = words[3:] if words[1:2] == ["--dir"] else words[1:]
+    script = script[1:2] if script[:1] == ["run"] else script[:1]
+    if words[0] == "pnpm" and script and script[0] in SITE_SCRIPTS:
+        # The site's folder is the one on this agent's list, whatever the command named.
+        for prefix in (prefix_of(item).split() for item in entry["commands"]):
+            if prefix[:2] == ["pnpm", "--dir"] and prefix[3:] == ["run"]:
+                return f" (a script of the site runs as `{' '.join(prefix)} {script[0]}`)"
+    return f" ({INSTEAD[words[0]][1]})" if instead_tool(words, entry) is not None else ""
+
+
+def instead_tool(words: list, entry: dict):
+    """The tool on this agent's list that INSTEAD gives for a command, or None."""
+    tool, _ = INSTEAD.get(words[0], (None, None))
+    return tool if tool and any(prefix_of(item).startswith(tool) for item in entry["commands"]) else None
+
+
+def on_list(words: list, entry: dict) -> bool:
+    return any(starts_with(words, shlex.split(prefix_of(item))) for item in entry["commands"])
+
+
+def cd_refusal(part: Part, cwd: str, project: str):
+    """Why a `cd` is refused: it goes to a folder inside the project, written from `./` or in full."""
+    folder = part.words[1] if part.words[0] == "cd" and len(part.words) == 2 and not part.redirects else ""
+    # A full path is read from the project folder on, whose own path may hold a link.
+    start = cwd
+    for root in (project.rstrip("/"), os.path.realpath(project)):
+        if folder == root or folder.startswith(root + "/"):
+            start, folder = root, "./" + folder[len(root):].lstrip("/")
+            break
+    if (
+        folder.startswith("./")
+        and not any(c in GLOB for c in folder)
+        and ".." not in folder.split("/")
+        and not through_link(folder, start)
+        and os.path.isdir(os.path.join(start, folder))
+        and inside(folder, start, project)
+    ):
+        return None
+    return (
+        "`cd` goes only to a folder that exists inside the project, written out with no `..` and no link on the way: "
+        f"`cd ./<folder> && <command>`, or the full path (`cd {project}/<folder> && <command>`)"
+    )
 
 
 def through_link(folder: str, cwd: str) -> bool:
@@ -392,14 +721,174 @@ FFMPEG_FILTERS = {
 }
 
 
-def check_refusal(item: dict, rest: list, cwd: str, project: str):
+OUTPUT_USAGE = (
+    "A command's output comes back to you as it is, errors included. To keep it, "
+    "write it under a folder of `.scratch/` in the project: `<command> > .scratch/<name>/<file>`"
+)
+LISTING_USAGE = "`rg --files <folder>` lists every file under a folder, `rg --files -g '*.rs'` the ones of one name, and `ls -a` shows the hidden ones"
+# `dev` too: only `pnpm --dir <folder> run dev` leaves the sandbox, where the page can be reached.
+SITE_SCRIPTS = ("dev", "build", "check", "test", "lint", "preview", "format", "start")
+# What to type in place of a command, given only to an agent whose list has
+# the command named first.
+INSTEAD = {
+    "find": ("rg", LISTING_USAGE),
+    "jq": ("grep", "narrow the command with its own flags, or pipe it into `grep`"),
+    "awk": ("grep", "a pipe may go through `grep`, `sort`, `uniq`, `head`, `tail`, `wc` and `cat`"),
+    "tee": ("cat", "`<command> > .scratch/<name>/<file>` keeps the output, and `cat <file>` prints it"),
+    "echo": ("cat", "text for a file goes in with your file tool, and text for the reader in your report"),
+    "sed": ("head", "`head -n 40 <file> | tail -n 20` prints lines 21 to 40"),
+    "less": ("cat", "`cat <file>` prints a file"),
+    "more": ("cat", "`cat <file>` prints a file"),
+    "npm": ("pnpm", "the site is built with `pnpm`"),
+    "npx": ("pnpm", "the site is built with `pnpm`"),
+    "ps": ("python3 .codex/scripts/stop_server.py", "`python3 .codex/scripts/stop_server.py --port <port>` stops the server you started"),
+    "kill": ("python3 .codex/scripts/stop_server.py", "`python3 .codex/scripts/stop_server.py --port <port>` stops the server you started"),
+    "pkill": ("python3 .codex/scripts/stop_server.py", "`python3 .codex/scripts/stop_server.py --port <port>` stops the server you started"),
+    "killall": ("python3 .codex/scripts/stop_server.py", "`python3 .codex/scripts/stop_server.py --port <port>` stops the server you started"),
+    "lsof": ("python3 .codex/scripts/stop_server.py", "`python3 .codex/scripts/stop_server.py --port <port>` stops the server you started"),
+}
+# Files that hold keys and passwords, by name, wherever they are in the project
+# (`.env.example` and the like hold only the names).
+SECRET_FILES = re.compile(r"\.env(?!.*\.(example|sample|template)$).*|secrets\.env|access-apps\.json", re.IGNORECASE)
+COUNT = r"[+-]?[0-9]+[bkKmMG]?"
+SORT_KEY = r"[0-9]+(\.[0-9]+)?[bdfgiMhnRrV]*"
+# The tools that print what they are given: the options each may take, alone
+# (`flags`, `long`) or with a value of a set shape (`values`, `long_values`).
+# Any other is refused: `sort -o` and `uniq in out` write a file,
+# `sort --compress-program` runs a program, `--files0-from` reads a list of
+# files, `ls -L` follows links out of the project, `tail -f` never ends.
+# A tool with `files` reads files too; the others read only a pipe.
+READERS = {
+    "ls": {"files": True, "flags": "1aABcCdFgGhiklmnopqrRsStuUxX", "long": {"all", "almost-all", "human-readable", "recursive", "reverse", "directory", "size", "color"}, "long_values": {"color": "never|auto|always"}},
+    "cat": {"files": True, "flags": "AbeEnstTuv", "long": {"number", "number-nonblank", "show-all", "squeeze-blank"}},
+    "head": {"files": True, "flags": "qv", "long": {"quiet", "silent", "verbose"}, "values": {"n": COUNT, "c": COUNT}, "long_values": {"lines": COUNT, "bytes": COUNT}},
+    "tail": {"files": True, "flags": "qv", "long": {"quiet", "silent", "verbose"}, "values": {"n": COUNT, "c": COUNT}, "long_values": {"lines": COUNT, "bytes": COUNT}},
+    "wc": {"files": True, "flags": "clLmw", "long": {"bytes", "chars", "lines", "words", "max-line-length"}},
+    "sort": {
+        "flags": "bdfghiMnrsuV",
+        "long": {"reverse", "unique", "numeric-sort", "general-numeric-sort", "human-numeric-sort", "version-sort", "ignore-case", "stable"},
+        "values": {"k": f"{SORT_KEY}(,{SORT_KEY})?", "t": "."},
+        "long_values": {"key": f"{SORT_KEY}(,{SORT_KEY})?", "field-separator": "."},
+    },
+    "uniq": {
+        "flags": "cdDiu",
+        "long": {"count", "repeated", "unique", "ignore-case"},
+        "values": {"f": "[0-9]+", "s": "[0-9]+", "w": "[0-9]+"},
+        "long_values": {"skip-fields": "[0-9]+", "skip-chars": "[0-9]+", "check-chars": "[0-9]+"},
+    },
+}
+
+
+def check_refusal(item: dict, rest: list, part: Part, cwd: str, project: str):
     check = item.get("check")
     if check is None:
         return None
+    if check in READERS:
+        return reader_refusal(check, rest, part, cwd, project)
     checker = CHECKS.get(check)
     if checker is None:
         return f"the list names a check `{check}` this hook does not know"
     return checker(item, rest, cwd, project)
+
+
+def reader_refusal(tool: str, rest: list, part: Part, cwd: str, project: str):
+    """The tools of READERS: known options only, and either a pipe or files inside the project."""
+    known = READERS[tool]
+    files = []
+    i = 0
+    while i < len(rest):
+        word = rest[i]
+        i += 1
+        if word == "--":
+            files += rest[i:]
+            break
+        if word.startswith("--"):
+            name, eq, value = word[2:].partition("=")
+            if not eq and name in known.get("long", ()):
+                continue
+            shape = known.get("long_values", {}).get(name)
+            if shape is not None and not eq and i < len(rest):
+                value = rest[i]
+                i += 1
+            if shape is None or not re.fullmatch(shape, value):
+                return option_refusal(tool, word)
+        elif tool in ("head", "tail") and re.fullmatch(r"-[0-9]+", word):
+            continue
+        elif word.startswith("-"):
+            letters = short_letters(word, set(known.get("values", {})))
+            shape = known.get("values", {}).get(letters[-1:])
+            plain = letters if shape is None else letters[:-1]
+            if word == "-" or any(letter not in known["flags"] for letter in plain):
+                return option_refusal(tool, word)
+            if shape is not None:
+                value = word[1 + len(letters):]
+                if not value and i < len(rest):
+                    value = rest[i]
+                    i += 1
+                if not re.fullmatch(shape, value):
+                    return option_refusal(tool, word)
+        else:
+            files.append(word)
+    if part.piped and files:
+        return f"after a pipe `{tool}` reads the pipe and names no file, so not `{files[0]}` (a `|` that is part of a pattern goes in quotes)"
+    if files and not known.get("files"):
+        return f"`{tool}` reads only a pipe: write `cat {files[0]} | {tool}`"
+    if tool == "ls":
+        for word in files or ["."]:
+            reason = outside(word, cwd, project)
+            if reason is not None:
+                return f"`{word}` {reason}"
+        return None
+    if not files and not part.piped and not any(operator == "<" for operator, _ in part.redirects):
+        return f"`{tool}` has nothing to read here: pipe a command into it" + (", or name a file" if known.get("files") else "")
+    for word in files:
+        reason = read_refusal(word, cwd, project)
+        if reason is not None:
+            return reason
+    return None
+
+
+def option_refusal(tool: str, word: str) -> str:
+    if tool == "tail" and "f" in word.lower():
+        return f"`tail {word}` never ends: print the last lines with `tail -n 50 <file>`, and run it again later to see what was added"
+    return f"`{tool} {word}` is not an option you may use here"
+
+
+def read_refusal(path: str, cwd: str, project: str):
+    """Why printing `path` is refused: it must be inside the project and hold no secret."""
+    reason = outside(path, cwd, project)
+    if reason is not None:
+        return f"`{path}` {reason}"
+    root = os.path.realpath(project)
+    for match in shell_paths(path, cwd):
+        # A file a glob matches is read as an option when its name starts with `-`.
+        if match.startswith("-"):
+            return f"`{path}` matches `{match}`, which the command would read as an option: write `./{path}`"
+        real = os.path.relpath(os.path.realpath(os.path.join(cwd, match)), root)
+        if any(SECRET_FILES.fullmatch(piece) for piece in [os.path.basename(os.path.normpath(match)), *real.split(os.sep)]):
+            return f"`{match}` holds secrets and is never printed: to check that a name is set in it, run `grep -c '^NAME=' {match}`"
+    return None
+
+
+def mkdir_refusal(item: dict, rest: list, cwd: str, project: str):
+    """mkdir: folders under the project's `.scratch/`, to put output in."""
+    # `new/../.scratch/x` makes `new` on its way.
+    if any(".." in word.split("/") for word in rest):
+        return "`mkdir -p` makes every folder on its way, so a path with a `..` is never run: write `mkdir -p .scratch/<name>`"
+    if len(rest) > 1 and rest[0] == "-p" and not any(word.startswith("-") for word in rest[1:]):
+        if all(in_scratch(word, cwd, project, folder=True) for word in rest[1:]):
+            return None
+    return "`mkdir` runs only as `mkdir -p .scratch/<name>`, under the project's `.scratch/`"
+
+
+def in_scratch(path: str, cwd: str, project: str, folder: bool = False) -> bool:
+    """Whether `path`, written to from `cwd`, is a file in a folder of the project's
+    `.scratch/` (or, with `folder`, such a folder), links resolved."""
+    if path.startswith("~") or any(c in GLOB for c in path):
+        return False
+    scratch = os.path.join(os.path.realpath(project), ".scratch") + os.sep
+    target = os.path.realpath(os.path.join(cwd, path))
+    return target.startswith(scratch) and (folder or os.sep in target[len(scratch):])
 
 
 def grep_refusal(item: dict, rest: list, cwd: str, project: str):
@@ -432,8 +921,9 @@ def rg_refusal(item: dict, rest: list, cwd: str, project: str):
 def paths_refusal(rest: list, cwd: str, project: str):
     """Why a search's words reach outside the project, or None."""
     for word in rest:
-        if reads_outside(word, cwd, project):
-            return f"`{word}` reaches outside the project: search inside it"
+        reason = reads_outside(word, cwd, project)
+        if reason is not None:
+            return f"`{word}` {reason}"
     return None
 
 
@@ -583,8 +1073,8 @@ def split_filtergraph(graph: str) -> list:
     return pieces
 
 
-def reads_outside(word: str, cwd: str, project: str) -> bool:
-    """Whether `word`, read as a path by the tool or the shell, could name something outside the project.
+def reads_outside(word: str, cwd: str, project: str):
+    """Why `word`, read as a path by the tool or the shell, could name something outside the project, or None.
 
     A search pattern is a word like any other, so only a word that looks
     like a path is held to the project: one starting with `~`; an absolute
@@ -606,12 +1096,11 @@ def reads_outside(word: str, cwd: str, project: str) -> bool:
     for candidate in candidates:
         if not candidate:
             continue
-        if candidate.startswith("~"):
-            return True
-        globbed = any(c in GLOB for c in candidate)
-        if (globbed or os.path.lexists(os.path.join(cwd, candidate))) and not inside(candidate, cwd, project):
-            return True
-    return False
+        if candidate.startswith("~") or any(c in GLOB for c in candidate) or os.path.lexists(os.path.join(cwd, candidate)):
+            reason = outside(candidate, cwd, project)
+            if reason is not None:
+                return reason
+    return None
 
 
 CHECKS = {
@@ -619,6 +1108,7 @@ CHECKS = {
     "rg": rg_refusal,
     "ffprobe": ffprobe_refusal,
     "ffmpeg": ffmpeg_refusal,
+    "mkdir": mkdir_refusal,
 }
 
 
@@ -628,8 +1118,26 @@ def dot_glob(path: str) -> bool:
     return any(piece.startswith(".") and any(c in GLOB for c in piece) for piece in path.split("/"))
 
 
+def shell_paths(path: str, cwd: str) -> list:
+    """What the shell passes on for `path`: the files a glob matches, or the text as it is when there are none."""
+    if not any(c in GLOB for c in path):
+        return [path]
+    # Python 3.9, which macOS ships, has no `root_dir` for this.
+    # A `[` is only text: `shell_syntax_refusal` lets it in only quoted.
+    start = "" if path.startswith("/") else cwd.rstrip("/") + "/"
+    return [match[len(start):] for match in glob.glob(glob.escape(start) + path.replace("[", "[[]"))] or [path]
+
+
 def inside(path: str, cwd: str, project: str) -> bool:
     """Whether `path`, read from `cwd`, lands inside the project folder.
+
+    See `outside`, which says why it does not.
+    """
+    return outside(path, cwd, project) is None
+
+
+def outside(path: str, cwd: str, project: str):
+    """Why `path`, read from `cwd`, is not surely inside the project folder, or None.
 
     A path holding `*`, `?` or `[` is read the way the shell expands it:
     every file it matches, each with its links resolved, must be inside (so
@@ -637,15 +1145,20 @@ def inside(path: str, cwd: str, project: str) -> bool:
     nothing is the text the shell passes on as it is. `**` is never inside:
     zsh follows links through it in a way this check does not mirror.
     """
-    if path.startswith("~") or "**" in path or dot_glob(path):
-        return False
+    if path.startswith("~"):
+        return "is in a home folder, outside the project"
+    if "**" in path:
+        return f"holds `**`, which each shell reads its own way: {LISTING_USAGE}"
+    if dot_glob(path):
+        return f"puts a wildcard in a name that starts with `.`, which some shells match to the folder above: {LISTING_USAGE} (in a search pattern, drop the leading `.*`)"
+    if sum(any(c in GLOB for c in piece) for piece in path.split("/")) > 3:
+        return f"looks through too many folders: {LISTING_USAGE}"
     root = os.path.realpath(project)
-    matches = glob.glob(path, root_dir=cwd) if any(c in GLOB for c in path) else []
-    for match in matches or [path]:
+    for match in shell_paths(path, cwd):
         target = os.path.realpath(os.path.join(cwd, match))
         if not (target == root or target.startswith(root + os.sep)):
-            return False
-    return True
+            return "is outside the project" if match == path else f"matches `{match}`, which leads outside the project"
+    return None
 
 
 if __name__ == "__main__":

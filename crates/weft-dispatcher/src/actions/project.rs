@@ -361,12 +361,38 @@ pub(crate) async fn status(
         limited: limited_entries(state, id)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("limit refusals: {e}")))?,
+        heavy_outputs: heavy_outputs(
+            project,
+            weft_journal_store::weights::of_project(&state.pg_pool, id, crate::lease::now_unix()).await.map_err(internal("the outputs too heavy for a wire"))?,
+        ),
         trigger_runs: trigger_runs(state, id)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("run counts: {e}")))?,
         unanswered: unanswered_for(state, id).await?,
         resync: snapshot.resync.as_ref().map(crate::task_kinds::resync::ResyncState::standing),
     })
+}
+
+/// The outputs `weighed` names that `project` still has and that can still
+/// be cut: one its program now declares `File` is stored whole, so what it
+/// weighed before says nothing any more.
+fn heavy_outputs(project: &weft_core::ProjectDefinition, weighed: Vec<weft_journal::record::Weighed>) -> Vec<weft_core::projects::HeavyOutput> {
+    weighed
+        .into_iter()
+        .filter_map(|w| {
+            let node = project.nodes.iter().find(|node| node.id == w.node_id)?;
+            let shown = node.outputs.iter().any(|output| output.name == w.port)
+                && !matches!(node.output_shapes.get(&w.port), Some(weft_core::storage::fit::OutputShape::StoredWhole(_)));
+            shown.then(|| weft_core::projects::HeavyOutput {
+                node: weft_core::project::plain_id(&w.node_id),
+                bytes: w.bytes.max(0) as u64,
+                cut: w.cut,
+                at_unix: w.at_unix,
+                declare: node.file_declaration(&w.port).map(str::to_string),
+                port: w.port,
+            })
+        })
+        .collect()
 }
 
 /// `POST /projects/{id}/cancel-build`, `ctx.project(..).cancel_build()`. Cancel the in-flight build:
@@ -706,6 +732,29 @@ fn resync_stopped(stopped: Option<crate::task_kinds::resync::Stopped>, error: St
 mod tests {
     use super::*;
     use crate::tenant::TenantId;
+
+    /// `weft status` names an output the program still has and still sends
+    /// on a wire: one removed since, or declared `File` since, is over.
+    #[test]
+    fn a_heavy_output_is_named_while_the_program_can_still_act_on_it() {
+        let node = |id: &str, shapes: serde_json::Value| {
+            serde_json::json!({
+                "id": id, "nodeType": "N", "label": null, "config": null, "position": { "x": 0.0, "y": 0.0 },
+                "inputs": [], "outputs": [{ "name": "out", "portType": "String", "required": false }],
+                "features": {}, "scope": [], "groupBoundary": null, "requiresInfra": false, "images": [], "outputShapes": shapes,
+            })
+        };
+        let project: weft_core::ProjectDefinition = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::nil(),
+            "nodes": [node("kept", serde_json::json!({})), node("log", serde_json::json!({ "out": "keepEnd" })), node("filed", serde_json::json!({ "out": { "storedWhole": "String" } }))],
+            "edges": [], "groups": [],
+        }))
+        .unwrap();
+        let weighed = |node: &str, port: &str| weft_journal::record::Weighed { node_id: node.into(), port: port.into(), bytes: 200_000, cut: true, at_unix: 7 };
+        let named = heavy_outputs(&project, vec![weighed("kept", "out"), weighed("kept", "gone"), weighed("log", "out"), weighed("filed", "out"), weighed("removed", "out")]);
+        assert_eq!(named.iter().map(|o| o.node.as_str()).collect::<Vec<_>>(), ["kept", "log"]);
+        assert_eq!((named[0].bytes, named[0].cut, named[0].at_unix), (200_000, true, 7));
+    }
 
     /// A program may remove another project of its owner, never its own;
     /// a person may remove any.

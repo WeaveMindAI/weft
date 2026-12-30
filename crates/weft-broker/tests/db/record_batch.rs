@@ -139,6 +139,7 @@ async fn answers_with(
             .collect(),
         programs,
         events_version: weft_journal::stored::STORED_EVENTS.version(),
+        weighed: Vec::new(),
     };
     let batch = Batch { head, rows: encoded.iter().flatten().map(Vec::as_slice).collect() };
     record_batch(db, writer, TENANT, lane, &batch, &weft_access_store::seal_json).await.unwrap()
@@ -762,4 +763,134 @@ async fn a_record_reads_back_a_page_at_a_time(pool: Pool) {
     assert_eq!(pages.concat(), [0, 1, 2, 3, 4], "every row once, in order: {pages:?}");
     assert!(pages.len() >= 2, "the weight cut the record into pages: {pages:?}");
     assert!(pages.iter().all(|page| !page.is_empty()));
+}
+
+fn weighed(run_id: weft_core::RunId, port: &str, bytes: u64, cut: bool, at_unix: u64) -> RunEvent {
+    use weft_core::storage::fit::{Cut, OutputWeight};
+    let cut = cut.then_some(Cut { kept_bytes: 100, kept_end: false, items: None, declare: None });
+    RunEvent::OutputWeighed { run_id, node_id: "fetch".into(), frames: Vec::new(), port: port.into(), weight: OutputWeight { bytes, cut, left_out: false }, at_unix }
+}
+
+/// The heavy outputs of `PROJECT` as `weft status` reads them at `now`:
+/// port, bytes, cut, when.
+async fn heavy(pool: &Pool, now: i64) -> Vec<(String, i64, bool, i64)> {
+    let conn = pool.get().await.unwrap();
+    weft_journal_store::weights::of_project(&conn, PROJECT, now).await.unwrap().into_iter().map(|w| (w.port, w.bytes, w.cut, w.at_unix)).collect()
+}
+
+/// The runs of one project share one row per output, written again once a
+/// minute at most; a cut is said at once and stays said while the output
+/// only comes close, for a month; and a project being removed keeps none.
+#[weft_db_macros::test]
+async fn heavy_outputs_keep_one_row_each(pool: Pool) {
+    schema(&pool).await;
+    let note = |events: Vec<RunEvent>| {
+        let pool = &pool;
+        async move {
+            let conn = pool.get().await.unwrap();
+            weft_journal_store::weights::note(&conn, PROJECT, &Written::of(&events).weighed).await.unwrap();
+        }
+    };
+    let run = weft_core::new_run_id();
+    note(vec![weighed(run, "a", 90, false, 1000), weighed(run, "b", 300, true, 1000)]).await;
+    assert_eq!(heavy(&pool, 1000).await, [("a".into(), 90, false, 1000), ("b".into(), 300, true, 1000)]);
+    // Within the minute nothing is written again, but a first cut is.
+    note(vec![weighed(run, "b", 400, true, 1030)]).await;
+    assert_eq!(heavy(&pool, 1030).await[1], ("b".into(), 300, true, 1000));
+    note(vec![weighed(run, "a", 500, true, 1030)]).await;
+    assert_eq!(heavy(&pool, 1030).await[0], ("a".into(), 500, true, 1030));
+    // Past it, the newest cut; one that only came close leaves the cut said.
+    note(vec![weighed(run, "b", 400, true, 1060), weighed(run, "a", 91, false, 2000)]).await;
+    assert_eq!(heavy(&pool, 2000).await, [("b".into(), 400, true, 1060), ("a".into(), 500, true, 1030)]);
+    // A month later neither is said, and a new one takes its row.
+    let month = 30 * 86400;
+    assert!(heavy(&pool, 1060 + month).await.is_empty());
+    note(vec![weighed(run, "a", 92, false, (1030 + month) as u64)]).await;
+    assert_eq!(heavy(&pool, 1030 + month).await[0], ("a".into(), 92, false, 1030 + month));
+    let rows: i64 = pool.scalar("SELECT COUNT(*) FROM output_weight", &[]).await.unwrap();
+    assert_eq!(rows, 2, "one per output");
+    pool.execute("UPDATE project SET removing = TRUE WHERE id = $1", &[&PROJECT]).await.unwrap();
+    note(vec![weighed(run, "c", 500, true, 5000)]).await;
+    let rows: i64 = pool.scalar("SELECT COUNT(*) FROM output_weight WHERE port = 'c'", &[]).await.unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// An output seen again within the minute only reads: neither its row nor
+/// its project's is locked, so whoever holds them (a removal, another
+/// batch) holds up nobody's record.
+#[weft_db_macros::test]
+async fn an_output_already_noted_waits_for_no_lock(pool: Pool) {
+    schema(&pool).await;
+    let run = weft_core::new_run_id();
+    let conn = pool.get().await.unwrap();
+    let noted = |at: u64| Written::of(&[weighed(run, "a", 300, true, at)]).weighed;
+    weft_journal_store::weights::note(&conn, PROJECT, &noted(1000)).await.unwrap();
+    let mut holder = pool.get().await.unwrap();
+    let held = holder.transaction().await.unwrap();
+    held.execute("SELECT 1 FROM project WHERE id = $1 FOR UPDATE", &[&PROJECT]).await.unwrap();
+    held.execute("SELECT 1 FROM output_weight FOR UPDATE", &[]).await.unwrap();
+    // A write would wait for the locks, and fail here instead.
+    conn.execute("SET lock_timeout = '200ms'", &[]).await.unwrap();
+    weft_journal_store::weights::note(&conn, PROJECT, &noted(1030)).await.expect("nothing to write, nothing to wait for");
+    assert!(weft_journal_store::weights::note(&conn, PROJECT, &noted(1060)).await.is_err(), "a due one does write");
+}
+
+/// What a run that keeps no record saw come out too heavy reaches `weft
+/// status` through the broker's own door, in a batch of no run, and makes
+/// no run.
+#[weft_db_macros::test]
+async fn a_batch_of_no_run_notes_its_heavy_outputs(pool: Pool) {
+    schema(&pool).await;
+    // The project of the harness's one worker.
+    let project = uuid::Uuid::from_u128(7);
+    pool.execute(
+        "INSERT INTO project (id, name, tenant_id, status, project_json, updated_at, project_json_version, resync_version, running_build_inputs_version) \
+         VALUES ($1, 'p', 'tenant-a', 'inactive', '{}', 0, $2, 1, 1)",
+        &[&project, &weft_core::ProjectDefinition::STORED.version()],
+    )
+    .await
+    .unwrap();
+    let router = crate::old_shapes::broker(pool.clone()).await;
+    let head = BatchHead {
+        durable: false,
+        lane: 0,
+        runs: Vec::new(),
+        programs: Vec::new(),
+        events_version: weft_journal::stored::STORED_EVENTS.version(),
+        weighed: Written::of(&[weighed(weft_core::new_run_id(), "a", 300, true, 1000)]).weighed,
+    };
+    let call = axum::http::Request::post(weft_broker_client::protocol::JOURNAL_RECORD_PATH)
+        .header("authorization", format!("Bearer {}", crate::old_shapes::WORKER_TOKEN))
+        .header("x-weft-replica", "worker-1")
+        .body(axum::body::Body::from(weft_journal::frame::encode(&head, [])))
+        .unwrap();
+    let (status, body) = crate::old_shapes::answer(&router, call).await;
+    assert_eq!((status.as_u16(), body.as_str()), (200, r#"{"fates":[]}"#));
+    let conn = pool.get().await.unwrap();
+    let noted = weft_journal_store::weights::of_project(&conn, project, 1000).await.unwrap();
+    assert_eq!(noted.iter().map(|w| (w.port.as_str(), w.bytes, w.cut)).collect::<Vec<_>>(), [("a", 300, true)]);
+    let runs: i64 = pool.scalar("SELECT COUNT(*) FROM run", &[]).await.unwrap();
+    assert_eq!(runs, 0);
+}
+
+/// Only what a landed run wrote down counts: a batch refused for its place
+/// in the record says nothing of its outputs, and one sent again does.
+#[weft_db_macros::test]
+async fn the_heavy_outputs_of_a_refused_batch_are_not_noted(pool: Pool) {
+    schema(&pool).await;
+    let run = weft_core::new_run_id();
+    let parts = |first: i32| [part(run, 1, first, vec![vec![weighed(run, "a", 300, true, 5)]])];
+    let born = [part(run, 1, 0, vec![vec![birth(run, Keeping::Fast), started(run, "fetch")]])];
+    assert_eq!(send(&pool, "w1", "w1:0", &born).await, [Fate::Accepted]);
+    let conn = pool.get().await.unwrap();
+    let landed = |parts: &[Part], answers: &[weft_journal_store::record::Recorded]| {
+        let written: Vec<Written> = parts.iter().map(|part| Written::of(&part.rows.concat())).collect();
+        weft_journal_store::weights::landed(written.iter().map(|w| w.weighed.as_slice()), answers).len()
+    };
+    let gap = answers_on(&conn, "w1", "w1:0", &parts(9)).await;
+    assert_eq!(landed(&parts(9), &gap), 0, "{:?}", gap[0].fate);
+    let next = answers_on(&conn, "w1", "w1:0", &parts(1)).await;
+    assert_eq!(landed(&parts(1), &next), 1, "{:?}", next[0].fate);
+    let again = answers_on(&conn, "w1", "w1:0", &parts(1)).await;
+    assert_eq!(landed(&parts(1), &again), 1, "{:?}", again[0].fate);
 }

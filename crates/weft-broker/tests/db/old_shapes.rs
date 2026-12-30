@@ -12,7 +12,7 @@ use tower::ServiceExt;
 use weft_process::identity::{IdentityRefused, Principal};
 use weft_task_store::db::Pool;
 
-const WORKER_TOKEN: &str = "worker-token";
+pub(crate) const WORKER_TOKEN: &str = "worker-token";
 pub(crate) const CORE_TOKEN: &str = "core-token";
 
 /// One project's worker, for its one token, and weft's own account.
@@ -29,7 +29,7 @@ impl weft_process::CallerIdentity for OneWorker {
     }
 }
 
-async fn broker(pool: Pool) -> axum::Router {
+pub(crate) async fn broker(pool: Pool) -> axum::Router {
     weft_broker::router(broker_state(pool).await)
 }
 
@@ -153,6 +153,7 @@ async fn an_older_workers_batch_without_secrets_is_answered_naming_the_resync(po
         }],
         programs: Vec::new(),
         events_version: weft_journal::stored::STORED_EVENTS.version(),
+        weighed: Vec::new(),
     };
     let mut header = serde_json::to_value(&head).unwrap();
     header["runs"][0].as_object_mut().unwrap().remove("secrets");

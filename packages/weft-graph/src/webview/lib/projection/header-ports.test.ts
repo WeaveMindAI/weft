@@ -385,7 +385,7 @@ describe('declarationRule / declarationProblem', () => {
 
 	it('a narrowable output takes what fits its own type, a stream item-wise', () => {
 		const rule = declarationRule('output', out('JsonDict', true));
-		expect(rule).toEqual({ kind: 'fits', bound: 'JsonDict', narrowable: true });
+		expect(rule).toEqual({ kind: 'fits', bound: 'JsonDict', narrowable: true, storable: 'File' });
 		expect(declarationProblem(rule, '{ verdict: String }')).toBeNull();
 		expect(declarationProblem(rule, 'String')).toContain('does not fit in JsonDict');
 		const stream = declarationRule('output', out('Generator[JsonDict]', true));
@@ -401,16 +401,36 @@ describe('declarationRule / declarationProblem', () => {
 
 	it('any other concrete output is fixed to its own type', () => {
 		const rule = declarationRule('output', out('String'));
-		expect(rule).toEqual({ kind: 'fixed', type: 'String' });
+		expect(rule).toEqual({ kind: 'fixed', type: 'String', storable: 'File' });
 		expect(declarationProblem(rule, 'String')).toBeNull();
 		expect(declarationProblem(rule, 'Number')).not.toBeNull();
 	});
 
 	it('an output holding a variable and an input narrow within their own type', () => {
-		expect(declarationRule('output', out('List[T]'))).toEqual({ kind: 'fits', bound: 'List[T]', narrowable: false });
+		expect(declarationRule('output', out('List[T]'))).toEqual({ kind: 'fits', bound: 'List[T]', narrowable: false, storable: 'File' });
 		const input = declarationRule('input', { name: 'x', portType: 'Media', required: true });
 		expect(declarationProblem(input, 'Image')).toBeNull();
 		expect(declarationProblem(input, 'Blob')).not.toBeNull();
+	});
+
+	it('an output weft can store takes File, and one it cannot does not', () => {
+		for (const type of ['String', 'JsonDict', 'List[Number]', 'Dict[String, Number]', '{ a: Number }', 'JsonDict | String', 'List[T]']) {
+			expect(declarationProblem(declarationRule('output', out(type)), 'File'), type).toBeNull();
+			expect(declarationProblem(declarationRule('output', out(type)), 'File | Null'), type).not.toBeNull();
+		}
+		// A null is no file, so what may be null says so.
+		for (const type of ['String | Null', 'Json']) {
+			expect(declarationProblem(declarationRule('output', out(type)), 'File | Null'), type).toBeNull();
+			expect(declarationProblem(declarationRule('output', out(type)), 'File'), type).toContain('`File | Null` is taken too');
+		}
+		for (const type of ['Number', 'Boolean', 'Image', 'Secret[String]', 'List[Secret[String]]', '{ key: Secret[String] }', 'Bus', 'Access', 'Generator[String]']) {
+			expect(declarationProblem(declarationRule('output', out(type)), 'File'), type).not.toBeNull();
+		}
+		expect(declarationProblem(declarationRule('output', out('JsonDict', true)), 'File')).toBeNull();
+		expect(declarationProblem(declarationRule('output', { ...out('String'), baked: true }), 'File')).toBe('this output always holds String');
+		expect(declarationProblem(declarationRule('output', out('String')), 'Number')).toContain('`File` is taken too');
+		expect(declarationProblem(declarationRule('output', out('String')), 'Image')).not.toBeNull();
+		expect(declarationProblem(declarationRule('input', { name: 'x', portType: 'String', required: true }), 'File')).not.toBeNull();
 	});
 
 	// SYNC assertions with crates/weft-compiler/src/validate.rs check_type_bounds (TypeParam::violation)

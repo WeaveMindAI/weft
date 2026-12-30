@@ -223,6 +223,7 @@ impl ResponseHead {
     /// failure as JSON; anything else a text line `[error] ...`. Each
     /// starts on a fresh line, since the last item may not have ended
     /// one (a blank line is skipped by a JSON-lines or SSE reader).
+    // SYNC: in_band_error <-> packages/weft-connect/src/core/failure.ts failedRunIn
     pub fn in_band_error(&self, failure: &PlainFailure, status: u16) -> Vec<u8> {
         const JSON_LINES: &[&str] = &[
             "application/x-ndjson",
@@ -494,7 +495,7 @@ pub fn try_send_head(wire_started: bool) -> Result<(), CallerError> {
 /// read, and the id is how the owner opens it (`weft logs <id>`, the
 /// graph); opening a run needs the owner's credential, so the id is safe
 /// to hand out. The run's record keeps the whole message.
-// SYNC: PlainFailure <-> packages/weft-connect/src/server/passthrough.ts PlainFailure
+// SYNC: PlainFailure <-> packages/weft-connect/src/server/passthrough.ts PlainFailure, packages/weft-connect/src/core/failure.ts failedRunIn
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlainFailure {
@@ -504,6 +505,7 @@ pub struct PlainFailure {
 
 /// The words of every [`PlainFailure`], and what the per-instance runs
 /// list shows for a failed run.
+// SYNC: PLAIN_FAILURE <-> packages/weft-connect/src/core/failure.ts PLAIN_FAILURE
 pub const PLAIN_FAILURE: &str = "Something went wrong";
 
 impl PlainFailure {
@@ -1579,13 +1581,19 @@ mod tests {
         assert_eq!(ResponseHead::new(200).in_band_error(&failure, 500), text_line, "no content type is text");
     }
 
-    /// The plain failure's wire shape: the words and the run's id,
-    /// nothing else.
+    /// The plain failure's exact bytes: the words, then the run's id,
+    /// nothing else. The connect library knows weft's failure from a
+    /// program's own answer by comparing every byte
+    /// (`packages/weft-connect/src/server/passthrough.ts` `inTheSitesWords`),
+    /// so a field moved, added or spaced differently would leave a site's
+    /// `failureMessage` silently unused.
     #[test]
     fn a_plain_failure_carries_the_words_and_the_run_id() {
         let run_id = uuid::Uuid::from_u128(9);
-        let body: serde_json::Value = serde_json::from_slice(&PlainFailure::of(run_id).body()).unwrap();
-        assert_eq!(body, serde_json::json!({ "error": "Something went wrong", "runId": run_id.to_string() }));
+        assert_eq!(
+            String::from_utf8(PlainFailure::of(run_id).body()).unwrap(),
+            r#"{"error":"Something went wrong","runId":"00000000-0000-0000-0000-000000000009"}"#,
+        );
         assert_eq!(PlainFailure::of(run_id).line(), format!("Something went wrong (run {run_id})"));
         assert_eq!(RUN_ID_HEADER, "Weft-Run-Id");
     }

@@ -20,6 +20,7 @@
       "Exec(weft ps)",
       "Exec(weft follow)",
       "Exec(weft daemon status)",
+      "Exec(weft daemon start)",
       "Exec(weft daemon logs)",
       "Exec(weft catalog update)",
       "Exec(weft activate)",

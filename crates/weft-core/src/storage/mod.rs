@@ -25,6 +25,8 @@ use crate::error::{WeftError, WeftResult};
 pub mod key;
 #[cfg(feature = "runtime")]
 pub mod diff;
+/// How one emission is made to fit a wire: cut, stored whole, or refused.
+pub mod fit;
 #[cfg(feature = "runtime")]
 pub mod media;
 /// The upload slot: a page's visitor uploading a file straight to storage,
@@ -49,9 +51,11 @@ pub fn signed_link_door(url: &url::Url) -> Option<(crate::outside::HostEntry, St
 
 /// The most one port value may weigh on a wire, as JSON. Bytes belong
 /// in storage (a stored-file value is a few hundred bytes whatever the
-/// file weighs); a value over this fails the node that emitted it. The
-/// broker's journal write bounds one recorded event with headroom over
-/// this, so the node's refusal is the one a user ever sees.
+/// file weighs). A text or a list over this is cut to fit, an output the
+/// program declared `File` is stored whole, and anything else over it
+/// fails the node that emitted it ([`fit::fit_output`]). The broker's
+/// journal write bounds one recorded event with headroom over this, so
+/// the node's refusal is the one a user ever sees.
 pub const MAX_WIRE_VALUE_BYTES: usize = 100 * 1024;
 
 /// The response header marking a 409 that means "this upload is being
@@ -115,11 +119,39 @@ pub fn file_gone(said: &str) -> crate::error::WeftError {
 }
 
 /// What `value` weighs on a wire: its compact JSON, in bytes. The one
-/// measure [`check_wire_value`] holds to [`MAX_WIRE_VALUE_BYTES`], so a
+/// measure [`fit::fit_output`] holds to [`MAX_WIRE_VALUE_BYTES`], so a
 /// node that bounds its own output with it can never disagree with the
 /// refusal. A value that does not serialize weighs `usize::MAX`.
 pub fn wire_weight<T: Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
+}
+
+/// What `c` weighs inside a JSON string: its UTF-8 bytes, or the escape
+/// JSON writes for it (`\\n` two, a control character with no short form
+/// six).
+fn char_weight(c: char) -> usize {
+    match c {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        c if c < ' ' => 6,
+        c => c.len_utf8(),
+    }
+}
+
+/// How many bytes of a text the characters `chars` hands over take, for
+/// as many of them as weigh at most `budget` on a wire as a JSON string
+/// (its two quotes and every escape counted). One pass, which stops where
+/// the budget ends.
+fn bytes_within(chars: impl Iterator<Item = char>, budget: usize) -> usize {
+    assert!(budget >= 2, "cutting a text to a weight: a budget of {budget} bytes holds not even the empty string's two quotes");
+    let (mut weight, mut bytes) = (2, 0);
+    for c in chars {
+        weight += char_weight(c);
+        if weight > budget {
+            break;
+        }
+        bytes += c.len_utf8();
+    }
+    bytes
 }
 
 /// The longest start of `text`, cut between two characters, that
@@ -129,40 +161,32 @@ pub fn wire_weight<T: Serialize + ?Sized>(value: &T) -> usize {
 /// itself and says it cut it. A budget below 2, the weight of the empty
 /// string, has no answer and is the caller's bug: it panics.
 pub fn cut_to_weight(text: &str, budget: usize) -> &str {
-    assert!(budget >= 2, "cut_to_weight: a budget of {budget} bytes holds not even the empty string's two quotes");
-    if wire_weight(text) <= budget {
-        return text;
-    }
-    // Every place `text` can be cut, the empty start included.
-    let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).collect();
-    let fits = |i: usize| wire_weight(&text[..ends[i]]) <= budget;
-    // The weight only grows with the length, so a binary search finds
-    // the last cut that fits: `lo` fits (or is the empty start), `hi`
-    // does not.
-    let (mut lo, mut hi) = (0, ends.len() - 1);
-    while hi - lo > 1 {
-        let mid = (lo + hi) / 2;
-        if fits(mid) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    &text[..ends[lo]]
+    &text[..bytes_within(text.chars(), budget)]
+}
+
+/// The longest END of `text` that weighs at most `budget`:
+/// [`cut_to_weight`] from the other side, for a text whose newest part
+/// is last.
+pub fn cut_to_weight_from_end(text: &str, budget: usize) -> &str {
+    &text[text.len() - bytes_within(text.chars().rev(), budget)..]
 }
 
 /// `text` cut to at most `max_chars` characters, and further, with
 /// [`cut_to_weight`], to what one port carries when even that weighs
-/// more than a wire takes, with whether anything was cut. The shape of
-/// a node's text setting like `maxChars` paired with a `truncated`
-/// output.
+/// more than a wire takes, with whether anything was cut. For a text
+/// that is a part of what a port sends; a text that is all of it asks
+/// `ctx.cap_text`, which knows when the program has it stored whole.
 pub fn cap_text(text: &str, max_chars: usize) -> (&str, bool) {
-    let by_chars = match text.char_indices().nth(max_chars) {
+    let cut = cut_to_weight(first_chars(text, max_chars), MAX_WIRE_VALUE_BYTES);
+    (cut, cut.len() < text.len())
+}
+
+/// The first `max_chars` characters of `text`.
+pub fn first_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
         Some((i, _)) => &text[..i],
         None => text,
-    };
-    let cut = cut_to_weight(by_chars, MAX_WIRE_VALUE_BYTES);
-    (cut, cut.len() < text.len())
+    }
 }
 
 /// A weight said the way every refusal over the limit says it: "117
@@ -208,18 +232,24 @@ pub fn wire_page(items: &[Value], offset: usize, max: usize) -> Result<std::ops:
     Ok(start..end)
 }
 
-/// Whether `value` may travel a wire from port `port` of node `node`:
-/// the refusal names the port, the weight, the limit, and the two ways
-/// out, since what fits depends on what the value is.
-pub fn check_wire_value(node: &str, port: &str, value: &Value) -> Result<(), String> {
-    let Some(weight) = over_wire(value) else {
-        return Ok(());
-    };
-    Err(format!(
-        "port '{port}' of '{node}' carries {weight}. Return less: one page of it with where the next \
-         one starts, or a part that says it was cut. Or store the data and send the stored file \
-         instead, whose value weighs a few hundred bytes whatever the file holds"
-    ))
+/// The last items of `items` that one wire carries as a list:
+/// [`wire_page`] from the end, for a list whose newest item is last.
+/// `Err(index)` when the last item alone weighs more than a wire.
+pub fn wire_page_from_end(items: &[Value]) -> Result<std::ops::Range<usize>, usize> {
+    let mut total = 2;
+    let mut start = items.len();
+    while start > 0 {
+        let added = wire_weight(&items[start - 1]) + usize::from(start < items.len());
+        if total + added > MAX_WIRE_VALUE_BYTES {
+            break;
+        }
+        total += added;
+        start -= 1;
+    }
+    if start == items.len() && !items.is_empty() {
+        return Err(items.len() - 1);
+    }
+    Ok(start..items.len())
 }
 
 /// Boxed byte stream used for streaming put/get. `'static` so it can
@@ -1975,15 +2005,27 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// An output something reads, of which weft was told nothing more.
+    fn outlet<'a>(node: &'a str, port: &'a str, emits: &'a crate::weft_type::WeftType) -> fit::Outlet<'a> {
+        static NOTHING_SAID: fit::FileDeclarations = fit::FileDeclarations::new();
+        fit::Outlet { node, port, emits, shape: None, stream: false, read: true, declarations: &NOTHING_SAID }
+    }
+
+    /// Whether `value` goes on a wire whole, as an emission is judged.
+    fn goes_whole(value: Value) -> bool {
+        let fitted = fit::fit_output(outlet("n", "out", &crate::weft_type::WeftType::Json), value.clone());
+        matches!(fitted, Ok(fit::Fitted::Send(sent, _)) if sent == value)
+    }
+
     #[test]
     fn a_wire_value_is_weighed_as_json_and_refused_over_the_cap() {
-        assert!(check_wire_value("n", "out", &json!({"a": "b"})).is_ok());
-        let at_cap = json!("x".repeat(MAX_WIRE_VALUE_BYTES - 2));
-        assert!(check_wire_value("n", "out", &at_cap).is_ok(), "the cap itself passes");
-        let over = json!("x".repeat(MAX_WIRE_VALUE_BYTES));
-        let refusal = check_wire_value("pic", "bytes", &over).unwrap_err();
+        assert!(goes_whole(json!({"a": "b"})));
+        assert!(goes_whole(json!("x".repeat(MAX_WIRE_VALUE_BYTES - 2))), "the cap itself passes");
+        let over = json!({ "data": "x".repeat(MAX_WIRE_VALUE_BYTES) });
+        let secret = crate::weft_type::WeftType::parse("{ data: String, key?: Secret[String] }").unwrap();
+        let refusal = fit::fit_output(outlet("pic", "bytes", &secret), over).unwrap_err();
         assert!(refusal.starts_with("port 'bytes' of 'pic' carries 101 KB, and a wire carries at most 100 KB"), "{refusal}");
-        let less = refusal.find("Return less: one page of it").expect("the way out any node or script has");
+        let less = refusal.find("send less: one page of it").expect("the way out any node or script has");
         let stored = refusal.find("send the stored file").expect("the way out for bytes");
         assert!(less < stored, "returning less comes first: {refusal}");
     }
@@ -1993,13 +2035,42 @@ mod tests {
         // `"x...x"` weighs its length and the two quotes.
         let fits = "x".repeat(MAX_WIRE_VALUE_BYTES - 2);
         assert_eq!(wire_weight(fits.as_str()), MAX_WIRE_VALUE_BYTES);
-        assert!(check_wire_value("n", "out", &json!(fits)).is_ok());
+        assert!(goes_whole(json!(fits)));
         let over = "x".repeat(MAX_WIRE_VALUE_BYTES - 1);
         assert_eq!(wire_weight(&json!(over)), MAX_WIRE_VALUE_BYTES + 1);
-        assert!(check_wire_value("n", "out", &json!(over)).is_err());
+        assert!(!goes_whole(json!(over)));
         // A newline is two bytes of JSON, a slice weighs as a list.
         assert_eq!(wire_weight("a\nb"), 6);
         assert_eq!(wire_weight(&[json!(1), json!(2)][..]), 5);
+    }
+
+    /// The cut counts what each character weighs without writing the JSON:
+    /// its count is what the JSON writer writes, for every kind of escape.
+    #[test]
+    fn a_character_weighs_what_json_writes_for_it() {
+        for c in (0..0x300).filter_map(char::from_u32).chain(['日', '😀', '\u{2028}', '\u{feff}']) {
+            assert_eq!(char_weight(c) + 2, wire_weight(c.to_string().as_str()), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_from_the_end_keeps_the_end() {
+        assert_eq!(cut_to_weight_from_end("aéé", 5), "é");
+        assert_eq!(cut_to_weight_from_end("aéé", 6), "éé");
+        assert_eq!(cut_to_weight_from_end("abc", 100), "abc");
+        assert_eq!(cut_to_weight_from_end("a\nb", 5), "\nb");
+        assert_eq!(cut_to_weight_from_end("abc", 2), "");
+    }
+
+    #[test]
+    fn the_last_page_of_a_list_is_its_newest_whole_items() {
+        assert_eq!(wire_page_from_end(&[]), Ok(0..0));
+        let small: Vec<Value> = (0..5).map(|i| json!({ "n": i })).collect();
+        assert_eq!(wire_page_from_end(&small), Ok(0..5));
+        let heavy: Vec<Value> = (0..3).map(|_| json!({ "a": "x".repeat(40 * 1024) })).collect();
+        assert_eq!(wire_page_from_end(&heavy), Ok(1..3));
+        let huge = vec![json!({ "a": "x".repeat(MAX_WIRE_VALUE_BYTES) })];
+        assert_eq!(wire_page_from_end(&huge), Err(0));
     }
 
     #[test]

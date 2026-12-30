@@ -136,12 +136,14 @@
     {
       "name": "rows",
       "type": "List[JsonDict]",
+      "trim": "never",
       "narrowable": true,
       "description": "This page's matching rows, keyed by the header."
     },
     {
       "name": "rowNumbers",
       "type": "List[Number]",
+      "trim": "never",
       "description": "Each of this page's matches' 1-based sheet row number."
     },
     {

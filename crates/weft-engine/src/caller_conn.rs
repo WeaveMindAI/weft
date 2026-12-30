@@ -105,6 +105,7 @@ pub enum Ending {
 
 impl Ending {
     /// The HTTP status a caller hears.
+    // SYNC: Ending::status <-> packages/weft-connect/src/server/passthrough.ts FAILURE_STATUSES
     pub fn status(self) -> u16 {
         match self {
             Self::ProgramFailed => 500,

@@ -142,8 +142,8 @@ const MATCHED: &str = "SELECT c.run_id, c.instance_id, c.node_id, c.call_path, c
 
 /// One page of the costs of `project_id`'s runs that `filter` reaches
 /// (the first `limit` of them, or the `limit` after the record `after`
-/// marks), in the order the runs started and, within one, in its
-/// record's: each one's node spelled through `project` (the address a
+/// marks), the run started last first and, within one, its last cost
+/// first: each one's node spelled through `project` (the address a
 /// person writes, as a filter names it), or its id when the project has
 /// no program. The first page carries what every cost the filter reaches
 /// adds up to, read by the same statement; a later one does not add them
@@ -186,9 +186,9 @@ pub async fn list(
                            SELECT count(*) AS count, coalesce(sum(amount_usd), 0)::float8 AS usd, \
                                   count(*) FILTER (WHERE amount_usd IS NULL) AS unpriced \
                            FROM matched \
-                         ), page AS (SELECT * FROM matched ORDER BY started_at, run_id, seq, idx LIMIT $9) \
+                         ), page AS (SELECT * FROM matched ORDER BY started_at DESC, run_id DESC, seq DESC, idx DESC LIMIT $9) \
                          SELECT t.count, t.usd, t.unpriced, p.* FROM totals t LEFT JOIN page p ON true \
-                         ORDER BY p.started_at, p.run_id, p.seq, p.idx"
+                         ORDER BY p.started_at DESC, p.run_id DESC, p.seq DESC, p.idx DESC"
                     ),
                     &filters,
                 )
@@ -203,8 +203,8 @@ pub async fn list(
                 .all(
                     &format!(
                         "SELECT * FROM ({MATCHED}) matched \
-                         WHERE (started_at, run_id, seq, idx) > ($10::bigint, $11::uuid, $12::int, $13::int) \
-                         ORDER BY started_at, run_id, seq, idx LIMIT $9"
+                         WHERE (started_at, run_id, seq, idx) < ($10::bigint, $11::uuid, $12::int, $13::int) \
+                         ORDER BY started_at DESC, run_id DESC, seq DESC, idx DESC LIMIT $9"
                     ),
                     &[&filters[..], &place[..]].concat(),
                 )

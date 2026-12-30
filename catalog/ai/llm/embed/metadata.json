@@ -36,7 +36,8 @@
   "outputs": [
     {
       "name": "embeddings",
-      "type": "List[List[Number]]"
+      "type": "List[List[Number]]",
+      "trim": "never"
     },
     {
       "name": "dimensions",

@@ -47,8 +47,9 @@
     {
       "name": "rows",
       "type": "List[JsonDict]",
+      "trim": "never",
       "narrowable": true,
-      "description": "Changed rows as stored, as many as fit the 100 KB a wire carries."
+      "description": "Changed rows as stored, as many as fit the 100 KB a wire carries. Declare `-> (rows: File)` to get every one, stored before the update commits."
     },
     {
       "name": "count",

@@ -9,7 +9,6 @@ use serde_json::{json, Value};
 
 use weft::access::client::{json_call, url};
 use weft::node::NodeOutput;
-use weft::storage::over_wire;
 use weft::{Access, RunContext, Node, NodeManifest, WeftResult};
 
 use super::notion::{data_source_id, API};
@@ -41,7 +40,7 @@ impl Node for NotionQueryDatabaseNode {
         let query = url(API, &["data_sources", &source, "query"])?;
 
         // Notion takes the cursor in the body.
-        let mut body = json!({ "page_size": page_size });
+        let mut body = json!({});
         if let Some(f) = filter {
             body["filter"] = f;
         }
@@ -52,15 +51,29 @@ impl Node for NotionQueryDatabaseNode {
             body["start_cursor"] = json!(cursor);
         }
         let what = "notion: query the database";
-        // A read that Notion takes as a POST.
-        let read = http.post(query.as_str()).json(&body).with_extension(weft::retry::SafeToRepeat);
-        let mut answer = json_call(read, what).await?;
-        let Some(Value::Array(items)) = answer.get_mut("results").map(Value::take) else {
-            weft::node_bail!("{what}: the answer carries no results array");
+        // A page too heavy for `items` is asked for again, smaller, from
+        // the same cursor: `page_size` is only the most rows one answer
+        // holds, and every answer says where the next one starts.
+        let mut size = page_size;
+        let (items, answer) = loop {
+            body["page_size"] = json!(size);
+            // A read that Notion takes as a POST.
+            let read = http.post(query.as_str()).json(&body).with_extension(weft::retry::SafeToRepeat);
+            let mut answer = json_call(read, what).await?;
+            let Some(Value::Array(items)) = answer.get_mut("results").map(Value::take) else {
+                weft::node_bail!("{what}: the answer carries no results array");
+            };
+            let Some(weight) = ctx.over_wire("items", &items) else { break (items, answer) };
+            let half = items.len() as u64 / 2;
+            if half == 0 || half >= size {
+                weft::node_bail!(
+                    "{what}: a page of {} rows weighs {weight}; declare `items` `File` (`-> (items: File)`) to get it \
+                     whole as a stored file",
+                    items.len()
+                );
+            }
+            size = half;
         };
-        if let Some(weight) = over_wire(&items) {
-            weft::node_bail!("{what}: this page weighs {weight}; lower `pageSize` so a page holds fewer");
-        }
         // `next_cursor` is null after the last page.
         let next = answer["next_cursor"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
         let count = items.len() as f64;

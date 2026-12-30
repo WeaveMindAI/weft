@@ -304,7 +304,7 @@ async fn cancel_unowned_in(
 /// one schema pass, never here.
 pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
     name: "run",
-    tables: &["run", "run_log", "run_cost", "run_secret", "signal_token", "signal", "run_tag", "trigger_setup", "trigger_bake"],
+    tables: &["run", "run_log", "run_cost", "run_secret", "signal_token", "signal", "run_tag", "trigger_setup", "trigger_bake", "output_weight"],
     ddl: &[
         // One row per trigger setup in flight. Several may run at once for
         // one project (each activation claims its own triggers, one instance's
@@ -569,6 +569,21 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
             PRIMARY KEY (run_id, cost_id),
             CONSTRAINT run_cost_paid_by
                 CHECK (paid_by IN ('platform', 'author', 'instance') AND (paid_by = 'instance') = (paid_by_instance IS NOT NULL))
+        )"#,
+        // output_weight: the outputs of a project that came close to what a
+        // wire carries, or were cut to fit it, one row per output whatever
+        // its runs do (`weft_journal_store::weights`), for `weft status`.
+        // Its rows go with the project.
+        r#"CREATE TABLE IF NOT EXISTS output_weight (
+            project_id UUID NOT NULL,
+            node_id TEXT NOT NULL,
+            port TEXT NOT NULL,
+            -- What the node sent, in bytes of JSON.
+            bytes BIGINT NOT NULL,
+            -- Cut to fit, or only close.
+            cut BOOLEAN NOT NULL,
+            at_unix BIGINT NOT NULL,
+            PRIMARY KEY (project_id, node_id, port)
         )"#,
         // What `ctx.costs()` narrows by: a project's costs, an instance's,
         // since a moment.

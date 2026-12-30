@@ -125,7 +125,53 @@ that fits inside the widest one the node accepts there. Declaring
 `-> (response: Number)` on `LlmInference`, whose answer is always text, is
 refused when you build: `... output port 'response' is declared Number, but
 LlmInference always gives it String: only an output its node marks narrowable
-takes the type the program declares`.
+takes the type the program declares. `File` is taken on it too: weft then
+stores the whole value as a file`.
+
+## Getting a big output whole
+
+A wire carries at most 100 KB. When a node sends a text or a list bigger than
+that, weft cuts it: the run goes on with the first part, its log says how much
+was cut, and the output is marked `cut` in the graph. If you want all of it,
+declare the output `File`:
+
+```weft
+web = FirecrawlAccess
+page = FetchPage -> (markdown: File) {
+  url: "https://example.com/long"
+  maxChars: 10000000
+}
+page.account = web.access
+```
+
+If the node has a size setting of its own, like `maxChars` here (50,000
+characters unless you change it), it still cuts there, so raise it too.
+
+The node does what it always did, and weft stores what it sends as a file, a
+text as `markdown.txt` and anything else as `.json`. It does this every time,
+even when the value is small, so what comes after always gets a file. The file
+is one of the run's files and goes with the run's record; to keep it longer, go
+and read [keeping something](../running/files.md#keeping-something).
+
+Some values are never cut, because a cut would break them: an object, or a page
+of a list whose next page starts after it. Those fail the node when they are too
+big, and the message tells you to declare the output `File`. If nothing in your
+program reads the output, the run goes on without it instead, and its log says
+so.
+
+You can declare `File` on any output that holds a text, a list, a `Dict`, a
+`JsonDict`, a `Json` or a record, and on one you add yourself
+(`ExecPython() -> (rows: File)`). You cannot on a number or a boolean, on a
+live value like a bus or a stream, on anything holding a secret, or on an
+output an infra node works out once for every run.
+
+If the output can be null, declare it `File | Null`
+(`RssFeed -> (summary: File | Null)`). A null stays a null: weft never stores a
+file that holds one.
+
+A `File` does not fit an input that takes a `String`, and the build says so. To
+read the file back as text, go and read [reading a big text a part at a
+time](../running/files.md#reading-a-big-text-a-part-at-a-time).
 
 ## Giving a type a name
 

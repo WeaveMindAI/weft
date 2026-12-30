@@ -130,6 +130,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("returning_error_fails_the_run_even_with_error_wired", returned_error_wired),
         NodeTest::fake("a_value_of_the_wrong_type_fails_the_run_even_with_error_wired", wrong_type_wired),
         NodeTest::fake("a_value_heavier_than_a_wire_comes_out_on_error_naming_the_port", heavy_value_wired),
+        NodeTest::fake("an_output_declared_file_is_stored_whole", declared_file),
         NodeTest::fake("a_declared_secret_arrives_revealed_and_leaves_as_a_secret", secret_round_trip),
         NodeTest::fake("a_secret_an_input_does_not_declare_fails_before_the_script", undeclared_secret_input),
     ]
@@ -343,17 +344,56 @@ async fn returned_error_wired(rig: FakeRig) -> WeftResult<()> {
     Ok(())
 }
 
-/// Two hundred thousand characters weigh 196 KB, past the 100 KB a
-/// wire carries: the emission is refused as a failure of this run's
-/// data, so `_error` catches it, and it says which port and what to do.
+/// A dict of 196 KB, past the 100 KB a wire carries, has no safe cut: the
+/// emission is refused as a failure of this run's data, so `_error`
+/// catches it, and it says which port and what to do. A text that heavy
+/// goes on cut.
 async fn heavy_value_wired(rig: FakeRig) -> WeftResult<()> {
-    rig.output_type("report", WeftType::parse("String").expect("String parses"));
+    rig.output_type("report", WeftType::parse("JsonDict").expect("JsonDict parses"));
     rig.wire_output("_error");
-    let outcome = rig.run(&ExecPythonNode, json!({ "code": "return {'report': 'x' * 200000}" })).await.ok()?;
+    let outcome = rig.run(&ExecPythonNode, json!({ "code": "return {'report': {'a': 'x' * 200000}}" })).await.ok()?;
     let error = outcome.output("_error")?.as_str().expect("error is a string").to_string();
     assert!(error.contains("port 'report'") && error.contains("carries 196 KB"), "{error}");
-    assert!(error.contains("Return less"), "it names first the fix a script can make: {error}");
+    assert!(error.contains("`-> (report: File)`"), "it names the way out: {error}");
     assert!(!outcome.outputs.contains_key("report"), "nothing heavy went out");
+
+    let text = rig.fresh();
+    text.output_type("report", WeftType::parse("String").expect("String parses"));
+    let outcome = text.run(&ExecPythonNode, json!({ "code": "return {'report': 'x' * 200000}" })).await.ok()?;
+    assert_eq!(outcome.output("report")?, &json!("x".repeat(weft::storage::MAX_WIRE_VALUE_BYTES - 2)));
+    Ok(())
+}
+
+/// An output the program declares `File`: the script returns its value,
+/// however small, and it is stored; a file it was handed goes on as that
+/// file; `None` still sends nothing.
+async fn declared_file(rig: FakeRig) -> WeftResult<()> {
+    let photo = rig.store_file("p.png", "image/png", b"PNG!".to_vec());
+    rig.input_type("photo", WeftType::parse("Image").expect("Image parses"));
+    for port in ["note", "rows", "same", "none"] {
+        rig.output_type(port, WeftType::file());
+    }
+    rig.output_type("media", WeftType::parse("Media").expect("Media parses"));
+    let outcome = rig
+        .run(
+            &ExecPythonNode,
+            json!({
+                "code": "return {'note': 'hi', 'rows': [{'n': 1}], 'same': photo, 'media': photo, 'none': None}",
+                "photo": photo,
+            }),
+        )
+        .await
+        .ok()?;
+    for (port, filename, mime, bytes) in
+        [("note", "note.txt", "text/plain", &b"hi"[..]), ("rows", "rows.json", "application/json", br#"[{"n":1}]"#)]
+    {
+        let file = weft::StoredFile::from_value(outcome.output(port)?)?;
+        assert_eq!((file.filename.as_str(), file.mime_type.as_str()), (filename, mime));
+        assert_eq!(&rig.stored_bytes(&file.key)?[..], bytes);
+    }
+    assert_eq!(outcome.output("same")?, &photo);
+    assert_eq!(outcome.output("media")?, &photo, "a port of several kinds of file takes one too");
+    assert!(!outcome.outputs.contains_key("none"));
     Ok(())
 }
 

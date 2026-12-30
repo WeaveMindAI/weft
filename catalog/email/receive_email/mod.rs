@@ -188,7 +188,8 @@ where
     let Some(mail) = read.mail else {
         return ctx.pulse_downstream(weft::node::NodeOutput::new()).await;
     };
-    ctx.pulse_downstream(ctx.fan_declared(&mail.bounded(max_body_chars))).await
+    let (body, body_truncated) = ctx.cap_text("body", &mail.body, max_body_chars);
+    ctx.pulse_downstream(ctx.fan_declared(&mail.ports(body, body_truncated))).await
 }
 
 /// A signed-in connection to a mailbox, as the worker's pool holds it.
@@ -548,13 +549,12 @@ pub struct Mail {
 }
 
 impl Mail {
-    /// The mail as the node's ports carry it, each one inside what a port
-    /// takes: the body cut at `max_body_chars`, with `bodyTruncated`
-    /// saying whether it was, and the headers at [`MAX_HEADER_CHARS`], an
-    /// address list at a whole address.
-    pub fn bounded(&self, max_body_chars: usize) -> Value {
+    /// The mail as the node's ports carry it: `body`, what is kept of its
+    /// text, with `body_truncated` saying whether that is all of it, and
+    /// the headers at [`MAX_HEADER_CHARS`], an address list at a whole
+    /// address.
+    pub fn ports(&self, body: &str, body_truncated: bool) -> Value {
         let header = |text: &str| weft::storage::cap_text(text, MAX_HEADER_CHARS).0.to_string();
-        let (body, body_truncated) = weft::storage::cap_text(&self.body, max_body_chars);
         serde_json::json!({
             "from": addresses(&self.from),
             "to": addresses(&self.to),

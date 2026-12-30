@@ -7,7 +7,7 @@ description: "Read when a trigger needs the internet to reach weft (a route, a p
 
 Webhook-style triggers (a `Route`, a Drive watch, a Slack app
 installed in other workspaces) need the runtime reachable from the
-internet. Polling triggers (Telegram, email, sheets, RSS, cron) and
+internet. Triggers that ask or listen on their own (Telegram, email, sheets, RSS, cron) and
 everything local work without one.
 
 **The error, verbatim.** When a project with a dial-in trigger is
@@ -30,9 +30,7 @@ in one sentence before doing anything else, because the wording sends
 people hunting through their provider settings.
 
 **Walking a user through it.** The command is `./setup.sh --public-url`,
-always. Never `weft daemon start --public-url`: it exists, but every
-message weft prints names setup.sh, and the user should be typing the same
-thing the tool told them. Steps:
+always (`weft daemon start` takes no such flag). Steps:
 
 1. Say what it will do: open a Cloudflare quick tunnel so the provider can
    reach their machine, and expose only the event, signal, file-link and

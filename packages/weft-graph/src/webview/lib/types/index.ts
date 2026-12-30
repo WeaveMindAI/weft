@@ -326,6 +326,65 @@ function structural(t: WeftType): WeftType {
 	return t;
 }
 
+/** Whether an output of this type may be declared `File`, for weft to
+ *  store whole what the node sends there: text, JSON, a list, a dict or a
+ *  record, or a union with one of those in it, holding no secret and no
+ *  live handle. */
+// SYNC: storableWhole <-> crates/weft-core/src/weft_type.rs WeftType::storable_whole
+export function storableWhole(t: WeftType): boolean {
+	return holdsOnlyData(t) && worthStoring(t);
+}
+
+/** What a program declares on an output of this type for weft to store
+ *  what the node sends there: `File`, or `File | Null` where the value may
+ *  be null, which is no file and is sent as the null it is. */
+// SYNC: storedWholeAs <-> crates/weft-core/src/weft_type.rs WeftType::stored_whole_as
+export function storedWholeAs(t: WeftType): 'File' | 'File | Null' {
+	return mayBeNull(t) ? 'File | Null' : 'File';
+}
+
+function mayBeNull(t: WeftType): boolean {
+	const s = structural(t);
+	switch (s.kind) {
+		case 'primitive': return s.value === 'Null';
+		case 'json': return true;
+		case 'union': return s.types.some(mayBeNull);
+		default: return false;
+	}
+}
+
+function worthStoring(t: WeftType): boolean {
+	const s = structural(t);
+	switch (s.kind) {
+		case 'primitive': return s.value === 'String';
+		case 'union': return s.types.some(worthStoring);
+		case 'json_dict':
+		case 'json':
+		case 'list':
+		case 'dict':
+		case 'record':
+			return true;
+		default: return false;
+	}
+}
+
+function holdsOnlyData(t: WeftType): boolean {
+	const s = structural(t);
+	switch (s.kind) {
+		case 'list': return holdsOnlyData(s.inner);
+		case 'dict': return holdsOnlyData(s.value);
+		case 'union': return s.types.every(holdsOnlyData);
+		case 'record': return s.fields.every((f) => holdsOnlyData(f.ty));
+		case 'bus':
+		case 'access':
+		case 'infra':
+		case 'generator':
+		case 'secret':
+			return false;
+		default: return true;
+	}
+}
+
 /** `t` with each type variable `replace` names swapped for what it
  *  returns, at any depth; a variable it answers `undefined` for stays.
  *  A named type's body is concrete by construction (the parser refuses
@@ -607,6 +666,9 @@ export interface NodeFiring {
 	/// The changes this firing made to stored files, in the order they
 	/// landed (deduped on key + produced version across replay and live).
 	fileEdits?: import('../../../protocol').FileEditWire[];
+	/// Each output this firing sent close to what a wire carries, or cut
+	/// to fit it.
+	outputWeights?: Record<string, import('../../../protocol').OutputWeightWire>;
 	frames: Frame[];
 	/// Frame stack serialized as JSON, used to correlate completion
 	/// events to the right running row when several firings run
@@ -715,8 +777,9 @@ export type { LiveDataItem } from '../../../protocol';
  * - runtime: the project can actually execute (API keys, credentials, file data)
  */
 /** A node type's own output, as the template carries it: the render
- *  port plus how far a program may narrow it. */
-export type TemplateOutputPort = PortDefinition & Pick<import('../../../protocol').OutputSpec, 'narrowable'>;
+ *  port plus how far a program may narrow it, and whether it is made
+ *  once for every run. */
+export type TemplateOutputPort = PortDefinition & Pick<import('../../../protocol').OutputSpec, 'narrowable' | 'baked'>;
 
 /**
  * NodeTemplate defines what a node TYPE looks like.
