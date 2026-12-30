@@ -87,6 +87,7 @@
     }
   ],
   "features": {
+    "declaresOutsideWork": true,
     "oneOfRequired": [["prompt", "historyFile", "media"]]
   }
 }

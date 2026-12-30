@@ -217,7 +217,8 @@
     /// Tasks fake for tests whose nodes wait. `enqueue_dedup` of a
     /// RegisterSignal mints a deterministic token (recording it so the
     /// test can give the matching answer) and `wait_for_terminal` hands
-    /// back a registered signal result; a WithdrawSignal is recorded.
+    /// back a registered signal result; a WithdrawSignal is recorded; a
+    /// ProgramCall is recorded by its key and answered "changed nothing".
     /// Every other task kind is unreachable in these tests.
     pub(crate) struct AwaitTasks {
         // (task_id -> token) so wait_for_terminal returns the same token
@@ -228,10 +229,12 @@
         last_token: tokio::sync::watch::Sender<Option<String>>,
         /// The waits withdrawn, by token.
         pub(crate) withdrawn: StdMutex<Vec<String>>,
+        /// The key of every program call asked for, in order.
+        pub(crate) program_calls: StdMutex<Vec<String>>,
     }
     impl AwaitTasks {
         pub(crate) fn new() -> Arc<Self> {
-            Arc::new(Self { tokens: Default::default(), last_token: tokio::sync::watch::Sender::new(None), withdrawn: Default::default() })
+            Arc::new(Self { tokens: Default::default(), last_token: tokio::sync::watch::Sender::new(None), withdrawn: Default::default(), program_calls: Default::default() })
         }
         /// Block (test-side) until a token has been minted, then return
         /// it. Buses race the worker; the await may not have registered
@@ -266,7 +269,11 @@
                 self.withdrawn.lock().unwrap().push(withdraw.token);
                 return Ok(weft_task_wire::tasks::DedupOutcome::Inserted(id));
             }
-            assert_eq!(t.kind, weft_task_wire::TaskKind::RegisterSignal, "await tests only register and withdraw waits");
+            if t.kind == weft_task_wire::TaskKind::ProgramCall {
+                self.program_calls.lock().unwrap().push(t.dedup_key.expect("a program call is keyed"));
+                return Ok(weft_task_wire::tasks::DedupOutcome::Inserted(id));
+            }
+            assert_eq!(t.kind, weft_task_wire::TaskKind::RegisterSignal, "await tests only register and withdraw waits, and make program calls");
             // The token derives from the wait's identity, as the
             // dispatcher's resume token does (`task_kinds::register_signal`):
             // two registrations of one (run, node, frames, wait number)
@@ -278,10 +285,14 @@
             Ok(weft_task_wire::tasks::DedupOutcome::Inserted(id))
         }
         async fn wait_for_terminal(&self, t: uuid::Uuid, _to: std::time::Duration) -> anyhow::Result<weft_task_wire::tasks::TaskOutcome> {
-            let token = self.tokens.lock().unwrap().get(&t).cloned().expect("token for task id");
+            let result = match self.tokens.lock().unwrap().get(&t) {
+                Some(token) => serde_json::json!({ "kind": "registered", "token": token }),
+                // What a value set and a project declared both read as.
+                None => serde_json::json!({ "value": { "rearmed": [], "id": "p", "name": "shop", "status": "registered" } }),
+            };
             Ok(weft_task_wire::tasks::TaskOutcome {
                 status: weft_task_wire::tasks::TaskStatus::Complete,
-                result: Some(serde_json::json!({ "kind": "registered", "token": token })),
+                result: Some(result),
                 error: None,
             })
         }

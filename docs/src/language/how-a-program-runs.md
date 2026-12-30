@@ -160,6 +160,11 @@ backup = HttpRequest { url: "https://mirror.example.com/prices", method: "GET" }
 backup._should_flow = fetch._error
 ```
 
+If the failure may pass by itself (a busy service, a rate limit), you can have
+weft try the node a few more times first with `_retry: 3`, and `_error` fires
+only once the tries run out. For that, go and read [trying a node
+again](retries.md).
+
 When `fetch` works, its `_error` closes and `backup` skips. When the host does
 not answer, the reason arrives on `_error` and `backup` runs. The failure still
 shows in the node's log, as `failed, handed to the '_error' output: ...`, so

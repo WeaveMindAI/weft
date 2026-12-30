@@ -24,6 +24,18 @@ pub enum WeftError {
     #[error("node failed: {0}")]
     FileGone(String),
 
+    /// A failure that may pass by itself: a service busy or refusing for
+    /// now, a connection that never opened, an answer lost on the way.
+    /// `fact` is what it says about itself ([`crate::retry::Temporary`]),
+    /// set by weft's own doors or by the node
+    /// ([`temporary`]). A node failure in every other way: the same
+    /// words, caught by a wired `_error`. A node whose program set
+    /// `_retry` is run again on it. weft's own doors only say it there,
+    /// while a try is left (`crate::retry::current`): everywhere else
+    /// they fail with [`Self::NodeFailed`].
+    #[error("node failed: {message}")]
+    Temporary { message: String, fact: crate::retry::Temporary },
+
     /// Something the node's package declares it needs from the machine
     /// (a `[[needs]]` entry of its `deps.toml`, by its `name`) is missing
     /// where the worker runs: [`need_missing`]. The engine says it with
@@ -75,6 +87,38 @@ impl WeftError {
     pub fn is_run_control(&self) -> bool {
         matches!(self, Self::Suspended { .. } | Self::Cancelled | Self::WaitSkipped(_) | Self::WaitGaveUp(_))
     }
+
+    /// What the failure says about passing by itself, when it may
+    /// ([`Self::Temporary`]); `None` for one that would fail the same
+    /// way again.
+    pub fn temporary(&self) -> Option<&crate::retry::Temporary> {
+        match self {
+            Self::Temporary { fact, .. } => Some(fact),
+            _ => None,
+        }
+    }
+
+    /// This failure of a call that is harmless to make again: what weft
+    /// does not know about it no longer matters.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn of_a_harmless_call(self) -> Self {
+        match self {
+            Self::Temporary { message, fact } => Self::Temporary { message, fact: fact.harmless() },
+            other => other,
+        }
+    }
+
+    /// This node failure with its words changed by `reword`, and still
+    /// the failure it was: one that may pass by itself keeps saying so.
+    /// For a node that adds what it knows to a failure of a call it
+    /// made. Any other error comes back as it is.
+    pub fn reworded(self, reword: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::NodeFailed(why) => Self::NodeFailed(reword(why)),
+            Self::Temporary { message, fact } => Self::Temporary { message: reword(message), fact },
+            other => other,
+        }
+    }
 }
 
 pub type WeftResult<T> = Result<T, WeftError>;
@@ -93,6 +137,19 @@ pub type WeftResult<T> = Result<T, WeftError>;
 /// `_error` wired, because the fix is in the program.
 pub fn node_error(message: impl std::fmt::Display) -> WeftError {
     WeftError::NodeFailed(message.to_string())
+}
+
+/// A node failure that may pass by itself, carrying exactly `message`:
+/// what a node returns when it knows the thing it asked is only refused
+/// for now (a queue that is full, a lock somebody else holds) and
+/// nothing was done. A program that set `_retry` on the node has it run
+/// again; without it this fails the node like [`node_error`]. When the
+/// thing may have been done after all, say that instead
+/// ([`crate::retry::Temporary::maybe_done`]), and how long to wait when it
+/// is known (`Temporary::nothing_done().after(wait).failure(why)`). The HTTP helpers and `.node_err` mark their own
+/// failures: a node never marks those.
+pub fn temporary(message: impl std::fmt::Display) -> WeftError {
+    crate::retry::Temporary::nothing_done().failure(message)
 }
 
 /// The failure of a node that finds a need of its own missing as it runs
@@ -139,20 +196,41 @@ impl<T, E: std::fmt::Display + 'static> NodeErrExt<T> for Result<T, E> {
     /// ([`WeftError::is_run_control`]) passes through unchanged: wrapped as
     /// a failure, a pause inside a bus read or a wait would fail the node
     /// instead of pausing it, and a skipped wait would fail it instead of
-    /// skipping it.
+    /// skipping it. Whether the failure may pass by itself is kept: a
+    /// weft error's own fact ([`WeftError::Temporary`]), or, where another
+    /// try could follow, what weft knows of the call a transport error of
+    /// the HTTP library comes from (`crate::retry::of_outside`): one made
+    /// on a client `ctx` gave can be tried again, one weft never saw may
+    /// have been carried out.
     fn node_err(self, context: impl std::fmt::Display) -> WeftResult<T> {
         self.map_err(|e| {
             let e: Box<dyn std::any::Any> = Box::new(e);
-            match e.downcast::<WeftError>() {
-                Ok(weft) if weft.is_run_control() => *weft,
-                Ok(weft) => WeftError::NodeFailed(format!("{context}: {weft}")),
+            let (said, fact) = match e.downcast::<WeftError>() {
+                Ok(weft) if weft.is_run_control() => return *weft,
+                Ok(weft) => (weft.to_string(), weft.temporary().copied()),
                 Err(other) => {
-                    let other = other.downcast::<E>().expect("the boxed error is the one just boxed");
-                    WeftError::NodeFailed(format!("{context}: {other}"))
+                    let fact = outside_fact(other.as_ref());
+                    (other.downcast::<E>().expect("the boxed error is the one just boxed").to_string(), fact)
                 }
+            };
+            let message = format!("{context}: {said}");
+            match fact {
+                Some(fact) => fact.failure(message),
+                None => WeftError::NodeFailed(message),
             }
         })
     }
+}
+
+#[cfg(feature = "runtime")]
+fn outside_fact(error: &dyn std::any::Any) -> Option<crate::retry::Temporary> {
+    crate::retry::of_outside(error)
+}
+
+/// Without the runtime there is no HTTP library whose errors to read.
+#[cfg(not(feature = "runtime"))]
+fn outside_fact(_: &dyn std::any::Any) -> Option<crate::retry::Temporary> {
+    None
 }
 
 impl<T> NodeErrExt<T> for Option<T> {
@@ -254,6 +332,35 @@ mod node_err_tests {
         }
         let failure = Err::<(), _>(WeftError::NodeFailed("boom".into())).node_err("waiting").unwrap_err();
         assert!(matches!(&failure, WeftError::NodeFailed(m) if m.starts_with("waiting: ")), "{failure}");
+    }
+
+    /// Wrapping a temporary failure keeps what it says about itself, and
+    /// its words read as any wrapped node failure's.
+    #[test]
+    fn node_err_keeps_a_temporary_failure_temporary() {
+        let fact = crate::retry::Temporary::maybe_done().after(std::time::Duration::from_secs(7));
+        let wrapped = Err::<(), _>(fact.failure("the service answered 429")).node_err("posting the message").unwrap_err();
+        assert_eq!(wrapped.temporary(), Some(&fact));
+        assert_eq!(wrapped.to_string(), "node failed: posting the message: node failed: the service answered 429");
+        assert_eq!(temporary("busy").temporary(), Some(&crate::retry::Temporary::nothing_done()));
+        assert_eq!(temporary("busy").to_string(), node_error("busy").to_string());
+        // A plain failure stays final.
+        let plain = Err::<(), _>(node_error("bad input")).node_err("posting").unwrap_err();
+        assert!(plain.temporary().is_none() && matches!(plain, WeftError::NodeFailed(_)));
+        let outside = Err::<(), _>("boom").node_err("posting").unwrap_err();
+        assert!(outside.temporary().is_none());
+    }
+
+    /// A node adding words to a failure keeps what the failure was, and
+    /// an error that is no node failure comes back untouched.
+    #[test]
+    fn rewording_a_failure_keeps_what_it_was() {
+        let fact = crate::retry::Temporary::maybe_done().after(std::time::Duration::from_secs(30));
+        let busy = fact.failure("busy").reworded(|why| format!("{why}, ask less often"));
+        assert_eq!((busy.to_string().as_str(), busy.temporary()), ("node failed: busy, ask less often", Some(&fact)));
+        let plain = node_error("wrong").reworded(|why| format!("{why}, fix it"));
+        assert!(matches!(&plain, WeftError::NodeFailed(why) if why == "wrong, fix it"), "{plain}");
+        assert!(matches!(WeftError::Cancelled.reworded(|_| "x".into()), WeftError::Cancelled));
     }
 
     #[test]

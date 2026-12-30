@@ -5,14 +5,13 @@
 //! in; its PathPrefix step aims the generic URL at
 //! `/bot<token>/<method>`), with the body the caller's `prepare` puts
 //! on the request (a JSON payload, or the multipart media upload). The
-//! transport (send, refuse a non-success status, parse) is the core
-//! `json_call`, and Telegram's `ok` envelope is checked through
-//! the core `require_ok_flag`, so a refusal fails loudly with
-//! Telegram's own `description`, the API's exact words.
+//! transport (send, refuse a non-success status, parse, check Telegram's
+//! `ok` envelope) is the core `flagged_call`, so a refusal fails loudly
+//! with Telegram's own `description`, the API's exact words.
 
 use serde_json::Value;
 
-use weft::access::client::{json_call, require_ok_flag, url};
+use weft::access::client::{flagged_call, url};
 use weft::reqwest_middleware::{ClientWithMiddleware, RequestBuilder};
 use weft::{NodeErrExt, WeftResult};
 
@@ -24,8 +23,7 @@ pub async fn call(
     prepare: impl FnOnce(RequestBuilder) -> RequestBuilder,
 ) -> WeftResult<Value> {
     let req = prepare(client.post(url("https://api.telegram.org", &[method])?.as_str()));
-    let what = format!("call telegram's {method}");
-    require_ok_flag(json_call(req, &what).await?, "ok", "description", &what)
+    flagged_call(req, "ok", "description", &format!("call telegram's {method}")).await
 }
 
 /// A REQUIRED i64 field of a checked response's `result`.

@@ -49,6 +49,11 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("openrouter_routing_pins_ride_the_provider_key", routing_pins),
         NodeTest::fake("a_refused_call_fails_the_run_when_error_is_unwired", refused_unwired),
         NodeTest::fake("a_refused_call_comes_out_on_error_when_it_is_wired", refused_wired),
+        NodeTest::fake("a_rate_limited_call_may_be_tried_again", rate_limited),
+        NodeTest::fake("an_overloaded_provider_may_be_tried_again", overloaded),
+        NodeTest::fake("a_bare_503_is_tried_again", unavailable_provider),
+        NodeTest::fake("a_504_may_have_cost_money", unsure_provider),
+        NodeTest::fake("a_refused_prompt_is_not_tried_again", refused_prompt_is_final),
         NodeTest::fake("a_provider_without_connection_fails_the_run_even_with_error_wired", mistake_wired),
         NodeTest::live("one_real_completion", "openrouter", live_completion),
     ]
@@ -907,6 +912,44 @@ async fn refused_unwired(rig: FakeRig) -> WeftResult<()> {
         .await
         .failure()?;
     assert!(err.contains("the prompt was refused"), "{err}");
+    Ok(())
+}
+
+/// What the provider answers, and whether the call may be made again.
+async fn answered(rig: &FakeRig, status: u16, body: serde_json::Value) -> WeftResult<bool> {
+    rig.with_retry();
+    rig.respond_status("POST", "/api/v1/chat/completions", status, body);
+    let busy = rig.run(&LlmInferenceNode, json!({ "provider": provider(rig), "prompt": "hi" })).await.result.unwrap_err();
+    assert!(busy.temporary().is_some(), "{busy:?}");
+    Ok(rig.would_repeat().is_none())
+}
+
+async fn rate_limited(rig: FakeRig) -> WeftResult<()> {
+    assert!(answered(&rig, 429, json!({ "error": { "message": "slow down" } })).await?);
+    Ok(())
+}
+
+async fn overloaded(rig: FakeRig) -> WeftResult<()> {
+    assert!(answered(&rig, 503, json!({ "error": { "message": "later", "type": "overloaded_error" } })).await?);
+    Ok(())
+}
+
+async fn unavailable_provider(rig: FakeRig) -> WeftResult<()> {
+    assert!(answered(&rig, 503, json!({ "error": { "message": "no capacity" } })).await?);
+    Ok(())
+}
+
+/// The provider may have answered too late, and the call been paid for.
+async fn unsure_provider(rig: FakeRig) -> WeftResult<()> {
+    assert!(!answered(&rig, 504, json!({ "error": { "message": "too slow" } })).await?);
+    Ok(())
+}
+
+async fn refused_prompt_is_final(rig: FakeRig) -> WeftResult<()> {
+    rig.with_retry();
+    refuse_the_call(&rig);
+    let refused = rig.run(&LlmInferenceNode, json!({ "provider": provider(&rig), "prompt": "hi" })).await.result.unwrap_err();
+    assert!(refused.temporary().is_none(), "{refused:?}");
     Ok(())
 }
 

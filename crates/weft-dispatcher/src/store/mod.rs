@@ -1250,6 +1250,25 @@ impl LogEntry {
                 written_at_ms: Self::end_of_second_ms(*at_unix),
                 seq: None,
             },
+            // A failed try another follows (`_retry`): a warning, since
+            // the node has not failed yet.
+            RunEvent::NodeTryFailed { node_id, frames, attempt, tries, error, wait_ms, at_unix, .. } => LogEntry {
+                inherited_from: None,
+                at_unix: *at_unix,
+                level: "warn".into(),
+                node: Some(node_id.clone()),
+                frames: frames.clone(),
+                message: weft_core::retry::waiting_line(&weft_core::retry::FailedTry {
+                    attempt: *attempt,
+                    tries: *tries,
+                    error: error.clone(),
+                    wait_ms: *wait_ms,
+                    at_unix: *at_unix,
+                    calls: Vec::new(),
+                }),
+                written_at_ms: Self::end_of_second_ms(*at_unix),
+                seq: None,
+            },
             RunEvent::NodeCancelled { node_id, frames, reason, at_unix, .. } => LogEntry {
                 inherited_from: None,
                 at_unix: *at_unix,
@@ -1291,6 +1310,7 @@ impl LogEntry {
     pub const KINDS: &'static [&'static str] = &[
         "log_line",
         "node_failed",
+        "node_try_failed",
         "node_cancelled",
         "run_failed",
         "run_cancelled",
@@ -1402,6 +1422,18 @@ mod log_entry_tests {
                 at_unix: 2,
                 gave_up_wait: false,
             },
+            RunEvent::NodeTryFailed {
+                run_id,
+                node_id: "llm".into(),
+                frames: Default::default(),
+                attempt: 1,
+                tries: 4,
+                error: "busy".into(),
+                wait_ms: 1_000,
+                token: "t".into(),
+                at_unix: 2,
+                calls: vec![],
+            },
             RunEvent::NodeCancelled {
                 run_id,
                 node_id: "llm".into(),
@@ -1428,13 +1460,15 @@ mod log_entry_tests {
     fn failures_project_to_log_lines() {
         let events = sample_events();
         let lines: Vec<LogEntry> = events.iter().filter_map(LogEntry::from_event).collect();
-        assert_eq!(lines.len(), 5, "five log-worthy events: {lines:?}");
+        assert_eq!(lines.len(), 6, "six log-worthy events: {lines:?}");
         assert_eq!((lines[0].level.as_str(), lines[0].node.as_deref()), ("info", Some("greet")));
         assert_eq!((lines[1].level.as_str(), lines[1].node.as_deref()), ("error", Some("llm")));
         assert!(lines[1].message.contains("boom"), "{}", lines[1].message);
-        assert_eq!(lines[2].level, "warn");
-        assert_eq!((lines[3].level.as_str(), lines[3].node.as_deref()), ("error", None));
-        assert!(lines[4].message.contains("by hand"), "{}", lines[4].message);
+        // A failed try another follows is a warning: the node has not failed.
+        assert_eq!((lines[2].level.as_str(), lines[2].message.as_str()), ("warn", "try 1 of 4 failed, next try in 1 s: busy"));
+        assert_eq!(lines[3].level, "warn");
+        assert_eq!((lines[4].level.as_str(), lines[4].node.as_deref()), ("error", None));
+        assert!(lines[5].message.contains("by hand"), "{}", lines[5].message);
     }
 
     /// Every kind in `KINDS` has a sample here and projects: the

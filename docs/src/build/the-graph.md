@@ -58,6 +58,13 @@ to it, it is an outline and a failure stops the run. Once a wire leaves it, it
 fills in red, and a failure goes down that wire instead. For which failures go
 there, go and read [when a node fails](../language/how-a-program-runs.md#when-a-node-fails).
 
+If a node calls a service that is sometimes busy, right-click it and pick
+**Retry…** to have it tried again by itself, and say how many times. A small
+badge then sits under the `_error` circle; click it to change the number or take
+it off. While the node waits for its next try, hovering the badge says which try
+failed, why, and how long weft waits. For which failures are tried again, go and read
+[trying a node again](../language/retries.md).
+
 To remove an arrow, grab it near one end and drop it on empty canvas.
 
 To take one field out of a value instead of the whole thing, right-click the
@@ -101,7 +108,7 @@ That same right-click menu makes an input required or optional, removes it, or
 puts a catalog port back the way it was.
 
 Double-click a box's name to rename it. Right-click a box for **Duplicate**,
-**Delete** and **Tags…**.
+**Delete**, **Tags…** and, on a node that can be tried again, **Retry…**.
 
 On an infra node, the same menu has **One per instance**: each instance of
 your program then gets its own copy of it, and it shows a **per instance**

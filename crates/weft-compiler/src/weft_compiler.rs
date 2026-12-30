@@ -1509,6 +1509,10 @@ fn container_port_declared(
     if in_ports.iter().any(|p| p.name == port) || weft_core::run::skip::is_gate_port(port) {
         return true;
     }
+    if port == weft_core::retry::CONFIG_KEY {
+        errors.push(SourceError::at(span, retry_on_container_message(target_id)));
+        return false;
+    }
     if metadata_ports.iter().any(|m| m.name == port) {
         errors.push(SourceError::at(span, metadata_target_message(target_id, port)));
         return false;
@@ -1521,6 +1525,18 @@ fn container_port_declared(
         ),
     ));
     false
+}
+
+/// What `_retry` written on a group, a loop or an included file is told:
+/// those run nothing themselves, so there is no failed try of theirs to
+/// run again.
+fn retry_on_container_message(target_id: &str) -> String {
+    format!(
+        "'{target_id}' is a group, a loop or an included file, and `{key}` goes on a node: trying a whole \
+         group again would run again every node in it that already worked. Write `{key}` on the node inside \
+         it whose service can be busy (`{key}: 3` in that node's braces)",
+        key = weft_core::retry::CONFIG_KEY,
+    )
 }
 
 /// What a line writing INTO a metadata port from outside is told: the one
@@ -1722,8 +1738,8 @@ fn reject_own_type(node_type: &str, span: Span, errors: &mut Vec<SourceError>) -
     false
 }
 
-/// Every `_`-prefixed key a node body may carry. Three, and they are
-/// the whole reserved namespace: the label, the tags, and the port
+/// Every `_`-prefixed key a node body may carry, and they are the whole
+/// reserved namespace: the label, the tags, the retry, and the port
 /// that decides whether the node runs. Anything else starting
 /// with `_` is refused, so the namespace stays available.
 ///
@@ -1736,6 +1752,7 @@ fn reject_own_type(node_type: &str, span: Span, errors: &mut Vec<SourceError>) -
 pub const RESERVED_CONFIG_KEYS: &[&str] = &[
     "_label",
     weft_core::tag::TAGS_CONFIG_KEY,
+    weft_core::retry::CONFIG_KEY,
     weft_core::run::skip::SHOULD_FLOW_PORT,
     weft_core::run::skip::SHOULD_NOT_FLOW_PORT,
 ];
@@ -3003,6 +3020,10 @@ fn lower_grouplike_body_in_scope(
                         group.port_literals.insert(key, value);
                         continue;
                     }
+                    if key == weft_core::retry::CONFIG_KEY {
+                        errors.push(SourceError::at(field_span, retry_on_container_message(&id)));
+                        continue;
+                    }
                     if key.starts_with('_') {
                         errors.push(SourceError::at(
                             field_span,
@@ -3844,6 +3865,15 @@ fn parse_config_literal(
             }
         } else {
             errors.push(SourceError::at(span, "_tags must be a list of strings, e.g. _tags: [\"support\"]"));
+            return None;
+        }
+    }
+
+    // `_retry` is read by the engine at every firing of its node: a
+    // value it could not read is refused here, with what it takes.
+    if key == weft_core::retry::CONFIG_KEY {
+        if let Err(why) = weft_core::retry::Policy::parse(&value) {
+            errors.push(SourceError::at(span, format!("`{key}`: {why}")));
             return None;
         }
     }

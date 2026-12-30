@@ -153,7 +153,16 @@ fn node_seen(project: &ProjectDefinition, snapshot: &RunSnapshot, place: &Locate
         // record with no ending), else only because its run paused with
         // it inside, which names nothing to wait on.
         NodeFiringStatus::WaitingForInput => match firing.callback_id.clone().or_else(pending_wait) {
-            Some(token) => Seen { status: NodeStatus::Waiting, waiting_on: Some(token), error: None },
+            Some(token) => {
+                // Waiting for another try (`_retry`): the try that failed
+                // and when the next one comes read as its error meanwhile.
+                let between_tries = snapshot
+                    .recorded_waits
+                    .get(&FiringLocation::new(place.id.clone(), frames.clone()))
+                    .is_some_and(|waits| waits.iter().any(|wait| wait.token == token && weft_core::retry::is_retry_wait(wait.wait_index)));
+                let error = firing.tries.last().filter(|_| between_tries).map(weft_core::retry::waiting_line);
+                Seen { status: NodeStatus::Waiting, waiting_on: Some(token), error }
+            }
             None => Seen::of(NodeStatus::Paused),
         },
         NodeFiringStatus::Completed => Seen::of(NodeStatus::Completed),
@@ -294,6 +303,46 @@ mod tests {
         let suspended = RunEvent::NodeSuspended { run_id: RUN, node_id: "a".into(), frames: vec![], token: Some("t1".into()), at_unix: 3 };
         let paused = seen(&[started("a"), registered("a", "t1"), suspended], "a");
         assert_eq!((paused.status, paused.waiting_on.as_deref()), (NodeStatus::Waiting, Some("t1")));
+    }
+
+    /// A node between two tries (`_retry`) waits on the timer of its next
+    /// try and says which try failed, when the next comes, and why. Once
+    /// the timer is answered and the body runs again, that is gone.
+    #[test]
+    fn a_node_between_two_tries_says_which_failed_and_when_the_next_comes() {
+        let wait = RunEvent::SuspensionRegistered {
+            run_id: RUN,
+            node_id: "a".into(),
+            frames: vec![],
+            token: "r1".into(),
+            spec: SignalSpec::of_kind("timer", json!({})),
+            wait_index: weft_core::retry::wait_index(1),
+            at_unix: 2,
+        };
+        let tried = RunEvent::NodeTryFailed {
+            run_id: RUN,
+            node_id: "a".into(),
+            frames: vec![],
+            attempt: 1,
+            tries: 4,
+            error: "the service is busy".into(),
+            wait_ms: 2_000,
+            token: "r1".into(),
+            at_unix: 2,
+            calls: vec![],
+        };
+        let between = seen(&[started("a"), wait.clone(), tried.clone()], "a");
+        assert_eq!(
+            between,
+            Seen {
+                status: NodeStatus::Waiting,
+                waiting_on: Some("r1".into()),
+                error: Some("try 1 of 4 failed, next try in 2 s: the service is busy".into())
+            }
+        );
+        let over = RunEvent::SuspensionResolved { run_id: RUN, token: "r1".into(), value: json!(null), at_unix: 4 };
+        let again = RunEvent::NodeResumed { run_id: RUN, node_id: "a".into(), frames: vec![], token: Some("r1".into()), at_unix: 4 };
+        assert_eq!(seen(&[started("a"), wait, tried, over, again], "a"), Seen::of(NodeStatus::Running));
     }
 
     /// A firing parked only because its run paused with it inside (a bus

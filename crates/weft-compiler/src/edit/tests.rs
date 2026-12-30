@@ -462,6 +462,31 @@ fn remove_config_drops_the_line() {
     assert!(out.contains("value: \"x\""), "{out}");
 }
 
+/// What the graph's retry editor writes: a number, then a record with a
+/// longest wait, then another number, then nothing, each one compiling to
+/// what was asked, a comment beside it kept.
+#[test]
+fn the_retry_editor_sets_changes_and_removes_the_retry() {
+    let set = |src: &str, value: &str| {
+        let out = apply(src, vec![EditOp::SetConfig { node: "call".into(), key: "_retry".into(), value: value.into(), form: None }]);
+        parse_ok(&out);
+        out
+    };
+    let src = "call = HttpRequest {\n  url: \"https://x.com\"  # the shop\n}\n";
+    let number = set(src, "3");
+    assert_eq!(compiled_config(&number, "call", "_retry"), Some(serde_json::json!(3)), "{number}");
+    assert!(number.contains("\"https://x.com\"  # the shop"), "{number}");
+    let commented = number.replace("_retry: 3", "_retry: 3  # busy at noon");
+    let record = set(&commented, "{\"times\": 2, \"longestWaitSecs\": 600}");
+    assert_eq!(compiled_config(&record, "call", "_retry"), Some(serde_json::json!({ "times": 2, "longestWaitSecs": 600 })), "{record}");
+    assert!(record.contains("# busy at noon"), "{record}");
+    let changed = set(&record, "5");
+    assert_eq!(compiled_config(&changed, "call", "_retry"), Some(serde_json::json!(5)), "{changed}");
+    let removed = apply(&changed, vec![EditOp::RemoveConfig { node: "call".into(), key: "_retry".into(), form: None }]);
+    parse_ok(&removed);
+    assert!(!removed.contains("_retry") && removed.contains("# the shop"), "{removed}");
+}
+
 #[test]
 fn set_label_and_clear() {
     let src = "t = Text {\n  value: \"x\"\n}\n";

@@ -582,6 +582,7 @@
                   ? now
                   : undefined,
               error: e.error,
+              retry: e.retry,
               costUsd: 0,
               frames: e.frames,
               framesKey,
@@ -607,6 +608,7 @@
             if (state === 'running' && e.input !== undefined && r.input === undefined) {
               updated.input = e.input;
             }
+            if (e.retry !== undefined) updated.retry = e.retry;
             if (e.inheritedFrom !== undefined) updated.inheritedFrom = e.inheritedFrom;
             if (e.providedPorts !== undefined) updated.providedPorts = e.providedPorts;
             if (e.inheritedPorts !== undefined) updated.inheritedPorts = e.inheritedPorts;

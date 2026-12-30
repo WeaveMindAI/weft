@@ -770,6 +770,27 @@ impl Fold {
                     e.callback_id = token.clone();
                 }
             }
+            RunEvent::NodeTryFailed { node_id, frames, attempt, tries, error, wait_ms, token, at_unix, calls, .. } => {
+                // A failed try of a firing the journal never opened is
+                // corruption like every other lifecycle row.
+                if self.firing_record_id(node_id, frames, CorruptionSite::NodeLifecycle, ev).is_none() {
+                    return effects;
+                }
+                // The body is not running from here on: the firing waits
+                // on the retry's token, whoever holds that wait, and the
+                // wait's answer runs it again.
+                if let Some(e) = self.snap.firings.set_status(node_id, frames, NodeFiringStatus::WaitingForInput) {
+                    e.callback_id = Some(token.clone());
+                    e.tries.push(weft_core::retry::FailedTry {
+                        attempt: *attempt,
+                        tries: *tries,
+                        error: error.clone(),
+                        wait_ms: *wait_ms,
+                        at_unix: *at_unix,
+                        calls: calls.clone(),
+                    });
+                }
+            }
             RunEvent::NodeStateSaved { node_id, frames, saved, .. } => {
                 // A save of a firing the journal never opened is
                 // corruption like every other lifecycle row: a state
@@ -1640,6 +1661,7 @@ fn describe(ev: &RunEvent) -> String {
         | RunEvent::NodeResumed { node_id, frames, .. }
         | RunEvent::NodeCompleted { node_id, frames, .. }
         | RunEvent::NodeFailed { node_id, frames, .. }
+        | RunEvent::NodeTryFailed { node_id, frames, .. }
         | RunEvent::NodeSkipped { node_id, frames, .. }
         | RunEvent::NodeCancelled { node_id, frames, .. }
         | RunEvent::PulsesConsumed { node_id, frames, .. } => {
@@ -3171,6 +3193,42 @@ mod tests {
         let a = only_absorbed(&snap, "a");
         assert_eq!(snap.firings["a"][0].pulses_absorbed, vec![a.id]);
         assert_eq!(snap.firings["a"][0].status(), NodeFiringStatus::Running);
+    }
+
+    /// Every failed try of a firing is on its record, in order, and
+    /// while it waits for the next one the firing is parked on that try's
+    /// wait, never running: a worker that went away meanwhile left
+    /// nothing to fail. A try failed for a firing that never started is
+    /// corruption.
+    #[test]
+    fn a_failed_try_parks_the_firing_and_every_try_is_kept() {
+        let tried = |attempt: u32, token: &str, at: u64| RunEvent::NodeTryFailed {
+            run_id: run_id(), node_id: "a".into(), frames: vec![], attempt, tries: 3, error: format!("busy {attempt}"),
+            wait_ms: 1000 * u64::from(attempt), token: token.into(), at_unix: at, calls: vec![],
+        };
+        let mut events = vec![started("a", vec![], 0), tried(1, "t1", 1)];
+        let snap = fold_to_snapshot(run_id(), fan_out_project(), &events);
+        assert!(snap.corruptions.is_empty(), "{:?}", snap.corruptions);
+        let record = &snap.firings["a"][0];
+        assert_eq!(record.status(), NodeFiringStatus::WaitingForInput);
+        assert_eq!(record.callback_id.as_deref(), Some("t1"));
+        assert_eq!(record.tries.len(), 1);
+
+        events.extend([
+            RunEvent::NodeResumed { run_id: run_id(), node_id: "a".into(), frames: vec![], token: Some("t1".into()), at_unix: 2 },
+            tried(2, "t2", 3),
+            RunEvent::NodeResumed { run_id: run_id(), node_id: "a".into(), frames: vec![], token: Some("t2".into()), at_unix: 4 },
+        ]);
+        let snap = fold_to_snapshot(run_id(), fan_out_project(), &events);
+        assert!(snap.corruptions.is_empty(), "{:?}", snap.corruptions);
+        let record = &snap.firings["a"][0];
+        assert_eq!(record.status(), NodeFiringStatus::Running, "the third try runs");
+        let kept: Vec<(u32, u32, &str, u64)> = record.tries.iter().map(|t| (t.attempt, t.tries, t.error.as_str(), t.wait_ms)).collect();
+        assert_eq!(kept, vec![(1, 3, "busy 1", 1000), (2, 3, "busy 2", 2000)]);
+
+        let snap = fold_to_snapshot(run_id(), fan_out_project(), &[tried(1, "t1", 0)]);
+        let sites: Vec<CorruptionSite> = snap.corruptions.iter().map(|c| c.site).collect();
+        assert_eq!(sites, vec![CorruptionSite::NodeLifecycle], "{:?}", snap.corruptions);
     }
 
     /// A node fires once per frames: a second `NodeStarted` where the

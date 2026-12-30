@@ -219,6 +219,34 @@ pub enum RunEvent {
         at_unix: u64,
     },
 
+    /// A try of the firing failed with `error`, a failure that may pass
+    /// by itself, and its node's `_retry` gives it another: try `attempt`
+    /// of `tries`. The firing waits `wait_ms` on the wait `token` (a
+    /// timer, registered by the `SuspensionRegistered` written with this
+    /// row), then its body runs again from its top with the state it
+    /// last saved, as a paused one does (`NodeResumed` with this token).
+    /// From this row on the body is NOT running: a worker that goes away
+    /// during the wait leaves a firing the next one carries on, where one
+    /// that goes away during a try leaves it running, and failed. The
+    /// wait is on the row because it was rolled once (part of it is
+    /// random): nothing reading the record rolls it again.
+    NodeTryFailed {
+        #[serde(skip)]
+        run_id: RunId,
+        node_id: String,
+        frames: LoopFrames,
+        attempt: u32,
+        tries: u32,
+        error: String,
+        wait_ms: u64,
+        token: String,
+        at_unix: u64,
+        /// The program calls the firing's tries made so far that change
+        /// something: the next one is held to them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        calls: Vec<weft_core::retry::MadeCall>,
+    },
+
     /// The firing did not run its body: every output closes. `reason`
     /// says WHY: the author's `_should_flow` said no, or an input it
     /// needed never arrived. A decision and a consequence look the same
@@ -845,6 +873,7 @@ macro_rules! run_id_of {
             | Self::NodeStarted { run_id, .. }
             | Self::NodeCompleted { run_id, .. }
             | Self::NodeFailed { run_id, .. }
+            | Self::NodeTryFailed { run_id, .. }
             | Self::NodeSkipped { run_id, .. }
             | Self::NodeSuspended { run_id, .. }
             | Self::NodeStateSaved { run_id, .. }
@@ -955,6 +984,7 @@ impl RunEvent {
             | Self::NodeStarted { at_unix, .. }
             | Self::NodeCompleted { at_unix, .. }
             | Self::NodeFailed { at_unix, .. }
+            | Self::NodeTryFailed { at_unix, .. }
             | Self::NodeSkipped { at_unix, .. }
             | Self::NodeSuspended { at_unix, .. }
             | Self::NodeStateSaved { at_unix, .. }
@@ -1002,6 +1032,7 @@ impl RunEvent {
             Self::NodeStarted { .. } => "node_started",
             Self::NodeCompleted { .. } => "node_completed",
             Self::NodeFailed { .. } => "node_failed",
+            Self::NodeTryFailed { .. } => "node_try_failed",
             Self::NodeSkipped { .. } => "node_skipped",
             Self::NodeSuspended { .. } => "node_suspended",
             Self::NodeStateSaved { .. } => "node_state_saved",
@@ -1077,6 +1108,10 @@ impl RunEvent {
             Self::NodeFailed { node_id, frames: at, error: text, .. }
             | Self::NodeCancelled { node_id, frames: at, reason: text, .. }
             | Self::SuspensionRegistered { node_id, frames: at, token: text, .. } => node_id.len() + frames(at) + text.len(),
+            Self::NodeTryFailed { node_id, frames: at, error, token, calls, .. } => {
+                let calls: usize = calls.iter().map(|call| call.name.len() + call.content.len()).sum();
+                node_id.len() + frames(at) + error.len() + token.len() + calls
+            }
             Self::NodeSuspended { node_id, frames: at, token, .. } | Self::NodeResumed { node_id, frames: at, token, .. } => {
                 node_id.len() + frames(at) + token.as_ref().map_or(0, String::len)
             }
@@ -1399,6 +1434,7 @@ mod wire_tests {
             RunEvent::NodeStarted { run_id: run_id(), node_id: "n".into(), frames: vec![weft_core::frames::Frame::Loop { index: 2 }], at_unix: 1 },
             RunEvent::NodeCompleted { run_id: run_id(), node_id: "n".into(), frames: vec![], at_unix: 1 },
             RunEvent::NodeFailed { run_id: run_id(), node_id: "n".into(), frames: vec![], error: "boom".into(), gave_up_wait: false, at_unix: 1 },
+            RunEvent::NodeTryFailed { run_id: run_id(), node_id: "n".into(), frames: vec![], attempt: 1, tries: 4, error: "busy".into(), wait_ms: 750, token: "t".into(), at_unix: 1, calls: vec![weft_core::retry::MadeCall { number: 0, name: "runs.start".into(), content: "c".into() }] },
             RunEvent::NodeSkipped { run_id: run_id(), node_id: "n".into(), frames: vec![], reason: weft_core::run::skip::SkipReason::RequiredInputClosed { port: "in".into(), failure: None }, at_unix: 1 },
             RunEvent::NodeSkipped { run_id: run_id(), node_id: "n".into(), frames: vec![], reason: weft_core::run::skip::SkipReason::RequiredInputClosed { port: "in".into(), failure: Some(weft_core::pulse::Failure { node: "auth.query".into(), error: "down".into() }) }, at_unix: 1 },
             RunEvent::NodeSkipped { run_id: run_id(), node_id: "n".into(), frames: vec![], reason: weft_core::run::skip::SkipReason::WatchedNodeFailed { failure: weft_core::pulse::Failure { node: "q".into(), error: "down".into() } }, at_unix: 1 },
@@ -1602,7 +1638,7 @@ mod wire_tests {
         let mut kinds: Vec<&'static str> = rows.iter().map(|r| r.kind_str()).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 40, "a variant has no row above: {kinds:?}");
+        assert_eq!(kinds.len(), 41, "a variant has no row above: {kinds:?}");
         for row in rows {
             let kind = row.kind_str();
             let json = round_trip(row);

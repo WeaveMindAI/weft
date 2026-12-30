@@ -181,6 +181,9 @@ impl<'a> TokenCalls<'a> {
             .map_err(|e| WeftError::NodeFailed(format!("the clock is before 1970: {e}")))?
             .as_secs();
         crate::signal_token::expiry_at(now, expires_in.as_secs()).map_err(WeftError::Input)?;
+        if let Some(effects) = self.at.ctx.handle.effects() {
+            effects.did("minted an instance token");
+        }
         self.at.ctx.handle.mint_instance_token(&instance, expires_in.as_secs(), true, self.at.project).await
     }
 

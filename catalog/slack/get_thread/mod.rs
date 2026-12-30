@@ -68,12 +68,10 @@ const HELD_APP: &str = "Slack says this app is asking too often. An app that is 
 /// code), with what to do about it. The call is never sent again here:
 /// the wait Slack asks for is a minute a page.
 fn say_the_limit(err: WeftError) -> WeftError {
-    match err {
-        WeftError::NodeFailed(why) if why.contains("answered 429") || why.contains("ratelimited") => {
-            WeftError::NodeFailed(format!("{why}. {HELD_APP}"))
-        }
-        other => other,
-    }
+    err.reworded(|why| match why.contains("answered 429") || why.contains("ratelimited") {
+        true => format!("{why}. {HELD_APP}"),
+        false => why,
+    })
 }
 
 /// Every message of the thread. Fails as soon as what it holds weighs

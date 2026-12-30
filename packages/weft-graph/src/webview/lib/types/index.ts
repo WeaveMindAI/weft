@@ -570,6 +570,8 @@ export interface NodeFiring {
 	nodeId: string;
 	status: NodeFiringStatus;
 	error?: string;
+	/// The firing's last failed try that had another to come (`_retry`).
+	retry?: import('../../../protocol').RetryWait;
 	callbackId?: string;
 	startedAt: number;
 	completedAt?: number;

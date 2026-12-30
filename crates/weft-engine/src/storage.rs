@@ -115,9 +115,10 @@ pub trait WorkerStorageOps: Send + Sync {
 
 /// Map a failure to reach the broker (or the bucket) to a node-facing
 /// error. A transport failure is a real failure of the node: the broker is
-/// a core service, so its absence is surfaced, never retried silently.
+/// a core service, so its absence is surfaced, never retried silently. A
+/// node whose program set `_retry` may be tried again on it.
 fn http_err(context: &str, e: reqwest::Error) -> WeftError {
-    WeftError::NodeFailed(format!("storage: {context}: {e}"))
+    weft_core::retry::failed_call(&e, false, format!("storage: {context}: {e}"), WeftError::NodeFailed)
 }
 
 /// Whether the bucket's answer says it holds no such object, for good:
@@ -144,7 +145,14 @@ fn refusal(context: &str, status: reqwest::StatusCode, gone: bool, body: String)
         404 => WeftError::NodeFailed(format!("storage: {context}: not found")),
         401 | 403 => WeftError::NodeFailed(format!("storage denied: {body}")),
         413 => WeftError::NodeFailed(format!("storage quota exceeded: {body}")),
-        _ => WeftError::NodeFailed(format!("storage: {context}: {status}: {body}")),
+        _ => weft_core::retry::failed_answer(
+            status,
+            &reqwest::header::HeaderMap::new(),
+            &body,
+            false,
+            format!("storage: {context}: {status}: {body}"),
+            WeftError::NodeFailed,
+        ),
     }
 }
 
@@ -311,7 +319,12 @@ impl WorkerStorage {
             let completing = resp.headers().contains_key(weft_core::storage::COMPLETING_HEADER);
             let gone = resp.headers().contains_key(weft_core::storage::FILE_GONE_HEADER);
             let body = resp.bytes().await.map_err(|e| {
-                WeftError::NodeFailed(format!("storage: {what}: {status}, and its body could not be read: {e}"))
+                weft_core::retry::failed_call(
+                    &e,
+                    false,
+                    format!("storage: {what}: {status}, and its body could not be read: {e}"),
+                    WeftError::NodeFailed,
+                )
             })?;
             Ok(Reply { status, completing, gone, body })
         })
@@ -389,7 +402,7 @@ impl WorkerStorage {
         let stream: ByteStream = Box::pin(
             bytes_resp
                 .bytes_stream()
-                .map_err(|e| std::io::Error::other(format!("download stream: {e}"))),
+                .map_err(|e| weft_core::retry::Lost::fetching("download stream", e)),
         );
         Ok(Ok(stream))
     }
@@ -413,7 +426,7 @@ impl WorkerStorage {
         let mut part_number: i32 = 1;
         while let Some(chunk) = data.next().await {
             let chunk = chunk.map_err(|e| {
-                WeftError::NodeFailed(format!("storage: reading upload stream: {e}"))
+                weft_core::retry::failed_call(&e, false, format!("storage: reading upload stream: {e}"), WeftError::NodeFailed)
             })?;
             buf.extend_from_slice(&chunk);
             while buf.len() >= part_size {
@@ -562,7 +575,7 @@ impl WorkerStorage {
         bytes: bytes::Bytes,
     ) -> WeftResult<()> {
         const ATTEMPTS: u32 = 3;
-        let mut last_err = String::new();
+        let mut last_err = WeftError::NodeFailed(String::new());
         for attempt in 1..=ATTEMPTS {
             if attempt > 1 {
                 let UploadResumeResponse { missing, .. } = self
@@ -608,33 +621,37 @@ impl WorkerStorage {
                 }
             }
         }
-        Err(WeftError::NodeFailed(format!(
-            "storage: upload interrupted: part {} failed after {ATTEMPTS} attempts: {last_err}",
-            part.part_number
-        )))
+        Err(last_err.reworded(|why| {
+            format!("storage: upload interrupted: part {} failed after {ATTEMPTS} attempts: {why}", part.part_number)
+        }))
     }
 
     /// One raw PUT of a part's bytes to its presigned URL. Returns the etag
-    /// response header verbatim (quotes included). String error so the caller
-    /// can fold attempts into one loud message.
-    async fn try_put_part(&self, part: &PresignedPart, bytes: &bytes::Bytes) -> Result<String, String> {
+    /// response header verbatim (quotes included).
+    async fn try_put_part(&self, part: &PresignedPart, bytes: &bytes::Bytes) -> WeftResult<String> {
+        use weft_core::retry::{failed_answer, failed_call};
         let resp = self
             .http
             .put(&part.url)
             .body(bytes.clone())
             .send()
             .await
-            .map_err(|e| format!("PUT part to bucket: {e}"))?;
+            .map_err(|e| failed_call(&e, false, format!("PUT part to bucket: {e}"), WeftError::NodeFailed))?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.map_err(|e| format!("bucket rejected part: {status}, and its body could not be read: {e}"))?;
-            return Err(format!("bucket rejected part: {status}: {body}"));
+            let headers = resp.headers().clone();
+            let body = resp.text().await.map_err(|e| {
+                let message = format!("bucket rejected part: {status}, and its body could not be read: {e}");
+                failed_call(&e, false, message, WeftError::NodeFailed)
+            })?;
+            let message = format!("bucket rejected part: {status}: {body}");
+            return Err(failed_answer(status, &headers, &body, false, message, WeftError::NodeFailed));
         }
         resp.headers()
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
-            .ok_or_else(|| "bucket part response carried no etag".to_string())
+            .ok_or_else(|| WeftError::NodeFailed("bucket part response carried no etag".into()))
     }
 }
 
@@ -1226,6 +1243,29 @@ mod claim_tests {
 
         let locked = storage.claim_uploads(RunId::nil(), &[("locked", &image)]).await.unwrap_err();
         assert!(matches!(locked, WeftError::NodeFailed(_)), "{locked:?}");
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A download the bucket stops half way fails saying which stream was
+    /// cut, in the same words with `_retry` or without.
+    #[tokio::test]
+    async fn a_download_cut_short_says_which_stream_was_cut() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 8192]).await;
+            let _ = sock.write_all(b"HTTP/1.1 200 X\r\ncontent-length: 50\r\nconnection: close\r\n\r\nhalf").await;
+        });
+        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_process::identity::FixedToken("t".into())), "r1");
+        let stream = WorkerStorage::new(url.clone(), token).bucket_read(&url, None).await.unwrap();
+        let cut = weft_core::storage::collect_stream(stream).await.unwrap_err().to_string();
+        assert!(cut.contains("download stream: "), "{cut}");
     }
 }
 

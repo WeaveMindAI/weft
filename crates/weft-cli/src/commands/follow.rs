@@ -226,6 +226,24 @@ fn format_event(value: &Value) -> String {
                 None => format!("… paused at {node} (with its run)"),
             }
         }
+        // A try that failed with another to come (`_retry`): which one,
+        // when the next comes, and why this one failed.
+        "node_try_failed" => {
+            let number = |key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let tried = weft_core::retry::FailedTry {
+                attempt: number("attempt") as u32,
+                tries: number("tries") as u32,
+                error: value.get("error").and_then(|v| v.as_str()).unwrap_or("?").to_string(),
+                wait_ms: number("waitMs"),
+                at_unix: number("atUnix"),
+                calls: Vec::new(),
+            };
+            format!(
+                "↻ {}: {}",
+                value.get("node").and_then(|v| v.as_str()).unwrap_or("?"),
+                weft_core::retry::waiting_line(&tried)
+            )
+        }
         "run_completed" => format!("✓ completed run={}", short_run(value.get("runId"))),
         "run_failed" => format!(
             "✗ failed run={}: {}",
@@ -554,6 +572,12 @@ mod tests {
         assert_eq!(format_event(&waiting), "… suspended at ask token=abcdefgh");
         let paused = json!({ "kind": "node_suspended", "node": "read", "token": null });
         assert_eq!(format_event(&paused), "… paused at read (with its run)");
+    }
+
+    #[test]
+    fn a_failed_try_says_which_one_and_when_the_next_comes() {
+        let tried = json!({ "kind": "node_try_failed", "node": "ask", "attempt": 2, "tries": 4, "waitMs": 30000, "error": "the service is busy", "token": "t" });
+        assert_eq!(format_event(&tried), "↻ ask: try 2 of 4 failed, next try in 30 s: the service is busy");
     }
 
     #[test]

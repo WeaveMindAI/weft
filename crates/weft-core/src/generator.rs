@@ -257,6 +257,12 @@ impl GeneratorFeed {
         &self.port
     }
 
+    /// How many items the firing took off this stream so far, its takes
+    /// before a pause included.
+    pub fn taken_so_far(&self) -> u64 {
+        self.taken.load(Ordering::Acquire)
+    }
+
     /// What a save of the firing carries of `feeds` (see [`StreamsSaved`]),
     /// each stream's read in one go under its lock: an item is either
     /// still in its buffer, or counted, held by a drain, and among the
