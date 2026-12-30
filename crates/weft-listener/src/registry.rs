@@ -669,8 +669,7 @@ async fn retry_down(state: crate::ListenerState, row: weft_broker_client::protoc
 /// it up. A row given up on waits to be registered again. The answer
 /// also names each row that stayed down: the
 /// activate fails on its own project's, the boot carries on. Rows whose
-/// token is in `skip` are never brought up: they are on their way out
-/// (see `RehydrateRequest`). Failing to read the rows at all is an error.
+/// token is in `skip` are left as they are (see `RehydrateRequest`). Failing to read the rows at all is an error.
 pub async fn rehydrate(
     state: &crate::ListenerState,
     project: Option<uuid::Uuid>,

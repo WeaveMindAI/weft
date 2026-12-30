@@ -19,6 +19,7 @@ pub const NAMES: &[(&str, super::Reach)] = &[
     ("weft.values.get", super::Reach::Everyone),
     ("weft.values.change", super::Reach::Everyone),
     ("weft.values.forget", super::Reach::Everyone),
+    ("weft.sends.forget", super::Reach::Everyone),
     ("weft.instances.list", super::Reach::Everyone),
     ("weft.tokens.revoke", super::Reach::Everyone),
 ];
@@ -63,6 +64,7 @@ pub(crate) async fn program_call(
             answered(&crate::instance_values::change(state, tenant.as_str(), project_id, instance, set, &clear).await?)
         }
         InstanceCall::ValuesForget { instance } => answered(&crate::instance_values::forget(state, tenant.as_str(), project_id, instance).await?),
+        InstanceCall::SendsForget { instance } => answered(&crate::sent_events::forget(state, project_id, instance).await?),
         InstanceCall::TokensRevoke { instance, id } => {
             let revoked = weft_access_store::instance_tokens::revoke(&state.pg_pool, tenant.as_str(), project_id, instance, *id)
                 .await
@@ -116,6 +118,8 @@ pub(crate) async fn instances(
             ))
         })
         .collect();
+    let dated_events =
+        crate::sent_events::waiting_by_instance(&state.pg_pool, project_id).await.map_err(|e| crate::api::unavailable_or_internal("read the dated events", e))?;
     let last_runs: Vec<(String, i64)> = state
         .pg_pool
         .all(
@@ -129,5 +133,5 @@ pub(crate) async fn instances(
         .map(|(instance, at)| InstanceId::new(instance).map(|instance| (instance, at)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("a run holds a broken instance: {e}")))?;
-    Ok(InstanceHoldings::merge(values, connections, tokens, copies, triggers, last_runs))
+    Ok(InstanceHoldings::merge(values, connections, tokens, copies, triggers, dated_events, last_runs))
 }

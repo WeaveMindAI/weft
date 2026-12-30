@@ -123,7 +123,7 @@ export function inputRendersField(
 /// and the projection's build step (which overlays `expanded` from it),
 /// so the drawn state and the computed sizing can never disagree.
 /// The handle is what the node's port literal stands for (`resolve`): the
-/// install's pick, since the compiler marks the field picked on the
+/// install's pick (the node's, else the project's), since the compiler marks the field picked on the
 /// install rather than holding a connection in the source.
 export function hasUnpickedAccess(
 	inputs: PortDefinition[],
@@ -131,7 +131,7 @@ export function hasUnpickedAccess(
 	wiredInputPorts: ReadonlySet<string>,
 	// What a connection field's literal stands for: the install's pick
 	// when it is the install-picked marker (`effectiveAccessValue`).
-	resolve: (field: string, literal: unknown) => unknown = (_, literal) => literal,
+	resolve: (input: PortDefinition, literal: unknown) => unknown = (_, literal) => literal,
 ): boolean {
 	for (const input of inputs) {
 		if (input.widget?.kind !== 'access') continue;
@@ -143,7 +143,7 @@ export function hasUnpickedAccess(
 			hasWrittenValue: false,
 		});
 		if (!rendered) continue;
-		if (resolve(input.name, ownValue(portLiterals, input.name)) == null) return true;
+		if (resolve(input, ownValue(portLiterals, input.name)) == null) return true;
 	}
 	return false;
 }

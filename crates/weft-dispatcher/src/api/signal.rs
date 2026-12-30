@@ -23,9 +23,11 @@ pub use weft_task_wire::parked_fires::{park_backoff_secs, Waiting};
 /// What became of an entry's event handed to the worker's door.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Landed {
-    /// It is dealt with: a run started (or had already), or it was dropped
-    /// (and why is logged).
+    /// A run started, or had already.
     Done,
+    /// Its trigger takes no work or is gone, so nothing brings the event
+    /// back.
+    Dropped { reason: String },
     /// It waits in its trigger's queue on `on`: the trigger is parked, its
     /// runs at once are all going, what it reads is not ready, or its
     /// worker was out of reach.
@@ -231,7 +233,7 @@ pub(crate) async fn fire_named_signal_by(
         return Ok(StatusCode::OK);
     }
     let why = "its worker had not said what became of it when its sender had to be answered";
-    let waiting = weft_task_wire::parked_fires::waiting(fire_id, payload.clone(), None, 0, weft_core::door_fire::WaitsOn::Room, why);
+    let waiting = weft_task_wire::parked_fires::waiting(fire_id, payload.clone(), None, None, 0, weft_core::door_fire::WaitsOn::Room, why);
     let fire = entry_fire(token, payload, None, fire_id);
     let (told, said) = tokio::sync::oneshot::channel();
     let (state, token) = (state.clone(), token.to_string());
@@ -270,13 +272,13 @@ pub async fn named_gate(
     fire_id: uuid::Uuid,
 ) -> anyhow::Result<Option<(weft_task_store::db::Row, bool)>> {
     const QUEUED: &str = ", EXISTS (SELECT 1 FROM parked_fire p WHERE p.fire_id = $2) AS queued";
-    let Some(row) = pool.opt::<weft_task_store::db::Row>(&gate_select(QUEUED), &[&token, &fire_id]).await? else { return Ok(None) };
+    let Some(row) = pool.opt::<weft_task_store::db::Row>(&gate_select(QUEUED, BY_TOKEN), &[&token, &fire_id]).await? else { return Ok(None) };
     let queued = row.try_get("queued")?;
     Ok(Some((row, queued)))
 }
 
 /// An entry's event as the install hands it to its worker's door.
-fn entry_fire(token: &str, payload: Value, caller: Option<String>, fire_id: uuid::Uuid) -> weft_core::door_fire::DoorFire {
+pub(crate) fn entry_fire(token: &str, payload: Value, caller: Option<String>, fire_id: uuid::Uuid) -> weft_core::door_fire::DoorFire {
     weft_core::door_fire::DoorFire {
         token: token.to_string(),
         // The event's own id: the same when whoever brought it
@@ -285,6 +287,7 @@ fn entry_fire(token: &str, payload: Value, caller: Option<String>, fire_id: uuid
         fire_id,
         payload,
         caller,
+        sender_instance: None,
         // A fire the install hands over is the trigger's: one a
         // holder picked up was held to its holder when it was kept
         // (`/v1/door/park_fire`), and none other names one.
@@ -297,7 +300,7 @@ fn entry_fire(token: &str, payload: Value, caller: Option<String>, fire_id: uuid
 /// What the sender of an entry's event is answered, by what became of it.
 fn sender_answer(landed: anyhow::Result<Landed>) -> Result<StatusCode, GateRefusal> {
     match landed.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("hand the event to its worker: {e:#}")))? {
-        Landed::Done | Landed::Waits { .. } => Ok(StatusCode::OK),
+        Landed::Done | Landed::Dropped { .. } | Landed::Waits { .. } => Ok(StatusCode::OK),
         // Said as it is, so a sender that tries again (most
         // webhook senders do on a 503) keeps the event.
         Landed::NoRoom { reason } => Err(GateRefusal {
@@ -564,8 +567,9 @@ impl FireGateInfo {
 /// live and accepting.
 ///
 /// `more` is appended to the columns read (`""`: nothing more), for a
-/// caller that reads something else of the event in the same statement.
-fn gate_select(more: &str) -> String {
+/// caller that reads something else of the event in the same statement;
+/// `which` is the condition that picks the signal `s` ([`BY_TOKEN`]).
+fn gate_select(more: &str, which: &str) -> String {
     format!(
         "SELECT s.token, s.project_id, s.tenant_id, s.surface_kind, \
                 s.is_resume, s.binary_hash, s.holds, s.wakes_for_room, \
@@ -573,9 +577,54 @@ fn gate_select(more: &str) -> String {
                 COALESCE(a.accepting_fires, TRUE) AS accepting_fires, \
                 a.fires_deadline_unix{more} \
          FROM signal s {} \
-         WHERE s.token = $1",
+         WHERE {which}",
         weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
     )
+}
+
+/// The one signal of token `$1`, for [`gate_select`].
+const BY_TOKEN: &str = "s.token = $1";
+
+/// An entry signal of a trigger, found by the trigger rather than by its
+/// token ([`entry_of_trigger`]).
+pub struct TriggerEntrySignal {
+    pub token: String,
+    /// Whose copy it is; `None` for the shared trigger's.
+    pub instance: Option<weft_core::instance::InstanceId>,
+    /// The program its trigger is armed on.
+    pub definition_hash: Option<String>,
+    pub routing: FireGateInfo,
+}
+
+/// The entry signal of `project`'s trigger `trigger` (spelled as its
+/// activation is keyed): the copy of `instance` when it has one, else, with
+/// `or_shared`, the shared one. `None`: it has neither registered.
+pub async fn entry_of_trigger(
+    pool: &weft_task_store::db::Pool,
+    project: uuid::Uuid,
+    trigger: &str,
+    instance: Option<&weft_core::instance::InstanceId>,
+    or_shared: bool,
+) -> anyhow::Result<Option<TriggerEntrySignal>> {
+    let row = pool
+        .opt::<weft_task_store::db::Row>(
+            &gate_select(
+                ", s.instance_id, s.definition_hash",
+                "s.project_id = $1 AND s.activation_trigger = $2 AND NOT s.is_resume \
+                 AND (s.instance_id = $3 OR (s.instance_id IS NULL AND $4)) \
+                 ORDER BY s.instance_id NULLS LAST LIMIT 1",
+            ),
+            &[&project, &trigger, &instance.map(|instance| instance.as_str()), &or_shared],
+        )
+        .await?;
+    let Some(row) = row else { return Ok(None) };
+    let instance: Option<String> = row.try_get("instance_id")?;
+    Ok(Some(TriggerEntrySignal {
+        token: row.try_get("token")?,
+        instance: instance.map(weft_core::instance::InstanceId::new).transpose().map_err(anyhow::Error::msg)?,
+        definition_hash: row.try_get("definition_hash")?,
+        routing: gate_info(&row)?,
+    }))
 }
 
 fn gate_info(row: &weft_task_store::db::Row) -> anyhow::Result<FireGateInfo> {
@@ -615,7 +664,7 @@ pub(crate) async fn lookup_routing(pool: &weft_task_store::db::Pool, token: &str
 /// The routing of the signal `token` names, `None` when no signal has it.
 async fn find_signal_routing(pool: &weft_task_store::db::Pool, token: &str) -> Result<Option<FireGateInfo>, NotDone> {
     use anyhow::Context as _;
-    let row = pool.opt::<weft_task_store::db::Row>(&gate_select(""), &[&token]).await.context("signal lookup")?;
+    let row = pool.opt::<weft_task_store::db::Row>(&gate_select("", BY_TOKEN), &[&token]).await.context("signal lookup")?;
     Ok(row.map(|row| gate_info(&row)).transpose()?)
 }
 
@@ -650,13 +699,13 @@ pub(crate) async fn fire_entry(state: &DispatcherState, routing: &FireGateInfo, 
         {
             tracing::error!(target: "weft_dispatcher::signal", token = %fire.token, %project_id, error = %format!("{e:#}"), "a dropped fire could not be counted");
         }
-        return Ok(Landed::Done);
+        return Ok(Landed::Dropped { reason: reason.into() });
     };
     let (reason, on) = match crate::worker_fire::fire(state, &routing.tenant_id, project_id, binary_hash, &fire).await {
         Ok(answer) => return answered(answer, &fire.token, project_id),
         Err(e) => (format!("its worker could not take it: {e:#}"), weft_platform_traits::event_waits_on(&e)),
     };
-    let parked = weft_task_wire::parked_fires::waiting(fire.fire_id, fire.payload, fire.caller, fire.attempts, on, &reason);
+    let parked = weft_task_wire::parked_fires::waiting(fire.fire_id, fire.payload, fire.caller, fire.sender_instance, fire.attempts, on, &reason);
     match park(&state.pg_pool, &fire.token, &parked, None).await? {
         ParkAppend::Parked | ParkAppend::Refused(ParkRefusal::AlreadyQueued) => {
             tracing::warn!(target: "weft_dispatcher::signal", token = %fire.token, %project_id, "a fire waits in its trigger's queue: {reason}");
@@ -680,7 +729,7 @@ fn answered(answer: Fired, token: &impl std::fmt::Display, project_id: impl std:
         // The worker's door counted it with its reason (`weft status`).
         Fired::Dropped { reason } => {
             tracing::warn!(target: "weft_dispatcher::signal", %token, %project_id, "fire dropped: {reason}");
-            Landed::Done
+            Landed::Dropped { reason }
         }
         Fired::Refused { reason, retry_after_secs } => Landed::Refused { reason, retry_after_secs },
         // It had to wait and its queue is full: it is not taken.
@@ -2328,7 +2377,7 @@ mod gated_entry_tests {
         let made = |answer| answered(answer, &"t1", "p1").unwrap();
         assert_eq!(made(Fired::QueueFull { reason: "its runs at once are all going".into() }), Landed::NoRoom { reason: "its runs at once are all going".into() });
         assert_eq!(made(Fired::AlreadyBorn), Landed::Done);
-        assert_eq!(made(Fired::Dropped { reason: "the trigger is gone".into() }), Landed::Done);
+        assert_eq!(made(Fired::Dropped { reason: "the trigger is gone".into() }), Landed::Dropped { reason: "the trigger is gone".into() });
         assert_eq!(made(Fired::Parked { reason: "full".into(), on: WaitsOn::Room }), Landed::Waits { reason: "full".into(), on: WaitsOn::Room });
         // A second hand-over of an event still at the door leaves it in
         // its queue: no run stands behind it yet.
@@ -2344,6 +2393,7 @@ mod gated_entry_tests {
     fn an_event_only_being_handed_over_elsewhere_is_not_said_taken() {
         use weft_core::door_fire::WaitsOn;
         assert_eq!(sender_answer(Ok(Landed::Done)).unwrap(), StatusCode::OK);
+        assert_eq!(sender_answer(Ok(Landed::Dropped { reason: "gone".into() })).unwrap(), StatusCode::OK);
         assert_eq!(sender_answer(Ok(Landed::Waits { reason: "full".into(), on: WaitsOn::Room })).unwrap(), StatusCode::OK);
         let refused = sender_answer(Ok(Landed::BeingTaken)).unwrap_err();
         assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);

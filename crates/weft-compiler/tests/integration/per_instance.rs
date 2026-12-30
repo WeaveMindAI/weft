@@ -236,6 +236,7 @@ fn a_list_field_reads_through_the_instances_connection() {
     use weft_core::frames::Located;
     use weft_core::instance::{lookup_connection, LookupConnection, InstanceValues};
     use weft_core::instance_door::FieldConnection;
+    use weft_core::picks::InstallPicks;
     let project = build(
         r#"
 google = GoogleAccess { account: @instance_filled }
@@ -246,31 +247,39 @@ read.account = google.access
     let at = Located::top("read");
     // Not connected yet: the field listing shows no connection (so a new
     // instance's settings page still opens), the lookup refuses with why.
-    let pending = lookup_connection(&project, &at, "spreadsheet", &InstanceValues::new(), &InstanceValues::new()).unwrap();
+    let none = InstallPicks::default();
+    let pending = lookup_connection(&project, &at, "spreadsheet", &InstanceValues::new(), &none).unwrap();
     assert!(matches!(&pending, LookupConnection::NotConnected(why) if why.contains("connect your account at 'google' first")), "{pending:?}");
     assert_eq!(pending.whose(), FieldConnection::None);
     let err = pending.signing().unwrap_err();
     assert!(err.contains("connect your account at 'google' first"), "{err}");
     let id = uuid::Uuid::new_v4();
     let values = InstanceValues::from([("google".to_string(), [("account".to_string(), serde_json::json!({ "id": id }))].into())]);
-    let found = lookup_connection(&project, &at, "spreadsheet", &values, &InstanceValues::new()).unwrap().signing().unwrap().expect("a connection");
+    let found = lookup_connection(&project, &at, "spreadsheet", &values, &none).unwrap().signing().unwrap().expect("a connection");
     assert_eq!((found.id, found.service.as_str()), (id, "google"));
     assert_eq!(found.whose, FieldConnection::Own);
     let project = build(
         "google = GoogleAccess\ng = Group(a: Access) -> () {\n  read = GoogleSheetsRead { spreadsheet: @instance_filled }\n  read.account = self.a\n}\ng.a = google.access\n",
     );
-    let unpicked = lookup_connection(&project, &Located::top("g.read"), "spreadsheet", &InstanceValues::new(), &InstanceValues::new()).unwrap();
+    let unpicked = lookup_connection(&project, &Located::top("g.read"), "spreadsheet", &InstanceValues::new(), &none).unwrap();
     assert!(matches!(&unpicked, LookupConnection::NotConnected(why) if why.contains("picked on this install")), "{unpicked:?}");
     let shared = uuid::Uuid::new_v4();
-    let picks = InstanceValues::from([("google".to_string(), [("account".to_string(), serde_json::json!({ "id": shared }))].into())]);
-    let found = lookup_connection(&project, &Located::top("g.read"), "spreadsheet", &InstanceValues::new(), &picks)
-        .unwrap()
-        .signing()
-        .unwrap()
-        .expect("the shared one");
-    assert_eq!(found.id, shared);
-    assert_eq!(found.whose, FieldConnection::Shared);
-    assert!(lookup_connection(&project, &Located::top("g.read"), "hasHeader", &InstanceValues::new(), &InstanceValues::new()).is_err());
+    let handle = serde_json::json!({ "id": shared });
+    let own = InstallPicks {
+        nodes: InstanceValues::from([("google".to_string(), [("account".to_string(), handle.clone())].into())]),
+        ..Default::default()
+    };
+    let projects = InstallPicks { services: [("google".to_string(), handle)].into(), ..Default::default() };
+    for picks in [own, projects] {
+        let found = lookup_connection(&project, &Located::top("g.read"), "spreadsheet", &InstanceValues::new(), &picks)
+            .unwrap()
+            .signing()
+            .unwrap()
+            .expect("the shared one");
+        assert_eq!(found.id, shared, "{picks:?}");
+        assert_eq!(found.whose, FieldConnection::Shared);
+    }
+    assert!(lookup_connection(&project, &Located::top("g.read"), "hasHeader", &InstanceValues::new(), &none).is_err());
 }
 
 /// One file included at two sites: what one site feeds it is that site's

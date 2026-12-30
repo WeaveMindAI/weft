@@ -32,6 +32,7 @@
 
 use crate::common;
 
+use anyhow::Context as _;
 use std::time::Duration;
 
 use common::*;
@@ -468,7 +469,8 @@ async fn a_resync_moves_a_run_waiting_on_a_person_onto_the_new_build() -> anyhow
 /// the code of a node of the project gives it a new build, and turning
 /// `back` on there is refused, naming `front` and the way through; `weft
 /// resync --all` moves `front` to the new build (its answers say the new
-/// code ran), and `back` then comes on. `weft rm --journal` takes the
+/// code ran), and `back` then comes on. A version whose setup fails leaves
+/// both on, and one without `back` takes it down. `weft rm --journal` takes the
 /// project away, history and all, waiting in short looks for every run.
 #[tokio::test]
 async fn a_trigger_on_a_new_build_waits_for_a_resync_of_the_others() -> anyhow::Result<()> {
@@ -505,6 +507,26 @@ async fn a_trigger_on_a_new_build_waits_for_a_resync_of_the_others() -> anyhow::
     assert_eq!(heard("front", "hi").await?, json!({ "heard": "again: hi" }), "front runs the new code");
     project.weft(&["activate", "--trigger", "back"]).await?;
     assert_eq!(heard("back", "yo").await?, json!({ "heard": "again: yo" }));
+
+    // A new version whose setup fails takes nothing down.
+    let main = project.dir().join("src/main.weft");
+    let works = std::fs::read_to_string(&main)?;
+    let broken = format!("{works}\nready = ExecPython -> (ok: Boolean) {{\n  code: \"raise ValueError('no such table')\"\n}}\nfront._should_flow = ready.ok\n");
+    project.write_file("src/main.weft", &broken)?;
+    let refused = project.weft_refused(&["resync", "--all"]).await?;
+    anyhow::ensure!(refused.contains("nothing was taken down") && refused.contains("`weft resync --setup after`"), "{refused}");
+    assert_eq!(heard("front", "hi").await?, json!({ "heard": "again: hi" }), "the version that was on still answers");
+    assert_eq!(heard("back", "yo").await?, json!({ "heard": "again: yo" }));
+
+    // A route the program no longer has goes down with the resync, for good.
+    let (without_back, _) = works.split_once("\nback = Route").context("the fixture's `back` moved")?;
+    project.write_file("src/main.weft", without_back)?;
+    let said = summary_of(&project.weft(&["resync", "--all", "--json"]).await?);
+    anyhow::ensure!(said.contains("took down for good") && said.contains("'back'"), "{said}");
+    let (gone, _, _) =
+        weft_e2e::live::http_json(&disp, reqwest::Method::POST, &format!("{base}/back"), &[], &json!({ "text": "yo" })).await?;
+    assert_eq!(gone, 404, "nothing answers a removed route");
+    assert_eq!(heard("front", "hi").await?, json!({ "heard": "again: hi" }));
 
     let id = project.id().to_string();
     project.weft(&["rm", &id, "--journal", "--yes"]).await?;

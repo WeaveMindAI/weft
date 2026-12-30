@@ -43,7 +43,7 @@ async fn run_inner(
 fn said(id: &str, resync_given_up: Option<&[weft_core::activation::OwnerTriggers]>) -> String {
     match resync_given_up {
         None => format!("cancel-activate issued for {id}"),
-        Some([]) => format!("gave up the resync of {id}; it had brought back every trigger it took down"),
+        Some([]) => format!("gave up the resync of {id}; no trigger it took down is still down"),
         Some(left) => format!(
             "gave up the resync of {id}; these triggers it took down stay down: {}. `weft activate` turns them on",
             weft_core::activation::OwnerTriggers::list_words(left)
@@ -61,7 +61,7 @@ mod tests {
     #[test]
     fn a_given_up_resync_names_what_stays_down() {
         assert_eq!(said("p", None), "cancel-activate issued for p");
-        assert!(said("p", Some(&[])).contains("brought back every trigger"));
+        assert!(said("p", Some(&[])).contains("no trigger it took down is still down"));
         let left = [OwnerTriggers { owner: Owner::Shared, triggers: vec!["feed".into(), "door".into()] }];
         assert_eq!(
             said("p", Some(&left)),

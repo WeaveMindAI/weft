@@ -425,7 +425,9 @@ enum PicksCheck {
 /// connection picks: the deploy workflow's `weft resync` refuses to move
 /// the triggers that are on onto the new version until they are fixed, and
 /// so does `weft activate` turning them on, and both are late places to
-/// find out. It is activation's own check (`weft_core::picks::activation_picks`),
+/// find out. Those two look only at what the triggers they turn on run;
+/// this looks at the whole program, which a run started by hand may reach.
+/// It is activation's own check (`weft_core::picks::activation_picks`),
 /// run here on this machine's compile of the program (the install may not
 /// have built it yet) against what the install keeps for the project's
 /// connections: the program never travels, so no size of program can
@@ -446,7 +448,7 @@ async fn check_picks(
         anyhow::Ok(serde_json::from_value::<weft_core::picks::Kept>(answer)?)
     };
     match kept.await {
-        Ok(kept) => match weft_core::picks::activation_picks(&definition, &kept.picks, &kept.stored) {
+        Ok(kept) => match weft_core::picks::activation_picks(&definition, &[&definition], &kept.picks, &kept.stored) {
             Ok(()) => PicksCheck::Clear,
             Err(refusal) => PicksCheck::Gaps(refusal.errors),
         },
@@ -460,8 +462,9 @@ impl PicksCheck {
             PicksCheck::Clear => println!("connections: every connection the program reads is picked on {target}"),
             PicksCheck::Gaps(gaps) => {
                 println!(
-                    "until these are fixed on {target}, the deploy workflow's resync refuses to move the triggers that are on \
-                     onto the new version, and `weft activate --on {target}` refuses to turn them on (add `--on {target}` to each fix below):"
+                    "until these are fixed on {target}, a run that reaches one of these nodes is refused, the deploy workflow's resync \
+                     refuses to move a trigger that runs one onto the new version, and `weft activate --on {target}` refuses to turn it on \
+                     (add `--on {target}` to each fix below):"
                 );
                 for line in gaps {
                     println!("  {line}");

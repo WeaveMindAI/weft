@@ -1,0 +1,133 @@
+{
+  "type": "SendToTrigger",
+  "label": "Send to trigger",
+  "description": "Send an event to one of this program's own triggers, now or at a date (`at`); the event starts a run of it like any other event. The inputs you add are the event's fields (`SendToTrigger(chatId: String) { trigger: \"followUp\" }`), and they are held to what the trigger fires with. With none added, the trigger runs now with an event of its own (a Cron, or a ProgramEvent with no port). A dated event waits under `key`: sending again with the same key replaces it, and CancelSend takes it back. Goes to a ProgramEvent, a Cron, a feed or any other trigger except a Route or a Socket, whose caller waits for the answer.",
+  "tags": [
+    "trigger",
+    "event",
+    "send",
+    "schedule",
+    "follow-up",
+    "later",
+    "reminder",
+    "loop"
+  ],
+  "icon": "Send",
+  "color": "#f59e0b",
+  "inputs": [
+    {
+      "name": "trigger",
+      "type": "String",
+      "required": true,
+      "label": "Trigger",
+      "description": "The trigger the event goes to, named as the program writes it: `followUp`, `work.followUp` inside a group, `one.followUp` inside an included file."
+    },
+    {
+      "name": "at",
+      "type": "String",
+      "label": "At",
+      "description": "Send it at this date instead of now, ISO-8601 (`2026-09-03T09:00:00Z`). A date already past sends it now. Nothing runs while it waits. Needs `key`.",
+      "placeholder": "2026-09-03T09:00:00Z",
+      "widget": {
+        "kind": "datetime"
+      }
+    },
+    {
+      "name": "key",
+      "type": "String",
+      "label": "Key",
+      "description": "The name a dated event waits under, unique per trigger: sending again with the same key replaces the one waiting. Name it after what the event is about (`chat-42`)."
+    },
+    {
+      "name": "instance",
+      "type": "String",
+      "keepsBlank": true,
+      "label": "Instance",
+      "description": "Whose copy, for a trigger that exists once per instance. Unwired: the instance this run is for, or the shared trigger. A run of an instance reaches only its own."
+    }
+  ],
+  "outputs": [
+    {
+      "name": "runId",
+      "type": "String",
+      "description": "The id of the run the event starts (for a dated one, once its date comes)."
+    }
+  ],
+  "features": {
+    "canAddInputPorts": true
+  },
+  "validate": [
+    {
+      "when": {
+        "kind": "not",
+        "of": { "kind": "input_names", "port": "trigger", "names": { "node": { "role": "trigger" } } }
+      },
+      "then": {
+        "message": "SendToTrigger '{id}' names {names} in `trigger`, which is no trigger of this program. Name it the way the program writes it: `followUp`, `work.followUp` inside a group, or `one.followUp` inside an included file.",
+        "level": "structural",
+        "severity": "error",
+        "port": "trigger"
+      }
+    },
+    {
+      "when": {
+        "kind": "all",
+        "of": [
+          { "kind": "input_names", "port": "trigger", "names": { "node": { "role": "trigger" } } },
+          {
+            "kind": "not",
+            "of": { "kind": "input_names", "port": "trigger", "names": { "node": { "role": "trigger", "takesEvents": true } } }
+          }
+        ]
+      },
+      "then": {
+        "message": "SendToTrigger '{id}' sends to {names}, whose caller waits on the line for the run's answer, and an event has no caller. Send to a ProgramEvent, and put what both should do in a group or an included file they share.",
+        "level": "structural",
+        "severity": "error",
+        "port": "trigger"
+      }
+    },
+    {
+      "when": {
+        "kind": "not",
+        "of": { "kind": "custom_inputs_fit_event", "trigger": "trigger" }
+      },
+      "then": {
+        "message": "SendToTrigger '{id}' sends an event its trigger does not take: {names}. The inputs you add are the event's fields: give each the name and the type the trigger fires with.",
+        "level": "structural",
+        "severity": "error",
+        "port": "trigger"
+      }
+    },
+    {
+      "when": {
+        "kind": "all",
+        "of": [
+          { "kind": "input_satisfied", "port": "at" },
+          { "kind": "not", "of": { "kind": "input_satisfied", "port": "key" } }
+        ]
+      },
+      "then": {
+        "message": "SendToTrigger '{id}' sends at a date (`at`) with no `key`. Give it one, named after what the event is about (`chat-42`): sending again with the same key replaces the event that waits.",
+        "level": "structural",
+        "severity": "error",
+        "port": "key"
+      }
+    },
+    {
+      "when": {
+        "kind": "all",
+        "of": [
+          { "kind": "input_satisfied", "port": "key" },
+          { "kind": "not", "of": { "kind": "input_satisfied", "port": "at" } }
+        ]
+      },
+      "then": {
+        "message": "SendToTrigger '{id}' has a `key` and no `at`. A key names an event that waits for its date, and this one is sent now: set `at`, or remove `key`.",
+        "level": "structural",
+        "severity": "error",
+        "port": "key"
+      }
+    }
+  ]
+}

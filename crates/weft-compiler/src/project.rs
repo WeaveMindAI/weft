@@ -63,7 +63,8 @@ pub struct RunsSection {
     pub keep_for: Option<weft_core::run_settings::KeepFor>,
 }
 
-/// `[triggers]` in weft.toml: the project's default for each of a
+/// `[triggers]` in weft.toml: how many events in a row the program may
+/// send to its own triggers, how many may wait for a date, and the project's default for each of a
 /// trigger's limits (`0` is no limit). Unset, weft's own: 60 calls a
 /// minute per caller, no limit per minute, 100 runs at once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +76,15 @@ pub struct TriggersSection {
     pub calls_per_minute: Option<u32>,
     #[serde(default)]
     pub calls_at_once: Option<u32>,
+    /// How many events in a row the program may send to its own triggers,
+    /// each from the run the one before started. Unset, 100; `0` is no
+    /// limit.
+    #[serde(default)]
+    pub sends_in_a_row: Option<u32>,
+    /// How many events sent for a date may wait for one trigger. Unset,
+    /// 100000; `0` is no limit.
+    #[serde(default)]
+    pub dated_events_waiting: Option<u32>,
 }
 
 /// `[network]` in weft.toml.
@@ -122,6 +132,8 @@ impl ProjectManifest {
                 at_once: self.triggers.calls_at_once,
             },
             private_hosts: self.network.private_hosts.clone(),
+            sends_in_a_row: self.triggers.sends_in_a_row,
+            dated_events_waiting: self.triggers.dated_events_waiting,
         }
     }
 }
@@ -584,14 +596,22 @@ mod find_tests {
     /// that reads as none is refused at load.
     #[test]
     fn the_projects_run_and_trigger_defaults_are_read() {
-        let (_d, p) = project_with("[runs]\nkeep_for = \"30d\"\n[triggers]\ncalls_per_minute_per_caller = 0\ncalls_at_once = 500\n");
+        let (_d, p) = project_with("[runs]\nkeep_for = \"30d\"\n[triggers]\ncalls_per_minute_per_caller = 0\ncalls_at_once = 500\nsends_in_a_row = 7\ndated_events_waiting = 9\n");
         let defaults = p.unwrap().manifest.defaults();
         assert_eq!(defaults.keep_for(), weft_core::run_settings::KeepFor::Seconds(30 * 24 * 3600));
         assert_eq!(defaults.triggers.per_caller_per_minute, Some(0));
         assert_eq!(defaults.triggers.per_minute, None);
         assert_eq!(defaults.triggers.at_once, Some(500));
+        assert_eq!(defaults.sends_in_a_row(), Some(7));
+        assert_eq!(defaults.dated_events_waiting(), Some(9));
+        let (_d, endless) = project_with("[triggers]\nsends_in_a_row = 0\ndated_events_waiting = 0\n");
+        let endless = endless.unwrap().manifest.defaults();
+        assert_eq!((endless.sends_in_a_row(), endless.dated_events_waiting()), (None, None), "0 is no limit");
         let (_d, bare) = project_with("");
-        assert!(bare.unwrap().manifest.defaults().is_default(), "nothing said, nothing carried");
+        let bare = bare.unwrap().manifest.defaults();
+        assert!(bare.is_default(), "nothing said, nothing carried");
+        assert_eq!(bare.sends_in_a_row(), Some(weft_core::project::SENDS_IN_A_ROW));
+        assert_eq!(bare.dated_events_waiting(), Some(weft_core::project::DATED_EVENTS_WAITING));
         let (_d, bad) = project_with("[runs]\nkeep_for = \"a week\"\n");
         assert!(bad.unwrap_err().to_string().contains("keep a run"));
     }

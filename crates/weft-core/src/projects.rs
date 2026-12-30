@@ -480,8 +480,7 @@ pub struct TriggerEntry {
     /// it has no shared one.
     pub per_instance: bool,
     /// The program has it no more (an activation left from before the
-    /// source dropped it): nothing to stamp, and `weft deactivate
-    /// --trigger` takes it down.
+    /// source dropped it): nothing to stamp. `weft resync` takes it down.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gone: bool,
     /// The shared trigger's own activation; `None` for one that exists
@@ -513,6 +512,69 @@ crate::wire_enum! {
         /// `weft maintenance on` took it down with everything else on the
         /// install; `weft maintenance off` brings it back.
         Maintenance = "maintenance",
+    }
+}
+
+/// The events a program sent one of its triggers for a date, waiting for
+/// it (or, once it came, for the trigger to be back).
+// SYNC: DatedEvents <-> packages/weft-graph/src/protocol.ts DatedEvents
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatedEvents {
+    /// How many wait for their date.
+    pub count: u64,
+    /// The earliest of those dates; absent when none waits for its date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_unix: Option<i64>,
+    /// How many are past their date and wait for the trigger to be back.
+    pub due: u64,
+}
+
+impl DatedEvents {
+    /// "2 dated events waiting, the next for 2026-09-03 09:00 UTC", and,
+    /// for the ones past their date, "1 dated event waiting for the trigger
+    /// to be back".
+    // SYNC: DatedEvents::describe <-> packages/weft-graph/src/webview/lib/lifecycle.ts describeDated
+    pub fn describe(&self) -> String {
+        let ahead = self.next_unix.map(|next| {
+            let next = chrono::DateTime::from_timestamp(next, 0).map_or_else(|| next.to_string(), |at| at.format("%Y-%m-%d %H:%M UTC").to_string());
+            match self.count {
+                1 => format!("1 dated event waiting, for {next}"),
+                count => format!("{count} dated events waiting, the next for {next}"),
+            }
+        });
+        let due = match self.due {
+            0 => None,
+            1 => Some("1 dated event waiting for the trigger to be back".to_string()),
+            due => Some(format!("{due} dated events waiting for the trigger to be back")),
+        };
+        ahead.into_iter().chain(due).collect::<Vec<_>>().join("; ")
+    }
+}
+
+/// The dated events a program sent one of its triggers that were dropped
+/// once their date came: how many, when the last one was, and why. Kept
+/// until a person turns the trigger on or off, or what it holds is
+/// dropped.
+// SYNC: DatedDropped <-> packages/weft-graph/src/protocol.ts DatedDropped
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatedDropped {
+    pub count: u64,
+    pub last_unix: i64,
+    /// Why the last one was dropped.
+    pub why: String,
+}
+
+impl DatedDropped {
+    /// "2 dated events dropped, the last on 2026-09-03 09:00 UTC because: ...".
+    // SYNC: DatedDropped::describe <-> packages/weft-graph/src/webview/lib/lifecycle.ts describeDatedDropped
+    pub fn describe(&self) -> String {
+        let at = chrono::DateTime::from_timestamp(self.last_unix, 0).map_or_else(|| format!("unix time {}", self.last_unix), |at| at.format("%Y-%m-%d %H:%M UTC").to_string());
+        match self.count {
+            1 => format!("1 dated event dropped, on {at}, because: {}", self.why),
+            count => format!("{count} dated events dropped, the last on {at}, because: {}", self.why),
+        }
     }
 }
 
@@ -551,6 +613,12 @@ pub struct TriggerCopy {
     /// gave an invalid) value they need: how many, and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<crate::program::WaitingFires>,
+    /// The events the program sent it for a date, still waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dated: Option<DatedEvents>,
+    /// The ones dropped once their date came, since it was last turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dated_dropped: Option<DatedDropped>,
     /// The version of the source its fires run (`weft tree` shows where
     /// it sits), once its setup finished; `None` while it is set up and
     /// once it is taken down.
@@ -822,6 +890,8 @@ mod tests {
             held_back: None,
             held: HeldWork::default(),
             waiting: None,
+            dated: None,
+            dated_dropped: None,
             version: None,
             progress: Some(crate::infra::wire::ChangeProgress { since_unix: 10, as_of_unix: 250, waiting: Some("its setup run r1".into()) }),
             dropped: None,
@@ -861,6 +931,8 @@ mod tests {
                 held_back: None,
                 held: HeldWork::default(),
                 waiting: None,
+                dated: None,
+                dated_dropped: None,
                 version: Some("v4".into()),
                 progress: None,
                 dropped: None,
@@ -889,6 +961,8 @@ mod tests {
             held_back: None,
             held: HeldWork::default(),
             waiting: None,
+            dated: None,
+            dated_dropped: None,
             version: None,
             progress: None,
             missed: Some(Missed { at_unix: 1_767_000_000, why: "the service numbers its items afresh".into() }),

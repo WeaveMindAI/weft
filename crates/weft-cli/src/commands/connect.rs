@@ -10,14 +10,15 @@
 //! decisions as menus. The pick is kept by the install, per place of the
 //! node (`weft_core::picks`), never written in the source: a connection's
 //! id means nothing on another install, so `--on <target>` picks for that
-//! one. Pasted secrets go terminal -> store and never touch the source.
+//! one. `--service <service>` picks one for the whole project, which every
+//! node that needs the service uses when it has none of its own. Pasted secrets go terminal -> store and never touch the source.
 
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use uuid::Uuid;
-use weft_core::picks::{ChangePicks, PickInput};
+use weft_core::picks::{ChangePicks, InstallPicks, PickInput, ServicePickInput};
 use weft_core::run_spec::InstanceFieldRef;
 use weft_core::access::spec::{
     percent_encode, AccessSpec, AppRegistration, CredentialField, Door, GrantCoexistence, LoginWay,
@@ -38,6 +39,13 @@ pub struct ConnectOpts {
     /// exists in more than one included file. Optional when the project
     /// has exactly one node that takes a connection.
     pub node: Option<String>,
+    /// Act on the project's connection to this service (`slack`) in place
+    /// of one node's: every node that needs the service uses it, unless it
+    /// has a connection of its own. Lists, picks, connects and disconnects
+    /// with the same flags. A node that runs without a connection too
+    /// never uses it: pick one on the node itself.
+    #[arg(long, conflicts_with_all = ["node", "instance", "move_picks", "forget"])]
+    pub service: Option<String>,
     /// Only list the node's stored connections, change nothing.
     #[arg(long, group = "action")]
     pub list: bool,
@@ -161,6 +169,11 @@ pub(crate) struct AccessTarget {
     /// (`@instance_filled(null)`) and the node needs one: with none, the
     /// node skips as not connected instead of refusing the run.
     may_stay_empty: bool,
+    /// The project's connection to its service on this install, which it
+    /// uses with none picked of its own. `None` for one that never does
+    /// (a recipe that also runs with no connection, a field each instance
+    /// fills).
+    projects: Option<PickedHandle>,
     /// Every way a person names this node: one per place it is at in
     /// the program (see [`spellings_of`]). A node of the entry file has
     /// one; a node inside a file included twice has two, and both work.
@@ -192,6 +205,7 @@ async fn move_picks(ctx: &Ctx, client: &DispatcherClient, from: &str, to: &str, 
 }
 
 /// The `{id, identity}` handle a pick is kept as.
+#[derive(Clone)]
 pub(crate) struct PickedHandle {
     pub(crate) id: Uuid,
     identity: Option<String>,
@@ -281,7 +295,7 @@ pub async fn run(ctx: Ctx, opts: ConnectOpts) -> Result<()> {
         } else {
             println!("forgot connection {id}.");
             if !cleared.is_empty() {
-                println!("These nodes no longer have a connection picked: {}.", cleared.join(", "));
+                println!("No longer connected: {}.", cleared.join(", "));
             }
         }
         return Ok(());
@@ -321,7 +335,7 @@ pub async fn run(ctx: Ctx, opts: ConnectOpts) -> Result<()> {
     }
     // `--list` never prompts: with several access nodes and no node
     // named, every node's connections are listed in turn.
-    if opts.list && opts.node.is_none() && targets.len() > 1 {
+    if opts.list && opts.node.is_none() && opts.service.is_none() && targets.len() > 1 {
         let mut all: Vec<serde_json::Value> = Vec::new();
         for (i, target) in targets.iter().enumerate() {
             let grants = list_grants(&client, Doorway::Owner, Some(&target.spec.service)).await?;
@@ -332,7 +346,7 @@ pub async fn run(ctx: Ctx, opts: ConnectOpts) -> Result<()> {
                     println!();
                 }
                 println!("{}:", describe_target(target));
-                print_grants(target, &target.picked, Place { on: ctx.on(), instance: None }, target.spec.display_label(), &grants);
+                print_grants(target, &target.picked, Place { on: ctx.on(), instance: None, service: None }, target.spec.display_label(), &grants);
             }
         }
         if json {
@@ -340,9 +354,15 @@ pub async fn run(ctx: Ctx, opts: ConnectOpts) -> Result<()> {
         }
         return Ok(());
     }
-    let mut target = choose_target(project, &program, targets, &others, opts.node.as_deref(), json)?;
-    // Named by one of its places: the pick shown is that place's.
-    with_install_picks(std::slice::from_mut(&mut target), &stored)?;
+    let target = match &opts.service {
+        Some(service) => project_target(targets, service, &stored)?,
+        None => {
+            let mut target = choose_target(project, &program, targets, &others, opts.node.as_deref(), json)?;
+            // Named by one of its places: the pick shown is that place's.
+            with_install_picks(std::slice::from_mut(&mut target), &stored)?;
+            target
+        }
+    };
     let service = target.spec.service.clone();
     let label = target.spec.display_label().to_string();
     if let Some(instance) = &opts.instance {
@@ -372,16 +392,13 @@ pub async fn run(ctx: Ctx, opts: ConnectOpts) -> Result<()> {
         json,
         doorway: Doorway::Owner,
         install: install_named(&ctx, &client),
-        place: Place { on: ctx.on(), instance: None },
+        place: Place { on: ctx.on(), instance: None, service: opts.service.as_deref() },
     };
 
     if opts.disconnect {
         cx.clear_pick().await?;
         if json {
-            println!(
-                "{}",
-                serde_json::json!({ "node": target.spelling(), "picked": Value::Null })
-            );
+            println!("{}", cx.answer(serde_json::json!({ "picked": Value::Null })));
         }
         return Ok(());
     }
@@ -394,17 +411,16 @@ pub async fn run(ctx: Ctx, opts: ConnectOpts) -> Result<()> {
             // It names the node it listed for: a caller that named one
             // still has to see which one answered, spelled the
             // way the program spells it, and every other name the node
-            // has (a file included twice gives it two), and which
-            // connection this install has picked for it, if any.
+            // has (a file included twice gives it two), which connection
+            // this install has picked for it, if any, and the project's,
+            // which it uses with none.
             println!(
                 "{}",
-                serde_json::json!({
-                    "node": target.spelling(),
-                    "spellings": target.spellings(),
-                    "file": target.rel_file,
+                cx.answer(serde_json::json!({
                     "picked": target.picked.handle().map(|h| h.id),
+                    "projectConnection": target.projects.as_ref().map(|h| h.id),
                     "connections": grants,
-                })
+                }))
             );
         } else {
             print_grants(&target, &target.picked, cx.place, &label, &grants);
@@ -419,10 +435,7 @@ pub async fn run(ctx: Ctx, opts: ConnectOpts) -> Result<()> {
             .with_context(|| format!("no stored {label} connection with id {id} (see --list)"))?;
         let rearmed = cx.pick_grant(g).await?;
         if json {
-            println!(
-                "{}",
-                serde_json::json!({ "node": target.spelling(), "file": target.rel_file, "picked": g.id, "rearmed": rearmed })
-            );
+            println!("{}", cx.answer(serde_json::json!({ "picked": g.id, "rearmed": rearmed })));
         }
         return Ok(());
     }
@@ -441,12 +454,13 @@ pub async fn run(ctx: Ctx, opts: ConnectOpts) -> Result<()> {
     if opts.door.is_none() && !opts.shapes_a_new_connection() {
         print_grants(&target, &target.picked, cx.place, &label, &grants);
         let hint = "--grant <id>, --door shared|own, --disconnect, or --forget <id>";
+        let whose = if opts.service.is_some() { "project" } else { "node" };
         let menu = if grants.is_empty() {
-            "(c)onnect a new account, (d)isconnect the node, (q)uit: ".to_string()
+            format!("(c)onnect a new account, (d)isconnect the {whose}, (q)uit: ")
         } else {
             format!(
                 "Pick a connection [1-{}], or (c)onnect a new account, (d)isconnect the \
-                 node, (f <N>) forget one, (q)uit: ",
+                 {whose}, (f <N>) forget one, (q)uit: ",
                 grants.len()
             )
         };
@@ -473,7 +487,7 @@ pub async fn run(ctx: Ctx, opts: ConnectOpts) -> Result<()> {
                     forget_grant(&client, g.id).await?;
                     println!("forgot it.");
                     if !cleared.is_empty() {
-                        println!("These nodes no longer have a connection picked: {}.", cleared.join(", "));
+                        println!("No longer connected: {}.", cleared.join(", "));
                     }
                 } else {
                     println!("kept.");
@@ -513,7 +527,7 @@ async fn as_instance(
 ) -> Result<()> {
     let project_id = ctx.project()?.id();
     let (json, install) = (ctx.json(), install_named(ctx, client));
-    let place = Place { on: ctx.on(), instance: Some(instance) };
+    let place = Place { on: ctx.on(), instance: Some(instance), service: None };
     super::instance_values::as_instance(ctx, client, instance, |door| async move {
         let cx = Connecting {
             client: &door,
@@ -610,20 +624,24 @@ struct Connecting<'a> {
     place: Place<'a>,
 }
 
-/// Where one `weft connect` acts: the install target it was run `--on`
-/// and the instance it acts inside (`--instance`), if any. Every command
-/// a message hands back names both, so it runs where this one did.
+/// Where one `weft connect` acts: the install target it was run `--on`,
+/// the instance it acts inside (`--instance`), if any, and the service
+/// whose connection it manages for the whole project (`--service`), in
+/// place of one node's. Every command a message hands back names them, so
+/// it runs where this one did.
 #[derive(Debug, Clone, Copy)]
 struct Place<'a> {
     on: Option<&'a str>,
     instance: Option<&'a weft_core::instance::InstanceId>,
+    service: Option<&'a str>,
 }
 
 impl Place<'_> {
     /// `weft connect` for `target`, here, followed by `rest`.
     fn connect(&self, target: &AccessTarget, rest: &str) -> String {
         let instance = self.instance.map(|i| format!("--instance {i} ")).unwrap_or_default();
-        super::weft_on(self.on, &format!("connect {} {instance}{rest}", target.spelling()))
+        let whose = self.service.map_or_else(|| target.spelling(), |service| format!("--service {service}"));
+        super::weft_on(self.on, &format!("connect {whose} {instance}{rest}"))
     }
 }
 
@@ -692,7 +710,8 @@ async fn picks_pointing_at(ctx: &Ctx, id: Uuid) -> Result<Vec<String>> {
     project_picks_of(&ctx.client()?, project.id(), id).await.context(unknowable)
 }
 
-/// The places of `project_id` whose pick on this install is `id`. A
+/// The places of `project_id` whose pick on this install is `id`, and the
+/// services it is the project's connection to, each as a person reads it. A
 /// project the install does not hold (never run, or removed) has no picks
 /// to lose; the marked route is what tells it from any other failure.
 async fn project_picks_of(client: &DispatcherClient, project_id: Uuid, id: Uuid) -> Result<Vec<String>> {
@@ -701,7 +720,12 @@ async fn project_picks_of(client: &DispatcherClient, project_id: Uuid, id: Uuid)
     }
     let stored = install_picks(client, project_id).await?;
     let mut pointing = Vec::new();
-    for (node, fields) in stored {
+    for (service, handle) in &stored.services {
+        if projects_handle(service, handle)?.id == id {
+            pointing.push(format!("every node using the project's '{service}' connection"));
+        }
+    }
+    for (node, fields) in stored.nodes {
         for (field, handle) in &fields {
             if picked_handle(&node, field, handle)?.id == id {
                 pointing.push(node.clone());
@@ -723,26 +747,68 @@ fn picked_handle(node: &str, field: &str, handle: &Value) -> Result<PickedHandle
     })
 }
 
-/// Every pick this install keeps for `project_id`, by place and field.
+/// The connection an install keeps as the project's to `service`, an
+/// error when the CLI cannot read it, as [`picked_handle`]'s.
+fn projects_handle(service: &str, handle: &Value) -> Result<PickedHandle> {
+    parse_picked(handle).with_context(|| {
+        format!(
+            "the install's '{service}' connection for the project is not a connection this CLI can read ({handle}); \
+             upgrade the CLI or the install so the versions match, or connect it again with `weft connect --service {service}`"
+        )
+    })
+}
+
+/// What `--service <service>` acts on: a node of the program that connects
+/// to it, for the service's recipe, holding the project's connection as
+/// its pick. A service no node would use the project's connection to is
+/// refused, naming the ones some would: a node that also runs with no
+/// connection never does, nor a field each instance fills.
+fn project_target(targets: Vec<AccessTarget>, service: &str, stored: &InstallPicks) -> Result<AccessTarget> {
+    let would_use = |t: &AccessTarget| !t.spec.connection_optional && !matches!(t.picked, Pick::InstanceFilled);
+    let services: std::collections::BTreeSet<String> = targets.iter().filter(|t| would_use(t)).map(|t| t.spec.service.clone()).collect();
+    let mut target = targets.into_iter().find(|t| t.spec.service == service && would_use(t)).with_context(|| {
+        let there_are = match services.is_empty() {
+            true => "no node here would use one for any service".to_string(),
+            false => format!("the services some node would use one for are: {}", Vec::from_iter(services).join(", ")),
+        };
+        format!(
+            "no node of this project would use a project-wide connection to '{service}' (a node that also runs with no connection, \
+             and one each instance connects, never do); {there_are}"
+        )
+    })?;
+    target.picked = match stored.services.get(service) {
+        Some(handle) => Pick::Handle(projects_handle(service, handle)?),
+        None => Pick::None,
+    };
+    target.projects = None;
+    Ok(target)
+}
+
+/// Every pick this install keeps for `project_id`: each node's, by place
+/// and field, and the project's, by service.
 /// A project the install does not hold is an error: a caller declares it
 /// first, or asks whether it is there.
-pub(crate) async fn install_picks(client: &DispatcherClient, project_id: Uuid) -> Result<weft_core::picks::Picks> {
+pub(crate) async fn install_picks(client: &DispatcherClient, project_id: Uuid) -> Result<InstallPicks> {
     let answer = client.get_json(&format!("/projects/{project_id}/picks")).await?;
     serde_json::from_value(answer).context("read the install's picks")
 }
 
-/// Set each target's pick from `stored`, at the place it is named by. A
-/// field the source marks for each instance, or holds a connection
+/// Set each target's pick from `stored`, at the place it is named by, and
+/// the project's connection it uses with none. A field the source marks for each instance, or holds a connection
 /// written in the old way, keeps what the source says.
-fn with_install_picks(targets: &mut [AccessTarget], stored: &weft_core::picks::Picks) -> Result<()> {
+fn with_install_picks(targets: &mut [AccessTarget], stored: &InstallPicks) -> Result<()> {
     for target in targets {
         if matches!(target.picked, Pick::InstanceFilled | Pick::WrittenInSource) {
             continue;
         }
         let node = target.spelling();
-        target.picked = match stored.get(&node).and_then(|fields| fields.get(&target.input)) {
+        target.picked = match stored.own(&node, &target.input) {
             Some(handle) => Pick::Handle(picked_handle(&node, &target.input, handle)?),
             None => Pick::None,
+        };
+        target.projects = match target.projects_in(stored) {
+            Some(handle) => Some(projects_handle(&target.spec.service, handle)?),
+            None => None,
         };
     }
     Ok(())
@@ -937,6 +1003,7 @@ fn collect_targets(
             spec,
             picked,
             may_stay_empty,
+            projects: None,
             spellings,
         });
     }
@@ -1009,6 +1076,13 @@ impl AccessTarget {
     /// The connection field.
     pub(crate) fn input(&self) -> &str {
         &self.input
+    }
+
+    /// The project's connection in `picks` that it uses with none picked
+    /// of its own; `None` for a recipe that also runs with no connection.
+    // SYNC: projects_in <-> crates/weft-core/src/picks.rs InstallPicks::handle
+    pub(crate) fn projects_in<'a>(&self, picks: &'a InstallPicks) -> Option<&'a Value> {
+        picks.services.get(&self.spec.service).filter(|_| !self.spec.connection_optional)
     }
 
     /// The one spelling to print when only one fits: the first, which
@@ -1124,12 +1198,13 @@ fn choose_target(
     // has to be chosen interactively.
     eprintln!("Access nodes in this project:");
     for (i, t) in targets.iter().enumerate() {
-        let status = match &t.picked {
-            Pick::Handle(p) => format!("connected as {}", p.who()),
-            Pick::None if t.may_stay_empty => "not connected, which the program allows (it skips until one is picked)".to_string(),
-            Pick::None => "NOT connected".to_string(),
-            Pick::InstanceFilled => "each instance connects its own (see --instance)".to_string(),
-            Pick::WrittenInSource => "written in the source the old way: erase that line and connect again".to_string(),
+        let status = match (&t.picked, &t.projects) {
+            (Pick::None, Some(p)) => format!("uses the project's connection, {}", p.who()),
+            (Pick::Handle(p), _) => format!("connected as {}", p.who()),
+            (Pick::None, _) if t.may_stay_empty => "not connected, which the program allows (it skips until one is picked)".to_string(),
+            (Pick::None, _) => "NOT connected".to_string(),
+            (Pick::InstanceFilled, _) => "each instance connects its own (see --instance)".to_string(),
+            (Pick::WrittenInSource, _) => "written in the source the old way: erase that line and connect again".to_string(),
         };
         eprintln!("  [{}] {} - {}", i + 1, describe_target(t), status);
     }
@@ -1234,21 +1309,29 @@ fn print_grants(target: &AccessTarget, picked: &Pick, place: Place<'_>, label: &
 }
 
 /// The one listing of a node's stored connections, the author's or an
-/// instance's (`place`): what the node is connected as, then every
+/// instance's, or of the project's to a service (`place`): what it is
+/// connected as, then every
 /// connection with what it can do and its id.
 fn grants_listing(target: &AccessTarget, picked: &Pick, place: Place<'_>, label: &str, grants: &[GrantSummary]) -> String {
     let node = target.spelling();
     let for_instance = place.instance.map(|i| format!(" for instance '{i}'")).unwrap_or_default();
+    let who = |p: &PickedHandle| grants.iter().find(|g| g.id == p.id).map_or_else(|| p.who(), |g| grant_title(g, label));
     let mut out = match picked {
-        Pick::Handle(p) => {
-            let who = grants.iter().find(|g| g.id == p.id).map_or_else(|| p.who(), |g| grant_title(g, label));
-            format!("'{node}' is connected as {who}{for_instance}.\n")
+        Pick::Handle(p) if place.service.is_some() => {
+            format!("The project's {label} connection is {}: every node that needs {label} uses it, unless it has one of its own.\n", who(p))
         }
+        Pick::None if place.service.is_some() => {
+            format!("The project has no {label} connection, so each node that needs {label} uses the one picked for it.\n")
+        }
+        Pick::Handle(p) => format!("'{node}' is connected as {}{for_instance}.\n", who(p)),
         Pick::None if target.may_stay_empty => format!(
             "'{node}' has no connection picked{for_instance}, which the program allows: it may stay empty, \
              and the node skips as not connected until one is picked.\n"
         ),
-        Pick::None => format!("'{node}' has no connection picked{for_instance}.\n"),
+        Pick::None => match &target.projects {
+            Some(p) => format!("'{node}' has no connection of its own, and uses the project's {label} connection, {}.\n", who(p)),
+            None => format!("'{node}' has no connection picked{for_instance}.\n"),
+        },
         Pick::InstanceFilled => {
             format!("'{node}' is connected separately in each instance of the program; see one with --instance <id>.\n")
         }
@@ -1279,7 +1362,11 @@ fn grants_listing(target: &AccessTarget, picked: &Pick, place: Place<'_>, label:
                 format!("{joined} (claimed)")
             }
         };
-        let mark = if picked.handle().is_some_and(|p| p.id == g.id) { "  <- picked" } else { "" };
+        let mark = match (picked, &target.projects) {
+            (Pick::Handle(p), _) if p.id == g.id => "  <- picked",
+            (Pick::None, Some(p)) if p.id == g.id => "  <- the project's",
+            _ => "",
+        };
         out.push_str(&format!("  [{}] {who} - {can}  (id {}){mark}{}\n", i + 1, g.id, no_key_note(g)));
     }
     out
@@ -1289,6 +1376,20 @@ impl Connecting<'_> {
     /// A `weft` command for a hint, on the install this one runs on.
     fn weft(&self, verb: &str) -> String {
         super::weft_on(self.place.on, verb)
+    }
+
+    /// One `--json` answer: what the command acted on (the node, or the
+    /// service it manages for the project), with `said`.
+    fn answer(&self, mut said: Value) -> Value {
+        match self.place.service {
+            Some(service) => said["service"] = service.into(),
+            None => {
+                said["node"] = self.target.spelling().into();
+                said["spellings"] = self.target.spellings().into();
+                said["file"] = self.target.rel_file.as_str().into();
+            }
+        }
+        said
     }
 }
 
@@ -1312,7 +1413,11 @@ impl Connecting<'_> {
                 Some(i) => format!("for instance '{i}'"),
                 None => format!("on {}", self.install),
             };
-            println!("'{}' now uses {} {on}.", self.target.spelling(), grant_title(g, self.service_label));
+            let (label, title) = (self.service_label, grant_title(g, self.service_label));
+            match self.place.service {
+                Some(_) => println!("Every node of the project that needs {label} now uses {title} {on}, unless it has one of its own."),
+                None => println!("'{}' now uses {title} {on}.", self.target.spelling()),
+            }
             if !rearmed.is_empty() {
                 println!("The trigger(s) reading it were set up again: {}.", rearmed.join(", "));
             }
@@ -1328,7 +1433,12 @@ impl Connecting<'_> {
                 Some(i) => format!("for instance '{i}'"),
                 None => "on this install".to_string(),
             };
-            println!("'{}' now has no connection picked {on}.", self.target.spelling());
+            let label = self.service_label;
+            match (self.place.service, &self.target.projects) {
+                (Some(_), _) => println!("The project now has no {label} connection {on}: a node that needs {label} uses only the one picked for it."),
+                (None, Some(p)) => println!("'{}' now has no connection of its own {on}, and uses the project's {label} connection, {}.", self.target.spelling(), p.who()),
+                (None, None) => println!("'{}' now has no connection picked {on}.", self.target.spelling()),
+            }
         }
         Ok(())
     }
@@ -1340,17 +1450,22 @@ impl Connecting<'_> {
         let place = InstanceFieldRef { node: self.target.spelling(), field: self.target.input.clone() };
         let (path, body) = match self.doorway {
             Doorway::Owner => {
-                let body = match connection {
-                    Some(id) => ChangePicks {
+                let service = self.place.service.map(str::to_string);
+                let body = match (service, connection) {
+                    (Some(service), Some(connection)) => {
+                        ChangePicks { set_services: vec![ServicePickInput { service, connection }], ..Default::default() }
+                    }
+                    (Some(service), None) => ChangePicks { clear_services: vec![service], ..Default::default() },
+                    (None, Some(id)) => ChangePicks {
                         set: vec![PickInput {
                             node: place.node,
                             field: place.field,
                             connection: id,
                             service: self.target.spec.service.clone(),
                         }],
-                        clear: Vec::new(),
+                        ..Default::default()
                     },
-                    None => ChangePicks { set: Vec::new(), clear: vec![place] },
+                    (None, None) => ChangePicks { clear: vec![place], ..Default::default() },
                 };
                 (format!("/projects/{}/picks", self.project_id), serde_json::to_value(body)?)
             }
@@ -2376,6 +2491,7 @@ mod tests {
             project_app: None,
             picked: Pick::None,
             may_stay_empty: false,
+            projects: None,
             spellings: vec!["mail".into()],
         };
         let g = GrantSummary {
@@ -2395,7 +2511,7 @@ mod tests {
             has_credential: true,
         };
         let ada = weft_core::instance::InstanceId::new("ada").unwrap();
-        let place = Place { on: None, instance: Some(&ada) };
+        let place = Place { on: None, instance: Some(&ada), service: None };
         let listing = grants_listing(&target, &Pick::None, place, "Fake", &[g]);
         assert!(listing.contains("'mail' has no connection picked for instance 'ada'."), "{listing}");
         assert!(listing.contains("Instance 'ada''s Fake connections:"), "{listing}");
@@ -2537,14 +2653,54 @@ mod tests {
         std::fs::write(project.main_weft(), "ws = SlackAccess\n").unwrap();
         let (mut targets, _) = discover(&project, &catalog, &mut Vec::new()).unwrap();
         let field = targets[0].input.clone();
-        let stored = |handle: Value| -> weft_core::picks::Picks {
-            serde_json::from_value(serde_json::json!({ "ws": { field.clone(): handle } })).unwrap()
+        let stored = |handle: Value| -> InstallPicks {
+            serde_json::from_value(serde_json::json!({ "nodes": { "ws": { field.clone(): handle } }, "services": {} })).unwrap()
         };
         let id = Uuid::new_v4();
         with_install_picks(&mut targets, &stored(serde_json::json!({ "id": id.to_string() }))).unwrap();
         assert!(matches!(&targets[0].picked, Pick::Handle(h) if h.id == id));
         let error = with_install_picks(&mut targets, &stored(serde_json::json!({ "id": "not-a-uuid" }))).unwrap_err();
         assert!(error.to_string().contains(&format!("'ws.{field}'")), "{error:#}");
+    }
+
+    /// A node with no pick of its own uses the project's connection to its
+    /// service, and says so; its own pick wins. `--service` reads and
+    /// names the project's, and a service no node needs is refused with
+    /// the ones some do.
+    #[test]
+    fn a_node_with_no_pick_uses_the_projects_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = weft_compiler::project::Project::init(dir.path(), "picks").unwrap();
+        let catalog = weft_compiler::build::build_project_catalog(&project.root).unwrap();
+        std::fs::write(project.main_weft(), "ws = SlackAccess\n").unwrap();
+        let targets = || discover(&project, &catalog, &mut Vec::new()).unwrap().0;
+        let (own, whole) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut stored = InstallPicks { services: [("slack".to_string(), serde_json::json!({ "id": whole, "identity": "acme" }))].into(), ..Default::default() };
+        let mut found = targets();
+        with_install_picks(&mut found, &stored).unwrap();
+        assert_eq!(found[0].projects.as_ref().map(|handle| handle.id), Some(whole));
+        let here = Place { on: None, instance: None, service: None };
+        let listed = grants_listing(&found[0], &found[0].picked, here, "Slack", &[]);
+        assert!(listed.starts_with("'ws' has no connection of its own, and uses the project's Slack connection, acme.\n"), "{listed}");
+
+        let for_project = project_target(targets(), "slack", &stored).unwrap();
+        let place = Place { on: Some("cloud"), instance: None, service: Some("slack") };
+        let listed = grants_listing(&for_project, &for_project.picked, place, "Slack", &[]);
+        assert!(listed.starts_with("The project's Slack connection is acme: every node that needs Slack uses it"), "{listed}");
+        assert!(listed.contains("`weft connect --service slack --door own --on cloud`"), "{listed}");
+        let why = project_target(targets(), "gmail", &stored).err().expect("refused").to_string();
+        assert!(why.contains("would use a project-wide connection to 'gmail'") && why.ends_with("are: slack"), "{why}");
+        let mut per_instance = targets();
+        per_instance[0].picked = Pick::InstanceFilled;
+        let why = project_target(per_instance, "slack", &stored).err().expect("refused").to_string();
+        assert!(why.ends_with("no node here would use one for any service"), "{why}");
+
+        let field = found[0].input.clone();
+        stored.nodes.insert("ws".into(), [(field, serde_json::json!({ "id": own }))].into());
+        with_install_picks(&mut found, &stored).unwrap();
+        assert_eq!(found[0].picked.handle().map(|handle| handle.id), Some(own));
+        let listed = grants_listing(&found[0], &found[0].picked, here, "Slack", &[]);
+        assert!(listed.starts_with("'ws' is connected as "), "its own pick wins: {listed}");
     }
 
     /// The shape an include compiles to: the file `src/sweep.weft` is
@@ -2656,11 +2812,11 @@ mod tests {
         let id = Uuid::from_u128(9);
         let mut one = choose("one.key").unwrap();
         let mut two = choose("two.key").unwrap();
-        let stored: weft_core::picks::Picks =
-            serde_json::from_value(serde_json::json!({ "one.key": { one.input(): { "id": id.to_string() } } })).unwrap();
+        let stored: InstallPicks =
+            serde_json::from_value(serde_json::json!({ "nodes": { "one.key": { one.input(): { "id": id.to_string() } } }, "services": {} })).unwrap();
         with_install_picks(std::slice::from_mut(&mut one), &stored).unwrap();
         with_install_picks(std::slice::from_mut(&mut two), &stored).unwrap();
-        let place = Place { on: None, instance: None };
+        let place = Place { on: None, instance: None, service: None };
         let listed = grants_listing(&one, &one.picked, place, "Key", &[]);
         assert!(listed.contains(&format!("'one.key' is connected as {id}")), "{listed}");
         let listed = grants_listing(&two, &two.picked, place, "Key", &[]);
@@ -2759,15 +2915,18 @@ mod tests {
             }))
             .route("/projects/{project}/picks", get(move || async move {
                 Json(serde_json::json!({
-                    "mine": { "account": { "id": id.to_string() } },
-                    "other": { "account": { "id": Uuid::new_v4().to_string() } },
+                    "nodes": {
+                        "mine": { "account": { "id": id.to_string() } },
+                        "other": { "account": { "id": Uuid::new_v4().to_string() } },
+                    },
+                    "services": { "slack": { "id": id.to_string() }, "gmail": { "id": Uuid::new_v4().to_string() } },
                 }))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = DispatcherClient::new(format!("http://{}", listener.local_addr().unwrap()), None);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        assert_eq!(project_picks_of(&client, held, id).await.unwrap(), vec!["mine".to_string()]);
+        assert_eq!(project_picks_of(&client, held, id).await.unwrap(), vec!["every node using the project's 'slack' connection".to_string(), "mine".to_string()]);
         assert!(project_picks_of(&client, gone, id).await.unwrap().is_empty());
         assert!(project_picks_of(&client, unmarked, id).await.is_err());
     }

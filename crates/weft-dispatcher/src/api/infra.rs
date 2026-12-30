@@ -537,11 +537,8 @@ pub(crate) async fn triggers_reached(
     registered: &crate::state::Registered,
     reach: &crate::infra_reach::InfraReach,
 ) -> Result<Vec<weft_core::activation::ActivationKey>, (StatusCode, String)> {
-    let activations = state
-        .activations
-        .list(id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("activations: {e}")))?;
+    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("activations: {e:#}"));
+    let activations = state.activations.list(id).await.map_err(internal)?;
     let cuts = state.trigger_cuts(id, registered).await.map_err(crate::api::project::cuts_refused)?;
     let reached = crate::infra_reach::activations_reached(reach, &activations, &cuts);
     if let Some(busy) = reached.iter().find(|a| a.lifecycle.status == crate::activation_store::ProjectStatus::Activating) {
@@ -550,7 +547,8 @@ pub(crate) async fn triggers_reached(
             format!("trigger {} has this infra in its cut and is being switched on; wait for it, or cancel it first", busy.key),
         ));
     }
-    Ok(crate::infra_reach::live_triggers_reached(reach, &activations, &cuts))
+    let on = state.activations.list_on(id).await.map_err(internal)?;
+    Ok(crate::infra_reach::live_triggers_reached(reach, &on, &cuts))
 }
 
 /// Take down `live` (the triggers [`triggers_reached`] found for the
@@ -836,7 +834,9 @@ pub(crate) async fn bring_back_what_went_down_with_infra(state: &DispatcherState
     for activation in state.activations.list(id).await? {
         let lifecycle = &activation.lifecycle;
         let Some(first_command) = lifecycle.went_down.and_then(|w| w.first_command()) else { continue };
-        if lifecycle.status != crate::activation_store::ProjectStatus::Inactive {
+        // One the program no longer has cannot come back, and must not hold
+        // back the ones that can.
+        if lifecycle.status != crate::activation_store::ProjectStatus::Inactive || !crate::api::project::still_has(project, &activation.key) {
             continue;
         }
         let depends_on: std::collections::HashSet<String> = crate::infra_reach::depends_on(&activation, &cuts).into_iter().collect();

@@ -24,7 +24,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use weft_core::migrate::{
-    Candidate, ConnectionPick, ExportedConnection, ExportedConnections, ImportedConnection, ImportedConnections, Outcome,
+    Candidate, ConnectionPick, ExportedConnection, ExportedConnections, ImportedConnection, ImportedConnections, Outcome, ProjectConnection,
     Selection, TransferKey,
 };
 use weft_core::AppRegistration;
@@ -274,6 +274,17 @@ pub async fn export(pool: &Pool, tenant: &str, selection: &Selection, public_key
         )
         .await?;
     let picks = picks.into_iter().map(|(project_id, node, field, grant_id)| ConnectionPick { project_id, node, field, grant_id }).collect();
+    let project_connections: Vec<(uuid::Uuid, String, uuid::Uuid)> = pool
+        .all(
+            "SELECT project_id, service, grant_id FROM install_service_pick WHERE tenant_id = $1 AND grant_id = ANY($2) \
+             ORDER BY project_id, service",
+            &[&tenant, &ids],
+        )
+        .await?;
+    let project_connections = project_connections
+        .into_iter()
+        .map(|(project_id, service, grant_id)| ProjectConnection { project_id, service, grant_id })
+        .collect();
     let sealed = match public_key {
         Some(public_key) if !moving.is_empty() => {
             let batch: Vec<MovedGrant> = moving.into_iter().map(GrantRow::opened).collect::<anyhow::Result<_>>()?;
@@ -281,7 +292,7 @@ pub async fn export(pool: &Pool, tenant: &str, selection: &Selection, public_key
         }
         _ => None,
     };
-    Ok(ExportedConnections { connections, sealed, picks })
+    Ok(ExportedConnections { connections, sealed, picks, project_connections })
 }
 
 /// Open a batch [`export`] sealed to this install's transfer key.

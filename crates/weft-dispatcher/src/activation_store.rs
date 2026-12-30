@@ -73,6 +73,48 @@ impl From<weft_core::run_spec::TriggerCut> for RecordedCut {
     }
 }
 
+/// One trigger's door as its row stood before a resync shut it
+/// ([`ActivationStoreOps::shut_doors`]): what putting it back writes
+/// ([`put_doors_back_in`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShutDoor {
+    pub trigger: String,
+    pub owner: Owner,
+    pub status: ProjectStatus,
+    pub accepting_fires: bool,
+    pub fires_visible_to_consumers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fires_deadline_unix: Option<i64>,
+}
+
+impl ShutDoor {
+    pub fn of(activation: &Activation) -> Self {
+        let lifecycle = &activation.lifecycle;
+        Self {
+            trigger: activation.key.trigger.clone(),
+            owner: activation.key.owner.clone(),
+            status: lifecycle.status,
+            accepting_fires: lifecycle.accepting_fires,
+            fires_visible_to_consumers: lifecycle.fires_visible_to_consumers,
+            fires_deadline_unix: lifecycle.fires_deadline_unix,
+        }
+    }
+
+    pub fn key(&self) -> ActivationKey {
+        ActivationKey::new(self.trigger.clone(), self.owner.clone())
+    }
+
+    /// Whether, as it stood, it takes or holds what arrives at `now_unix`.
+    pub fn took(&self, now_unix: i64) -> bool {
+        let stood = weft_core::arrival::Standing {
+            status: self.status,
+            accepting_fires: self.accepting_fires,
+            fires_deadline_unix: self.fires_deadline_unix,
+        };
+        stood.arrival(now_unix) != weft_core::arrival::Arrival::Refused
+    }
+}
+
 /// Outcome of a guarded lifecycle write. `Rejected` names the state
 /// that blocked it so the caller can say which.
 /// `Applied` hands back the signals the write deleted in its own
@@ -108,6 +150,9 @@ pub enum LifecycleWrite {
         /// now that the write is committed
         /// (`crate::parked_drain::Sources::ask_again`).
         room: Vec<crate::parked_drain::Room>,
+        /// Of [`SignalsGoing::Removed`]'s triggers, the ones nothing is left
+        /// of: their entry row went, and they refuse whatever door was asked.
+        gone: Vec<ActivationKey>,
     },
     Rejected { blocker: String },
     NotFound,
@@ -133,6 +178,17 @@ pub enum DownCause<'a> {
     /// `weft maintenance on` (`crate::maintenance`): the maintenance lift
     /// brings them back.
     Maintenance,
+}
+
+impl DownCause<'_> {
+    /// Whether weft brings back what goes down for it, once it is over.
+    pub fn brings_back(&self) -> bool {
+        match self {
+            DownCause::Person => false,
+            DownCause::Infra(commands) => commands.copies_can_return(),
+            DownCause::Health(_) | DownCause::Maintenance => true,
+        }
+    }
 }
 
 /// Who claims an activation ([`ActivationStoreOps::try_begin_activating`]),
@@ -197,6 +253,15 @@ pub enum SignalsGoing<'a> {
     /// the runs their triggers fired stay with those runs: a paused one's
     /// go as the take-down cancels it, and one still going keeps its own.
     Activations,
+    /// What `others` says, and the entry signals of `triggers`, among the
+    /// written activations the ones the program no longer has: they go with
+    /// whatever `others` drops, or once they hold nothing, so an address
+    /// they had is free. Nothing can turn those back on, so each whose entry
+    /// signal is gone refuses from here, whatever door the write sets.
+    /// `program` is the registered definition the list was read off: when
+    /// the project runs another by now, the whole write fails
+    /// ([`LifecycleWrite::StateMoved`]).
+    Removed { program: &'a str, triggers: &'a [ActivationKey], others: &'a SignalsGoing<'a> },
 }
 
 /// A change of what a run is born with, stored in the transaction that
@@ -307,6 +372,12 @@ pub trait ActivationStoreOps: Send + Sync {
     /// Every activation row of a project.
     async fn list(&self, project_id: uuid::Uuid) -> anyhow::Result<Vec<Activation>>;
 
+    /// The activations of a project that are on, for whoever takes down what
+    /// is on: a trigger whose door a resync under way shut counts as on
+    /// ([`Self::shut_doors`]), and reads `active`, as it stood, since the
+    /// resync turns it on again if it ends before it takes anything down.
+    async fn list_on(&self, project_id: uuid::Uuid) -> anyhow::Result<Vec<Activation>>;
+
     /// Single-flight entry into Activating for ALL of `keys` at once,
     /// under one setup `run_id`. Refused ([`ClaimRefused`], decided in the
     /// claim's own transaction) when any of them is already activating,
@@ -406,6 +477,17 @@ pub trait ActivationStoreOps: Send + Sync {
         cuts: &std::collections::BTreeMap<String, RecordedCut>,
     ) -> anyhow::Result<bool>;
 
+    /// Shut the doors of `keys` for resync drive `resync` while it makes
+    /// sure nothing is held behind them: from here they refuse what arrives.
+    /// Everything else of the row stays (the code it fires, its cut), and
+    /// so do its signals with their places, so [`put_doors_back_in`] has the
+    /// trigger go on as if nothing had happened. How each stood is written
+    /// into the resync's plan (`ResyncPlan::shut`) in the same transaction,
+    /// and answered; one the plan holds already (the task run again) keeps
+    /// what it says. `None`, and nothing written, when that drive no longer
+    /// holds the project.
+    async fn shut_doors(&self, project_id: uuid::Uuid, keys: &[ActivationKey], resync: uuid::Uuid) -> anyhow::Result<Option<Vec<ShutDoor>>>;
+
     /// Set the lifecycle of every row among `keys`, GUARDED: refused while
     /// any of them is activating (cancel the activation first) or while
     /// the project is building. Keys with no row are skipped: there is
@@ -451,10 +533,8 @@ impl Forget {
     /// What a take-down forgets.
     pub fn of(take_down: &weft_core::take_down::TakeDown, cause: &DownCause<'_>) -> Self {
         use weft_core::take_down::{Door, Held};
-        // One its infra's return or the lift brings back keeps its row:
-        // the row is what brings it back.
-        let comes_back = matches!(cause, DownCause::Infra(commands) if commands.copies_can_return()) || matches!(cause, DownCause::Maintenance);
-        match (take_down.door, take_down.held, comes_back) {
+        // The row is what brings one back.
+        match (take_down.door, take_down.held, cause.brings_back()) {
             (Door::Refuse, Held::Drop, false) => Forget::InstanceRows,
             _ => Forget::Nothing,
         }
@@ -604,7 +684,15 @@ async fn end_activating_in(
             ],
         )
         .await?;
+    if to.status == ProjectStatus::Active {
+        crate::sent_events::release_in(tx, project_id, &owned_keys(moved.clone())?).await?;
+    }
     ended.extend(moved);
+    if to.status != ProjectStatus::Active && !ended.is_empty() {
+        // An instance's row that goes takes its mark along: a dated event
+        // that waited for the trigger to be back is looked at again.
+        crate::sent_events::look_again_in(tx, project_id, Some(&owned_keys(ended.clone())?)).await?;
+    }
     if ended.is_empty() {
         return Ok(None);
     }
@@ -947,20 +1035,25 @@ struct HeldProject {
     /// `weft rm` marked the project (`project.removing`): the row's lock
     /// orders this write with the mark, so nothing is turned on after it.
     removing: bool,
+    /// The registered definition (`project.running_definition_hash`).
+    program: Option<String>,
 }
 
 /// [`HeldProject`] as its row reads.
-type HeldRow = (String, Option<String>, weft_core::stored::Version, Option<uuid::Uuid>, bool);
+type HeldRow = (String, Option<String>, weft_core::stored::Version, Option<uuid::Uuid>, bool, Option<String>);
 
 /// Lock and read the project row in the caller's transaction; `None`
 /// when there is no such project.
 async fn hold_project(tx: &Transaction<'_>, project_id: uuid::Uuid) -> anyhow::Result<Option<HeldProject>> {
     let row: Option<HeldRow> = tx
-        .opt("SELECT transition, resync, resync_version, resync_driver, removing FROM project WHERE id = $1 FOR UPDATE", &[&project_id])
+        .opt(
+            "SELECT transition, resync, resync_version, resync_driver, removing, running_definition_hash FROM project WHERE id = $1 FOR UPDATE",
+            &[&project_id],
+        )
         .await?;
-    row.map(|(transition, resync, version, driver, removing)| {
+    row.map(|(transition, resync, version, driver, removing, program)| {
         let resync = resync.map(|json| crate::task_kinds::resync::ResyncPlan::stored(project_id, json.as_str(), version, driver)).transpose()?;
-        Ok(HeldProject { transition, resync, removing })
+        Ok(HeldProject { transition, resync, removing, program })
     })
     .transpose()
 }
@@ -971,18 +1064,63 @@ impl HeldProject {
         self.resync.as_ref().map(|plan| plan.driver)
     }
 
+    /// Of `activations`, the ones on, each as it stood on: the ones
+    /// `active`, and the ones whose door a resync under way shut while it
+    /// looks at what they hold (`ResyncPlan::shut`), which it opens again if
+    /// it ends there.
+    fn on(&self, activations: Vec<Activation>) -> anyhow::Result<Vec<Activation>> {
+        let resyncing = crate::project_store::project_transition_from_str(&self.transition)? == crate::project_store::ProjectTransition::Resyncing;
+        let shut = self.resync.iter().filter(|_| resyncing).flat_map(|plan| &plan.shut);
+        let shut_while_on: Vec<ActivationKey> = shut.filter(|door| door.status == ProjectStatus::Active).map(ShutDoor::key).collect();
+        Ok(activations
+            .into_iter()
+            .filter_map(|activation| match activation.lifecycle.status {
+                ProjectStatus::Active => Some(activation),
+                ProjectStatus::Inactive if shut_while_on.contains(&activation.key) => {
+                    Some(Activation { lifecycle: ActivationLifecycle::active(), ..activation })
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
     /// The write goes through for `keys`: someone activating or taking
     /// them down decided about them, so a given-up resync's record stops
-    /// naming them (`crate::task_kinds::resync::GivenUp::forget`).
+    /// naming them (`crate::task_kinds::resync::GivenUp::forget`), and the
+    /// one under way no longer puts their doors back (`ResyncPlan::shut`).
     async fn decided(self, tx: &Transaction<'_>, project_id: uuid::Uuid, keys: &[ActivationKey]) -> anyhow::Result<()> {
         let Some(mut plan) = self.resync else { return Ok(()) };
-        let Some(given_up) = plan.given_up.as_mut() else { return Ok(()) };
-        if given_up.forget(keys) {
+        let doors = plan.shut.len();
+        plan.shut.retain(|door| !keys.contains(&door.key()));
+        let forgotten = plan.given_up.as_mut().is_some_and(|given_up| given_up.forget(keys));
+        if forgotten || plan.shut.len() < doors {
             let sql = format!("UPDATE project SET {} WHERE id = $1", crate::task_kinds::resync::ResyncPlan::ROW);
             plan.row_write(tx, project_id, &sql, &[]).await?;
         }
         Ok(())
     }
+}
+
+/// Have the activations `gone`, whose entry signals are gone and whose
+/// triggers the program no longer has, refuse what arrives. Their rows stay,
+/// an instance's too: a run one of them fired may still pause, and its
+/// trigger's row is what a person names to drop it.
+async fn refuse_for_good(tx: &Transaction<'_>, project_id: uuid::Uuid, gone: &[ActivationKey]) -> anyhow::Result<()> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let (triggers, instances) = key_arrays(gone);
+    let refused = ActivationLifecycle::refused();
+    tx.execute(
+        &format!(
+            "UPDATE trigger_activation a \
+             SET status = $4::text, accepting_fires = $5, fires_visible_to_consumers = $6, fires_deadline_unix = NULL \
+             WHERE a.project_id = $1 AND {KEYS_JOIN}"
+        ),
+        &[&project_id, &triggers, &instances, &refused.status.as_str(), &refused.accepting_fires, &refused.fires_visible_to_consumers],
+    )
+    .await?;
+    Ok(())
 }
 
 /// [`ActivationStoreOps::list`] on the caller's connection.
@@ -996,10 +1134,48 @@ pub(crate) async fn list_in(conn: &impl Client, project_id: uuid::Uuid) -> anyho
     rows.into_iter().map(row_to_activation).collect()
 }
 
+/// Put `doors` back as they stood before [`ActivationStoreOps::shut_doors`],
+/// on the transaction that ends the resync that shut them. A row someone
+/// took down or opened since is no longer among them (`HeldProject::decided`).
+pub(crate) async fn put_doors_back_in(tx: &Transaction<'_>, project_id: uuid::Uuid, doors: &[ShutDoor]) -> anyhow::Result<()> {
+    for door in doors {
+        // A take-down forgets the code the trigger fired, and shutting its
+        // door does not: a trigger that was on comes back only with it.
+        tx.execute(
+            "UPDATE trigger_activation \
+             SET status = $4::text, accepting_fires = $5, fires_visible_to_consumers = $6, fires_deadline_unix = $7, updated_at = $8 \
+             WHERE project_id = $1 AND trigger = $2 AND instance_id IS NOT DISTINCT FROM $3 \
+               AND status = 'inactive' AND NOT accepting_fires \
+               AND ($4::text <> 'active' OR activation_program IS NOT NULL)",
+            &[
+                &project_id,
+                &door.trigger,
+                &door.owner.instance().map(InstanceId::as_str),
+                &door.status.as_str(),
+                &door.accepting_fires,
+                &door.fires_visible_to_consumers,
+                &door.fires_deadline_unix,
+                &crate::lease::now_unix(),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl ActivationStoreOps for PostgresActivationStore {
     async fn list(&self, project_id: uuid::Uuid) -> anyhow::Result<Vec<Activation>> {
         list_in(&self.pool, project_id).await
+    }
+
+    async fn list_on(&self, project_id: uuid::Uuid) -> anyhow::Result<Vec<Activation>> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        // Under the project row's lock, so the rows and the resync's plan
+        // are read as of one moment: a door is shut in both at once.
+        let Some(held) = hold_project(&tx, project_id).await? else { return Ok(Vec::new()) };
+        held.on(list_in(&tx, project_id).await?)
     }
 
     async fn try_begin_activating(
@@ -1111,6 +1287,7 @@ impl ActivationStoreOps for PostgresActivationStore {
         let tx = conn.transaction().await?;
         let ended = end_activating_in(&tx, project_id, run_id, to, remove_entries, values).await?;
         tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(ended)
     }
 
@@ -1138,6 +1315,7 @@ impl ActivationStoreOps for PostgresActivationStore {
             true => end_activating_in(&tx, project_id, run_id, &ActivationLifecycle::refused(), true, None).await?,
         };
         tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(ended)
     }
 
@@ -1261,6 +1439,15 @@ impl ActivationStoreOps for PostgresActivationStore {
                 return Ok(LifecycleWrite::ResyncGone);
             }
         }
+        let (signals, removed) = match signals {
+            SignalsGoing::Removed { program, triggers, others } => {
+                if held_project.program.as_deref() != Some(program) {
+                    return Ok(LifecycleWrite::StateMoved);
+                }
+                (*others, triggers)
+            }
+            others => (others, [].as_slice()),
+        };
         let activating: Option<(String, Option<String>)> = tx
             .opt(
                 &format!(
@@ -1274,22 +1461,20 @@ impl ActivationStoreOps for PostgresActivationStore {
             let whose = instance.map(|m| format!(" of instance '{m}'")).unwrap_or_default();
             return Ok(LifecycleWrite::Rejected { blocker: format!("activating (trigger '{trigger}'{whose})") });
         }
-        // A cause that brings them back takes down only the ones still on,
-        // as this lock sees them: one a person took down since it was
-        // listed stays theirs, never marked to come back.
+        // Any cause but a person takes down only the ones still on
+        // ([`HeldProject::on`]), as this lock sees them: one a person took
+        // down since it was listed stays theirs, never marked to come back.
         let keys: Vec<ActivationKey> = match cause {
             DownCause::Person => keys.to_vec(),
             DownCause::Health(_) | DownCause::Infra(_) | DownCause::Maintenance => {
-                let on: Vec<(String, Option<String>)> = tx
+                let rows: Vec<LifecycleRow> = tx
                     .all(
-                        &format!(
-                            "SELECT a.trigger, a.instance_id FROM trigger_activation a \
-                             WHERE a.project_id = $1 AND a.status = 'active' AND {KEYS_JOIN} FOR UPDATE"
-                        ),
+                        &format!("SELECT {ROW_COLUMNS} FROM trigger_activation a WHERE a.project_id = $1 AND {KEYS_JOIN} FOR UPDATE"),
                         &[&project_id, &triggers, &instances],
                     )
                     .await?;
-                owned_keys(on)?
+                let rows: Vec<Activation> = rows.into_iter().map(row_to_activation).collect::<anyhow::Result<_>>()?;
+                held_project.on(rows)?.into_iter().map(|a| a.key).collect()
             }
         };
         let (triggers, instances) = key_arrays(&keys);
@@ -1346,8 +1531,19 @@ impl ActivationStoreOps for PostgresActivationStore {
             ],
         )
         .await?;
+        let (removed, rest): (Vec<ActivationKey>, Vec<ActivationKey>) = keys.iter().cloned().partition(|key| removed.contains(key));
+        // What is held is dropped: the events the program sent these
+        // triggers for a later date with it.
+        if matches!(signals, SignalsGoing::HeldArrivals | SignalsGoing::Activations) {
+            crate::sent_events::drop_dated(&tx, project_id, keys).await?;
+        } else if went_down.is_none() {
+            // Nothing brings them back by itself any more: a dated event
+            // that waited for that is looked at now, for the door to
+            // decide.
+            crate::sent_events::look_again_in(&tx, project_id, Some(keys)).await?;
+        }
         let mut room = Vec::new();
-        let unlisten = match signals {
+        let mut unlisten = match signals {
             SignalsGoing::Kept => Vec::new(),
             SignalsGoing::Places(places) => {
                 if !crate::store::postgres::write_fresh_places(&tx, places).await? {
@@ -1357,16 +1553,68 @@ impl ActivationStoreOps for PostgresActivationStore {
                 Vec::new()
             }
             SignalsGoing::HeldArrivals => {
-                room = crate::store::postgres::drop_held_arrivals(&tx, project_id, keys).await?.room;
-                Vec::new()
+                room = crate::store::postgres::drop_held_arrivals(&tx, project_id, &rest).await?.room;
+                crate::store::postgres::remove_entry_signals(&tx, project_id, &removed).await?
             }
+            SignalsGoing::Removed { .. } => anyhow::bail!("what goes with the removed triggers names removed triggers of its own"),
             SignalsGoing::Project { except } => {
                 crate::store::postgres::remove_project_signals_except(&tx, project_id, except).await?
             }
             SignalsGoing::Activations => crate::store::postgres::remove_entry_signals(&tx, project_id, keys).await?,
         };
+        let mut gone = Vec::new();
+        if !removed.is_empty() {
+            let left = crate::store::postgres::entry_tokens(&tx, project_id, &removed).await?;
+            unlisten.extend(crate::store::postgres::remove_entries_holding_nothing(&tx, &left).await?);
+            let holding = crate::store::postgres::entry_keys(&tx, project_id).await?;
+            gone = removed.into_iter().filter(|key| !holding.contains(key)).collect();
+            refuse_for_good(&tx, project_id, &gone).await?;
+        }
         tx.commit().await?;
-        Ok(LifecycleWrite::Applied { keys: keys.to_vec(), tokens, unlisten, held, commands, room })
+        weft_task_store::announce::committed(&self.pool);
+        Ok(LifecycleWrite::Applied { keys: keys.to_vec(), tokens, unlisten, held, commands, room, gone })
+    }
+
+    async fn shut_doors(&self, project_id: uuid::Uuid, keys: &[ActivationKey], resync: uuid::Uuid) -> anyhow::Result<Option<Vec<ShutDoor>>> {
+        let mut conn = self.pool.get().await?;
+        let tx = conn.transaction().await?;
+        let held = crate::project_store::held_resync(&tx, project_id).await?;
+        let Some(mut plan) = held.filter(|plan| plan.driver == resync) else { return Ok(None) };
+        let (triggers, instances) = key_arrays(keys);
+        let rows: Vec<LifecycleRow> = tx
+            .all(
+                &format!("SELECT {ROW_COLUMNS} FROM trigger_activation a WHERE a.project_id = $1 AND {KEYS_JOIN} FOR UPDATE"),
+                &[&project_id, &triggers, &instances],
+            )
+            .await?;
+        for row in rows {
+            let activation = row_to_activation(row)?;
+            if !plan.shut.iter().any(|door| door.key() == activation.key) {
+                plan.shut.push(ShutDoor::of(&activation));
+            }
+        }
+        let refused = ActivationLifecycle::refused();
+        tx.execute(
+            &format!(
+                "UPDATE trigger_activation a \
+                 SET status = $4::text, accepting_fires = $5, fires_visible_to_consumers = $6, fires_deadline_unix = NULL, updated_at = $7 \
+                 WHERE a.project_id = $1 AND {KEYS_JOIN}"
+            ),
+            &[
+                &project_id,
+                &triggers,
+                &instances,
+                &refused.status.as_str(),
+                &refused.accepting_fires,
+                &refused.fires_visible_to_consumers,
+                &crate::lease::now_unix(),
+            ],
+        )
+        .await?;
+        let sql = format!("UPDATE project SET {} WHERE id = $1", crate::task_kinds::resync::ResyncPlan::ROW);
+        plan.row_write(&tx, project_id, &sql, &[]).await?;
+        tx.commit().await?;
+        Ok(Some(plan.shut))
     }
 
     async fn set_step(&self, project_id: uuid::Uuid, run_id: uuid::Uuid, step: ActivationStep) -> anyhow::Result<bool> {
@@ -1453,6 +1701,12 @@ impl ActivationStoreOps for FakeActivationStore {
             .collect();
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
+    }
+
+    async fn list_on(&self, project_id: uuid::Uuid) -> anyhow::Result<Vec<Activation>> {
+        // No resync shuts a door here: this store's `shut_doors` fails.
+        let rows = self.list(project_id).await?;
+        Ok(rows.into_iter().filter(|a| a.lifecycle.status == ProjectStatus::Active).collect())
     }
 
     async fn try_begin_activating(
@@ -1650,7 +1904,12 @@ impl ActivationStoreOps for FakeActivationStore {
             held: Default::default(),
             commands: Vec::new(),
             room: Vec::new(),
+            gone: Vec::new(),
         })
+    }
+
+    async fn shut_doors(&self, _project_id: uuid::Uuid, _keys: &[ActivationKey], _resync: uuid::Uuid) -> anyhow::Result<Option<Vec<ShutDoor>>> {
+        anyhow::bail!("the in-memory store sees no project row, so it cannot tell whether a resync holds it; its doors need Postgres")
     }
 
     async fn list_orphaned(&self) -> anyhow::Result<Vec<OrphanedActivation>> {

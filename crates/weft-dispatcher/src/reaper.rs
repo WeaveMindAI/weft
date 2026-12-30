@@ -115,24 +115,41 @@ pub(crate) const DOOR_WINDOWS: &str = "door_windows";
 /// the listener letting go of its signals through
 /// `crate::listener::let_go_of_stopped`); a project left with nothing
 /// taking work lets go of its front. Then sleep until the next window
-/// ends, or until an activation changes.
+/// ends, until the listener is told again of what it did not hear, or until
+/// an activation changes.
 async fn close_door_windows(state: DispatcherState) -> anyhow::Result<DrainStep> {
-    for project_id in close_door_windows_over(&state.pg_pool, &ListenerOf(&state)).await? {
+    let closed = close_door_windows_over(&state.pg_pool, &ListenerOf(&state)).await?;
+    for project_id in closed.ended_in {
         // Nothing of the project may take work any more: its front goes.
         crate::front::let_go_if_idle(&state, project_id).await?;
     }
     let now = crate::lease::now_unix();
-    Ok(match crate::activation_store::next_door_window_end(&state.pg_pool).await? {
+    let window = crate::activation_store::next_door_window_end(&state.pg_pool).await?.map(|deadline| deadline + 1 - now);
+    Ok(match [window, closed.tell_again_in].into_iter().flatten().min() {
         None => DrainStep::Done,
-        Some(deadline) => DrainStep::RetryIn(Duration::from_secs((deadline + 1 - now).max(1) as u64)),
+        Some(after) => DrainStep::RetryIn(Duration::from_secs(after.max(1).unsigned_abs())),
     })
+}
+
+/// What [`close_door_windows_over`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoorsClosed {
+    /// The projects whose windows ended.
+    pub ended_in: Vec<uuid::Uuid>,
+    /// In how many seconds the listener is told again of the signals it did
+    /// not let go of or bring up. `None` when there are none, or once its
+    /// retries are spent (`crate::lapses::REPAIR_RETRIES`), so an install
+    /// nobody uses sleeps: the next change of a trigger tells it again, and
+    /// so does an activate in the project ([`tell_the_listener_of`]).
+    pub tell_again_in: Option<i64>,
 }
 
 /// What closing a door window asks of the listener. [`ListenerOf`] in
 /// production; the database tests answer it themselves.
 #[async_trait]
 pub trait DoorWindowListener: Send + Sync {
-    /// Let go of `signals`, answering the ones kept, each with why
+    /// Let go of `signals`, and bring up again the ones whose trigger takes
+    /// work by now, answering the ones it could not, each with why
     /// (`crate::listener::let_go_of_stopped`).
     async fn let_go(&self, signals: &[crate::store::SignalRegistration]) -> anyhow::Result<Vec<(String, String)>>;
     /// The fresh places of the entry signals `signals` whose kind keeps one
@@ -154,6 +171,35 @@ impl DoorWindowListener for ListenerOf<'_> {
     }
 }
 
+/// Tell the listener again of the signals it did not let go of or bring up
+/// (`signal.let_go_failed`), of project `of` or of every one, and write down
+/// what it answers. Answers why, for each it still has not as its trigger
+/// does.
+async fn tell_again(pool: &weft_task_store::db::Pool, listener: &dyn DoorWindowListener, of: Option<uuid::Uuid>) -> anyhow::Result<Vec<String>> {
+    let again = crate::store::postgres::signals_kept_after_let_go(pool, of).await?;
+    if again.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kept = listener.let_go(&again).await?;
+    crate::listener::note_let_go(pool, &again, &kept).await?;
+    Ok(kept
+        .iter()
+        .filter_map(|(token, why)| again.iter().find(|signal| signal.token == *token).map(|signal| format!("'{}': {why}", signal.node_id)))
+        .collect())
+}
+
+/// What a person's `weft activate` does for project `id` when every trigger
+/// it names is on already: the listener is told of the ones it is not
+/// listening for, which nothing else does once the loop's own tries are
+/// spent. Answers why, for each it still is not told of.
+pub(crate) async fn tell_the_listener_of(state: &DispatcherState, id: uuid::Uuid) -> anyhow::Result<Vec<String>> {
+    let still = tell_again(&state.pg_pool, &ListenerOf(state), Some(id)).await?;
+    if still.is_empty() {
+        weft_task_store::unanswered::answered(&state.pg_pool, weft_task_store::unanswered::Callee::LetGo(id)).await?;
+    }
+    Ok(still)
+}
+
 /// How many times a door window's close is asked again when a wake moved
 /// one of its rows in between; running out means its wakes never stop
 /// claiming.
@@ -172,16 +218,14 @@ const CLOSE_ROUNDS: usize = 5;
 /// the same, and fails this pass, naming it; the others close.
 /// A signal the listener kept is marked on its own row
 /// (`crate::listener::note_let_go`) and the listener is told again at each
-/// pass until it lets go (or its trigger takes work again); while any is
-/// marked, its project's `weft status` names it (`Callee::LetGo`). Answers the
-/// projects whose windows ended.
-pub async fn close_door_windows_over(pool: &weft_task_store::db::Pool, listener: &dyn DoorWindowListener) -> anyhow::Result<Vec<uuid::Uuid>> {
+/// pass until it lets go, the next ones booked a few times
+/// ([`DoorsClosed::tell_again_in`]). So is one it did not bring up again once its
+/// trigger took work again (`crate::task_kinds::resync::listen_behind_reopened`),
+/// until it does. While any is marked, its project's `weft status` names it
+/// (`Callee::LetGo`).
+pub async fn close_door_windows_over(pool: &weft_task_store::db::Pool, listener: &dyn DoorWindowListener) -> anyhow::Result<DoorsClosed> {
     use crate::activation_store::WindowsClosed;
-    let again = crate::store::postgres::signals_kept_after_let_go(pool).await?;
-    if !again.is_empty() {
-        let kept = listener.let_go(&again).await?;
-        crate::listener::note_let_go(pool, &again, &kept).await?;
-    }
+    tell_again(pool, listener, None).await?;
     let mut by_project: std::collections::BTreeMap<uuid::Uuid, Vec<weft_core::activation::ActivationKey>> = Default::default();
     for (project_id, key) in crate::activation_store::door_windows_over(pool).await? {
         by_project.entry(project_id).or_default().push(key);
@@ -235,19 +279,17 @@ pub async fn close_door_windows_over(pool: &weft_task_store::db::Pool, listener:
     for (project, node, why) in kept {
         by_project.entry(project).or_default().push(format!("node {node}: {why}"));
     }
-    let failing: Vec<uuid::Uuid> = by_project.keys().copied().collect();
-    weft_task_store::unanswered::still_failing(pool, weft_task_store::unanswered::PerProject::LetGo, &failing).await?;
-    for (project, named) in by_project {
+    for (project, named) in &by_project {
         tracing::error!(
             target: "weft_dispatcher::reaper",
             %project, signals = ?named,
-            "the listener kept serving signals whose door closed; their activations take no work, so what they pick up \
-             is refused"
+            "the listener kept serving signals whose door closed (their activations take no work, so what they pick up \
+             is refused), or did not bring up ones whose door is open again"
         );
-        weft_task_store::unanswered::failed(pool, weft_task_store::unanswered::Callee::LetGo(project), None, &named.join("; ")).await?.log();
     }
+    let tell_again_in = crate::lapses::write_down(pool, weft_task_store::unanswered::PerProject::LetGo, by_project).await?;
     anyhow::ensure!(not_closed.is_empty(), "door windows that ended could not close: {}", not_closed.join("; "));
-    Ok(ended_in)
+    Ok(DoorsClosed { ended_in, tell_again_in })
 }
 
 /// What the door-windows loop does, in a person's words.

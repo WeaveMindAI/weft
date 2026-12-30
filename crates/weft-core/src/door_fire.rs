@@ -27,6 +27,11 @@ pub struct DoorFire {
     /// an event nobody called.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<String>,
+    /// The instance whose run sent it, for an event a program sends its
+    /// own triggers: it stays on the event while it waits in its trigger's
+    /// queue, so wiping that instance finds it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_instance: Option<crate::instance::InstanceId>,
     /// The holder a held connection's event was picked up under: taken
     /// only while the signal is still held under that name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,6 +325,7 @@ mod wire_tests {
             fire_id: uuid::Uuid::from_u128(1),
             payload: serde_json::json!({ "x": 1 }),
             caller: Some("ip:10.0.0.1".into()),
+            sender_instance: Some(crate::instance::InstanceId::new("ada").unwrap()),
             held_by: None,
             attempts: 2,
             released: true,

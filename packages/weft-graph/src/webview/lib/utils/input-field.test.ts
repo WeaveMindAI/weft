@@ -218,7 +218,7 @@ describe('hasUnpickedAccess', () => {
 
 	it('unlocks once the install holds a pick for the marked field', () => {
 		const literals = { connection: { __weft_install_picked__: {} } };
-		const picked = (_: string, literal: unknown) =>
+		const picked = (_: PortDefinition, literal: unknown) =>
 			literal && typeof literal === 'object' && '__weft_install_picked__' in literal ? { id: 'g-1', identity: 'Quentin' } : literal;
 		expect(hasUnpickedAccess([access()], literals, none, picked)).toBe(false);
 		expect(hasUnpickedAccess([access()], literals, none, () => undefined)).toBe(true);

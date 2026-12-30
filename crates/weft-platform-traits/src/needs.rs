@@ -45,6 +45,11 @@ pub mod fake {
         pub fn lacks(&self, name: &str) {
             self.unmet.lock().insert(name.to_string());
         }
+
+        /// The need called `name` is met again.
+        pub fn has(&self, name: &str) {
+            self.unmet.lock().remove(name);
+        }
     }
 
     #[async_trait]

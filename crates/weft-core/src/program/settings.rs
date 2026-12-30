@@ -43,8 +43,11 @@ pub enum SettingsCall {
     /// Replace the project's worker levers (an unset one follows the
     /// install).
     WorkersPut { levers: WorkerOverrides },
-    /// Every pick the install keeps for the project.
-    PicksList,
+    /// Every pick the install keeps for the project, each node's own and
+    /// the project's per service. A worker of an older weft asks under
+    /// `picks_list` for the nodes' alone; that call no longer reads, so it
+    /// is refused naming `weft resync`.
+    InstallPicksList,
     /// Pick and forget, all or none.
     PicksChange { request: ChangePicks },
     /// Carry a place's picks and every instance's values to another place.
@@ -82,7 +85,7 @@ impl SettingsCall {
             SettingsCall::FrontendTokenDrop { .. } => "weft.frontends.token_drop",
             SettingsCall::WorkersGet => "weft.workers.get",
             SettingsCall::WorkersPut { .. } => "weft.workers.put",
-            SettingsCall::PicksList => "weft.picks.list",
+            SettingsCall::InstallPicksList => "weft.picks.list",
             SettingsCall::PicksChange { .. } => "weft.picks.change",
             SettingsCall::PicksMove { .. } => "weft.picks.move",
             SettingsCall::SignalTokensList => "weft.signal_tokens.list",
@@ -133,10 +136,13 @@ mod tests {
         let levers = WorkerOverrides { min_instances: Some(1), cpu: Some("2".into()), ..Default::default() };
         let wire = round_trip(SettingsCall::WorkersPut { levers });
         assert_eq!(wire["levers"], serde_json::json!({ "min_instances": 1, "cpu": "2" }), "levers keep their weft.toml spelling");
-        round_trip(SettingsCall::PicksList);
+        assert_eq!(round_trip(SettingsCall::InstallPicksList)["call"], "install_picks_list");
+        assert!(serde_json::from_value::<SettingsCall>(serde_json::json!({ "call": "picks_list" })).is_err(), "an older worker's list");
         let change = ChangePicks {
             set: vec![crate::picks::PickInput { node: "llm".into(), field: "key".into(), connection: token, service: "openai".into() }],
             clear: vec![crate::run_spec::InstanceFieldRef { node: "db".into(), field: "url".into() }],
+            set_services: vec![crate::picks::ServicePickInput { service: "slack".into(), connection: token }],
+            clear_services: vec!["github".into()],
         };
         assert_eq!(round_trip(SettingsCall::PicksChange { request: change })["call"], "picks_change");
         round_trip(SettingsCall::PicksMove { request: MovePicks { from: "a".into(), to: "b".into() } });

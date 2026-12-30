@@ -19,12 +19,12 @@ pub fn tests() -> Vec<NodeTest> {
 async fn lists_every_instance(rig: FakeRig) -> WeftResult<()> {
     let instances = json!([
         {
-            "instance": "ada", "values": 2, "connections": 1, "tokens": 1,
+            "instance": "ada", "values": 2, "connections": 1, "tokens": 1, "datedEvents": 1,
             "copies": [{ "node": "bot.bridge", "instance": "ada", "status": "running" }],
             "triggers": [{ "trigger": "bot.inbox", "mode": "active" }]
         },
         {
-            "instance": "bob", "values": 0, "connections": 0, "tokens": 0,
+            "instance": "bob", "values": 0, "connections": 0, "tokens": 0, "datedEvents": 0,
             "copies": [],
             "triggers": [{
                 "trigger": "bot.inbox", "mode": "active",

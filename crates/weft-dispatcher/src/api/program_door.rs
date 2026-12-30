@@ -25,7 +25,7 @@ use axum::Json;
 
 use weft_core::access::wire::{CompletedConnect, DoorsRequest, DoorsStatus, SharedDoorPick};
 use weft_core::instance_door::{FilledField, ProgramConnectDirect, ProgramConnected, ValuesChanged};
-use weft_core::picks::{PickInput, Picks};
+use weft_core::picks::{ChangePicks, InstallPicks, PickInput};
 use weft_core::project::{NodeDefinition, ProjectDefinition};
 
 use super::instance_door::{asked_recipe, field_entry, store_direct, token_program, ConnectionOwner};
@@ -68,17 +68,19 @@ pub async fn connections(State(state): State<DispatcherState>, headers: HeaderMa
 }
 
 /// The connection fields of `program` picked on the install, as the door
-/// lists them: `value` is the picked connection's handle (`{id,
-/// identity}`, never a secret), `needed` whether a run is refused without
-/// one (the field's widget says whether it may stay empty).
-fn program_fields(program: &ProjectDefinition, picks: &Picks) -> Vec<FilledField> {
+/// lists them: `value` is the handle (`{id, identity}`, never a secret) of
+/// the connection picked for that field itself, `needed` whether a run is
+/// refused without one (it may not stay empty, and the project has no
+/// connection to its service either).
+fn program_fields(program: &ProjectDefinition, picks: &InstallPicks) -> Vec<FilledField> {
     let mut out = Vec::new();
     for (place, node) in weft_core::picks::picked_places(program) {
         for field in weft_core::picks::picked_fields(node) {
             let Some(input) = node.inputs.iter().find(|i| i.name == field) else { continue };
             out.push(FilledField {
-                needed: !weft_core::picks::may_stay_unpicked(node, field),
-                value: picks.get(&place).and_then(|fields| fields.get(field)).cloned(),
+                needed: !weft_core::picks::may_stay_unpicked(node, field)
+                    && weft_core::picks::service_of(node, field).is_none_or(|service| !picks.services.contains_key(service)),
+                value: picks.own(&place, field).cloned(),
                 ..field_entry(&place, node, input)
             });
         }
@@ -152,7 +154,8 @@ pub async fn connect_direct(
     )
     .await?;
     let pick = PickInput { node: place, field, connection: grant.id, service };
-    let changed = crate::install_picks::change_forgetting(&state, caller.project, &[pick], &[], Some(grant.id)).await?;
+    let request = ChangePicks { set: vec![pick], ..Default::default() };
+    let changed = crate::install_picks::change_forgetting(&state, caller.project, &request, Some(grant.id)).await?;
     Ok(Json(ProgramConnected { grant, changed }))
 }
 
@@ -206,7 +209,8 @@ pub async fn clear(
     let caller = program_caller(&state, &headers).await?;
     let program = token_program(&state, caller.project).await?;
     picked_field(&program, &place, &field)?;
-    crate::install_picks::change_forgetting(&state, caller.project, &[], &[(place, field)], None).await.map(Json)
+    let request = ChangePicks { clear: vec![weft_core::run_spec::InstanceFieldRef { node: place, field }], ..Default::default() };
+    crate::install_picks::change_forgetting(&state, caller.project, &request, None).await.map(Json)
 }
 
 #[cfg(test)]
@@ -262,9 +266,12 @@ mod tests {
         assert_eq!(field.spec.as_ref().map(|s| s.service.as_str()), Some("vapi"));
         assert_eq!(field.fallback, None);
 
-        let mut picks = weft_core::picks::Picks::new();
+        let mut picks = weft_core::picks::InstallPicks::default();
         let handle = serde_json::json!({ "id": uuid::Uuid::from_u128(4), "identity": "acme" });
-        picks.entry("vapi".into()).or_default().insert("account".into(), handle.clone());
+        picks.services.insert("vapi".into(), handle.clone());
+        let covered = &program_fields(&program(false), &picks)[0];
+        assert!(!covered.needed && covered.value.is_none(), "the project's connection serves it, and nothing is picked there: {covered:?}");
+        picks.nodes.entry("vapi".into()).or_default().insert("account".into(), handle.clone());
         let picked = program_fields(&program(true), &picks);
         assert_eq!(picked[0].value.as_ref(), Some(&handle));
         assert!(!picked[0].needed, "a field that may stay empty is not needed");

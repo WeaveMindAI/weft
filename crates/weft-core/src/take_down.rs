@@ -91,7 +91,7 @@ crate::wire_enum! {
     }
 }
 
-/// The three words parse from a flag the way they read on the wire, and
+/// An answer parses from a flag the way it reads on the wire, and
 /// a word nobody spells is refused naming the ones that exist.
 macro_rules! parse_flag {
     ($($name:ident: $what:literal),+ $(,)?) => {$(
@@ -104,6 +104,8 @@ macro_rules! parse_flag {
         }
     )+};
 }
+
+pub(crate) use parse_flag;
 
 parse_flag!(Door: "door", Held: "held answer", Running: "running answer", ReleaseHeld: "held answer");
 

@@ -286,6 +286,71 @@ pub struct ActivateResponse {
     /// not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken: Vec<crate::project::Broken>,
+    /// The triggers the program no longer has that still hold work: it is
+    /// kept, and a person decides what becomes of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone_holding: Vec<GoneHolding>,
+    /// The triggers the program no longer has that are still on, by owner:
+    /// an activate leaves them firing the program they were turned on with,
+    /// until a resync or a deactivate takes them down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone_on: Vec<OwnerTriggers>,
+}
+
+/// A trigger the program no longer has, and the work it still holds. That
+/// work can only go through the trigger it came in on, so it is kept until
+/// the trigger is back in the program or a person drops it
+/// (`weft deactivate --trigger .. --held drop`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoneHolding {
+    pub trigger: String,
+    pub owner: Owner,
+    pub held: crate::projects::HeldWork,
+    /// The dated events the program sent it that wait for their date: once
+    /// it is down for good, each is dropped as its date comes.
+    #[serde(default, skip_serializing_if = "crate::activation::none_wait")]
+    pub dated: u64,
+}
+
+fn none_wait(dated: &u64) -> bool {
+    *dated == 0
+}
+
+impl GoneHolding {
+    /// Trigger `key`, with what it holds. `None` when that is nothing.
+    pub fn of(key: &ActivationKey, held: crate::projects::HeldWork, dated: u64) -> Option<Self> {
+        (!held.is_empty() || dated > 0).then(|| Self { trigger: key.trigger.clone(), owner: key.owner.clone(), held, dated })
+    }
+
+    /// What it holds, as a person reads it.
+    fn describe(&self) -> String {
+        let dated = match self.dated {
+            0 => return self.held.describe(),
+            1 => "1 dated event".to_string(),
+            n => format!("{n} dated events"),
+        };
+        match self.held.is_empty() {
+            true => dated,
+            false => format!("{} and {dated}", self.held.describe()),
+        }
+    }
+
+    /// Each with what it holds, as a person reads them: `'old' (2 arrivals);
+    /// 'inbox' of instance 'ada' (1 paused run)`.
+    pub fn list_words(gone: &[GoneHolding]) -> String {
+        gone.iter()
+            .map(|g| format!("{} ({})", ActivationKey::new(g.trigger.clone(), g.owner.clone()), g.describe()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// The commands that drop what they hold, one per owner, without the
+    /// `weft` in front (a caller may name an install there).
+    pub fn drop_commands(gone: &[GoneHolding]) -> Vec<String> {
+        let keys: Vec<ActivationKey> = gone.iter().map(|g| ActivationKey::new(g.trigger.clone(), g.owner.clone())).collect();
+        by_owner(&keys).iter().map(|owned| format!("deactivate{} --held drop", owned.flags())).collect()
+    }
 }
 
 /// What `POST /projects/{id}/activations` answers: the task that carries the
@@ -334,6 +399,14 @@ impl OwnerTriggers {
             Owner::Shared => names,
             Owner::Instance(instance) => format!("{names} of instance '{instance}'"),
         }
+    }
+
+    /// The flags that name them on a command, each after a space:
+    /// ` --trigger door --instance ada`.
+    pub fn flags(&self) -> String {
+        let triggers: String = self.triggers.iter().map(|trigger| format!(" --trigger {trigger}")).collect();
+        let instance = self.owner.instance().map(|id| format!(" --instance {id}")).unwrap_or_default();
+        format!("{triggers}{instance}")
     }
 
     /// Several owners' triggers as a person reads them: each owner's

@@ -139,6 +139,21 @@ impl PerProject {
             PerProject::LetGo => "let-go:",
         }
     }
+
+    pub fn callee(self, project: uuid::Uuid) -> Callee<'static> {
+        match self {
+            PerProject::Repairs => Callee::Repairs(project),
+            PerProject::LetGo => Callee::LetGo(project),
+        }
+    }
+
+    /// Its failure, as read back.
+    pub fn failed(self) -> Failed {
+        match self {
+            PerProject::Repairs => Failed::Repairs,
+            PerProject::LetGo => Failed::LetGo,
+        }
+    }
 }
 
 // SYNC: the 'workers:' prefix <-> Callee::key, Failed::of_key
@@ -272,7 +287,9 @@ impl Failed {
             Failed::Commands => "weft's supervisor gave up infra commands of this project it could never finish".to_string(),
             Failed::Repairs => "weft could not repair work of this project whose holder went away".to_string(),
             Failed::LetGo => {
-                "the listener still serves triggers of this project whose door stopped taking work, and what they pick up is refused".to_string()
+                "the listener could not be told that triggers of this project stopped or started taking work again: one that stopped may \
+                 still pick up events, which are refused, and one that started may hear nothing"
+                    .to_string()
             }
             Failed::GoneCopies => {
                 "weft's supervisor could not delete what the infra host still holds of removed projects (their disks included)".to_string()
@@ -307,7 +324,10 @@ impl Failed {
             Failed::Repairs => {
                 "it tries again twice within half a minute, then whenever it next looks at lapsed work; the error says what fixes it by hand"
             }
-            Failed::LetGo => "weft tells the listener to let go of them again at the next change of a trigger",
+            Failed::LetGo => {
+                "weft tells the listener again twice within half a minute, then whenever a trigger is switched on or off; `weft activate` in \
+                 the project tells it now"
+            }
             Failed::GoneCopies => {
                 "the error says whether it tries again by itself; after that, every pass of the supervisor tries again, and \
                  `weft infra look` in any project starts one"

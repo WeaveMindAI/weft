@@ -133,7 +133,7 @@ pub fn task(tenant: &str, project_id: uuid::Uuid, payload: &ActivatePayload) -> 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ended {
-    Activated(ActivateResponse),
+    Activated(Box<ActivateResponse>),
     Refused(ClaimRefused),
     Failed { status: u16, error: String },
     Database(String),
@@ -142,7 +142,7 @@ pub enum Ended {
 impl From<Result<ActivateResponse, ActivateError>> for Ended {
     fn from(ended: Result<ActivateResponse, ActivateError>) -> Self {
         match ended {
-            Ok(answer) => Ended::Activated(answer),
+            Ok(answer) => Ended::Activated(Box::new(answer)),
             Err(ActivateError::Refused(refused)) => Ended::Refused(refused),
             Err(ActivateError::Failed(status, error)) => Ended::Failed { status: status.as_u16(), error },
             Err(ActivateError::Database(error)) => Ended::Database(error),
@@ -153,7 +153,7 @@ impl From<Result<ActivateResponse, ActivateError>> for Ended {
 impl From<Ended> for Result<ActivateResponse, ActivateError> {
     fn from(ended: Ended) -> Self {
         match ended {
-            Ended::Activated(answer) => Ok(answer),
+            Ended::Activated(answer) => Ok(*answer),
             Ended::Refused(refused) => Err(ActivateError::Refused(refused)),
             Ended::Failed { status, error } => {
                 Err(ActivateError::Failed(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), error))
@@ -171,7 +171,7 @@ impl TaskExecutor<DispatcherState> for ActivateExecutor {
         let id = task.project_id.ok_or_else(|| anyhow::anyhow!("an activate task names no project"))?;
         let ActivatePayload { request, asker } = serde_json::from_value(task.payload.clone())?;
         let ended = match asker {
-            TaskAsker::Outside => crate::actions::triggers::activate_checked(state, id, request).await,
+            TaskAsker::Outside => crate::actions::triggers::activate_for_a_person(state, id, request).await,
             TaskAsker::InfraBack => crate::api::project::activate_with(state, id, request, ActivateAsker::InfraBack).await.map(|answer| answer.0),
             TaskAsker::Rearm { change } => {
                 let store = change.as_ref().map(|change| crate::activation_store::ValuesStore {
@@ -340,5 +340,216 @@ mod tests {
             let read: ActivatePayload = serde_json::from_value(serde_json::to_value(&payload).unwrap()).unwrap();
             assert_eq!(read, payload);
         }
+    }
+}
+
+// Needs a real Postgres: a module of this name runs under the `db` profile
+// (`.config/nextest.toml`).
+#[cfg(test)]
+mod db_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::activation_store::ProjectStatus;
+    use crate::task_kinds::register_signal::db_tests::{arrives, asked, dispatcher, dispatcher_beside, registered, switched_on, trigger, turning_on, FakeListener, TENANT};
+    use weft_core::instance::Owner;
+    use weft_core::primitive::SignalSurface;
+    use weft_task_store::db::{Client as _, Pool};
+
+    /// Turn `entry` on through its task, which carries on from a setup that
+    /// ended already, and answer what a person following it is told.
+    async fn turn_entry_on(state: &DispatcherState, id: uuid::Uuid) -> Result<ActivateResponse, String> {
+        let pool = &state.pg_pool;
+        let payload = ActivatePayload { request: ActivateRequest::default(), asker: TaskAsker::Outside };
+        let task = weft_task_store::tasks::enqueue(pool, task(TENANT, id, &payload)).await.unwrap();
+        let run_id = turning_on(state, id, "entry", task).await;
+        let setup = [
+            weft_journal::RunEvent::TriggerCaptured { run_id, node_id: "entry".into(), spec: asked(), port_snapshot: serde_json::json!({}), at_unix: 2 },
+            weft_journal::RunEvent::RunCompleted { run_id, at_unix: 3 },
+        ];
+        state.runs.append(run_id, &setup, weft_journal_store::record::Then::Stays).await.unwrap();
+        carried_out(state, id, task).await
+    }
+
+    /// Carry out the `activate` task `task`, and answer what a person
+    /// following it is told.
+    async fn carried_out(state: &DispatcherState, id: uuid::Uuid, task: uuid::Uuid) -> Result<ActivateResponse, String> {
+        let pool = &state.pg_pool;
+        let store = Arc::new(weft_task_store::PostgresTaskStoreClient::new(pool.clone(), state.signals.clone()).unwrap());
+        let picker =
+            weft_task_store::dispatcher_picker_loop(store, state.clone(), crate::app::task_registry(), state.replica.clone(), state.stopping.clone());
+        (picker.drain)().await.unwrap();
+        let outcome = weft_task_store::terminal::wait_for_terminal_in_project(pool, &state.signals, task, id, std::time::Duration::from_secs(60))
+            .await
+            .unwrap()
+            .expect("the project's");
+        if let Some(error) = outcome.error {
+            return Err(error);
+        }
+        followed(outcome.result).map(|answer| serde_json::from_value(answer).unwrap()).map_err(|(_, why)| why)
+    }
+
+    /// How the activation of trigger `name` stands: its status and whether
+    /// its door takes.
+    async fn stands(state: &DispatcherState, id: uuid::Uuid, name: &str) -> (ProjectStatus, bool) {
+        let rows = state.activations.list(id).await.unwrap();
+        let row = rows.into_iter().find(|a| a.key.trigger == name).expect("activated before");
+        (row.lifecycle.status, row.lifecycle.accepting_fires)
+    }
+
+    /// `weft deactivate --trigger door`, with `--held` as `held`.
+    async fn deactivate_door(state: &DispatcherState, id: uuid::Uuid, held: weft_core::take_down::Held) -> weft_core::deactivation::TakeDownReport {
+        use weft_core::take_down::{TakeDown, TakeDownChoice};
+        let choice = TakeDownChoice { held: Some(held), ..Default::default() };
+        let take_down: TakeDown = choice.resolve().unwrap();
+        let scope = weft_core::activation::ActivationScope { triggers: vec!["door".into()], ..Default::default() };
+        let taken = crate::api::project::deactivate_scope(state, id, &scope, &take_down, crate::take_down::TakeDownAsker::Outside).await.unwrap();
+        taken.expect("the project is there").report(take_down)
+    }
+
+    /// A project whose program has `entry`, renamed from `door` with its
+    /// `path` kept, `door` still on and serving the route.
+    async fn renamed(pool: &Pool) -> (DispatcherState, uuid::Uuid) {
+        let route = SignalSurface::PublicEntry { path: "hook".into(), methods: Vec::new() };
+        let state = dispatcher_beside(pool, FakeListener::on(route)).await;
+        let id = uuid::Uuid::new_v4();
+        registered(&state, id, vec![trigger("entry", &[])]).await;
+        switched_on(&state, id, "door", "door-tok", Some("hook")).await;
+        (state, id)
+    }
+
+    /// The triggers serving a route of project `id`.
+    async fn serving(pool: &Pool, id: uuid::Uuid) -> Vec<String> {
+        pool.scalars("SELECT node_id FROM signal WHERE project_id = $1 AND mount_path IS NOT NULL ORDER BY node_id", &[&id]).await.unwrap()
+    }
+
+    /// Renaming a trigger with its `path` kept: turning the new one on is
+    /// refused before anything is armed while the old one holds the route,
+    /// which stays on and serving. The refusal names it and the command that
+    /// frees the route, `--held drop` only when it holds work; that command
+    /// takes the old one down with its row, and the new one then turns on.
+    #[weft_db_macros::test]
+    async fn a_renamed_triggers_route_is_freed_by_the_command_the_refusal_names(pool: Pool) {
+        use weft_core::take_down::Held;
+        let (state, id) = renamed(&pool).await;
+
+        arrives(&pool, "door-tok").await;
+        let refused = turn_entry_on(&state, id).await.unwrap_err();
+        assert!(refused.contains("held by trigger 'door', which the program no longer has"), "{refused}");
+        assert!(refused.contains("'door' (1 arrival)") && refused.contains("`weft deactivate --trigger door --held drop`"), "{refused}");
+        assert_eq!(serving(&pool, id).await, ["door"], "nothing was armed");
+        assert_eq!(stands(&state, id, "door").await, (ProjectStatus::Active, true), "still on, and still served");
+        let left: i64 = pool.scalar("SELECT COUNT(*) FROM parked_fire WHERE token = 'door-tok'", &[]).await.unwrap();
+        assert_eq!(left, 1, "its work is kept");
+
+        pool.execute("DELETE FROM parked_fire WHERE token = 'door-tok'", &[]).await.unwrap();
+        let refused = turn_entry_on(&state, id).await.unwrap_err();
+        assert!(refused.contains("`weft deactivate --trigger door`") && !refused.contains("--held drop"), "{refused}");
+        assert_eq!(serving(&pool, id).await, ["door"]);
+
+        let door = [weft_core::activation::OwnerTriggers { owner: Owner::Shared, triggers: vec!["door".into()] }];
+        assert_eq!(deactivate_door(&state, id, Held::Keep).await.gone, door);
+        assert_eq!(stands(&state, id, "door").await, (ProjectStatus::Inactive, false), "its row and its activation agree");
+        assert!(serving(&pool, id).await.is_empty(), "the route is free");
+        let answer = turn_entry_on(&state, id).await.unwrap();
+        assert_eq!(answer.turned_on.iter().flat_map(|owned| &owned.triggers).collect::<Vec<_>>(), ["entry"]);
+        assert_eq!(serving(&pool, id).await, ["entry"]);
+    }
+
+    /// A deactivate that keeps what is held leaves the row of a removed
+    /// trigger that holds work, and the one that drops it frees the route.
+    #[weft_db_macros::test]
+    async fn a_removed_trigger_that_holds_work_keeps_its_row_until_it_is_dropped(pool: Pool) {
+        use weft_core::take_down::Held;
+        let (state, id) = renamed(&pool).await;
+        arrives(&pool, "door-tok").await;
+        assert!(deactivate_door(&state, id, Held::Keep).await.gone.is_empty());
+        assert_eq!(serving(&pool, id).await, ["door"], "its work goes through that row alone");
+        assert_eq!(deactivate_door(&state, id, Held::Drop).await.gone.len(), 1);
+        assert!(serving(&pool, id).await.is_empty());
+    }
+
+    /// A removed trigger already down whose row still stands, as an earlier
+    /// weft left it: the activation names the command that frees the route,
+    /// and it does; so does a resync.
+    #[weft_db_macros::test]
+    async fn a_leftover_row_of_a_removed_trigger_never_blocks_for_good(pool: Pool) {
+        let (state, id) = renamed(&pool).await;
+        let left_over = || async {
+            pool.execute(
+                "UPDATE trigger_activation SET status = 'inactive', accepting_fires = FALSE WHERE project_id = $1 AND trigger = 'door'",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        };
+        left_over().await;
+        let refused = turn_entry_on(&state, id).await.unwrap_err();
+        assert!(refused.contains("`weft deactivate --trigger door`"), "{refused}");
+        assert_eq!(deactivate_door(&state, id, weft_core::take_down::Held::Keep).await.gone.len(), 1);
+        assert!(serving(&pool, id).await.is_empty());
+
+        switched_on(&state, id, "door", "door-tok", Some("hook")).await;
+        left_over().await;
+        let actor = crate::actions::Actor::operator(crate::tenant::TenantId(TENANT.into()));
+        let check = weft_core::deactivation::ResyncRequest { check: true, ..Default::default() };
+        let answer = crate::actions::triggers::resync(&state, &actor, id, &check).await.unwrap();
+        let weft_core::deactivation::ResyncAnswer::Checked(checked) = answer else { panic!("only asked to check") };
+        assert_eq!(checked.removed.iter().flat_map(|owned| &owned.triggers).collect::<Vec<_>>(), ["door"], "a resync takes it down");
+    }
+
+    /// `weft activate` with every trigger on: the listener is told of the
+    /// ones it is not listening for, the command `weft status` names. One
+    /// that still does not answer fails it; once it does, nothing is left to
+    /// tell and `weft status` stops saying so.
+    #[weft_db_macros::test]
+    async fn an_activate_tells_the_listener_of_a_trigger_on_it_never_heard_of(pool: Pool) {
+        use std::sync::atomic::Ordering;
+        use weft_task_store::unanswered::{failed, failing_for, Callee, Failed};
+        let listener = FakeListener::on(SignalSurface::Internal);
+        let state = dispatcher_beside(&pool, listener.clone()).await;
+        let id = uuid::Uuid::new_v4();
+        registered(&state, id, vec![trigger("entry", &[])]).await;
+        switched_on(&state, id, "entry", "entry-tok", None).await;
+        pool.execute("UPDATE signal SET let_go_failed = 'it was down'", &[]).await.unwrap();
+        failed(&pool, Callee::LetGo(id), None, "it was down").await.unwrap().log();
+        let activate = || async {
+            let payload = ActivatePayload { request: ActivateRequest::default(), asker: TaskAsker::Outside };
+            let task = weft_task_store::tasks::enqueue(&pool, task(TENANT, id, &payload)).await.unwrap();
+            carried_out(&state, id, task).await
+        };
+        let named = || async { failing_for(&pool, id).await.unwrap().iter().any(|failing| failing.what == Failed::LetGo) };
+        let deaf = || async { pool.scalar::<Option<String>>("SELECT let_go_failed FROM signal", &[]).await.unwrap().is_some() };
+
+        listener.down.store(true, Ordering::SeqCst);
+        let refused = activate().await.unwrap_err();
+        assert!(refused.contains("may not be listening: 'entry': "), "{refused}");
+        assert!(deaf().await && named().await);
+
+        listener.down.store(false, Ordering::SeqCst);
+        let before = listener.looks();
+        assert!(activate().await.unwrap().turned_on.is_empty(), "it was on already");
+        assert_eq!(listener.looks(), before + 1);
+        assert!(!deaf().await && !named().await);
+    }
+
+    /// An activation keeps what a trigger the program no longer has still
+    /// holds, and names it in its answer.
+    #[weft_db_macros::test]
+    async fn an_activation_keeps_and_names_what_a_removed_trigger_holds(pool: Pool) {
+        let state = dispatcher(&pool).await;
+        let id = uuid::Uuid::new_v4();
+        registered(&state, id, vec![trigger("entry", &[])]).await;
+        switched_on(&state, id, "old", "old-tok", None).await;
+        arrives(&pool, "old-tok").await;
+
+        let answer = turn_entry_on(&state, id).await.unwrap();
+        assert_eq!(answer.turned_on.iter().flat_map(|owned| &owned.triggers).collect::<Vec<_>>(), ["entry"]);
+        assert_eq!(answer.gone_on, [weft_core::activation::OwnerTriggers { owner: Owner::Shared, triggers: vec!["old".into()] }]);
+        let held = weft_core::projects::HeldWork { arrivals: 1, paused: 0 };
+        assert_eq!(answer.gone_holding, [weft_core::activation::GoneHolding { trigger: "old".into(), owner: Owner::Shared, held, dated: 0 }]);
+        assert!(state.registrations.signal_get("old-tok").await.unwrap().is_some());
+        let left: i64 = pool.scalar("SELECT COUNT(*) FROM parked_fire WHERE token = 'old-tok'", &[]).await.unwrap();
+        assert_eq!(left, 1, "the work is still there");
     }
 }

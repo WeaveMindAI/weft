@@ -174,13 +174,20 @@ pub async fn forget_copies(pool: &Pool, project_id: uuid::Uuid, instance: Option
 /// project `project_id` that are still down with it: the lift has nothing
 /// to bring back for them (the program no longer has them).
 pub async fn forget_marks(pool: &Pool, project_id: uuid::Uuid, instance: Option<&InstanceId>, triggers: &[String]) -> anyhow::Result<()> {
-    pool.execute(
+    let mut conn = pool.get().await?;
+    let tx = conn.transaction().await?;
+    tx.execute(
         "UPDATE trigger_activation SET went_down_with = NULL \
          WHERE project_id = $1 AND trigger = ANY($2) AND instance_id IS NOT DISTINCT FROM $3 \
            AND went_down_with = 'maintenance' AND status = 'inactive'",
         &[&project_id, &triggers, &instance.map(InstanceId::as_str)],
     )
     .await?;
+    let owner = Owner::from_instance(instance.cloned());
+    let keys: Vec<ActivationKey> = triggers.iter().map(|trigger| ActivationKey::new(trigger.clone(), owner.clone())).collect();
+    crate::sent_events::look_again_in(&tx, project_id, Some(&keys)).await?;
+    tx.commit().await?;
+    weft_task_store::announce::committed(pool);
     Ok(())
 }
 
@@ -438,7 +445,7 @@ pub async fn follow(
 /// `--running cancel`, every run still going. What cannot be taken down
 /// (a trigger being switched on, a copy being started, a build in flight)
 /// is said with the way through, and the rest still goes down.
-async fn take_project_down(state: &DispatcherState, id: uuid::Uuid, name: String, take_down: &TakeDown) -> ProjectWentDown {
+pub(crate) async fn take_project_down(state: &DispatcherState, id: uuid::Uuid, name: String, take_down: &TakeDown) -> ProjectWentDown {
     let mut went = ProjectWentDown { id, name, triggers: Vec::new(), copies: Vec::new(), runs_cancelled: 0, refused: Vec::new() };
     let again = "then run `weft maintenance on` again";
     if let Err(e) = fence(state, id).await {
@@ -451,9 +458,13 @@ async fn take_project_down(state: &DispatcherState, id: uuid::Uuid, name: String
             for busy in activations.iter().filter(|a| a.lifecycle.status == ProjectStatus::Activating) {
                 went.refused.push(format!("trigger {} is being switched on; wait for it or cancel it (`weft cancel-activate`), {again}", busy.key));
             }
-            let on: Vec<ActivationKey> =
-                activations.iter().filter(|a| a.lifecycle.status == ProjectStatus::Active).map(|a| a.key.clone()).collect();
+        }
+        Err(e) => went.refused.push(format!("could not read its triggers: {e:#}; {again}")),
+    }
+    match state.activations.list_on(id).await {
+        Ok(on) => {
             if !on.is_empty() {
+                let on: Vec<ActivationKey> = on.into_iter().map(|a| a.key).collect();
                 match crate::api::project::take_down_triggers(state, id, on, take_down, DownCause::Maintenance, crate::take_down::TakeDownAsker::Outside).await {
                     Ok(taken) => went.triggers = weft_core::activation::by_owner(&taken.keys),
                     Err((_, why)) => went.refused.push(format!("its triggers: {why}; {again}")),

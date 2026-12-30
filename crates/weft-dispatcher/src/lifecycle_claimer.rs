@@ -500,8 +500,8 @@ async fn run_deactivate(
         return Ok(RunOutcome::Cancelled(format!("project {project_id} no longer exists")));
     };
     let cuts = state.trigger_cuts(project_id, &registered).await?;
-    let activations = state.activations.list(project_id).await?;
-    let targets = health_take_down_targets(&cuts, &activations, &take_down.broken);
+    let on = state.activations.list_on(project_id).await?;
+    let targets = health_take_down_targets(&cuts, &on, &take_down.broken);
     if targets.is_empty() {
         // Nothing listening is reached: nothing to take down.
         return Ok(RunOutcome::Succeeded);
@@ -530,18 +530,18 @@ async fn run_deactivate(
     Ok(RunOutcome::Succeeded)
 }
 
-/// The live activations a health take-down reaches: those whose
+/// Of the activations `on`, the ones a health take-down reaches: those whose
 /// trigger's cut contains one of the `broken` copies (the same triggers an
 /// infra verb on that copy takes down), and nothing whose cut has only
 /// healthy infra.
 fn health_take_down_targets(
     cuts: &weft_core::run_spec::TriggerCuts,
-    activations: &[crate::activation_store::Activation],
+    on: &[crate::activation_store::Activation],
     broken: &[weft_broker_client::protocol::InfraCopy],
 ) -> Vec<weft_core::activation::ActivationKey> {
     let mut keys: Vec<weft_core::activation::ActivationKey> = broken
         .iter()
-        .flat_map(|copy| crate::infra_reach::live_triggers_reached(&copy_reach(copy), activations, cuts))
+        .flat_map(|copy| crate::infra_reach::live_triggers_reached(&copy_reach(copy), on, cuts))
         .collect();
     keys.sort();
     keys.dedup();
@@ -579,13 +579,16 @@ async fn run_reactivate(
         .map(|row| weft_broker_client::protocol::InfraCopy { node_id: row.node_id.clone(), instance: row.instance.clone() })
         .collect();
     let declared = weft_core::project::DeclaredInfra::of(project);
-    let targets = health_restore_targets(
+    let mut targets = health_restore_targets(
         &cuts,
         |place| declared.per_instance(place) == Some(true),
         &state.activations.list(project_id).await?,
         &restore.still_broken,
         |copy| up.contains(copy),
     );
+    // One the program no longer has cannot come back, and must not hold back
+    // the ones that can.
+    targets.retain(|key| crate::api::project::still_has(project, key));
     // Owner by owner (one activation per owner, since a setup run is
     // one owner's).
     let mut down: std::collections::BTreeMap<weft_core::instance::Owner, Vec<String>> = Default::default();
@@ -686,22 +689,21 @@ mod tests {
         Owner::Instance(InstanceId::new("ada").unwrap())
     }
 
-    /// An instance's broken copy takes down only that instance's live
-    /// triggers whose cut contains the node: never a trigger whose cut has
-    /// no infra (the program's shared `mint`), never another instance's,
-    /// never one already down. A broken shared copy takes down every
-    /// owner's triggers whose cut contains it.
+    /// Of the triggers that are on, an instance's broken copy takes down
+    /// only that instance's whose cut contains the node: never a trigger
+    /// whose cut has no infra (the program's shared `mint`), never another
+    /// instance's. A broken shared copy takes down every owner's triggers
+    /// whose cut contains it.
     #[test]
     fn a_health_take_down_reaches_only_the_triggers_whose_cut_contains_the_broken_copy() {
-        use crate::activation_store::ProjectStatus::{Active, Inactive};
+        use crate::activation_store::ProjectStatus::Active;
         let bob = Owner::Instance(InstanceId::new("bob").unwrap());
         let activations = vec![
             activation("mint", Owner::Shared, Active, &[]),
             activation("up", ada(), Active, &["svc"]),
-            activation("up", bob.clone(), Active, &["svc"]),
+            activation("up", bob, Active, &["svc"]),
             activation("look", ada(), Active, &["db"]),
             activation("look", Owner::Shared, Active, &["db"]),
-            activation("look", bob.clone(), Inactive, &["db"]),
         ];
         let ada_svc = InfraCopy { node_id: "svc".into(), instance: Some(InstanceId::new("ada").unwrap()) };
         assert_eq!(health_take_down_targets(&Default::default(), &activations, &[ada_svc]), vec![ActivationKey::new("up", ada())]);
@@ -796,7 +798,7 @@ mod tests {
     /// The health take-down of a broken copy reaches exactly the triggers
     /// `weft infra stop` of that copy reaches (the same per-trigger
     /// dependency list, `crate::infra_reach::activations_reached`), of
-    /// those the ones that are on: `door`, which reaches `svc` only two
+    /// the ones both are handed, which are on: `door`, which reaches `svc` only two
     /// nodes down its flow, and never `tick`, which reaches no infra. An
     /// instance's broken copy reaches only that instance's `door`; the
     /// shared copy, every owner's.
@@ -811,7 +813,6 @@ mod tests {
             set_up(&project, "door", Owner::Shared, ActivationLifecycle::active()),
             set_up(&project, "door", ada(), ActivationLifecycle::active()),
             set_up(&project, "door", bob.clone(), ActivationLifecycle::active()),
-            set_up(&project, "door", Owner::Instance(InstanceId::new("carl").unwrap()), ActivationLifecycle::holding()),
             set_up(&project, "tick", Owner::Shared, ActivationLifecycle::active()),
             set_up(&project, "tick", ada(), ActivationLifecycle::active()),
         ];

@@ -24,7 +24,7 @@ use weft_dispatcher::activation_store::{
 use weft_dispatcher::api::signal::{signals_visible_to, waiting_fires};
 use weft_core::door_fire::{UnclockedWait, WaitsOn};
 use weft_task_wire::parked_fires::{Turn, WaitsFor};
-use weft_dispatcher::parked_drain::{due_tokens, next_look};
+use weft_dispatcher::parked_drain::{due_now, next_look};
 use weft_journal_store::record::{Queued, Then};
 use weft_journal::RunEvent;
 use weft_task_store::parked_fires::{park, ParkAppend, ParkRefusal};
@@ -44,6 +44,17 @@ async fn setup(pool: &Pool) -> (PostgresStore, weft_dispatcher::ProjectStore) {
     let projects: weft_dispatcher::ProjectStore =
         std::sync::Arc::new(weft_dispatcher::PostgresProjectStore::new(pool.clone()));
     (store, projects)
+}
+
+/// Begin the resync `plan`, whatever became of the one before it.
+async fn begin_resync(
+    projects: &weft_dispatcher::ProjectStore,
+    id: Uuid,
+    plan: &weft_dispatcher::task_kinds::resync::ResyncPlan,
+    task: weft_task_wire::tasks::NewTask,
+) -> anyhow::Result<Option<Uuid>> {
+    let over = projects.last_resync(id).await?.and_then(|last| last.driver);
+    projects.try_begin_resyncing(id, over, plan, task).await
 }
 
 /// A minimal, empty-but-valid project definition for `id`.
@@ -681,7 +692,7 @@ async fn the_sweep_closes_a_window_only_with_its_places(pool: Pool) {
     assert_eq!(door_windows_over(&pool).await.unwrap(), vec![(id, feed_key())], "its window stays to close");
 
     let listener = Doors { place: Some(json!({ "fresh": true })), ..Doors::default() };
-    assert_eq!(close_door_windows_over(&pool, &listener).await.unwrap(), vec![id]);
+    assert_eq!(close_door_windows_over(&pool, &listener).await.unwrap().ended_in, vec![id]);
     assert!(door_windows_over(&pool).await.unwrap().is_empty());
     assert_eq!(store.signal_get("feed-entry").await.unwrap().expect("kept").kind_state, json!({ "fresh": true }));
 }
@@ -749,7 +760,7 @@ async fn a_refused_let_go_still_ends_the_window_and_is_written_down(pool: Pool) 
     activations.set_lifecycle_guarded(id, std::slice::from_ref(&key), &window_over, SignalsGoing::Kept, Forget::Nothing, DownCause::Person, None).await.unwrap();
 
     let kept = Doors { keeps: Some("the listener is down"), ..Doors::default() };
-    assert_eq!(close_door_windows_over(&pool, &kept).await.unwrap(), vec![id]);
+    assert_eq!(close_door_windows_over(&pool, &kept).await.unwrap().ended_in, vec![id]);
     assert!(door_windows_over(&pool).await.unwrap().is_empty(), "the window closed whatever the listener answered");
     assert_eq!(next_door_window_end(&pool).await.unwrap(), None, "nothing to look at again");
     let marked = || {
@@ -768,7 +779,7 @@ async fn a_refused_let_go_still_ends_the_window_and_is_written_down(pool: Pool) 
     // it lets go, the mark and the failure go.
     activations.set_lifecycle_guarded(id, std::slice::from_ref(&later), &window_over, SignalsGoing::Kept, Forget::Nothing, DownCause::Person, None).await.unwrap();
     let let_go = Doors::default();
-    assert_eq!(close_door_windows_over(&pool, &let_go).await.unwrap(), vec![id]);
+    assert_eq!(close_door_windows_over(&pool, &let_go).await.unwrap().ended_in, vec![id]);
     assert!(let_go.asked.lock().unwrap().contains(&"tok-feed".to_string()), "the kept signal is let go of again");
     assert_eq!(marked().await, None);
     let left: i64 = pool.scalar("SELECT count(*) FROM unanswered_call", &[]).await.unwrap();
@@ -1894,7 +1905,7 @@ async fn referenced_images_cover_projects_runs_workers_maps_and_unit_refs(
 /// An event waiting for its trigger, its `attempts`-th failure behind it,
 /// due at `not_before`.
 fn parked(attempts: u32, not_before: i64) -> Waiting {
-    Waiting { fire_id: Uuid::new_v4(), payload: json!({ "v": 1 }), caller: None, attempts, not_before, waits_for: None, failures: 0, skipped: false }
+    Waiting { fire_id: Uuid::new_v4(), payload: json!({ "v": 1 }), caller: None, sender_instance: None, attempts, not_before, waits_for: None, failures: 0, skipped: false }
 }
 
 /// Seed one signal row for `token`. Entry rows are keyed by
@@ -2684,7 +2695,7 @@ async fn the_sweep_selects_only_due_heads_on_active_triggers(pool: Pool) {
     seed_parked_signal(&store, "tok-inactive", inactive).await;
     park(&pool, "tok-inactive", &parked(0, now - 10), None).await.unwrap();
 
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-due"],
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok-due"],
         "due heads on live triggers only; a backing-off head holds its queue, and a parked trigger's queue is left alone");
     assert_eq!(next_due(&pool, now).await.unwrap(), Some(now - 10));
 }
@@ -2734,7 +2745,7 @@ async fn two_drains_never_take_one_head_and_events_leave_in_order(pool: Pool) {
     // hold is held against the database's clock, never the caller's.
     assert!(take_head(&pool, "tok", now + 3600).await.unwrap().is_none(), "a held head is skipped, and nothing overtakes it");
     assert!(take_head_now(&pool, "tok").await.unwrap().is_none(), "whatever would hand it over");
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "nothing for the sweep while it is held");
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty(), "nothing for the sweep while it is held");
     let due = next_due(&pool, now).await.unwrap().expect("a look is due");
     assert!(about(due, now, head_hold_secs()), "the sweep looks again when the hold runs out: {due} at {now}");
 
@@ -2743,7 +2754,7 @@ async fn two_drains_never_take_one_head_and_events_leave_in_order(pool: Pool) {
     // The stamp it remembers moves back with the row's: time passing
     // leaves it older than the one the next drain writes.
     let head = weft_task_store::parked_fires::Head { held_until: head.held_until - (head_hold_secs() + 1), ..head };
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok"]);
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok"]);
     let again = take_head(&pool, "tok", now).await.unwrap().expect("handed over again");
     assert_eq!(again.waiting.fire_id, first.fire_id, "the same event, under the same fire id");
 
@@ -2839,7 +2850,7 @@ async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
     let head = take_head(&pool, "tok-ada", now).await.unwrap().expect("the head");
     assert_eq!(restamp_in(&pool, &head, &waits_on_values(&head)).await.unwrap(), Restamped::AsGiven);
 
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-timer"], "only the timer-retried head is due");
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok-timer"], "only the timer-retried head is due");
     assert_eq!(next_due(&pool, now).await.unwrap(), Some(0), "the next-due read sees the timer head alone");
 
     let ada = InstanceId::new("ada").unwrap();
@@ -2854,7 +2865,7 @@ async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
     let bob = InstanceId::new("bob").unwrap();
     assert!(release_waiting_on(&pool, UnclockedWait::Instance, Some(project), Some(&bob)).await.unwrap().is_empty());
     assert!(release_waiting_on(&pool, UnclockedWait::Instance, Some(Uuid::new_v4()), Some(&ada)).await.unwrap().is_empty());
-    assert!(!due_tokens(&pool, now).await.unwrap().contains(&"tok-ada".to_string()), "so it waits on");
+    assert!(!due_now(&pool, now).await.unwrap().tokens.contains(&"tok-ada".to_string()), "so it waits on");
     // Ada's values change: her event waits no more.
     assert_eq!(release_waiting_on(&pool, UnclockedWait::Instance, Some(project), Some(&ada)).await.unwrap(), ["tok-ada"]);
     // A drain hands it over, and her values change again while its
@@ -2886,22 +2897,22 @@ async fn a_first_park_writes_no_wait_that_no_clock_brings(pool: Pool) {
     };
     let down = "infra 'db' is not running";
 
-    let event = waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Infra, down);
+    let event = waiting(Uuid::new_v4(), json!({}), None, None, 0, WaitsOn::Infra, down);
     assert!(event.waits_for.is_some(), "the worker says what it waits on");
     park(&pool, "tok", &event, None).await.unwrap();
     assert_eq!(waits_of(event.fire_id).await, None, "and the park does not write it");
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok"], "due at once: the sweep hands it over");
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok"], "due at once: the sweep hands it over");
     // Handed over from the queue, with nothing released since: written.
     let head = take_head(&pool, "tok", now).await.unwrap().expect("the head");
     let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Infra, down, now);
     assert_eq!(restamp_in(&pool, &head, &turn).await.unwrap(), Restamped::AsGiven);
     assert!(waits_of(event.fire_id).await.is_some());
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "now no clock brings it");
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty(), "now no clock brings it");
     // Only the head costs that hand-over: an event parked behind it is
     // not taken while the head waits.
-    let behind = waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Infra, down);
+    let behind = waiting(Uuid::new_v4(), json!({}), None, None, 0, WaitsOn::Infra, down);
     park(&pool, "tok", &behind, None).await.unwrap();
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty() && take_head(&pool, "tok", now + 3600).await.unwrap().is_none());
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty() && take_head(&pool, "tok", now + 3600).await.unwrap().is_none());
 }
 
 /// An event queued held by its own late offer had its worker asked before
@@ -2959,7 +2970,7 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     seed_project(&projects, project, "bin-A").await;
     seed_parked_signal(&store, "tok-fail", project).await;
     seed_parked_signal(&store, "tok-infra", project).await;
-    let failed = waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Failure, "the worker could not be reached");
+    let failed = waiting(Uuid::new_v4(), json!({}), None, None, 0, WaitsOn::Failure, "the worker could not be reached");
     park(&pool, "tok-fail", &failed, None).await.unwrap();
     park(&pool, "tok-fail", &parked(0, 0), None).await.unwrap();
     park(&pool, "tok-infra", &parked(0, 0), None).await.unwrap();
@@ -2968,7 +2979,7 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     // Handed over from its queue, the event waits on infra.
     let head = take_head(&pool, "tok-infra", now).await.unwrap().expect("the head");
     restamp_in(&pool, &head, &Turn::next(0, 0, WaitsOn::Infra, "infra 'db' is not running", now)).await.unwrap();
-    assert!(due_tokens(&pool, now).await.unwrap().is_empty(), "the first failure waits a few seconds; infra waits on no clock");
+    assert!(due_now(&pool, now).await.unwrap().tokens.is_empty(), "the first failure waits a few seconds; infra waits on no clock");
     assert_eq!(next_due(&pool, now).await.unwrap(), Some(failed.not_before));
     for tried in 2..=3 {
         let head = take_head(&pool, "tok-fail", failed.not_before + 3600).await.unwrap().expect("due again");
@@ -2976,14 +2987,14 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
         assert_eq!(turn.failures, tried);
         restamp_in(&pool, &head, &turn).await.unwrap();
     }
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "stopped: no clock brings it, and its queue waits behind it");
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty(), "stopped: no clock brings it, and its queue waits behind it");
     assert_eq!(next_due(&pool, now).await.unwrap(), None, "nothing to book a look at");
 
     let waits = waiting_fires(&pool, project).await.unwrap();
     let stopped = waits.get(&ActivationKey::new("trigger-tok-fail", Owner::Shared)).expect("shown");
     assert_eq!((stopped.fires, stopped.on, stopped.reason.as_str()), (2, UnclockedWait::Failure, "the worker could not be reached"), "the stopped head and the event held up behind it");
     assert!(release_waiting_on(&pool, UnclockedWait::Failure, Some(Uuid::new_v4()), None).await.unwrap().is_empty(), "another project's fix is not this one's");
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "so it stays stopped");
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty(), "so it stays stopped");
 
     let head = take_head_now(&pool, "tok-fail").await.unwrap().expect("what may have fixed it takes it");
     assert_eq!(head.waiting.fire_id, failed.fire_id);
@@ -2993,14 +3004,14 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     let due = next_due(&pool, now).await.unwrap().expect("a look is due");
     assert!(about(due, now, weft_task_store::parked_fires::head_hold_secs()), "{due} at {now}");
     hold_ran_out(&pool, "tok-fail").await;
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-fail"]);
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok-fail"]);
     let again = take_head(&pool, "tok-fail", now).await.unwrap().expect("handed over again");
     assert_eq!(again.waiting.fire_id, failed.fire_id);
 
     // Infra coming back hands over what waited on it.
-    assert!(due_tokens(&pool, now).await.unwrap().is_empty());
+    assert!(due_now(&pool, now).await.unwrap().tokens.is_empty());
     assert_eq!(release_waiting_on(&pool, UnclockedWait::Infra, None, None).await.unwrap().iter().filter(|token| *token == "tok-infra").count(), 1);
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-infra"]);
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok-infra"]);
 }
 
 /// What a queued event waits on happening reaches the event whoever holds
@@ -3037,7 +3048,7 @@ async fn a_release_reaches_the_events_behind_a_held_head_and_the_wait_its_hand_o
     park(&pool, "tok-quiet", &parked(0, 0), None).await.unwrap();
     let quiet = take_head(&pool, "tok-quiet", now).await.unwrap().expect("the head");
     assert_eq!(restamp_in(&pool, &quiet, &infra_wait(&quiet)).await.unwrap(), Restamped::AsGiven, "nothing happened meanwhile: it waits on infra");
-    assert_eq!(due_tokens(&pool, now + 3600).await.unwrap(), ["tok"], "and no clock brings it: only the other queue is due");
+    assert_eq!(due_now(&pool, now + 3600).await.unwrap().tokens, ["tok"], "and no clock brings it: only the other queue is due");
 
     let head = take_head(&pool, "tok", now).await.unwrap().expect("the head");
     assert_eq!(head.waiting.fire_id, first.fire_id);
@@ -3132,7 +3143,7 @@ async fn a_late_offer_is_the_hand_over_of_its_own_queued_event(pool: Pool) {
     assert!(weft_dispatcher::api::signal::named_gate(&pool, "no-such-token", event.fire_id).await.unwrap().is_none());
     assert!(take_head(&pool, "tok", now + 3600).await.unwrap().is_none(), "held by its offer: no drain hands it over a second time");
     assert!(take_head_now(&pool, "tok").await.unwrap().is_none(), "whatever would hand it over");
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty());
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty());
     // The same event brought again meanwhile is the queue's already.
     let (again_go, again_hears, again) = offer(event.clone(), Landed::Done);
     assert!(matches!(again_hears.await.unwrap().unwrap(), Landed::Waits { .. }), "a copy already queued waits there");
@@ -5319,7 +5330,7 @@ async fn a_resync_keeps_builds_and_other_activations_out_until_it_lets_go(pool: 
     let transition = |projects: weft_dispatcher::ProjectStore| async move { projects.transition(id).await.unwrap().unwrap().as_str() };
     let plan = ResyncPlan {
         driver: Uuid::new_v4(),
-        owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: Vec::new() }],
+        owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: Vec::new(), tried: None }],
         take_down: weft_core::TakeDown::DEFAULT,
         build: weft_core::builds::BuildHashes { binary_hash: Some("bin-A".into()), ..Default::default() },
         resynced: Vec::new(),
@@ -5333,6 +5344,12 @@ async fn a_resync_keeps_builds_and_other_activations_out_until_it_lets_go(pool: 
         off: Vec::new(),
         stopped: None,
         given_up: None,
+        removed: Vec::new(),
+        setup_first: false,
+        aborted: None,
+        nothing_down: false,
+        shut: Vec::new(),
+        removed_runs: 0,
     };
     let claim = |claimant: Claimant| {
         let activations = activations.clone();
@@ -5341,19 +5358,19 @@ async fn a_resync_keeps_builds_and_other_activations_out_until_it_lets_go(pool: 
 
     let mid_flip = Uuid::new_v4();
     activations.try_begin_activating(id, &[feed_key()], mid_flip, None, Claimant::Anyone, Uuid::new_v4()).await.unwrap().expect("a manual activate");
-    assert_eq!(projects.try_begin_resyncing(id, &plan, task(TENANT, id, plan.driver)).await.unwrap(), None, "no resync while a trigger is mid-flip");
+    assert_eq!(begin_resync(&projects, id, &plan, task(TENANT, id, plan.driver)).await.unwrap(), None, "no resync while a trigger is mid-flip");
     activations.end_activating(id, mid_flip, &ActivationLifecycle::active(), false, None).await.unwrap().expect("active");
     let moved = ResyncPlan { build: weft_core::builds::BuildHashes { binary_hash: Some("bin-B".into()), ..Default::default() }, ..plan.clone() };
-    assert_eq!(projects.try_begin_resyncing(id, &moved, task(TENANT, id, plan.driver)).await.unwrap(), None, "none over a build that moved");
+    assert_eq!(begin_resync(&projects, id, &moved, task(TENANT, id, plan.driver)).await.unwrap(), None, "none over a build that moved");
 
-    let driver = projects.try_begin_resyncing(id, &plan, task(TENANT, id, plan.driver)).await.unwrap().expect("entered");
+    let driver = begin_resync(&projects, id, &plan, task(TENANT, id, plan.driver)).await.unwrap().expect("entered");
     assert_eq!(transition(projects.clone()).await, "resyncing");
     let kind: String = pool.scalar("SELECT kind FROM task WHERE id = $1", &[&driver]).await.unwrap();
     assert_eq!(kind, weft_task_wire::TaskKind::Resync.as_str(), "its task is enqueued with it");
     let held = projects.resync(id).await.unwrap().expect("its plan is written down");
     assert_eq!((held.plan.clone(), held.driven, held.standing_still()), (plan.clone(), true, None));
     let other = ResyncPlan { driver: Uuid::new_v4(), ..plan.clone() };
-    assert_eq!(projects.try_begin_resyncing(id, &other, task(TENANT, id, other.driver)).await.unwrap(), None, "one resync at a time");
+    assert_eq!(begin_resync(&projects, id, &other, task(TENANT, id, other.driver)).await.unwrap(), None, "one resync at a time");
     assert!(!projects.try_begin_building(id, now() - stale).await.unwrap(), "no build starts under a resync");
 
     let other_drive = activations
@@ -5407,10 +5424,10 @@ async fn a_resync_keeps_builds_and_other_activations_out_until_it_lets_go(pool: 
     // the same transaction, for `weft status`.
     let next = ResyncPlan {
         driver: Uuid::new_v4(),
-        owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: vec!["feed".into()] }],
+        owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: vec!["feed".into()], tried: None }],
         ..plan.clone()
     };
-    projects.try_begin_resyncing(id, &next, task(TENANT, id, next.driver)).await.unwrap().expect("entered over the record");
+    begin_resync(&projects, id, &next, task(TENANT, id, next.driver)).await.unwrap().expect("entered over the record");
     assert_eq!(projects.given_up_resync(id).await.unwrap(), None, "nothing given up yet");
     let taken = activations
         .set_lifecycle_guarded(id, &[feed_key()], &ActivationLifecycle::holding(), SignalsGoing::Kept, Forget::Nothing, DownCause::Person, Some(next.driver))
@@ -5453,8 +5470,182 @@ async fn a_resync_keeps_builds_and_other_activations_out_until_it_lets_go(pool: 
     assert_eq!(given_up.at_unix, given.given_up.as_ref().unwrap().at_unix);
 
     let third = ResyncPlan { driver: Uuid::new_v4(), ..plan.clone() };
-    projects.try_begin_resyncing(id, &third, task(TENANT, id, third.driver)).await.unwrap().expect("entered over the record");
+    begin_resync(&projects, id, &third, task(TENANT, id, third.driver)).await.unwrap().expect("entered over the record");
     assert_eq!(projects.given_up_resync(id).await.unwrap(), None);
+}
+
+/// A resync whose setup failed while it tried it ends there: the
+/// transition lands at rest with every trigger as it was, so a build and
+/// another resync start at once, nothing is held to take up again, and its
+/// drive still reads why, for its task run again. Only the drive that
+/// holds the project ends it.
+#[weft_db_macros::test]
+async fn a_resync_that_failed_its_setup_first_lets_the_project_go(pool: Pool) {
+    use weft_dispatcher::task_kinds::resync::{task, ResyncOwner, ResyncPlan};
+    let (_store, projects) = setup(&pool).await;
+    let activations = PostgresActivationStore::new(pool.clone());
+    let id = Uuid::new_v4();
+    seed_project(&projects, id, "bin-A").await;
+    let first = Uuid::new_v4();
+    activations.try_begin_activating(id, &[feed_key()], first, None, Claimant::Anyone, Uuid::new_v4()).await.unwrap().expect("claim");
+    activations.end_activating(id, first, &ActivationLifecycle::active(), false, None).await.unwrap().expect("active");
+    let plan = ResyncPlan {
+        driver: Uuid::new_v4(),
+        owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: Vec::new(), tried: Some(Uuid::new_v4()) }],
+        take_down: weft_core::TakeDown::DEFAULT,
+        build: weft_core::builds::BuildHashes { binary_hash: Some("bin-A".into()), ..Default::default() },
+        resynced: Vec::new(),
+        urls: Vec::new(),
+        held: Default::default(),
+        old_builds: Vec::new(),
+        old_tokens: Vec::new(),
+        switching: false,
+        runs: 0,
+        moved_runs: 0,
+        off: Vec::new(),
+        stopped: None,
+        given_up: None,
+        removed: vec![weft_core::activation::OwnerTriggers { owner: Owner::Shared, triggers: vec!["old".into()] }],
+        setup_first: true,
+        aborted: None,
+        nothing_down: false,
+        shut: Vec::new(),
+        removed_runs: 0,
+    };
+    begin_resync(&projects, id, &plan, task(TENANT, id, plan.driver)).await.unwrap().expect("entered");
+    assert_eq!(projects.resync(id).await.unwrap().expect("held").plan, plan, "the setup to try and its run read back");
+
+    let aborted = ResyncPlan { aborted: Some("the setup failed".into()), ..plan.clone() };
+    let another = ResyncPlan { driver: Uuid::new_v4(), ..aborted.clone() };
+    assert!(!projects.abort_resync(id, &another).await.unwrap(), "only the drive that holds it ends it");
+    assert!(projects.abort_resync(id, &aborted).await.unwrap());
+    assert_eq!(projects.transition(id).await.unwrap().unwrap().as_str(), "none");
+    assert_eq!(projects.drive(id, plan.driver).await.unwrap(), Some((aborted, false)), "its task run again reads why it ended");
+    assert_eq!(projects.resume_resync(id, TENANT).await.unwrap(), None, "nothing to take up again");
+    assert!(projects.stopped_resyncs().await.unwrap().is_empty());
+    assert_eq!(projects.given_up_resync(id).await.unwrap(), None, "nothing was left down");
+    let feed = activations.list(id).await.unwrap().into_iter().find(|a| a.key == feed_key()).expect("its row");
+    assert_eq!(feed.lifecycle, ActivationLifecycle::active(), "the trigger is as it was");
+    let next = ResyncPlan { driver: Uuid::new_v4(), ..plan };
+    begin_resync(&projects, id, &next, task(TENANT, id, next.driver)).await.unwrap().expect("another resync starts at once");
+}
+
+/// The doors a resync shuts to look at what a removed trigger holds go
+/// back exactly as they were when it ends before taking anything down, or
+/// when a person gives it up: one that was on is on again, one that was
+/// off keeps its own answers. Only the drive that holds the project shuts
+/// any, and one a person took down meanwhile stays down.
+#[weft_db_macros::test]
+async fn the_doors_a_resync_shut_go_back_as_they_were(pool: Pool) {
+    use weft_dispatcher::task_kinds::resync::{task, ResyncOwner, ResyncPlan};
+    let (_store, projects) = setup(&pool).await;
+    let activations = PostgresActivationStore::new(pool.clone());
+    let id = Uuid::new_v4();
+    seed_project(&projects, id, "bin-A").await;
+    let on = Uuid::new_v4();
+    activations.try_begin_activating(id, &[feed_key()], on, None, Claimant::Anyone, Uuid::new_v4()).await.unwrap().expect("claim");
+    assert!(activations.record_activation_source(id, on, &setup_program(), "v1", &Default::default()).await.unwrap());
+    activations.end_activating(id, on, &ActivationLifecycle::active(), false, None).await.unwrap().expect("active");
+    let held_back = ActivationKey::new("held-back", Owner::Shared);
+    let first = Uuid::new_v4();
+    activations.try_begin_activating(id, std::slice::from_ref(&held_back), first, None, Claimant::Anyone, Uuid::new_v4()).await.unwrap().expect("claim");
+    activations.end_activating(id, first, &ActivationLifecycle::holding(), false, None).await.unwrap().expect("held back");
+    let rows = || async {
+        let mut rows = activations.list(id).await.unwrap();
+        rows.sort_by(|a, b| a.key.trigger.cmp(&b.key.trigger));
+        rows.into_iter().map(|a| (a.key.trigger, a.lifecycle.status, a.lifecycle.accepting_fires)).collect::<Vec<_>>()
+    };
+    let before = rows().await;
+    assert_eq!(before, [("feed".into(), ProjectStatus::Active, true), ("held-back".into(), ProjectStatus::Inactive, true)]);
+    let both = [feed_key(), held_back.clone()];
+    let plan = || ResyncPlan {
+        driver: Uuid::new_v4(),
+        owners: vec![ResyncOwner { owner: Owner::Shared, on: Vec::new(), down: Vec::new(), tried: None }],
+        take_down: weft_core::TakeDown::DEFAULT,
+        build: weft_core::builds::BuildHashes { binary_hash: Some("bin-A".into()), ..Default::default() },
+        resynced: Vec::new(),
+        urls: Vec::new(),
+        held: Default::default(),
+        old_builds: Vec::new(),
+        old_tokens: Vec::new(),
+        switching: false,
+        runs: 0,
+        moved_runs: 0,
+        off: Vec::new(),
+        stopped: None,
+        given_up: None,
+        removed: vec![weft_core::activation::OwnerTriggers { owner: Owner::Shared, triggers: vec!["feed".into(), "held-back".into()] }],
+        setup_first: false,
+        aborted: None,
+        nothing_down: true,
+        shut: Vec::new(),
+        removed_runs: 0,
+    };
+    let closed = [("feed".into(), ProjectStatus::Inactive, false), ("held-back".into(), ProjectStatus::Inactive, false)];
+
+    let ended = plan();
+    begin_resync(&projects, id, &ended, task(TENANT, id, ended.driver)).await.unwrap().expect("entered");
+    assert_eq!(activations.shut_doors(id, &both, Uuid::new_v4()).await.unwrap(), None, "another drive shuts nothing");
+    assert_eq!(rows().await, before);
+    assert!(activations.shut_doors(id, &both, ended.driver).await.unwrap().is_some());
+    assert_eq!(rows().await, closed, "nothing new comes in while it looks");
+    let ended = ResyncPlan { aborted: Some("'feed' holds work".into()), ..ended };
+    assert!(projects.abort_resync(id, &ended).await.unwrap());
+    assert_eq!(rows().await, before, "ended before it took anything down");
+
+    let given = plan();
+    begin_resync(&projects, id, &given, task(TENANT, id, given.driver)).await.unwrap().expect("entered");
+    assert!(activations.shut_doors(id, &both, given.driver).await.unwrap().is_some());
+    projects.give_up_resync(id).await.unwrap().expect("under way");
+    assert_eq!(rows().await, before, "given up");
+
+    // One a person took down meanwhile stays as they left it, whatever the
+    // drive, which still holds how it stood, writes after.
+    let late = plan();
+    begin_resync(&projects, id, &late, task(TENANT, id, late.driver)).await.unwrap().expect("entered");
+    let shut = activations.shut_doors(id, &both, late.driver).await.unwrap().expect("its own");
+    let late = ResyncPlan { shut, ..late };
+    activations
+        .set_lifecycle_guarded(id, std::slice::from_ref(&held_back), &ActivationLifecycle::refused(), SignalsGoing::Kept, Forget::Nothing, DownCause::Person, None)
+        .await
+        .unwrap();
+    assert!(projects.write_resync(id, &late).await.unwrap());
+    let again = activations.shut_doors(id, &[feed_key()], late.driver).await.unwrap().expect("its own");
+    assert_eq!(again.iter().map(|door| door.trigger.as_str()).collect::<Vec<_>>(), ["feed"], "run again, it keeps how the other stood");
+    assert!(projects.abort_resync(id, &ResyncPlan { aborted: Some("'feed' holds work".into()), ..late }).await.unwrap());
+    assert_eq!(rows().await, [("feed".into(), ProjectStatus::Active, true), ("held-back".into(), ProjectStatus::Inactive, false)]);
+}
+
+/// The delete of the triggers a program no longer has never takes one that
+/// holds work, an arrival or a paused run: the statement that deletes
+/// decides it, so nothing that lands after an earlier look is lost.
+#[weft_db_macros::test]
+async fn an_entry_that_holds_work_is_never_deleted_as_an_orphan(pool: Pool) {
+    use weft_dispatcher::store::postgres::remove_entries_holding_nothing;
+    let (store, projects) = setup(&pool).await;
+    let id = Uuid::new_v4();
+    seed_project(&projects, id, "bin-A").await;
+    let tokens = ["arrival-tok", "empty-tok", "ended-tok", "paused-tok"].map(String::from);
+    for token in &tokens {
+        seed_parked_signal(&store, token, id).await;
+    }
+    assert!(matches!(park(&pool, "arrival-tok", &parked(0, 0), None).await.unwrap(), ParkAppend::Parked));
+    let (paused, ended) = (queued_run(&store, id).await, queued_run(&store, id).await);
+    pool.execute("UPDATE run SET state = 'parked', fired_by = 'trigger-paused-tok' WHERE run_id = $1", &[&paused]).await.unwrap();
+    pool.execute("UPDATE run SET fired_by = 'trigger-ended-tok' WHERE run_id = $1", &[&ended]).await.unwrap();
+    complete(&store, ended).await;
+
+    let mut conn = pool.get().await.unwrap();
+    let tx = conn.transaction().await.unwrap();
+    let mut removed: Vec<String> = remove_entries_holding_nothing(&tx, &tokens).await.unwrap().into_iter().map(|s| s.token).collect();
+    tx.commit().await.unwrap();
+    removed.sort();
+    assert_eq!(removed, ["empty-tok", "ended-tok"]);
+    for token in ["arrival-tok", "paused-tok"] {
+        assert!(store.signal_get(token).await.unwrap().is_some(), "{token} holds work, so it stays");
+    }
+    let waiting: i64 = pool.scalar("SELECT COUNT(*) FROM parked_fire WHERE token = 'arrival-tok'", &[]).await.unwrap();
+    assert_eq!(waiting, 1, "and so does what arrived");
 }
 
 /// What `weft status` reads of a resync under way: where its task last
@@ -5472,7 +5663,7 @@ async fn a_resync_shows_what_it_waits_for_and_a_stop_on_the_database_is_taken_up
     seed_project(&projects, id, "bin-A").await;
     let plan = ResyncPlan {
         driver: Uuid::new_v4(),
-        owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: vec!["feed".into()] }],
+        owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: vec!["feed".into()], tried: None }],
         take_down: weft_core::TakeDown::DEFAULT,
         build: weft_core::builds::BuildHashes { binary_hash: Some("bin-A".into()), ..Default::default() },
         resynced: Vec::new(),
@@ -5486,12 +5677,18 @@ async fn a_resync_shows_what_it_waits_for_and_a_stop_on_the_database_is_taken_up
         off: Vec::new(),
         stopped: None,
         given_up: None,
+        removed: Vec::new(),
+        setup_first: false,
+        aborted: None,
+        nothing_down: false,
+        shut: Vec::new(),
+        removed_runs: 0,
     };
-    let driving = projects.try_begin_resyncing(id, &plan, task(TENANT, id, plan.driver)).await.unwrap().expect("entered");
+    let driving = begin_resync(&projects, id, &plan, task(TENANT, id, plan.driver)).await.unwrap().expect("entered");
     let held = projects.resync(id).await.unwrap().expect("under way");
     assert_eq!(held.progress, ResyncProgress::default(), "its task has said nothing yet");
 
-    let waits = ResyncProgress { waits_for: vec![RunGoing { run_id: Uuid::new_v4(), since_unix: 1_760_000_000 }] };
+    let waits = ResyncProgress { waits_for: vec![RunGoing { run_id: Uuid::new_v4(), since_unix: 1_760_000_000 }], trying: None };
     weft_task_store::tasks::set_progress(&pool, driving, &serde_json::to_value(&waits).unwrap()).await.unwrap();
     let held = projects.resync(id).await.unwrap().expect("under way");
     assert_eq!(held.progress, waits, "what its task said it waits for");
@@ -5533,7 +5730,7 @@ async fn a_resync_whose_plan_no_longer_reads_is_given_up_for_its_project_alone(p
         seed_project(&projects, id, "bin-A").await;
         let plan = ResyncPlan {
             driver: Uuid::new_v4(),
-            owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: vec!["feed".into()] }],
+            owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: vec!["feed".into()], tried: None }],
             take_down: weft_core::TakeDown::DEFAULT,
             build: weft_core::builds::BuildHashes { binary_hash: Some("bin-A".into()), ..Default::default() },
             resynced: Vec::new(),
@@ -5547,8 +5744,14 @@ async fn a_resync_whose_plan_no_longer_reads_is_given_up_for_its_project_alone(p
             off: Vec::new(),
             stopped: Some(Stopped { status: 428, error: "infra down".into(), at_unix: 1, waits_for: None, build_cannot_run: false }),
             given_up: None,
+            removed: Vec::new(),
+            setup_first: false,
+            aborted: None,
+            nothing_down: false,
+            shut: Vec::new(),
+            removed_runs: 0,
         };
-        projects.try_begin_resyncing(id, &plan, task(TENANT, id, plan.driver)).await.unwrap().expect("entered");
+        begin_resync(&projects, id, &plan, task(TENANT, id, plan.driver)).await.unwrap().expect("entered");
     }
     pool.execute("UPDATE project SET resync = '{\"owners\": 7}' WHERE id = $1", &[&broken]).await.unwrap();
     let listed = |projects: weft_dispatcher::ProjectStore| async move {
@@ -5588,7 +5791,7 @@ async fn an_unreadable_resync_plan_holds_back_no_other_stopped_resync(pool: Pool
     seed_project(&projects, bad, "bin-A").await;
     let plan = ResyncPlan {
         driver: Uuid::new_v4(),
-        owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: Vec::new() }],
+        owners: vec![ResyncOwner { owner: Owner::Shared, on: vec!["feed".into()], down: Vec::new(), tried: None }],
         take_down: weft_core::TakeDown::DEFAULT,
         build: weft_core::builds::BuildHashes { binary_hash: Some("bin-A".into()), ..Default::default() },
         resynced: Vec::new(),
@@ -5602,6 +5805,12 @@ async fn an_unreadable_resync_plan_holds_back_no_other_stopped_resync(pool: Pool
         off: Vec::new(),
         stopped: Some(Stopped { status: 409, error: "infra down".into(), at_unix: 1, waits_for: None, build_cannot_run: false }),
         given_up: None,
+        removed: Vec::new(),
+        setup_first: false,
+        aborted: None,
+        nothing_down: false,
+        shut: Vec::new(),
+        removed_runs: 0,
     };
     plan.row_write(&pool, good, &format!("UPDATE project SET transition = 'resyncing', {} WHERE id = $1", ResyncPlan::ROW), &[])
         .await

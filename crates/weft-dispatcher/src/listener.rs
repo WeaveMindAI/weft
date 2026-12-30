@@ -130,12 +130,14 @@ impl ListenerClient {
         Ok(Self::ok(resp, "/match_push").await?.json::<weft_core::signal::listener_protocol::MatchPushResponse>().await?.matched)
     }
 
-    /// What one signal wakes with when a person wakes it by hand, or
-    /// `None` when its kind cannot be woken that way. The wake payload is a
-    /// kind's own shape, so the listener answers it.
-    pub async fn wake_by_hand(&self, token: &str) -> Result<Option<Value>> {
+    /// What one signal wakes with when it is woken by hand, by a person or
+    /// by its own program, at the moment it was planned for (`None`: now),
+    /// or `None` when its kind cannot be woken that way. The wake payload
+    /// is a kind's own shape, so the listener answers it.
+    pub async fn wake_by_hand(&self, token: &str, aimed_at: Option<chrono::DateTime<chrono::Utc>>) -> Result<Option<Value>> {
+        let request = weft_core::signal::listener_protocol::WakeByHandRequest { token: token.to_string(), aimed_at };
         let resp = self
-            .post("/wake_by_hand", Some(LISTENER_LOOKUP_TIMEOUT), &weft_core::signal::listener_protocol::WakeByHandRequest { token: token.to_string() })
+            .post("/wake_by_hand", Some(LISTENER_LOOKUP_TIMEOUT), &request)
             .await?;
         Ok(Self::ok(resp, "/wake_by_hand")
             .await?
@@ -324,10 +326,11 @@ const LET_GO_AT_ONCE: usize = 16;
 /// which also passes a row no listener can ever read). Then any of them
 /// listening by now (a reactivation landed meanwhile, and its own bring-up
 /// may have been undone by the teardown) is torn down and brought up again
-/// whole (what fails there is logged with its recovery, never stopping the
-/// others). Answers the signals the listener did not let go of, each by
-/// token with why, for the caller to write down ([`note_let_go`]); fails
-/// only when the look after could not be made.
+/// whole, one that fails never stopping the others. Answers the signals the
+/// listener did not leave as their trigger has them, each by token with why:
+/// one it still serves though its trigger takes no work, one it did not
+/// bring up though its trigger does. The caller writes them down
+/// ([`note_let_go`]). Fails only when the look after could not be made.
 pub async fn let_go_of_stopped(
     pool: &Pool,
     listener: &ListenerClient,
@@ -337,7 +340,7 @@ pub async fn let_go_of_stopped(
     if signals.is_empty() {
         return Ok(Vec::new());
     }
-    let kept: Vec<(String, String)> = futures::stream::iter(signals.iter().cloned())
+    let mut kept: Vec<(String, String)> = futures::stream::iter(signals.iter().cloned())
         .map(|sig| {
             let listener = listener.clone();
             async move {
@@ -370,41 +373,46 @@ pub async fn let_go_of_stopped(
         )
         .await?;
     // Every one of them is brought up, whatever happens to another: one
-    // left torn down would read as listening with nothing behind it, and
-    // nothing would look at it again.
-    let mut projects = std::collections::BTreeSet::new();
-    let mut failed = Vec::new();
+    // left torn down would read as listening with nothing behind it.
+    kept.retain(|(token, _)| !listening.iter().any(|(on, _)| on == token));
+    let mut by_project: std::collections::BTreeMap<uuid::Uuid, Vec<&String>> = Default::default();
+    let mut down: std::collections::BTreeMap<&String, String> = Default::default();
     for (token, project) in &listening {
         if let Some(sig) = signals.iter().find(|s| &s.token == token) {
             match tokio::time::timeout(LET_GO_WAIT, listener.unregister_replaced(sig)).await {
                 Ok(Ok(_)) => {}
-                Ok(Err(e)) => failed.push(format!("{token}: {e:#}")),
-                Err(_) => failed.push(format!("{token}: no answer within {}s", LET_GO_WAIT.as_secs())),
+                Ok(Err(e)) => {
+                    down.insert(token, format!("{e:#}"));
+                }
+                Err(_) => {
+                    down.insert(token, format!("the listener did not answer within {}s", LET_GO_WAIT.as_secs()));
+                }
             }
         }
-        projects.insert(*project);
+        by_project.entry(*project).or_default().push(token);
     }
-    for project in projects {
-        match tokio::time::timeout(LET_GO_WAIT, listener.rehydrate(project, &[])).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => failed.push(format!("project {project}: {e:#}")),
-            Err(_) => failed.push(format!("project {project}: no answer within {}s", LET_GO_WAIT.as_secs())),
-        }
+    for (project, tokens) in by_project {
+        let why = match tokio::time::timeout(LET_GO_WAIT, listener.rehydrate(project, &[])).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(_) => format!("the listener did not answer within {}s", LET_GO_WAIT.as_secs()),
+        };
+        down.extend(tokens.into_iter().map(|token| (token, why.clone())));
     }
-    if !failed.is_empty() {
-        tracing::error!(
+    if !down.is_empty() {
+        tracing::warn!(
             target: "weft_dispatcher::listener",
-            failed = %failed.join("; "),
-            "signals switched back on while being let go of could not all be brought up again; `weft activate` on their project brings them up"
+            ?down,
+            "signals switched back on while being let go of could not all be brought up again"
         );
     }
+    kept.extend(down.into_iter().map(|(token, why)| (token.clone(), why)));
     Ok(kept)
 }
 
-/// Write down, on each of `signals`, whether the listener let go of it
-/// ([`let_go_of_stopped`] answered the ones it `kept`, with why), in
-/// `signal.let_go_failed`: one it kept, and whose trigger still takes no
-/// work, is marked, to be asked again
+/// Write down, on each of `signals`, whether the listener has it as its
+/// trigger does ([`let_go_of_stopped`] answered the ones it has not, `kept`,
+/// with why), in `signal.let_go_failed`: those are marked, to be asked again
 /// (`crate::store::postgres::signals_kept_after_let_go` reads them back);
 /// the rest are cleared. The rows are locked in token order first, the
 /// order everything that locks several signals takes them in.
@@ -413,16 +421,10 @@ pub async fn note_let_go(pool: &Pool, signals: &[crate::store::SignalRegistratio
     let why: Vec<Option<&str>> =
         signals.iter().map(|s| kept.iter().find(|(token, _)| token == &s.token).map(|(_, why)| why.as_str())).collect();
     pool.execute(
-        &format!(
-            "WITH locked AS MATERIALIZED (SELECT token FROM signal WHERE token = ANY($1) ORDER BY token FOR UPDATE) \
-             UPDATE signal SET let_go_failed = t.why \
-             FROM (SELECT s.token, CASE WHEN {listens} THEN NULL ELSE k.why END AS why \
-                   FROM unnest($1::text[], $2::text[]) AS k(token, why) JOIN locked l ON l.token = k.token \
-                   JOIN signal s ON s.token = k.token {join}) t \
-             WHERE signal.token = t.token AND signal.let_go_failed IS DISTINCT FROM t.why",
-            listens = weft_broker_client::protocol::ACTIVATION_LISTENS,
-            join = weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
-        ),
+        "WITH locked AS MATERIALIZED (SELECT token FROM signal WHERE token = ANY($1) ORDER BY token FOR UPDATE) \
+         UPDATE signal SET let_go_failed = k.why \
+         FROM unnest($1::text[], $2::text[]) AS k(token, why) JOIN locked l ON l.token = k.token \
+         WHERE signal.token = k.token AND signal.let_go_failed IS DISTINCT FROM k.why",
         &[&tokens, &why],
     )
     .await?;

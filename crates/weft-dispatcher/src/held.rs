@@ -52,7 +52,7 @@ pub struct Held {
     /// Every infra copy of a project and its status.
     pub(crate) infra_status: Arc<HeldCopy<uuid::Uuid, Vec<crate::infra_node::CopyStatus>>>,
     /// The connections this install picked for a project's access nodes.
-    pub(crate) picks: Arc<HeldCopy<uuid::Uuid, OfTenant<weft_core::picks::Picks>>>,
+    pub(crate) picks: Arc<HeldCopy<uuid::Uuid, OfTenant<weft_core::picks::InstallPicks>>>,
     /// What one instance of a project has stored for the fields its
     /// program leaves to instances. A change names only the project, so it
     /// drops every instance's.

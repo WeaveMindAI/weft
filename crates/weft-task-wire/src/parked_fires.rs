@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use weft_core::instance::InstanceId;
 
 /// The channel an event parked for a trigger is announced on, with its
 /// project's id, and an answer handed to a run a worker drives, with that
@@ -142,6 +143,9 @@ pub struct Waiting {
     /// (`weft_core::door_fire::DoorFire::caller`): what its per-caller
     /// limit counts when it is handed over.
     pub caller: Option<String>,
+    /// The instance whose run sent it
+    /// (`weft_core::door_fire::DoorFire::sender_instance`).
+    pub sender_instance: Option<InstanceId>,
     /// How many times it waited for room to run. Drives the backoff
     /// ([`park_backoff_secs`]).
     pub attempts: u32,
@@ -202,9 +206,17 @@ fn now_unix() -> i64 {
 /// room `attempts` times before, and now waits on `on` for `reason`
 /// ([`Turn::next`]). A wait no clock brings is said here and not written
 /// by the park (`weft_task_store::parked_fires::park`).
-pub fn waiting(fire_id: uuid::Uuid, payload: Value, caller: Option<String>, attempts: u32, on: WaitsOn, reason: &str) -> Waiting {
+pub fn waiting(
+    fire_id: uuid::Uuid,
+    payload: Value,
+    caller: Option<String>,
+    sender_instance: Option<InstanceId>,
+    attempts: u32,
+    on: WaitsOn,
+    reason: &str,
+) -> Waiting {
     let Turn { attempts, not_before, waits_for, failures } = Turn::next(attempts, 0, on, reason, now_unix());
-    Waiting { fire_id, payload, caller, attempts, not_before, waits_for, failures, skipped: false }
+    Waiting { fire_id, payload, caller, sender_instance, attempts, not_before, waits_for, failures, skipped: false }
 }
 
 /// An answer to a waiting run, as it waits until the run can take it: a
@@ -212,7 +224,7 @@ pub fn waiting(fire_id: uuid::Uuid, payload: Value, caller: Option<String>, atte
 /// takes work.
 pub fn waiting_answer(fire_id: uuid::Uuid, answer: weft_core::primitive::WaitAnswer) -> Waiting {
     let (payload, skipped) = answer_row(&answer);
-    Waiting { fire_id, payload, caller: None, attempts: 0, not_before: now_unix(), waits_for: None, failures: 0, skipped }
+    Waiting { fire_id, payload, caller: None, sender_instance: None, attempts: 0, not_before: now_unix(), waits_for: None, failures: 0, skipped }
 }
 
 #[cfg(test)]
@@ -295,7 +307,7 @@ mod park_backoff_tests {
     /// waits on included.
     #[test]
     fn a_park_reads_back_as_sent() {
-        let now = waiting(uuid::Uuid::nil(), Value::Null, None, 0, WaitsOn::Picks, "pick a connection");
+        let now = waiting(uuid::Uuid::nil(), Value::Null, None, None, 0, WaitsOn::Picks, "pick a connection");
         let wire = serde_json::to_value(&now).unwrap();
         assert_eq!(wire["waits_for"], serde_json::json!("picks: pick a connection"));
         assert_eq!(serde_json::from_value::<Waiting>(wire).unwrap(), now);

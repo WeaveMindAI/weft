@@ -1,5 +1,6 @@
 //! The connection each of a program's access nodes uses on this install
-//! (`weft_core::picks`): picked here, never written in the source.
+//! (`weft_core::picks`), and the one its whole project uses for a service:
+//! picked here, never written in the source.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,70 @@ pub struct PickWrite {
     pub service: String,
 }
 
+/// One connection for a whole project to keep: the author's connection
+/// `grant_id` for every node of it that needs `service` and has no pick of
+/// its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServicePickWrite {
+    pub service: String,
+    pub grant_id: uuid::Uuid,
+}
+
+/// The service of `tenant`'s connection `grant_id`, or the refusal when it
+/// is not one of the author's own.
+async fn own_grant_service(db: &impl Client, tenant: &str, grant_id: uuid::Uuid) -> anyhow::Result<String> {
+    let owned: Option<String> = db
+        .scalar_opt("SELECT service FROM access_grant WHERE id = $1 AND tenant_id = $2 AND instance_id IS NULL", &[&grant_id, &tenant])
+        .await?;
+    owned.ok_or_else(|| {
+        AccessError::Invalid(format!(
+            "connection {grant_id} is not one of your connections on this install (`weft connect --list` shows them)"
+        ))
+        .into()
+    })
+}
+
+/// Keep `writes` and forget the project's connection to each of `clears`
+/// (services) for `project_id`, all or none, on `db` (the caller's
+/// transaction), held to the same rules as a node's pick
+/// ([`change_install_picks`]).
+pub async fn change_service_picks(
+    db: &impl Client,
+    tenant: &str,
+    project_id: uuid::Uuid,
+    writes: &[ServicePickWrite],
+    clears: &[String],
+) -> anyhow::Result<()> {
+    for write in writes {
+        let service = own_grant_service(db, tenant, write.grant_id).await?;
+        if service != write.service {
+            return Err(AccessError::Invalid(format!(
+                "connection {} is a '{service}' one, so it cannot be the project's connection to '{}'",
+                write.grant_id, write.service
+            ))
+            .into());
+        }
+    }
+    for write in writes {
+        db.execute(
+            "INSERT INTO install_service_pick (tenant_id, project_id, service, grant_id)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (project_id, service) DO UPDATE
+               SET grant_id = EXCLUDED.grant_id, tenant_id = EXCLUDED.tenant_id, set_at = now()",
+            &[&tenant, &project_id, &write.service, &write.grant_id],
+        )
+        .await?;
+    }
+    if !clears.is_empty() {
+        db.execute(
+            "DELETE FROM install_service_pick WHERE tenant_id = $1 AND project_id = $2 AND service = ANY($3)",
+            &[&tenant, &project_id, &clears],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Keep `writes` and forget `clears` (node, field) for `project_id`, all
 /// or none, on `db` (the caller's transaction). A pick must name one of
 /// the author's own connections (never an instance's: that would spend its
@@ -31,19 +96,7 @@ pub async fn change_install_picks(
     clears: &[(String, String)],
 ) -> anyhow::Result<()> {
     for write in writes {
-        let owned: Option<String> = db
-            .scalar_opt(
-                "SELECT service FROM access_grant WHERE id = $1 AND tenant_id = $2 AND instance_id IS NULL",
-                &[&write.grant_id, &tenant],
-            )
-            .await?;
-        let Some(service) = owned else {
-            return Err(AccessError::Invalid(format!(
-                "connection {} is not one of your connections on this install (`weft connect --list` shows them)",
-                write.grant_id
-            ))
-            .into());
-        };
+        let service = own_grant_service(db, tenant, write.grant_id).await?;
         if service != write.service {
             return Err(AccessError::Invalid(format!(
                 "'{}.{}' connects to '{}', and connection {} is a '{service}' one",
@@ -72,21 +125,31 @@ pub async fn change_install_picks(
     Ok(())
 }
 
-/// Every pick this install keeps for `project_id`, by node and field, each
-/// as the handle a connection field holds (`{id, identity}`), its identity
-/// read from the connection now.
-pub async fn install_picks(db: &impl Client, tenant: &str, project_id: uuid::Uuid) -> anyhow::Result<weft_core::picks::Picks> {
-    let rows: Vec<(String, String, uuid::Uuid, Option<String>)> = db
+/// Every pick this install keeps for `project_id`: each node's, by node
+/// and field, and the project's per service, each as the handle a
+/// connection field holds (`{id, identity}`), its identity read from the
+/// connection now. One query, since a run's birth waits on it.
+pub async fn install_picks(db: &impl Client, tenant: &str, project_id: uuid::Uuid) -> anyhow::Result<weft_core::picks::InstallPicks> {
+    // The project's connection to a service comes back with no node.
+    let rows: Vec<(Option<String>, String, uuid::Uuid, Option<String>)> = db
         .all(
             "SELECT p.node, p.field, p.grant_id, g.identity FROM install_pick p
              JOIN access_grant g ON g.id = p.grant_id
-             WHERE p.tenant_id = $1 AND p.project_id = $2",
+             WHERE p.tenant_id = $1 AND p.project_id = $2
+             UNION ALL
+             SELECT NULL::TEXT, s.service, s.grant_id, g.identity FROM install_service_pick s
+             JOIN access_grant g ON g.id = s.grant_id
+             WHERE s.tenant_id = $1 AND s.project_id = $2",
             &[&tenant, &project_id],
         )
         .await?;
-    let mut picks = weft_core::picks::Picks::new();
-    for (node, field, grant_id, identity) in rows {
-        picks.entry(node).or_default().insert(field, connection_handle(grant_id, identity.as_deref()));
+    let mut picks = weft_core::picks::InstallPicks::default();
+    for (node, name, grant_id, identity) in rows {
+        let handle = connection_handle(grant_id, identity.as_deref());
+        match node {
+            Some(node) => picks.nodes.entry(node).or_default().insert(name, handle),
+            None => picks.services.insert(name, handle),
+        };
     }
     Ok(picks)
 }
@@ -101,6 +164,7 @@ pub async fn stored_fields(
     tenant: &str,
     project_id: uuid::Uuid,
 ) -> anyhow::Result<Vec<weft_core::picks::StoredField>> {
+    #[allow(clippy::type_complexity)]
     let rows: Vec<(String, String, Option<String>, Option<String>)> = db
         .all(
             "SELECT p.node, p.field, g.service, NULL::TEXT FROM install_pick p
@@ -176,7 +240,7 @@ pub async fn picked_grants(
 
 /// Forget the author's connection `grant_id` of `tenant` when nothing this
 /// store keeps uses it any more: no pick of any of the tenant's projects
-/// names it, and no provider subscription acts as it (an instance's value
+/// (a node's, or the whole project's for a service) names it, and no provider subscription acts as it (an instance's value
 /// only ever names that instance's own connection,
 /// `change_instance_values`). A signal set up on it is the dispatcher's
 /// to ask before calling this. Answers whether it was forgotten (a
@@ -198,6 +262,7 @@ pub async fn forget_if_unused(db: &impl Client, tenant: &str, grant_id: uuid::Uu
         .execute(
             "DELETE FROM access_grant WHERE id = $1 \
              AND NOT EXISTS (SELECT 1 FROM install_pick WHERE grant_id = $1) \
+             AND NOT EXISTS (SELECT 1 FROM install_service_pick WHERE grant_id = $1) \
              AND NOT EXISTS (SELECT 1 FROM signal_subscription WHERE access_id = $1)",
             &[&grant_id],
         )

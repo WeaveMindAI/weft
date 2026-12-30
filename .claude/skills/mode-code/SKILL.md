@@ -37,9 +37,27 @@ Build the recovery path when it's worth it (high value, plausible failure) and s
 
 **Retry logic that spends money** (LLM calls, paid APIs) requires explicit approval. A silent retry on a paid call doubles spend and hides the underlying problem.
 
+## The [hole list]
+
+What reviews keep finding here, over and over, in good code. Each hole found in review costs a whole round, so you walk this list three times: over the design before any code exists, over your own diff before the first build, and it is what a reviewer sweeps. For each line you can say what you checked and where, or why it does not apply. A line you cannot settle is an open question you raise, never one you skip.
+
+1. **Between two steps.** Two writes or calls that belong together: the process dies between them. What is left, and who finishes it? One transaction where possible; what somebody must be told after a commit is told again on the rerun.
+2. **Check, then act.** Whatever was checked can change before the act: work arrives, a build lands, another replica moves. The condition goes in the statement that acts.
+3. **Said twice.** A call repeated after a lost answer, a run replayed from its start, two replicas on one row. An older call never wins over a newer one.
+4. **Down or off.** The trigger, infra or install is in maintenance, resyncing, stopped, turned off by a person, or never comes back. Nothing is lost, and nothing waits for ever with nobody told.
+5. **The person finds out.** Every drop, refusal and failure shows where they look (`weft status`, the answer, the run), stays until seen, says what happened and names a command that works from there.
+6. **Never deleted by silence.** Held work, paused runs and stored data go only on an explicit choice, in the existing paths your change touches too.
+7. **Growth.** What piles up over a year of one program, or one run, sending every second? Something removes it, and a cap has a lever.
+8. **Whose data.** Wiping an instance, removing a project and erasing a run take everything you now store, queues and copies included. No instance or tenant reaches another's.
+9. **Renamed, moved, removed.** The same thing under a new name in one step: the old one neither blocks nor shadows it.
+10. **The update itself.** Stored documents, wire messages, an old worker meeting the new weft: migrated, or failing loudly with the command to run.
+11. **Cost.** What each run, fire or idle sweep now pays, and an unused install still sleeps.
+12. **Tests.** Each guarantee you rely on has a test through the code that uses it, not only through the helper under it, and you saw it fail without your change.
+13. **Words.** Every sentence in the docs and `CHANGELOG.md` is backed by a line of code you can name.
+
 ## Tooling
 
-**Long commands follow "Never wait on a long command" in `.claude/CLAUDE.md`.** Background them, keep working, never `sleep` or a poll loop, no single wait over 5 minutes, and investigate whatever runs longer than it should.
+**Long commands follow "Waiting" in `.claude/CLAUDE.md`.** Background them, keep working, never `sleep` or a poll loop, no single wait over 5 minutes, and investigate whatever runs longer than it should.
 
 **pnpm, not npm.** The projects are pnpm-based.
 
@@ -73,27 +91,9 @@ Rules when adding code:
 5. **Each subsystem owns its rig.** No central testing crate; the rig lives alongside the subsystem behind a test-only feature flag.
 6. **Tests at the right layer.** New pure function: layer-1 test. New orchestration path: layer-3 test. Never layer-4 tests for layer-1 bugs, or the reverse.
 
-**Run only the [test scope]** (defined in `.claude/CLAUDE.md`): the crate you
-edited plus each crate that depends on what you changed. Rust tests run
-under `cargo nextest run`, never `cargo test`: nextest runs every test of
-every test binary side by side, `cargo test` runs the binaries one after
-another. Always BUILD the whole workspace and narrow only what RUNS:
-`cargo nextest run --workspace -E 'rdeps(a) | rdeps(b)'` (`rdeps(a)` is
-crate `a` plus every crate that depends on it, which is the test scope),
-and while iterating one test by name (`-E 'rdeps(a) & test(name)'`).
-Never `-p`: a build of some crates alone turns on different features of
-the crates under them (a `test-helpers` only some crates' tests ask for),
-so cargo compiles a second copy of most of the workspace beside the
-first; `target/` once reached 84 GB that way. Once the workspace is built,
-a workspace build compiles only what changed and what depends on it.
-Clippy runs once, when the change is done, as `cargo clippy --workspace
---all-targets`, which checks again only what changed. Runners take the
-same narrowing: `scripts/run-node-tests.sh <package>`, `scripts/run-db-tests.sh
-<crate> [name] [file]` (nextest too, every database suite at once),
-`scripts/run-e2e.sh <name>`. Built, the layer 1 to 3 tests of the whole
-workspace run in about 20 seconds and the database ones in about 15: a run
-that takes minutes is compiling, so change fewer crates between runs rather
-than running less.
+**Checking a change is one command, once, when the round's edits are all in:** `scripts/check-change.sh`, with `--db <crate>::<test name>` for each database test the change reaches. It works out the [test scope] from the diff, builds once, runs the tests, clippy, the TypeScript, the docs and the rest side by side, and prints only what failed. While iterating, `scripts/check-change.sh --quick` says whether it compiles, and one test runs by name: `cargo nextest run --workspace -E 'test(name)'`. Never write your own check script, and never run its pieces one by one.
+
+When you do call cargo yourself: `cargo nextest run`, never `cargo test` (nextest runs every binary side by side), and always `--workspace`, never `-p` (a build of some crates alone turns on other features of the crates under them, so cargo compiles a second copy of most of the workspace; `target/` once reached 84 GB that way). Narrow what RUNS with `-E`. Built, all the layer 1 to 3 tests run in well under a minute: a run that takes minutes is compiling, so change fewer crates between runs rather than running less.
 
 **Flakes are bugs, never noise.** A test that fails 1-in-N is a bug; "just flaky" frames it as the test's fault and trains the eye to ignore it. Reject the frame. Reproduce deterministically first: loop it 20-50 times locally, under parallel load (generate contention if the plain loop doesn't trigger it), widening the load until it triggers. Find the root cause: the usual suspects are notification fired before a waiter is armed (use `notify_one`'s permit semantics), arm-then-check windows, order-dependent assertions under multi-thread, relaxed atomics that should be acquire/release. Fix cleanly in the code under test: never retries, sleeps, longer timeouts, `#[ignore]`, or "try N times" wrappers; those tolerate the race instead of fixing it. And never use flakiness as a permission slip: a failed test failed. Re-running to green is evidence the race is intermittent, not that the failure was spurious; investigate every failure on first observation.
 

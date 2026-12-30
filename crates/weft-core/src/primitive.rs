@@ -261,8 +261,9 @@ pub enum SignalSurface {
     /// inside the listener (a timer expires, an SSE event arrives),
     /// and `weft_listener::fire_sink` hands it to its project's worker,
     /// or, if it answers a waiting run, enqueues a `FireSignal` task.
-    /// Used by the kinds that watch or hold something: timer, poll, SSE,
-    /// stream listen, socket listen, and provider events (whose webhook
+    /// Used by the kinds that watch or hold something (timer, poll, SSE,
+    /// stream listen, socket listen), by the program's own events (which
+    /// the dispatcher hands over as they are sent), and by provider events (whose webhook
     /// pushes arrive at the dispatcher's `/events/...` instead, and the
     /// dispatcher asks the listener to match them).
     Internal,

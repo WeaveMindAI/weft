@@ -40,7 +40,9 @@ Two things to know about it.
 **Setup reaches out.** A trigger that waits for Slack messages registers a
 subscription with Slack right there. If that cannot be done, activation fails
 on the spot naming what is missing, rather than leaving a trigger that looks
-armed and is dead.
+armed and is dead. A `weft resync` runs setup at least twice, once to check it
+before anything goes down and again as the trigger comes back on, so anything
+your node does there has to be safe to repeat.
 
 **Your inputs are frozen at that moment.** Whatever they were is snapshotted
 alongside the registration and replayed onto `ctx.inputs` on every firing. The
@@ -94,6 +96,7 @@ run --fire` cannot tell you what to send.
 | `SseSubscribe` | A server-sent-event stream weft subscribes to. One event can be at most 8 MiB: if the stream sends more than that without the blank line that ends an event, the trigger stops and gives the size limit as its error |
 | `PollEndpoint` | An address weft checks on a timer. For waiting on the status address of a job your node started, go and read [waiting on a job a service runs](durable-execution.md#waiting-on-a-job-a-service-runs) |
 | `ProviderEvents` | A service's own events, by topic, through its recipe |
+| `ProgramEvent` | An event the program sends itself. Nothing listens for it: go and read [sending an event to a trigger](ctx.md#sending-an-event-to-a-trigger) |
 
 If your node registers a `SocketListen` or `StreamListen` with a connection,
 the text frames it sends (and a stream's address) can name the connection's

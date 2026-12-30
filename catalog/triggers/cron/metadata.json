@@ -661,6 +661,7 @@
     "actualTime": "String"
   },
   "features": {
-    "isTrigger": true
+    "isTrigger": true,
+    "hasOwnEvent": true
   }
 }

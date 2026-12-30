@@ -163,7 +163,7 @@ jobs:
       # token is that same exchange, so it is asked until Google says yes.
       - name: wait for Google to accept GitHub's sign-in
         run: |
-          for attempt in $(seq 1 40); do
+          for _ in $(seq 1 40); do
             if err=$(gcloud auth print-access-token 2>&1 >/dev/null); then
               exit 0
             fi

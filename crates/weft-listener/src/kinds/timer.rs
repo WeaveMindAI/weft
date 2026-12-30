@@ -77,18 +77,17 @@ impl KindHandler for TimerHandler {
         })
     }
 
-    /// A timer is the one kind a person can wake by hand, because what
-    /// it waits for is the clock and "now" is a true answer for it.
+    /// A timer can be woken by hand, because what it waits for is the
+    /// clock and "now" is a true answer for it.
     ///
-    /// Both stamps are now, and they differ from a real tick in exactly
-    /// the way they should: a tick reports the deadline it was AIMED at
-    /// as `scheduledTime` and when it actually woke as `actualTime`, so
-    /// a late tick shows the gap. A hand wake was aimed at this moment,
-    /// so the two agree. The node reads the same two fields either way
-    /// and never has to know which happened.
-    fn wake_by_hand(&self) -> Option<Value> {
-        let now = Utc::now().to_rfc3339();
-        Some(serde_json::json!({ "scheduledTime": now, "actualTime": now }))
+    /// The stamps are a real tick's: `scheduledTime` is the deadline it
+    /// was AIMED at and `actualTime` when it actually woke, so a late one
+    /// shows the gap. A wake nobody planned was aimed at this moment, so
+    /// the two agree. The node reads the same two fields either way and
+    /// never has to know which happened.
+    fn wake_by_hand(&self, aimed_at: DateTime<Utc>) -> Option<Value> {
+        let now = Utc::now().max(aimed_at);
+        Some(serde_json::json!({ "scheduledTime": aimed_at.to_rfc3339(), "actualTime": now.to_rfc3339() }))
     }
 
     fn between_fires(&self, _spec: &SignalSpec, _kind_state: &Value) -> Result<BetweenFires> {

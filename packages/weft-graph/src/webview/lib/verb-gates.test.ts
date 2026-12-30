@@ -61,9 +61,10 @@ describe('a project in the middle of something', () => {
 
 	it('offers only what the table names while it resyncs', () => {
 		// Under way: the triggers read active, and a starter verb would only 409.
-		const going = inputs({ available: [], transition: 'resyncing', status: 'inactive', hasInfra: true, hasTriggers: true });
+		const going = inputs({ available: ['cancel_activate'], transition: 'resyncing', status: 'active', hasInfra: true, hasTriggers: true });
 		expect(transitional(going)).toBe(true);
 		expect(resyncStopped(going)).toBe(false);
+		expect(isVerbOffered('cancel_activate', going)).toBe(true);
 		expect(isVerbOffered('activate', going)).toBe(false);
 		expect(isVerbOffered('infra_start', going)).toBe(false);
 		// Stopped with triggers down: taken up again, or given up.

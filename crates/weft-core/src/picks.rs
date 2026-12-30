@@ -13,6 +13,10 @@
 //! program as the owner; and a run carries the picks it was born with,
 //! which the engine puts where the marker stands, exactly as it does an
 //! instance's values.
+//!
+//! What the install keeps ([`InstallPicks`]) is a pick per node, and at
+//! most one connection per service for the whole project: a node with no
+//! pick of its own uses the project's connection to its service.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,7 +61,41 @@ pub fn picked_fields(node: &NodeDefinition) -> impl Iterator<Item = &str> {
 
 /// The picks a run carries: place (`slack`, `one.slack`) -> field -> the
 /// connection handle (`{id, identity}`), read when the run is born.
+// SYNC: Picks <-> packages/weft-graph/src/protocol.ts Picks
 pub type Picks = InstanceValues;
+
+/// Every pick the install keeps for a project: what `GET
+/// /projects/{id}/picks` and `ctx.picks().list()` answer.
+// SYNC: InstallPicks <-> packages/weft-graph/src/protocol.ts InstallPicks
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstallPicks {
+    /// The picks made for one node each.
+    pub nodes: Picks,
+    /// The project's connection to a service, by service: what every node
+    /// that needs a connection to it uses when it has no pick of its own.
+    pub services: BTreeMap<String, Value>,
+}
+
+impl InstallPicks {
+    /// The pick made for `field` of the node at `place` itself.
+    pub fn own(&self, place: &str, field: &str) -> Option<&Value> {
+        self.nodes.get(place).and_then(|fields| fields.get(field))
+    }
+
+    /// The connection `field` of `node`, at `place`, uses: its own pick,
+    /// else the project's connection to its service. A field that may stay
+    /// unpicked ([`may_stay_unpicked`]) only ever uses its own: left
+    /// empty, it says the node runs with no credential, and the project's
+    /// connection must not be sent where nobody asked for one.
+    // SYNC: handle <-> packages/weft-graph/src/webview/lib/utils/install-picks.ts pickFor
+    pub fn handle(&self, node: &NodeDefinition, field: &str, place: &str) -> Option<&Value> {
+        self.own(place, field).or_else(|| match may_stay_unpicked(node, field) {
+            true => None,
+            false => self.services.get(service_of(node, field)?),
+        })
+    }
+}
 
 /// Put the install's picks into `literals` (the constants delivered to
 /// one firing of `node` at one place): each picked field takes its
@@ -103,23 +141,13 @@ pub fn may_stay_unpicked(node: &NodeDefinition, field: &str) -> bool {
 /// one) carries of the install's `stored` picks: the ones at its places,
 /// or the refusal naming every required connection nobody picked on this
 /// install, with the command that picks it.
-pub fn run_picks(program: &ProjectDefinition, stored: &Picks) -> Result<Picks, Refusal> {
+pub fn run_picks(program: &ProjectDefinition, stored: &InstallPicks) -> Result<Picks, Refusal> {
     let mut picks = Picks::new();
     let mut refusal = Refusal { errors: Vec::new() };
-    let mut seen = BTreeSet::new();
-    // Only what runs opens a connection: a stand-in never does.
-    for place in &crate::project::places::running_places(program) {
-        let Some(node) = program.nodes.iter().find(|n| n.id == place.id) else { continue };
-        if picked_fields(node).next().is_none() {
-            continue;
-        }
-        let spelled = crate::project::address_of(program, &place.id, &place.path);
-        if !seen.insert(spelled.clone()) {
-            continue;
-        }
+    for (spelled, node) in running_nodes(program, |node| picked_fields(node).next().is_some()) {
         let mut kept = PlaceValues::new();
         for field in picked_fields(node) {
-            match stored.get(&spelled).and_then(|fields| fields.get(field)) {
+            match stored.handle(node, field, &spelled) {
                 Some(handle) => {
                     kept.insert(field.to_string(), handle.clone());
                 }
@@ -134,6 +162,18 @@ pub fn run_picks(program: &ProjectDefinition, stored: &Picks) -> Result<Picks, R
     if refusal.is_empty() { Ok(picks) } else { Err(refusal) }
 }
 
+/// The nodes of `program` that run and that `wanted` takes, by place,
+/// spelled. Only what runs opens a connection: a stand-in never does.
+fn running_nodes(program: &ProjectDefinition, wanted: impl Fn(&NodeDefinition) -> bool) -> BTreeMap<String, &NodeDefinition> {
+    crate::project::places::running_places(program)
+        .iter()
+        .filter_map(|place| {
+            let node = program.nodes.iter().find(|n| n.id == place.id).filter(|node| wanted(node))?;
+            Some((crate::project::address_of(program, &place.id, &place.path), node))
+        })
+        .collect()
+}
+
 /// What a person reads when the required connection `field` of `node`,
 /// at the place `spelled`, has no pick: a node checking its callers names
 /// its scheme (`crate::access::callers::no_connection`), any other the
@@ -145,14 +185,15 @@ fn missing_pick(node: &NodeDefinition, field: &str, spelled: &str) -> String {
         .then(|| node.port_literals.get(crate::access::callers::AUTH_FIELD))
         .flatten()
         .and_then(|auth| crate::access::callers::parse_auth(auth).ok().flatten());
-    match scheme {
+    let service = service_of(node, field).unwrap_or("service");
+    let gap = match scheme {
         Some(verify) => crate::access::callers::no_connection(spelled, &verify),
-        None => format!(
-            "'{spelled}' has no {} connection picked on this install; pick one with \
-             `weft connect {spelled}` (add `--on <target>` for another install)",
-            service_of(node, field).unwrap_or("service")
-        ),
-    }
+        None => format!("'{spelled}' has no {service} connection picked on this install; pick one with `weft connect {spelled}`"),
+    };
+    format!(
+        "{gap}, or one for every node of the project that needs {service} with `weft connect --service {service}` \
+         (add `--on <target>` for another install)"
+    )
 }
 
 /// One pick the author asks the install to keep: the connection `connection`
@@ -167,15 +208,50 @@ pub struct PickInput {
     pub service: String,
 }
 
+/// The connection `connection` as the project's to `service`
+/// ([`InstallPicks::services`]).
+// SYNC: ServicePickInput <-> packages/weft-graph/src/protocol.ts ServicePickInput
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicePickInput {
+    pub service: String,
+    pub connection: uuid::Uuid,
+}
+
 /// Body for `PUT /projects/{id}/picks`: pick and forget, all or none.
 /// What the dispatcher reads and `weft connect` writes.
 // SYNC: ChangePicks <-> packages/weft-graph/src/protocol.ts ChangePicks
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChangePicks {
     #[serde(default)]
     pub set: Vec<PickInput>,
     #[serde(default)]
     pub clear: Vec<crate::run_spec::InstanceFieldRef>,
+    /// The project's connection to a service, set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_services: Vec<ServicePickInput>,
+    /// The services the project's connection to is forgotten.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clear_services: Vec<String>,
+}
+
+/// The connection fields of `project` that use the project's connection
+/// to one of `services` rather than a pick of their own, by place: what a
+/// change of that connection reaches.
+pub fn using_the_projects(project: &ProjectDefinition, picks: &InstallPicks, services: &[&str]) -> Vec<(String, String)> {
+    picked_places(project)
+        .into_iter()
+        .flat_map(|(place, node)| {
+            picked_fields(node)
+                .filter(|field| {
+                    picks.own(&place, field).is_none()
+                        && !may_stay_unpicked(node, field)
+                        && service_of(node, field).is_some_and(|service| services.contains(&service))
+                })
+                .map(|field| (place.clone(), field.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// A [`PickInput`] the program accepts, with the service its field
@@ -230,8 +306,8 @@ pub fn check_picks(project: Option<&ProjectDefinition>, inputs: &[PickInput]) ->
 
 /// One thing the install keeps at a place, read back to check it against
 /// the program: a pick (`instance: None`) or one instance's value for a
-/// field written `@instance_filled`. `service` is the connection's
-/// service when the value is a connection, else `None`.
+/// field written `@instance_filled`. `service` is the connection's when
+/// the value is a connection, else `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoredField {
@@ -244,16 +320,19 @@ pub struct StoredField {
 /// A place the install keeps picks or values for that the program no
 /// longer has, and the places it has now that could be where that node
 /// went (best guess first): each has the same fields, to the same
-/// services, and nothing stored for them yet.
+/// services, nothing stored for them yet, and lacks one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stranded {
     pub node: String,
     pub candidates: Vec<String>,
+    /// Whether a pick is among what is left there (beside, or instead of,
+    /// instances' values).
+    pub pick: bool,
 }
 
 impl Stranded {
-    /// What a person reads: both addresses and the command that moves
-    /// the picks across.
+    /// What a person reads: both addresses, the command that moves the
+    /// picks across, and what to do when the node did not move.
     pub fn message(&self) -> String {
         let first = &self.candidates[0];
         let others = if self.candidates.len() > 1 {
@@ -261,9 +340,13 @@ impl Stranded {
         } else {
             String::new()
         };
+        let unmoved = match self.pick {
+            true => format!("; if '{first}' is a new node instead, pick its own connection with `weft connect {first}`"),
+            false => String::new(),
+        };
         format!(
             "'{}' has connections or values stored on this install and is no longer in the program; \
-             did you move it to '{first}'{others}? `weft connect --move {} {first}` carries them across",
+             did you move it to '{first}'{others}? `weft connect --move {} {first}` carries them across{unmoved}",
             self.node, self.node
         )
     }
@@ -299,12 +382,21 @@ fn shared_tail(a: &str, b: &str) -> usize {
 }
 
 /// The places `stored` keeps things for that `project` no longer has, each
-/// with the places that could have taken its node over (see [`Stranded`]).
-/// A place with no such candidate is left out: its node is gone, and what
-/// it kept stays stored and unused, the same as a pick made before the
-/// first build.
-pub fn stranded(project: &ProjectDefinition, stored: &[StoredField]) -> Vec<Stranded> {
+/// with the places of `running` (what is about to run, by place) that
+/// could have taken its node over (see [`Stranded`]). A place with no such
+/// candidate is left out: its node is gone, and what it kept stays stored
+/// and unused, the same as a pick made before the first build. A place
+/// whose every such field is served already (the project has a connection
+/// to its service) lacks nothing, so it is no candidate: the project's
+/// connection is a choice too, and refusing would leave no way to keep it.
+fn stranded(
+    project: &ProjectDefinition,
+    running: &BTreeMap<String, &NodeDefinition>,
+    picks: &InstallPicks,
+    stored: &[StoredField],
+) -> Vec<Stranded> {
     let places = places_of(project);
+    let served = |place: &str, node: &NodeDefinition, s: &StoredField| s.instance.is_none() && picks.handle(node, &s.field, place).is_some();
     let taken: BTreeSet<(&str, &str)> = stored.iter().map(|s| (s.node.as_str(), s.field.as_str())).collect();
     let mut by_node: BTreeMap<&str, Vec<&StoredField>> = BTreeMap::new();
     for s in stored.iter().filter(|s| !places.contains_key(&s.node)) {
@@ -313,10 +405,11 @@ pub fn stranded(project: &ProjectDefinition, stored: &[StoredField]) -> Vec<Stra
     by_node
         .into_iter()
         .filter_map(|(at, fields)| {
-            let mut candidates: Vec<&String> = places
+            let mut candidates: Vec<&String> = running
                 .iter()
                 .filter(|(place, node)| {
                     fields.iter().all(|s| holds(node, s) && !taken.contains(&(place.as_str(), s.field.as_str())))
+                        && !fields.iter().all(|s| served(place, node, s))
                 })
                 .map(|(place, _)| place)
                 .collect();
@@ -324,7 +417,11 @@ pub fn stranded(project: &ProjectDefinition, stored: &[StoredField]) -> Vec<Stra
                 return None;
             }
             candidates.sort_by_key(|place| std::cmp::Reverse(shared_tail(at, place)));
-            Some(Stranded { node: at.to_string(), candidates: candidates.into_iter().cloned().collect() })
+            Some(Stranded {
+                node: at.to_string(),
+                candidates: candidates.into_iter().cloned().collect(),
+                pick: fields.iter().any(|s| s.instance.is_none()),
+            })
         })
         .collect()
 }
@@ -338,22 +435,34 @@ pub fn stranded(project: &ProjectDefinition, stored: &[StoredField]) -> Vec<Stra
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Kept {
-    pub picks: Picks,
+    pub picks: InstallPicks,
     pub stored: Vec<StoredField>,
 }
 
 /// What an activation checks of the install's picks before any trigger
-/// moves: every connection the program needs picked on the install is
-/// picked (an instance's own fields are the instance's to fill, per call),
-/// and nothing is stored under a place the program moved away from. The
-/// refusal names every gap, each with its fix.
-pub fn activation_picks(project: &ProjectDefinition, picks: &Picks, stored: &[StoredField]) -> Result<(), Refusal> {
-    let mut refusal = match run_picks(project, picks) {
-        Ok(_) => Refusal { errors: Vec::new() },
-        Err(refusal) => refusal,
-    };
-    refusal.errors.extend(stranded(project, stored).iter().map(Stranded::message));
-    if refusal.is_empty() { Ok(()) } else { Err(refusal) }
+/// moves: every connection `runs` need picked on the install is picked (an
+/// instance's own fields are the instance's to fill, per call), and
+/// nothing they read was left under a place `project` moved away from.
+/// `runs` are the parts of `project` the triggers turned on run (their
+/// setup, and their fires), or `project` itself to check all of it. The
+/// refusal names every gap once, each with its fix.
+pub fn activation_picks(
+    project: &ProjectDefinition,
+    runs: &[&ProjectDefinition],
+    picks: &InstallPicks,
+    stored: &[StoredField],
+) -> Result<(), Refusal> {
+    let mut errors: BTreeSet<String> = BTreeSet::new();
+    let mut running = BTreeMap::new();
+    for run in runs {
+        if let Err(refusal) = run_picks(run, picks) {
+            errors.extend(refusal.errors);
+        }
+        running.extend(running_nodes(run, |_| true));
+    }
+    let left = stranded(project, &running, picks, stored);
+    let errors: Vec<String> = errors.into_iter().chain(left.iter().map(Stranded::message)).collect();
+    if errors.is_empty() { Ok(()) } else { Err(Refusal { errors }) }
 }
 
 /// Body for `POST /projects/{id}/picks/move`: carry everything the install
@@ -450,12 +559,47 @@ mod tests {
     fn a_run_carries_its_picks_and_is_refused_a_required_one_missing() {
         let p = project(vec![access_node("slack", false), access_node("maybe", true)]);
         let handle = json!({ "id": uuid::Uuid::nil(), "identity": "me" });
-        let stored: Picks = BTreeMap::from([("slack".into(), BTreeMap::from([("access".into(), handle.clone())]))]);
-        assert_eq!(run_picks(&p, &stored).unwrap()["slack"]["access"], handle);
-        let refused = run_picks(&p, &Picks::new()).unwrap_err();
+        assert_eq!(run_picks(&p, &own("slack", handle.clone())).unwrap()["slack"]["access"], handle);
+        let refused = run_picks(&p, &InstallPicks::default()).unwrap_err();
         assert_eq!(refused.errors.len(), 1, "the optional one is not required: {refused:?}");
         assert!(refused.errors[0].contains("no slack connection picked on this install")
-            && refused.errors[0].contains("weft connect slack"), "{refused:?}");
+            && refused.errors[0].contains("weft connect slack")
+            && refused.errors[0].contains("weft connect --service slack"), "{refused:?}");
+    }
+
+    /// The project's connection to a service reaches every node that needs
+    /// one, a node's own pick goes first, and a node that may run without
+    /// a credential is never handed one nobody picked for it.
+    #[test]
+    fn the_projects_connection_serves_every_node_that_picked_none() {
+        let p = project(vec![access_node("bot", false), access_node("ops", false), access_node("maybe", true)]);
+        let (everyones, bots) = (json!({ "id": uuid::Uuid::from_u128(1) }), json!({ "id": uuid::Uuid::from_u128(2) }));
+        let stored = InstallPicks { services: BTreeMap::from([("slack".into(), everyones.clone())]), ..own("bot", bots.clone()) };
+        let picks = run_picks(&p, &stored).unwrap();
+        assert_eq!((&picks["bot"]["access"], &picks["ops"]["access"]), (&bots, &everyones));
+        assert!(!picks.contains_key("maybe"), "{picks:?}");
+        assert_eq!(using_the_projects(&p, &stored, &["slack"]), vec![("ops".to_string(), "access".to_string())]);
+        assert!(using_the_projects(&p, &stored, &["github"]).is_empty());
+        let other = InstallPicks { services: BTreeMap::from([("github".into(), everyones)]), ..Default::default() };
+        assert_eq!(run_picks(&p, &other).unwrap_err().errors.len(), 2, "another service's connection fills nothing");
+    }
+
+    #[test]
+    fn what_an_install_keeps_and_a_change_of_it_read_back_camel_case() {
+        let stored = InstallPicks { services: BTreeMap::from([("slack".into(), json!({ "id": "x" }))]), ..own("bot", json!({ "id": "y" })) };
+        let wire = serde_json::to_value(&stored).unwrap();
+        assert_eq!(wire, json!({ "nodes": { "bot": { "access": { "id": "y" } } }, "services": { "slack": { "id": "x" } } }));
+        assert_eq!(serde_json::from_value::<InstallPicks>(wire).unwrap(), stored);
+        let change = ChangePicks {
+            set_services: vec![ServicePickInput { service: "slack".into(), connection: uuid::Uuid::nil() }],
+            clear_services: vec!["github".into()],
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&change).unwrap();
+        assert_eq!(wire["setServices"][0]["service"], "slack");
+        assert_eq!(wire["clearServices"], json!(["github"]));
+        assert_eq!(serde_json::from_value::<ChangePicks>(wire).unwrap(), change);
+        assert_eq!(serde_json::to_value(ChangePicks::default()).unwrap(), json!({ "set": [], "clear": [] }));
     }
 
     /// A node checking its callers with no connection names its scheme.
@@ -465,10 +609,10 @@ mod tests {
         route.node_type = "Route".into();
         route.features.checks_callers = true;
         route.port_literals.insert("auth".into(), json!("api_keys"));
-        let refused = run_picks(&project(vec![route]), &Picks::new()).unwrap_err();
-        assert_eq!(
-            refused.errors,
-            vec!["'secure' checks callers with api_keys but has no connection; run `weft connect secure`".to_string()]
+        let refused = run_picks(&project(vec![route]), &InstallPicks::default()).unwrap_err();
+        assert!(
+            refused.errors[0].starts_with("'secure' checks callers with api_keys but has no connection; run `weft connect secure`, or "),
+            "{refused:?}"
         );
     }
 
@@ -476,17 +620,20 @@ mod tests {
     fn what_an_install_keeps_reads_back_and_checks_like_activation() {
         let handle = json!({ "id": uuid::Uuid::nil(), "identity": "me" });
         let kept = Kept {
-            picks: BTreeMap::from([("slack".into(), BTreeMap::from([("access".into(), handle)]))]),
-            stored: vec![StoredField { node: "slack".into(), field: "access".into(), service: Some("slack".into()), instance: None }],
+            picks: own("slack", handle),
+            stored: vec![kept("slack", Some("slack"), None)],
         };
         let v = serde_json::to_value(&kept).unwrap();
-        assert_eq!(v["stored"][0], json!({ "node": "slack", "field": "access", "service": "slack", "instance": null }));
+        assert_eq!(
+            v["stored"][0],
+            json!({ "node": "slack", "field": "access", "service": "slack", "instance": null })
+        );
         let back: Kept = serde_json::from_value(v).unwrap();
         assert_eq!(back, kept);
         let p = project(vec![access_node("slack", false)]);
-        assert_eq!(activation_picks(&p, &back.picks, &back.stored), Ok(()));
+        assert_eq!(activation_picks(&p, &[&p], &back.picks, &back.stored), Ok(()));
         let moved = project(vec![access_node("chat", false)]);
-        let refused = activation_picks(&moved, &back.picks, &back.stored).unwrap_err();
+        let refused = activation_picks(&moved, &[&moved], &back.picks, &back.stored).unwrap_err();
         assert!(!refused.errors.is_empty(), "a pick left at a place the program no longer has is named");
     }
 
@@ -517,45 +664,90 @@ mod tests {
         }
     }
 
+    /// An install that picked `handle` for the node at `place` alone.
+    fn own(place: &str, handle: Value) -> InstallPicks {
+        InstallPicks { nodes: BTreeMap::from([(place.into(), BTreeMap::from([("access".into(), handle)]))]), ..Default::default() }
+    }
+
+    /// [`stranded`] with all of `p` about to run and nothing picked.
+    fn left(p: &ProjectDefinition, stored: &[StoredField]) -> Vec<Stranded> {
+        stranded(p, &running_nodes(p, |_| true), &InstallPicks::default(), stored)
+    }
+
     #[test]
     fn a_pick_left_behind_by_a_moved_node_names_where_it_went() {
         let p = project(vec![access_node("studio_agent", false), access_node("agent", false)]);
         // `agent` has its pick; `studio_agent` lacks one and could take the old one.
         let stored = [kept("old.agent", Some("slack"), None), kept("agent", Some("slack"), None)];
-        let found = stranded(&p, &stored);
-        assert_eq!(found, vec![Stranded { node: "old.agent".into(), candidates: vec!["studio_agent".into()] }]);
-        assert!(found[0].message().contains("weft connect --move old.agent studio_agent"), "{}", found[0].message());
+        let found = left(&p, &stored);
+        assert_eq!(found, vec![Stranded { node: "old.agent".into(), candidates: vec!["studio_agent".into()], pick: true }]);
+        let message = found[0].message();
+        assert!(message.contains("weft connect --move old.agent studio_agent"), "{message}");
+        assert!(message.contains("pick its own connection with `weft connect studio_agent`"), "{message}");
+    }
+
+    /// A node the project's connection serves is asked nothing about a
+    /// pick left at an old place, whichever connection that pick was; one
+    /// the project's connection does not serve still is.
+    #[test]
+    fn a_node_the_projects_connection_serves_is_no_candidate() {
+        let p = project(vec![access_node("agent", false)]);
+        let with = |service: &str| InstallPicks {
+            services: BTreeMap::from([(service.into(), json!({ "id": uuid::Uuid::from_u128(7) }))]),
+            ..Default::default()
+        };
+        let stored = [kept("old", Some("slack"), None)];
+        assert_eq!(activation_picks(&p, &[&p], &with("slack"), &stored), Ok(()));
+        let lacks = activation_picks(&p, &[&p], &with("github"), &stored).unwrap_err();
+        assert!(lacks.errors.iter().any(|e| e.contains("weft connect --move old agent")), "{lacks:?}");
+        // One that may run with no connection never takes the project's,
+        // so the pick it had is still its to carry across.
+        let optional = project(vec![access_node("agent", true)]);
+        let left = activation_picks(&optional, &[&optional], &with("slack"), &stored).unwrap_err();
+        assert!(left.errors[0].contains("weft connect --move old agent"), "{left:?}");
+    }
+
+    /// Only what the triggers turned on run is asked for its connections:
+    /// a gap elsewhere in the program is not theirs.
+    #[test]
+    fn an_activation_asks_only_what_it_runs() {
+        let p = project(vec![access_node("feed", false), access_node("elsewhere", false)]);
+        let feed = project(vec![access_node("feed", false)]);
+        let stored = [kept("moved", Some("slack"), None), kept("feed", Some("slack"), None)];
+        let picks = own("feed", json!({ "id": uuid::Uuid::nil() }));
+        assert_eq!(activation_picks(&p, &[&feed], &picks, &stored), Ok(()));
+        let all = activation_picks(&p, &[&feed, &p, &p], &picks, &stored).unwrap_err();
+        assert_eq!(all.errors.len(), 2, "each gap once: {all:?}");
     }
 
     #[test]
     fn the_candidate_sharing_the_longest_tail_comes_first() {
         let p = project(vec![access_node("x", false), access_node("agent", false)]);
-        let found = stranded(&p, &[kept("chat.agent", Some("slack"), None)]);
+        let found = left(&p, &[kept("chat.agent", Some("slack"), None)]);
         assert_eq!(found[0].candidates, vec!["agent".to_string(), "x".to_string()]);
     }
 
     #[test]
     fn a_place_nothing_could_have_taken_over_is_not_stranded() {
         let p = project(vec![access_node("agent", false)]);
-        assert!(stranded(&p, &[kept("gone", Some("github"), None)]).is_empty(), "another service");
-        assert!(stranded(&p, &[kept("gone", Some("slack"), Some("m"))]).is_empty(), "an instance value needs @instance_filled");
+        assert!(left(&p, &[kept("gone", Some("github"), None)]).is_empty(), "another service");
+        assert!(left(&p, &[kept("gone", Some("slack"), Some("m"))]).is_empty(), "an instance value needs @instance_filled");
         let with_values = project(vec![instance_filled_node("agent")]);
-        let found = stranded(&with_values, &[kept("gone", Some("slack"), Some("m"))]);
-        assert_eq!(found[0].candidates, vec!["agent".to_string()]);
+        let found = left(&with_values, &[kept("gone", Some("slack"), Some("m"))]);
+        assert_eq!((found[0].candidates.as_slice(), found[0].pick), (["agent".to_string()].as_slice(), false));
         let taken = [kept("gone", Some("slack"), Some("m")), kept("agent", Some("slack"), Some("n"))];
-        assert!(stranded(&with_values, &taken).is_empty(), "another instance already filled the new place");
+        assert!(left(&with_values, &taken).is_empty(), "another instance already filled the new place");
     }
 
     #[test]
     fn activation_names_the_missing_pick_and_where_it_was_left() {
         let p = project(vec![access_node("studio_agent", false)]);
-        let refused = activation_picks(&p, &Picks::new(), &[kept("agent", Some("slack"), None)]).unwrap_err();
+        let refused = activation_picks(&p, &[&p], &InstallPicks::default(), &[kept("agent", Some("slack"), None)]).unwrap_err();
         assert_eq!(refused.errors.len(), 2, "{refused:?}");
         assert!(refused.errors[0].contains("weft connect studio_agent"), "{refused:?}");
         assert!(refused.errors[1].contains("weft connect --move agent studio_agent"), "{refused:?}");
         let handle = json!({ "id": uuid::Uuid::nil() });
-        let picks: Picks = BTreeMap::from([("studio_agent".into(), BTreeMap::from([("access".into(), handle)]))]);
-        assert!(activation_picks(&p, &picks, &[kept("studio_agent", Some("slack"), None)]).is_ok());
+        assert!(activation_picks(&p, &[&p], &own("studio_agent", handle), &[kept("studio_agent", Some("slack"), None)]).is_ok());
     }
 
     #[test]

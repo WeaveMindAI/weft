@@ -96,6 +96,12 @@ async fn a_connection_copies_with_its_id_and_its_secret(pool: Pool) {
     )
     .await
     .unwrap();
+    pool.execute(
+        "INSERT INTO install_service_pick (tenant_id, project_id, service, grant_id) VALUES ($1, $2, 'keyed', $3)",
+        &[&SOURCE, &PROJECT, &own],
+    )
+    .await
+    .unwrap();
 
     // One batch per import below, each sealed to a key of its own, made
     // while the source still holds the rows.
@@ -107,6 +113,8 @@ async fn a_connection_copies_with_its_id_and_its_secret(pool: Pool) {
     assert_eq!(exported.connections.iter().map(|c| c.id).collect::<Vec<_>>(), [own, shared]);
     assert_eq!(exported.picks.len(), 1, "the source's pick is answered, to be set again on the target");
     assert_eq!(exported.picks[0].grant_id, own);
+    let whole: Vec<(&str, uuid::Uuid)> = exported.project_connections.iter().map(|p| (p.service.as_str(), p.grant_id)).collect();
+    assert_eq!(whole, vec![("keyed", own)], "and so is the project's own connection to the service");
 
     // The target does not have them yet.
     pool.execute("DELETE FROM access_grant", &[]).await.unwrap();

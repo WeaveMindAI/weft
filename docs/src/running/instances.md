@@ -340,8 +340,9 @@ weft deactivate --all-instances     # every instance's, not the program's own
 weft resync --all                   # the program's own and every instance's
 ```
 
-If a deploy should reach every customer, run `weft infra upgrade --all` and
-then `weft resync --all`. That is what the workflow from `weft ci add` does.
+If a deploy should reach every customer, run `weft resync --check --all`, then
+`weft infra upgrade --all`, then `weft resync --all`. That is what the workflow
+from `weft ci add` does.
 
 From your program:
 
@@ -565,7 +566,8 @@ to finish.
 weft has no "delete an instance" command. The `WipeInstance` node removes
 everything attached to one: its triggers, the copies of the infra nodes you
 name in its `infra` input, its values, its connections, its tokens, its files,
-and its runs. If a wipe stops part way, run it again to finish it.
+the events its runs sent that have not started a run yet, and its runs. If a
+wipe stops part way, run it again to finish it.
 
 ## The instance nodes
 
@@ -579,7 +581,7 @@ the `instances` package of the standard catalog has a node for each step:
 | `TerminateInfra` | Deletes it and its disk |
 | `InstanceInfraStatus` | Reads the state of an instance's copy |
 | `ListInstanceInfra` | Lists every copy of an infra node, the shared one and each instance's |
-| `ListInstances` | Lists every instance weft holds anything for (values, connections, copies, tokens, triggers), with counts and states, and the events waiting on a field not yet filled |
+| `ListInstances` | Lists every instance weft holds anything for (values, connections, copies, tokens, triggers, dated events), with counts and states, and the events waiting on a field not yet filled |
 | `CurrentInstance` | Says which instance the run is for: fires `instance` with its id, or `nobody` |
 | `InstanceCosts` | Lists what an instance's runs cost, with the total |
 | `GetInstanceValues` | Reads an instance's values for the `@instance_filled` fields, keyed `node.field` |

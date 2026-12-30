@@ -1401,7 +1401,7 @@
 					n.portLiterals as Record<string, unknown> | undefined,
 					wiredByNode.get(n.id) ?? noWires,
 					// A connection the install keeps is read at the node's place.
-					(field, literal) => effectiveAccessValue(literal, placeOf(n.id), field),
+					(input, literal) => effectiveAccessValue(literal, placeOf(n.id), input),
 				);
 				if (pinned) pinnedIds.add(n.id);
 			}

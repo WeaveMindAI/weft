@@ -65,6 +65,30 @@ declares, that application names the connection (a shared key is named after
 the service), so nothing is asked and `--label` is refused. A name with the project in it, like
 `acme-scraper`, suits a key only that project should use.
 
+## One connection for the whole project
+
+If several nodes of your program use the same account, connect it once for the
+project:
+
+```bash
+weft connect --service slack
+```
+
+It is the same walkthrough, and every node that needs a Slack connection and
+has none of its own then uses this one, including nodes you add later. If one
+node should use another account, connect that node (`weft connect alerts`): its
+own connection always goes first, and `weft connect alerts --disconnect` puts
+it back on the project's. In the editor, connect one node, then click **Use it
+for the whole project** under its connection.
+
+If you only want to look, `weft connect --service slack --list` shows which
+connection the project uses. `--grant <id>` picks one you already stored, and
+`--disconnect` leaves the project with none.
+
+A node that also runs without a connection (an `HttpRequest` to a public API,
+say) never uses the project's, because leaving it empty means it sends no
+credential. Neither does a field each instance fills (`@instance_filled`).
+
 ## Picked on each install
 
 Which connection a node uses is kept by the install you picked it on, never
@@ -77,9 +101,10 @@ place, and each place gets its own pick.
 
 If you run a program with a node nobody connected on this install, the run
 is refused before it starts, naming the node and the `weft connect` that
-fixes it. `weft activate` and `weft resync` check every node of the program
-the same way before any trigger moves, so a missing pick is caught there and
-not at the first call. Forgetting a stored connection takes every pick of it
+fixes it. `weft activate` and `weft resync` check the same thing before any
+trigger moves, for the nodes that the triggers they turn on run (in their
+setup or when they fire), so a missing pick is caught there and not at the
+first call. A node only your other triggers reach does not stop them. Forgetting a stored connection takes every pick of it
 with it.
 
 An access node whose connection each instance brings
@@ -97,13 +122,20 @@ and its pick stays behind under the old name. weft never guesses where a node
 went. If a node in the program can hold every field the old one kept (the same
 field, picked the same way, on the install or `@instance_filled`, and
 connecting to the same service; extra fields are fine) and nothing is stored
-for those fields there yet, activating refuses and names both addresses:
+for those fields there yet, turning on a trigger that runs that node is
+refused, and the message names both addresses:
 
 ```
 'chat.send.agent' has connections or values stored on this install and is no
 longer in the program; did you move it to 'studio.chat.send.agent'?
-`weft connect --move chat.send.agent studio.chat.send.agent` carries them across
+`weft connect --move chat.send.agent studio.chat.send.agent` carries them across;
+if 'studio.chat.send.agent' is a new node instead, pick its own connection with
+`weft connect studio.chat.send.agent`
 ```
+
+If the project has a connection to that service, nothing is refused: the moved
+node uses the project's, and its old pick stays behind, unused. If you want the
+old pick back, `weft connect --move` carries it across.
 
 `weft connect --move <old> <new>` carries the program's pick and every
 instance's values for that node across in one go. It refuses if nothing is

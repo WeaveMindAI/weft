@@ -537,7 +537,9 @@ pub enum GivenOrigin {
 /// triggers: how long an ended run is kept (`[runs] keep_for`), the
 /// limits a trigger has when its own inputs leave them unset
 /// (`[triggers] calls_per_minute_per_caller`, `calls_per_minute`,
-/// `calls_at_once`), and the private hosts its nodes may call
+/// `calls_at_once`), how many events in a row it may send itself
+/// (`[triggers] sends_in_a_row`) and how many may wait for a date
+/// (`[triggers] dated_events_waiting`), and the private hosts its nodes may call
 /// (`[network] private_hosts`). Carried in the program's definition, so
 /// the runs and the triggers of a version read the defaults that version
 /// was built with.
@@ -555,7 +557,29 @@ pub struct ProjectDefaults {
     /// private address is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_hosts: Vec<String>,
+    /// How many events in a row the program may send to its own triggers
+    /// (`[triggers] sends_in_a_row`; `0` is no limit). Unset, weft's own
+    /// ([`Self::sends_in_a_row`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends_in_a_row: Option<u32>,
+    /// How many events sent for a date may wait for one trigger
+    /// (`[triggers] dated_events_waiting`; `0` is no limit). Unset, weft's
+    /// own ([`Self::dated_events_waiting`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dated_events_waiting: Option<u32>,
 }
+
+/// The dated events one trigger may have waiting when the program's
+/// `weft.toml` says nothing: room for a reminder per customer of a large
+/// program, while a program whose every dated run sends two more, which
+/// doubles them, is stopped after about 17 rounds.
+pub const DATED_EVENTS_WAITING: u32 = 100_000;
+
+/// The sends in a row a program has when its `weft.toml` says nothing. A
+/// program that sends to itself without end (each run starting the next)
+/// is stopped after this many runs, minutes for runs of a second, while
+/// work handed on a piece at a time (a page of a list per run) has room.
+pub const SENDS_IN_A_ROW: u32 = 100;
 
 impl ProjectDefaults {
     pub fn is_default(&self) -> bool {
@@ -566,6 +590,18 @@ impl ProjectDefaults {
     /// nothing: its `[runs] keep_for`, else weft's own.
     pub fn keep_for(&self) -> crate::run_settings::KeepFor {
         self.keep_for.unwrap_or(crate::run_settings::KeepFor::WEFT_DEFAULT)
+    }
+
+    /// The most events in a row the program may send itself, each from the
+    /// run the one before started; `None` when it set no limit.
+    pub fn sends_in_a_row(&self) -> Option<u32> {
+        Some(self.sends_in_a_row.unwrap_or(SENDS_IN_A_ROW)).filter(|most| *most > 0)
+    }
+
+    /// The most dated events that may wait for one trigger; `None` when
+    /// the project set no limit.
+    pub fn dated_events_waiting(&self) -> Option<u32> {
+        Some(self.dated_events_waiting.unwrap_or(DATED_EVENTS_WAITING)).filter(|most| *most > 0)
     }
 }
 

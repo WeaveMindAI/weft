@@ -34,15 +34,9 @@ into `main` through a PR, and the merge is what publishes.
    reading it before they run `./setup.sh`, never as a list of commits.
 2. `gh pr create --base main --head <branch>`.
 3. Never `--auto`. Wait for every check to finish (`gh pr checks <n>
-   --watch`), then read what the PR collected besides the checks before
-   merging:
-   - the code-scanning alerts it opened (CodeQL comments on the diff):
-     `gh api "repos/WeaveMindAI/weft/code-scanning/alerts?state=open&ref=refs/pull/<n>/merge"`;
-   - any review comment (`gh pr view <n> --comments`).
+   --watch`), then read the review comments (`gh pr view <n> --comments`).
    Fix each real one on the branch and push, which runs the checks
-   again. Dismiss a false positive only with the [user]'s say-so, with
-   the reason in the dismissal. Only when every check is green and
-   nothing is left open, `gh pr merge <n> --merge`. Earlier PRs into
+   again. Only when every check is green and nothing is left open, `gh pr merge <n> --merge`. Earlier PRs into
    `main` are merge commits, so match that.
 4. The push to `main` runs `release.yml`, which builds the images, the
    CLI binaries, the `.vsix` and the browser zips, updates the rolling
@@ -53,49 +47,41 @@ job, so they run side by side. The main ruleset requires four names:
 `extension versions bumped` (PRs only), `cargo test --features
 db-tests`, and two gates that are green only when every job under them
 is: `cargo test + clippy` (nextest, doc tests, clippy, the parse-only
-build, the examples, the install's `terraform validate`) and `graph + editor` (each JS package, the VS Code
+build, the examples, the install's `terraform validate`, the script tests) and `graph + editor` (each JS package, the VS Code
 extension, the WhatsApp bridge, the browser extension). The docs book
 builds beside them. On `main`, `release.yml` runs the same suite as its
 gate, and starts the builds (binaries, .vsix, browser zips) beside it;
 only what publishes waits for the gate.
 
+## Several branches, one release
+
+Each branch gets its own review and its own "ok" from the [user]; the
+release is one. Once two approved branches are ready, merge them together
+on one branch, settle what they both touched, and open ONE pull request:
+one round of checks, one version, one CHANGELOG section. A branch that is
+not ready does not hold back the ones that are.
+
+Nothing waits for a release that is running. GitHub queues the next one by
+itself, a merge into `main` while one runs is fine, and the macOS binaries
+join the release after it is out. So once a merge's checks were green, go
+on with the next branch; come back when the run's own notice lands. Look at
+every job then, the macOS ones included: a failed one is rerun
+(`gh run rerun <id> --failed`) when the cause was the registry or a store,
+and fixed when it was us.
+
 ## Before every push to a PR, run what the PR runs
 
-Before the first push that opens a PR, run locally everything the PR's
-checks run, once, not only the tests your change reaches. A fix pushed
-after that is back under the [test scope]: run what the fix can break
-and workspace clippy, never the full list again over code that already
-passed it. This is the one place the [test scope] does not apply: a
-red PR costs a full CI round trip, and twice a PR has gone red on a test in a crate the change only
-touched indirectly. Background the run, and fix everything before the
-push, not after. Locally the cargo commands go one after another (they
-share one build directory, which cargo locks, and overlapping cargo runs
-have crashed this machine); the JS checks and the docs build run beside
-them.
+Before the first push that opens a PR, run everything the PR's checks run,
+once: `scripts/check-change.sh --pr`, in the background. It builds once,
+runs it all side by side against `origin/main`, and prints only what
+failed. A red PR costs a full CI round trip, and twice a PR has gone red on
+a test in a crate the change only touched indirectly. Fix everything it
+shows before the push. This is the one place the [test scope] does not
+apply; a fix pushed after it is back under it (`scripts/check-change.sh`,
+no flag).
 
-The PR runs `.github/workflows/ci.yml` and `.github/workflows/docs.yml`;
-read them for the current list. At the time of writing:
-
-- `scripts/check-extension-bump.sh origin/main`
-- `cargo nextest run --workspace --locked`
-- `cargo test --workspace --locked --doc`
-- `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- `cargo check -p weft-compiler --no-default-features --locked`
-- `scripts/validate-examples.sh`
-- the install's Terraform, validated in a container (no Terraform needed
-  here, nothing written to the checkout):
-  `docker run --rm -v "$PWD/deploy/terraform/gcp:/w:ro" --entrypoint sh hashicorp/terraform:latest -c 'cp -r /w /tmp/w && cd /tmp/w && terraform init -backend=false -input=false >/dev/null && terraform validate'`
-- `scripts/run-db-tests.sh` (every crate, no filter)
-- `pnpm -C packages/weft-graph test`, `pnpm -C packages/weft-connect test`,
-  `pnpm -C packages/weft-syntax test`, `pnpm -C extension-vscode test`,
-  `pnpm -C extension-vscode run compile`
-- `node --test catalog/bailey/bridge/images/bridge/src/*.test.js`
-- `pnpm -C extension-browser exec tsc --noEmit`, `pnpm -C extension-browser check`
-- the docs build: `cd docs && mdbook-mermaid install . && mdbook build`
-
-Clippy on the crates you edited is not the same as the workspace line
-above, and has sent a PR red on a lint in a crate the change only
-touched indirectly.
+`.github/workflows/ci.yml` and `docs.yml` are what the PR runs. A job
+added there is added to `--pr` too.
 
 `scripts/validate-examples.sh` compiles every example. It fails on
 ERRORS only, so a warning is advice an example may carry. If an
@@ -168,7 +154,15 @@ It has never refused anything. Its namespace must exist before the
 first publish and creating it twice is refused, which the workflow
 handles.
 
-**Chrome and Firefox** go through `wxt submit` from
+**Chrome** goes through `scripts/publish-chrome.sh` (the store's API v2)
+with no stored password: Google trusts this repo's `main` through the
+`weft-release` provider of its `weft-chrome-publish` project, and lets it
+act as the `chrome-publish` service account, named in the Chrome
+dashboard under Publisher, Settings. A new permission in the manifest
+needs its reason filled in by hand in the dashboard's Privacy tab, or the
+submit is refused.
+
+**Firefox** goes through `wxt submit` from
 `extension-browser`. AMO refuses a duplicate version with a 409 naming
 the version, which is the case the self-heal was written for. Firefox
 also needs a sources zip (`zip:firefox` writes it) because AMO reviews
@@ -218,6 +212,27 @@ wrapped in `set +e` a failing publish exited on the capture line and
 the log ended at the `PUBLISH:` echo with nothing from the store. If
 that shape ever comes back, the store's answer is missing because the
 script died before printing it, not because the store said nothing.
+
+## CodeQL, image pushes and the weekly security check
+
+CodeQL is our own workflow (`.github/workflows/codeql.yml`). It reads main
+once a week and never runs on a pull request, so no merge waits on it. For an
+answer now, `gh workflow run codeql.yml`. GitHub's default setup must stay off
+(`gh api repos/WeaveMindAI/weft/code-scanning/default-setup` says
+`not-configured`): while it is on, GitHub refuses the workflow's results.
+Read what it found with
+`gh api "repos/WeaveMindAI/weft/code-scanning/alerts?state=open"`. Fix each real
+one; dismiss one you verified to be false, with the reason in the dismissal; if
+you are not sure, ask the [user]. The repository is public and the alerts are
+not: never quote an open one in an issue, a PR or a commit.
+
+A refused image push is tried four times with a pause, each failure
+printed, so a red push has failed four times: read why before rerunning.
+
+What the weekly `security` workflow finds arrives as ONE GitHub issue,
+assigned to the owner, that closes itself once all is fixed. Each macOS
+machine type has two jobs, `macos-binaries` and `macos-worker`; nothing but
+the job that adds them to the release waits for them.
 
 ## What ships even when a store fails
 

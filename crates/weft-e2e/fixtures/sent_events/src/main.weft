@@ -1,0 +1,18 @@
+# A program that starts its own runs: one call sends `hop` an event now and
+# one for the date in the call's body, and answers the ids of the two runs.
+
+go = Route -> (body: { at: String }) { path: "__E2E_PATH__/go", method: "POST", auth: "none" }
+
+now = SendToTrigger(step: String) { trigger: "hop", step: "now" }
+now._should_flow = go.fired
+
+later = SendToTrigger(step: String) { trigger: "hop", key: "later", step: "later" }
+later.at = go.body.at
+
+ids = JsonObject { now: now.runId, later: later.runId }
+answer = Reply
+answer.body = ids.object
+
+hop = ProgramEvent -> (step: String)
+landed = ExecPython(step: String) -> (step: String) { code: "return {'step': step}" }
+landed.step = hop.step

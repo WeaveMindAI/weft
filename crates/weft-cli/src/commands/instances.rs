@@ -67,6 +67,7 @@ mod tests {
             tokens: 0,
             copies: Vec::new(),
             triggers: vec![trigger(ActivationMode::Active), trigger(ActivationMode::Down(weft_core::Door::Take))],
+            dated_events: 0,
             last_run_unix: Some(1_000),
         };
         let row = super::line(&held, 1_000 + 300);

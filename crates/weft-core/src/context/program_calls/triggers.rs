@@ -1,18 +1,20 @@
 //! `ctx.trigger(..)` and `ctx.triggers()`: triggers' activations, their
-//! settings, and bringing the ones on onto the registered build.
+//! settings, bringing the ones on onto the registered build, and the
+//! events a program sends to its own ([`TriggerCalls::send`]).
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
 use crate::activation::{ActivateRequest, ActivateResponse, ActivationScope, BakeRequest, CancelActivateResponse};
 use crate::builds::BuildHashes;
-use crate::deactivation::{DeactivateRequest, ResyncAnswer, ResyncRequest, ResyncResponse};
+use crate::deactivation::{DeactivateRequest, ResyncAnswer, ResyncRequest, ResyncResponse, SetupOrder};
 use crate::instance::{InstanceId, InstanceTarget};
-use crate::program::triggers::{BakeAnswer, TriggerCall};
+use crate::program::triggers::{BakeAnswer, SendCancelled, SendTo, Sent, TriggerCall};
 use crate::context::kept::Step;
 use crate::context::Kept;
 use crate::signal::to_spec;
 use crate::take_down::{ReleaseHeld, TakeDownChoice};
+use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -67,6 +69,10 @@ impl<'a> ProjectCalls<'a> {
                     None => match self.call::<ResyncAnswer>(ProgramCall::Triggers(call.clone()), StopSelf::Keep).await? {
                         ResyncAnswer::Done(response) => return Ok(Step::Done(response)),
                         ResyncAnswer::UnderWay { task, brought_back } => Resyncing { task, brought_back },
+                        // A call never asks only to check.
+                        ResyncAnswer::Checked(_) => {
+                            return Err(WeftError::NodeFailed("the install checked this resync instead of doing it".into()));
+                        }
                     },
                 };
                 Ok(match self.task_ended::<ResyncResponse>(place.task).await? {
@@ -182,14 +188,108 @@ impl<'a> TriggerCalls<'a> {
     /// (`weft resync`): each owner's taken down as `take_down` says (the
     /// same answers and defaults as [`Self::deactivate`]), and, once the
     /// old version has nothing left running, turned back on on the new
-    /// build. One that is off is never turned on; the answer names it.
-    /// Chain `.on_build(..)` before awaiting it. It returns once the
+    /// build. Their setup is tried on the new build before any goes down,
+    /// and one that fails ends the resync there; chain `.setup(..)` to
+    /// have it run only once they are down. One that is off is never
+    /// turned on; the answer names it. One the build no longer has goes
+    /// down for good, and is refused while it holds work, unless
+    /// `take_down` drops it. Chain `.on_build(..)` before awaiting it. It returns once the
     /// resync ended, however long the old version's runs take: between
     /// looks the run pauses on a timer (where `state` comes in) and holds
     /// no worker. Refused on this run's own project, whose runs on the old
     /// version include this one.
     pub fn resync<'k, S>(self, take_down: TakeDownChoice, state: &'k mut Kept<S>) -> Resync<'a, 'k, S> {
-        Resync { calls: self, take_down, build: BuildHashes::default(), state }
+        Resync { calls: self, take_down, build: BuildHashes::default(), setup: SetupOrder::default(), state }
+    }
+
+    /// Send an event to this trigger now: it starts a run of it the way an
+    /// event from outside does, through the same queue, limits and door.
+    /// `payload` is what the trigger fires with (its node's `firesWith`),
+    /// and one that does not fit it is refused, naming the field; `None`
+    /// is "run now", for a trigger that has a payload of its own for that
+    /// (Cron). It reaches a trigger of this run's own project: this run's
+    /// instance's copy or the shared one, or, from a run that is no
+    /// instance's, the copy of the instance named with `.instance(id)`.
+    ///
+    /// The event is named after the call and what it carries, and a call
+    /// made again (its answer lost, its worker gone) is answered from what
+    /// the first one did. A body that runs again after a pause and sends
+    /// something else (a new time, a new id) sends a second event: one
+    /// that must be made once goes in `state.once`, like any other.
+    ///
+    /// Refused: a trigger whose caller waits for the answer (a route, a
+    /// socket), one that is off and takes nothing, one whose queue is
+    /// full, and a run that is already too many sends in a row from the
+    /// event that began it (`sends_in_a_row` in `weft.toml`).
+    pub async fn send(self, payload: impl Into<Option<Value>> + Send) -> WeftResult<Sent> {
+        let payload = payload.into();
+        let to = self.send_to()?;
+        self.at.call(ProgramCall::Triggers(TriggerCall::Send { to, payload }), StopSelf::Keep).await
+    }
+
+    /// [`Self::send`] at a date. `key` names the event among those this
+    /// trigger waits for: sending again under the same key replaces the
+    /// one waiting, and [`Self::cancel`] takes it back. A date already
+    /// past sends it now. Nothing runs while it waits, and it stays
+    /// through a resync or a deactivate: what the trigger is when the date
+    /// comes decides what becomes of it, as for any event. Refused past
+    /// the events one trigger may have waiting (`dated_events_waiting` in
+    /// `weft.toml`).
+    pub async fn send_at(self, at: DateTime<Utc>, key: impl Into<String> + Send, payload: impl Into<Option<Value>> + Send) -> WeftResult<Sent> {
+        let (key, payload) = (send_key(key.into())?, payload.into());
+        let to = self.send_to()?;
+        self.at.call(ProgramCall::Triggers(TriggerCall::SendAt { to, at, key, payload }), StopSelf::Keep).await
+    }
+
+    /// Take back the event [`Self::send_at`] left waiting under `key`.
+    /// Answers whether one was waiting: `false` when none was ever sent,
+    /// or its date already came.
+    pub async fn cancel(self, key: impl Into<String> + Send) -> WeftResult<bool> {
+        let key = send_key(key.into())?;
+        let to = self.send_to()?;
+        let answer: SendCancelled = self.at.call(ProgramCall::Triggers(TriggerCall::CancelSend { to, key }), StopSelf::Keep).await?;
+        Ok(answer.cancelled)
+    }
+
+    /// Drop every event waiting that the instance named with
+    /// `.instance(id)` has a part in: the ones its runs sent, to a shared
+    /// trigger too, whether they wait for a date or in the trigger's queue,
+    /// and the dated ones sent to its own copies. What wiping an instance
+    /// does, once its runs are cancelled. Answers how many went.
+    pub async fn forget_sends(self) -> WeftResult<u64> {
+        let ([], [instance], Owners::Named) = (self.triggers.as_slice(), self.instances.as_slice(), self.owners) else {
+            return Err(WeftError::Input("the events sent are forgotten for one instance: `ctx.triggers().instance(id).forget_sends()`".into()));
+        };
+        let call = ProgramCall::Instances(crate::program::instances::InstanceCall::SendsForget { instance: required_instance(instance)? });
+        let answer: crate::program::triggers::SendsForgotten = self.at.call(call, StopSelf::Keep).await?;
+        Ok(answer.forgotten)
+    }
+
+    /// The one trigger, of this run's own project, an event goes to.
+    fn send_to(&self) -> WeftResult<SendTo> {
+        if self.at.project.is_some() {
+            return Err(WeftError::Input(crate::program::triggers::OTHER_PROJECTS_TRIGGER.into()));
+        }
+        send_target(&self.triggers, &self.instances, self.owners)
+    }
+}
+
+/// The key a dated event waits under: any text but a blank one.
+fn send_key(key: String) -> WeftResult<String> {
+    match key.trim().is_empty() {
+        true => Err(WeftError::Input("a dated event needs a `key` that is not blank: it is what replaces or cancels it".into())),
+        false => Ok(key),
+    }
+}
+
+/// The one trigger a [`TriggerCalls`] sends to: an event goes to one
+/// trigger, of one owner.
+fn send_target(triggers: &[String], instances: &[String], owners: Owners) -> WeftResult<SendTo> {
+    let one = "an event goes to one trigger: name it with `ctx.trigger(..)`, and call it again for each other one";
+    match (triggers, instances, owners) {
+        ([trigger], [], Owners::Named) => Ok(SendTo { trigger: trigger.clone(), instance: None }),
+        ([trigger], [instance], Owners::Named) => Ok(SendTo { trigger: trigger.clone(), instance: Some(required_instance(instance)?) }),
+        _ => Err(WeftError::Input(one.into())),
     }
 }
 
@@ -235,10 +335,18 @@ pub struct Resync<'a, 'k, S> {
     calls: TriggerCalls<'a>,
     take_down: TakeDownChoice,
     build: BuildHashes,
+    setup: SetupOrder,
     state: &'k mut Kept<S>,
 }
 
 impl<S> Resync<'_, '_, S> {
+    /// When the triggers are set up on the new build (`weft resync
+    /// --setup`): [`SetupOrder::First`] unless said.
+    pub fn setup(mut self, setup: SetupOrder) -> Self {
+        self.setup = setup;
+        self
+    }
+
     /// The build to bring the triggers onto (what a build call answered):
     /// the resync is refused when another build registered since.
     pub fn on_build(mut self, build: BuildHashes) -> Self {
@@ -256,7 +364,7 @@ where
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            let request = ResyncRequest { build: self.build, choice: self.take_down, scope: self.calls.scope()? };
+            let request = ResyncRequest { build: self.build, choice: self.take_down, scope: self.calls.scope()?, setup: self.setup, check: false };
             self.calls.at.resync_followed("triggers.resync", TriggerCall::Resync { request }, self.state).await
         })
     }
@@ -299,5 +407,26 @@ mod trigger_scope_tests {
         assert!(both.to_string().contains("call one of them"), "{both}");
         assert!(trigger_scope(&feed, &["ada".to_string()], Owners::Everything).is_err());
         assert!(trigger_scope(&feed, &["".to_string()], Owners::Named).is_err(), "an instance must be named");
+    }
+
+    /// An event goes to one trigger of one owner; anything wider is
+    /// refused rather than picked from.
+    #[test]
+    fn an_event_names_one_trigger_of_one_owner() {
+        let feed = vec!["feed".to_string()];
+        assert_eq!(send_target(&feed, &[], Owners::Named).unwrap(), SendTo { trigger: "feed".into(), instance: None });
+        let ada = send_target(&feed, &["ada".to_string()], Owners::Named).unwrap();
+        assert_eq!(ada.instance, Some(InstanceId::new("ada").unwrap()));
+        let two = ["feed".to_string(), "inbox".to_string()];
+        for wide in [
+            send_target(&[], &[], Owners::Named),
+            send_target(&two, &[], Owners::Named),
+            send_target(&feed, &["ada".to_string(), "bob".to_string()], Owners::Named),
+            send_target(&feed, &[], Owners::EveryInstance),
+        ] {
+            assert!(wide.unwrap_err().to_string().contains("one trigger"));
+        }
+        assert!(send_key(" ".into()).is_err());
+        assert_eq!(send_key("a".into()).unwrap(), "a");
     }
 }

@@ -282,7 +282,8 @@ async fn room_made(State(state): State<ListenerState>, Json(req): Json<RoomMadeR
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// What a signal wakes with when a person wakes it by hand.
+/// What a signal wakes with when it is woken by hand, by a person or by
+/// its own program.
 ///
 /// The asking tier owns "may this be woken and by whom"; the payload is
 /// the KIND's, and minting one anywhere else would mean a second tier
@@ -291,7 +292,7 @@ async fn wake_by_hand(
     State(state): State<ListenerState>,
     Json(req): Json<WakeByHandRequest>,
 ) -> Result<Json<WakeByHandResponse>, (StatusCode, String)> {
-    let payload = kinds::wake_by_hand(&state, &req.token)
+    let payload = kinds::wake_by_hand(&state, &req.token, req.aimed_at.unwrap_or_else(chrono::Utc::now))
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, format!("{e:#}")))?;
     Ok(Json(WakeByHandResponse { payload }))

@@ -869,6 +869,22 @@ pub fn enrich_collecting(
     // every Switch, Debug and `_should_flow` in the file.
     resolve_type_vars(project);
 
+    // A trigger that fires with the outputs its program added has its
+    // `firesWith` made here, from their resolved types: the event it is
+    // sent is held to them like any trigger's.
+    for node in project.nodes.iter_mut().filter(|node| node.features.fires_with_added_outputs) {
+        match weft_core::node::fires_with_outputs(&node.outputs) {
+            Ok(fields) => node.fires_with = fields,
+            Err(why) => errors.push(EnrichError {
+                code: "enrich",
+                span: node.header_span_or_default(),
+                file: node.source_file.clone(),
+                subjects: vec![node.id.clone()],
+                message: format!("node '{}': {why}", node.id),
+            }),
+        }
+    }
+
     // Effective-widget stamping, AFTER TypeVar resolution so a `T` input
     // resolved to Image gets the file picker its concrete type implies.
     // A node whose places resolve apart (`place_types`) is stamped from

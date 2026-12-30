@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use weft_core::activation::ActivationKey;
 use weft_core::frames::LoopFrames;
 use weft_core::signal as core_signal;
 use weft_core::signal::listener_protocol::StartMode;
@@ -849,6 +850,61 @@ async fn undo_registration(
     anyhow::bail!("signal {token}'s state moved under each of {ROUNDS} attempts to put its row back")
 }
 
+/// A route a captured signal asks for that another trigger holds.
+pub(crate) struct RouteHeld {
+    /// The route, as the program writes it.
+    pub route: String,
+    pub asked_by: ActivationKey,
+    pub holder: ActivationKey,
+}
+
+/// The routes the signals `captured` ask for that the entry signals
+/// `entries` hold already, so that arming them would be refused. Asks the
+/// listener what each captured signal serves, which starts nothing, only
+/// when one of `entries` holds a route at all.
+pub(crate) async fn routes_held_by(
+    listener: &crate::listener::ListenerClient,
+    project_id: uuid::Uuid,
+    captured: &[(&ActivationKey, &weft_core::primitive::SignalSpec)],
+    entries: &[crate::store::SignalRegistration],
+) -> Result<Vec<RouteHeld>> {
+    let others: Vec<(ActivationKey, &crate::store::SignalRegistration)> =
+        entries.iter().filter(|signal| signal.mount_path.is_some()).filter_map(|signal| signal.entry_key().map(|key| (key, signal))).collect();
+    let Some((_, first)) = others.first() else { return Ok(Vec::new()) };
+    let tenant = first.tenant_id.clone();
+    let mount = weft_core::route::SharedMount::new(&tenant, project_id);
+    let mut held = Vec::new();
+    // An instance's copy of a trigger never serves a route.
+    for (key, spec) in captured.iter().filter(|(key, _)| key.instance().is_none()) {
+        let prepared = listener
+            .prepare(&weft_core::signal::listener_protocol::PrepareRequest {
+                token: uuid::Uuid::new_v4().to_string(),
+                tenant_id: tenant.clone(),
+                spec: (*spec).clone(),
+                node_id: key.trigger.clone(),
+                is_resume: false,
+                run_id: None,
+                source: weft_core::signal::listener_protocol::PrepareSource { prior: None, asked_at_unix_ms: chrono::Utc::now().timestamp_millis() },
+                for_instance: None,
+            })
+            .await
+            .with_context(|| format!("ask the listener which route trigger {key} serves"))?;
+        let weft_core::primitive::SignalSurface::PublicEntry { path, methods } = &prepared.routing.surface else { continue };
+        let mine = weft_core::route::RoutePattern::parse(path).map_err(anyhow::Error::msg)?;
+        for (holder, signal) in &others {
+            let route = RegisteredRoute {
+                pattern: mount.pattern_of(signal.mount_path.as_deref().unwrap_or_default()),
+                methods: signal.mount_methods.clone(),
+                node_id: signal.node_id.clone(),
+            };
+            if ambiguous_route(&mine, methods, [&route]).is_some() {
+                held.push(RouteHeld { route: path.clone(), asked_by: (*key).clone(), holder: holder.clone() });
+            }
+        }
+    }
+    Ok(held)
+}
+
 /// Refuse a route that cannot be armed here, naming the way that works.
 async fn refuse_unarmable_route(
     state: &DispatcherState,
@@ -1439,11 +1495,12 @@ mod tests {
 // default profile leaves them out, the `db` profile runs them.
 #[cfg(test)]
 pub(crate) mod db_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use serde_json::json;
     use weft_core::primitive::{SignalAuth, SignalRouting, SignalSurface};
-    use weft_core::signal::listener_protocol::PrepareResponse;
+    use weft_core::signal::listener_protocol::{CheckRefused, CheckRequest, CheckResponse, PrepareResponse};
     use weft_platform_traits::config::{
         EdgeConfig, Listen, LocalPlatform, ObjectStoreSettings, ProxyHops, S3StoreSettings, DEFAULT_ALERT_AFTER_MINUTES,
     };
@@ -1452,9 +1509,35 @@ pub(crate) mod db_tests {
     use weft_task_store::pg_signal::{Listening, PgSignalWatch};
 
     use super::RegisterSignalExecutor;
+    use crate::activation_store::{ActivationLifecycle, Claimant};
     use crate::state::DispatcherState;
+    use weft_core::activation::ActivationKey;
+    use weft_core::instance::Owner;
+    use weft_task_store::parked_fires::{park, ParkAppend};
 
-    const TENANT: &str = "local";
+    pub(crate) const TENANT: &str = "local";
+
+    /// The listener beside [`dispatcher_beside`]: it takes every signal it
+    /// is handed, on `surface`, and counts the times it is told to look at a
+    /// project again, refusing while `down`. Asked whether signals could
+    /// come up, it says none can while `cannot_come_up` holds a reason.
+    pub(crate) struct FakeListener {
+        pub surface: SignalSurface,
+        pub down: AtomicBool,
+        pub looked_again: AtomicUsize,
+        pub cannot_come_up: std::sync::Mutex<Option<String>>,
+    }
+
+    impl FakeListener {
+        pub(crate) fn on(surface: SignalSurface) -> Arc<Self> {
+            Arc::new(Self { surface, down: AtomicBool::new(false), looked_again: AtomicUsize::new(0), cannot_come_up: Default::default() })
+        }
+
+        /// How many times it was told to look at a project again.
+        pub(crate) fn looks(&self) -> usize {
+            self.looked_again.load(Ordering::SeqCst)
+        }
+    }
 
     fn config() -> InstallConfig {
         let nowhere = "http://127.0.0.1:1";
@@ -1492,21 +1575,53 @@ pub(crate) mod db_tests {
         }
     }
 
-    /// A dispatcher on `pool`, beside a listener that takes every signal
-    /// it is handed.
+    /// [`dispatcher_beside`] a listener whose signals have no address.
     pub(crate) async fn dispatcher(pool: &Pool) -> DispatcherState {
+        dispatcher_beside(pool, FakeListener::on(SignalSurface::Internal)).await
+    }
+
+    /// A dispatcher on `pool`, beside `fake`, whose signals have an event of
+    /// their own for a planned moment alone (`{ "scheduledTime": <moment> }`).
+    pub(crate) async fn dispatcher_beside(pool: &Pool, fake: Arc<FakeListener>) -> DispatcherState {
         use weft_platform_traits as p;
         weft_task_store::db::testing::with_groups(pool, crate::app::DISPATCHER_GROUPS).await;
         let prepared = PrepareResponse {
-            routing: SignalRouting { surface: SignalSurface::Internal, auth: SignalAuth::None, auth_config: json!(null) },
+            routing: SignalRouting { surface: fake.surface.clone(), auth: SignalAuth::None, auth_config: json!(null) },
             kind_state: json!({}),
             rendered: json!(null),
             wakes_for_room: false,
             holds: false,
         };
+        let checked_by = fake.clone();
+        let check = move |axum::Json(asked): axum::Json<CheckRequest>| async move {
+            let why = checked_by.cannot_come_up.lock().unwrap().clone();
+            let refused = |why: String| asked.signals.into_iter().map(move |s| CheckRefused { token: s.token, node_id: s.node_id, why: why.clone() }).collect();
+            axum::Json(CheckResponse { refused: why.map(refused).unwrap_or_default() })
+        };
         let listener = axum::Router::new()
             .route("/prepare", axum::routing::post(move || async move { axum::Json(prepared) }))
-            .route("/start", axum::routing::post(|| async { axum::Json(json!({})) }));
+            .route("/start", axum::routing::post(|| async { axum::Json(json!({})) }))
+            .route("/unregister", axum::routing::post(|| async { axum::Json(json!({})) }))
+            .route("/check", axum::routing::post(check))
+            .route("/fresh_places", axum::routing::post(|| async { axum::Json(json!({ "places": [] })) }))
+            .route(
+                "/rehydrate",
+                axum::routing::post(move || async move {
+                    fake.looked_again.fetch_add(1, Ordering::SeqCst);
+                    match fake.down.load(Ordering::SeqCst) {
+                        true => Err((axum::http::StatusCode::INTERNAL_SERVER_ERROR, "it is down")),
+                        false => Ok(axum::Json(json!({}))),
+                    }
+                }),
+            )
+            .route(
+                "/wake_by_hand",
+                axum::routing::post(|axum::Json(asked): axum::Json<weft_core::signal::listener_protocol::WakeByHandRequest>| async move {
+                    axum::Json(weft_core::signal::listener_protocol::WakeByHandResponse {
+                        payload: asked.aimed_at.map(|at| json!({ "scheduledTime": at })),
+                    })
+                }),
+            );
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://{}", socket.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(socket, listener).await.unwrap() });
@@ -1543,6 +1658,159 @@ pub(crate) mod db_tests {
             drop(kept);
         });
         state
+    }
+
+    /// A project with the program of `nodes`, registered as `def-1` on
+    /// worker `bin-A`.
+    pub(crate) async fn registered(state: &DispatcherState, id: uuid::Uuid, nodes: Vec<serde_json::Value>) -> weft_core::ProjectDefinition {
+        let program: weft_core::ProjectDefinition =
+            serde_json::from_value(json!({ "id": id, "nodes": nodes, "edges": [], "groups": [] })).unwrap();
+        state
+            .projects
+            .register_with_hashes(
+                program.clone(), "db-rig", "", TENANT, Some("bin-A"), Some("def-1"), None, None, Some(&Default::default()), None, None, None,
+            )
+            .await
+            .unwrap();
+        program
+    }
+
+    /// The trigger `name` of a program, picking the fields `picked` on the
+    /// install.
+    pub(crate) fn trigger(name: &str, picked: &[&str]) -> serde_json::Value {
+        let literals: serde_json::Map<String, serde_json::Value> =
+            picked.iter().map(|field| (field.to_string(), weft_core::picks::install_picked_literal())).collect();
+        json!({
+            "id": name, "nodeType": "T", "label": null, "config": {}, "position": { "x": 0, "y": 0 },
+            "inputs": [], "outputs": [], "features": { "isTrigger": true }, "portLiterals": literals,
+        })
+    }
+
+    /// Turn trigger `name` on, set up on the earlier program `def-0`, with
+    /// `token` as its signal, on the route `path` when it has one.
+    pub(crate) async fn switched_on(state: &DispatcherState, id: uuid::Uuid, name: &str, token: &str, path: Option<&str>) {
+        let key = ActivationKey::new(name, Owner::Shared);
+        let on = uuid::Uuid::new_v4();
+        let claimed = state.activations.try_begin_activating(id, std::slice::from_ref(&key), on, None, Claimant::Anyone, uuid::Uuid::new_v4()).await.unwrap();
+        assert!(claimed.is_ok());
+        let fired = weft_core::project::hash::ProgramIdentity {
+            definition_hash: "def-0".into(),
+            binary_hash: "bin-A".into(),
+            implementations: Default::default(),
+        };
+        assert!(state.activations.record_activation_source(id, on, &fired, "v0", &Default::default()).await.unwrap());
+        let mount = weft_core::route::SharedMount::new(TENANT, id);
+        let signal = crate::store::SignalRegistration {
+            instance: None,
+            activation_trigger: Some(name.into()),
+            source_version: None,
+            setup_run_id: Some(on),
+            program: None,
+            token: token.into(),
+            tenant_id: TENANT.into(),
+            project_id: id,
+            run_id: None,
+            node_id: name.into(),
+            is_resume: false,
+            spec_json: r#"{"kind":"form"}"#.into(),
+            consumer_kind: None,
+            tags: Vec::new(),
+            consumer_payload: None,
+            surface_kind: if path.is_some() { "public_entry" } else { "task_callback" }.into(),
+            mount_path: path.map(|path| mount.mount_path(path)),
+            mount_methods: Vec::new(),
+            auth_kind: "none".into(),
+            auth_config: None,
+            kind_state: json!({}),
+            kind_state_seq: 0,
+            access_id: None,
+            port_snapshot: None,
+            holds: false,
+            wakes_for_room: false,
+            generation: 0,
+        };
+        state.registrations.signal_insert(&signal).await.unwrap();
+        state.activations.end_activating(id, on, &ActivationLifecycle::active(), false, None).await.unwrap().expect("on");
+    }
+
+    /// An event arrives on the signal `token`.
+    pub(crate) async fn arrives(pool: &Pool, token: &str) {
+        let event = weft_task_wire::parked_fires::Waiting {
+            fire_id: uuid::Uuid::new_v4(),
+            payload: json!({}),
+            caller: None,
+            sender_instance: None,
+            attempts: 0,
+            not_before: 0,
+            waits_for: None,
+            failures: 0,
+            skipped: false,
+        };
+        assert!(matches!(park(pool, token, &event, None).await.unwrap(), ParkAppend::Parked));
+    }
+
+    /// The birth of run `run_id` of `id`'s `def-1`, in `phase`, entered at
+    /// `entry`.
+    pub(crate) fn birth(id: uuid::Uuid, run_id: weft_core::RunId, phase: weft_core::context::Phase, entry: &str) -> weft_journal::RunEvent {
+        weft_journal::RunEvent::RunStarted {
+            given: Default::default(),
+            run_id,
+            project_id: id,
+            entry_node: entry.into(),
+            phase,
+            definition_hash: Some("def-1".into()),
+            binary_hash: Some("bin-A".into()),
+            source_version: Some("source".into()),
+            run_kind: weft_core::run::RunKind::Project,
+            cut_from: None,
+            seed: None,
+            instance: None,
+            stand_in: None,
+            fired_trigger: None,
+            instance_values: Default::default(),
+            picks: Default::default(),
+            at_unix: 1,
+            settings: Default::default(),
+        }
+    }
+
+    /// Trigger `name` claimed by task `task` to be turned on, its setup run
+    /// queued: that run.
+    pub(crate) async fn turning_on(state: &DispatcherState, id: uuid::Uuid, name: &str, task: uuid::Uuid) -> weft_core::RunId {
+        let setup = weft_core::new_run_id();
+        let key = ActivationKey::new(name, Owner::Shared);
+        let claimed = state.activations.try_begin_activating(id, &[key], setup, None, Claimant::Anyone, task).await.unwrap();
+        assert!(claimed.is_ok());
+        queue_setup(state, id, name, setup).await;
+        setup
+    }
+
+    /// Queue `setup`, a run that sets trigger `name` up.
+    pub(crate) async fn queue_setup(state: &DispatcherState, id: uuid::Uuid, name: &str, setup: weft_core::RunId) {
+        state
+            .pg_pool
+            .execute(
+                "INSERT INTO project_version (project_id, id, manifest, created_at) VALUES ($1, 'source', '{}', 0) ON CONFLICT DO NOTHING",
+                &[&id],
+            )
+            .await
+            .unwrap();
+        let queued = weft_journal_store::record::Queued {
+            events: &[birth(id, setup, weft_core::context::Phase::TriggerSetup, name)],
+            tenant: TENANT,
+            keep_for: weft_core::run_settings::KeepFor::WEFT_DEFAULT,
+            watch_end: false,
+            stale: &[],
+            spec: None,
+            example: None,
+            program: None,
+        };
+        assert!(state.runs.queue_run(queued, false).await.unwrap());
+    }
+
+    /// What a trigger's setup asks to listen on.
+    pub(crate) fn asked() -> weft_core::primitive::SignalSpec {
+        weft_core::signal::to_spec(weft_core::signal::PollEndpoint { url: "https://example.com/jobs".into(), interval_secs: 60, ..Default::default() })
     }
 
     /// A run started with bounds may leave out the infra node whose

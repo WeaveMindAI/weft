@@ -38,7 +38,10 @@ pub use flows::{
     take_connect_result, BeginPicker, GrantOwnerScope, OAuthComplete, PickerSession, ProviderSaid,
     PublishAccess, write_pushed_values,
 };
-pub use picks::{change_install_picks, forget_if_unused, install_picks, move_stored, picked_grants, stored_fields, PickWrite};
+pub use picks::{
+    change_install_picks, change_service_picks, forget_if_unused, install_picks, move_stored, picked_grants, stored_fields, PickWrite,
+    ServicePickWrite,
+};
 pub use subscriptions::{
     check_subscription, drop_subscriptions_for_signal, ensure_subscription, needs_renewal, no_public_url_error,
     run_connect_call, subscription_by_id, EnsureSubscription, EnsuredSubscription, Subscription,
@@ -156,6 +159,7 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
         "access_grant",
         "instance_value",
         "install_pick",
+        "install_service_pick",
         "access_connect",
         "access_picker",
         "access_connect_result",
@@ -334,6 +338,18 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
             PRIMARY KEY (project_id, node, field)
         );
         CREATE INDEX IF NOT EXISTS install_pick_grant ON install_pick (grant_id);
+        -- The connection a whole project uses for a service on this
+        -- install: what every node needing that service uses when it has
+        -- no install_pick of its own. The same rules as an install_pick.
+        CREATE TABLE IF NOT EXISTS install_service_pick (
+            tenant_id TEXT NOT NULL,
+            project_id UUID NOT NULL,
+            service TEXT NOT NULL,
+            grant_id UUID NOT NULL REFERENCES access_grant(id) ON DELETE CASCADE,
+            set_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (project_id, service)
+        );
+        CREATE INDEX IF NOT EXISTS install_service_pick_grant ON install_service_pick (grant_id);
         -- The inbound-event lookup: an incoming push names a service
         -- and an account, and must find every connection to it
         -- without knowing a tenant (which is the point: the push
@@ -537,6 +553,10 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
         r#"CREATE TRIGGER install_pick_notify
             AFTER INSERT OR UPDATE OR DELETE ON install_pick
             FOR EACH ROW EXECUTE FUNCTION access_notify()"#,
+        r#"DROP TRIGGER IF EXISTS install_service_pick_notify ON install_service_pick"#,
+        r#"CREATE TRIGGER install_service_pick_notify
+            AFTER INSERT OR UPDATE OR DELETE ON install_service_pick
+            FOR EACH ROW EXECUTE FUNCTION access_notify()"#,
         r#"DROP TRIGGER IF EXISTS instance_value_notify ON instance_value"#,
         r#"CREATE TRIGGER instance_value_notify
             AFTER INSERT OR UPDATE OR DELETE ON instance_value
@@ -587,7 +607,7 @@ pub const SPEC_FILLS: &[weft_task_store::documents::Fill] = &[weft_task_store::d
 /// there as it is (a connection id is a uuid, found nowhere else in it).
 /// Run twice, the second run finds no duplicate and changes nothing.
 // SYNC: the exclusive key <-> access_grant_one_exclusive (the DDL above), crate::flows::exclusive_row
-// SYNC: what names a grant <-> instance_value, install_pick, access_connect, access_picker, access_connect_result, signal_subscription (the DDL above), crates/weft-dispatcher/src/store/postgres.rs (signal.access_id)
+// SYNC: what names a grant <-> instance_value, install_pick, install_service_pick, access_connect, access_picker, access_connect_result, signal_subscription (the DDL above), crates/weft-dispatcher/src/store/postgres.rs (signal.access_id)
 const EXCLUSIVE_FOLD: weft_task_store::DataStep = weft_task_store::DataStep {
     table: "access_grant",
     until: weft_task_store::Until::Indexed("access_grant_one_exclusive"),
@@ -608,6 +628,7 @@ const EXCLUSIVE_FOLD: weft_task_store::DataStep = weft_task_store::DataStep {
              WHERE a.id = g.id OR a.id IN (SELECT gone FROM access_grant_fold WHERE keep = g.id))
          WHERE g.id IN (SELECT keep FROM access_grant_fold);
         UPDATE install_pick p SET grant_id = f.keep FROM access_grant_fold f WHERE p.grant_id = f.gone;
+        UPDATE install_service_pick p SET grant_id = f.keep FROM access_grant_fold f WHERE p.grant_id = f.gone;
         UPDATE instance_value v SET grant_id = f.keep, value = replace(v.value, f.gone::text, f.keep::text)
           FROM access_grant_fold f WHERE v.grant_id = f.gone;
         UPDATE access_connect c SET upgrade_grant_id = f.keep FROM access_grant_fold f WHERE c.upgrade_grant_id = f.gone;

@@ -78,8 +78,8 @@ export function transitional(inputs: VerbInputs): boolean {
 
 /// A resync that stopped with the triggers it took down still down: the
 /// dispatcher then offers taking it up again (`resync`) and giving it up
-/// (`cancel_activate`), where a resync under way offers only the cancel
-/// of the step it is at, never `resync`.
+/// (`cancel_activate`), where a resync under way offers giving it up
+/// alone, never `resync`.
 // SYNC: resyncStopped <-> crates/weft-dispatcher/src/api/project.rs compute_available_actions (the resync_stopped branch)
 export function resyncStopped(inputs: VerbInputs): boolean {
 	return inputs.transition === 'resyncing' && inputs.available.includes('resync');

@@ -2507,7 +2507,9 @@ pub async fn forget_project_access(db: &impl Client, project_id: uuid::Uuid) -> 
         db.execute(&format!("DELETE FROM {table} WHERE project_id = $1 AND instance_id IS NOT NULL"), &[&project_id]).await?;
     }
     db.execute("DELETE FROM instance_value WHERE project_id = $1", &[&project_id]).await?;
-    db.execute("DELETE FROM install_pick WHERE project_id = $1", &[&project_id]).await?;
+    for table in ["install_pick", "install_service_pick"] {
+        db.execute(&format!("DELETE FROM {table} WHERE project_id = $1"), &[&project_id]).await?;
+    }
     db.execute("DELETE FROM access_grant WHERE project_id = $1 AND instance_id IS NOT NULL", &[&project_id]).await?;
     Ok(())
 }

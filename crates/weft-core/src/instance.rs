@@ -707,7 +707,8 @@ pub fn filled_node(node: &crate::project::NodeDefinition, values: Option<&PlaceV
 /// with: the field's widget names an access input of the same node, and
 /// the wire into that input leads (through any group or included file's
 /// ports) to an access node. Its connection field is either picked on
-/// the install (the author's connection, shared: `picks` give it) or
+/// the install (the author's connection, shared: `picks` give it, the
+/// node's own or the project's for its service) or
 /// `@instance_filled`, then `values` (the instance's) give it. Nothing wired
 /// there is [`LookupConnection::Unwired`]: the lookup then only works on
 /// a public source. A wired connection the instance has not filled yet (or
@@ -723,7 +724,7 @@ pub fn lookup_connection(
     at: &crate::frames::Located,
     field: &str,
     values: &InstanceValues,
-    picks: &crate::picks::Picks,
+    picks: &crate::picks::InstallPicks,
 ) -> Result<LookupConnection, String> {
     let node = project.nodes.iter().find(|n| n.id == at.id).ok_or_else(|| format!("no node '{}'", at.id))?;
     let Some(crate::node::Widget::RemoteSelect { access, .. }) =
@@ -764,7 +765,7 @@ pub fn lookup_connection(
             }
         }
         Some(literal) if crate::picks::is_install_picked(literal) => {
-            match picks.get(&spelled).and_then(|fields| fields.get(&input.name)) {
+            match picks.handle(source_node, &input.name, &spelled) {
                 Some(handle) => (handle.clone(), crate::instance_door::FieldConnection::Shared),
                 None => {
                     return Ok(LookupConnection::NotConnected(format!(

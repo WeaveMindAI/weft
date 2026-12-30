@@ -1,15 +1,17 @@
 //! A project's trigger activations: turning them on and off, cancelling
 //! one being turned on, preparing their settings (bake), and bringing the
 //! ones on onto the registered build (resync), from the CLI, the editor
-//! and a program alike (`weft_core::program::triggers::TriggerCall`).
+//! and a program alike (`weft_core::program::triggers::TriggerCall`). And
+//! the events a program sends its own triggers (`crate::sent_events`),
+//! which only a program's run can: an event is one of its steps.
 //!
 //! A program may resync any project of its owner but its own: a resync
 //! waits for (or cancels) the runs on the old version, and the run asking
 //! is one of them, so it would wait on itself ([`refuse_own_resync`]).
 
 use axum::http::StatusCode;
-use weft_core::activation::{ActivateRequest, ActivateResponse, ActivateStarted, ActivationScope, BakeRequest, CancelActivateResponse};
-use weft_core::deactivation::{DeactivateRequest, DeactivateResponse, ResyncAnswer, ResyncRequest, ResyncResponse};
+use weft_core::activation::{ActivateRequest, ActivateResponse, ActivateStarted, ActivationScope, BakeRequest, CancelActivateResponse, GoneHolding};
+use weft_core::deactivation::{DeactivateRequest, DeactivateResponse, ResyncAnswer, ResyncChecked, ResyncRequest, ResyncResponse, SetupOrder};
 use weft_core::program::triggers::{BakeAnswer, TriggerCall};
 use weft_core::program::ProgramCallOutcome;
 use weft_core::StopSelf;
@@ -18,9 +20,9 @@ use weft_task_store::db::Client as _;
 use super::{answered, failed, stop_asker, Actor, Refused};
 use crate::api::project::{
     activate_with, as_registered, coherent_definition, deactivate_scope, end_unfinished_activation, instances_with_triggers_on, keys_by_owner,
-    keys_to_take_down, on_another_binary, on_another_binary_refusal, prepare_trigger_setup, refuse_unrunnable, require_action,
-    require_registered_build, require_trigger_infra, resolve_scope, run_trigger_setup, ActivateAsker, ActivateError, Desired, StatusError,
-    Unrunnable,
+    keys_to_take_down, on_another_binary, on_another_binary_refusal, prepare_trigger_setup, refuse_unrunnable, removed_from_program,
+    require_action, require_registered_build, require_trigger_infra, resolve_scope, run_trigger_setup, what_they_run, StillThere,
+    ActivateAsker, ActivateError, Desired, InfraRead, SetupFor, StatusError, Unrunnable,
 };
 use crate::events::DispatcherEvent;
 use crate::state::DispatcherState;
@@ -33,6 +35,9 @@ pub const NAMES: &[(&str, super::Reach)] = &[
     ("weft.triggers.bake", super::Reach::Everyone),
     ("weft.triggers.resync", super::Reach::Everyone),
     ("weft.triggers.resume_resync", super::Reach::Everyone),
+    ("weft.triggers.send", super::Reach::Everyone),
+    ("weft.triggers.send_at", super::Reach::Everyone),
+    ("weft.triggers.cancel_send", super::Reach::Everyone),
 ];
 
 /// Carry out one trigger call of `actor` on project `project`.
@@ -54,6 +59,28 @@ pub(crate) async fn program_call(
         TriggerCall::Bake { request } => answered(&bake(state, actor, project, request).await?),
         TriggerCall::Resync { request } => answered(&resync(state, actor, project, request).await?),
         TriggerCall::ResumeResync => answered(&resume_resync(state, actor, project).await?),
+        TriggerCall::Send { to, payload } => {
+            let (by, call) = sending_run(actor, project)?;
+            answered(&crate::sent_events::send(state, project, by, call, to, payload.as_ref()).await?)
+        }
+        TriggerCall::SendAt { to, at, key, payload } => {
+            let (by, call) = sending_run(actor, project)?;
+            answered(&crate::sent_events::send_at(state, project, by, call, to, *at, key, payload.as_ref()).await?)
+        }
+        TriggerCall::CancelSend { to, key } => {
+            let (by, call) = sending_run(actor, project)?;
+            answered(&crate::sent_events::cancel(state, project, by, call, to, key).await?)
+        }
+    }
+}
+
+/// The run that sends an event to a trigger of `project`, its own, and the
+/// call it sends it with.
+fn sending_run(actor: &Actor, project: uuid::Uuid) -> Result<(weft_core::RunId, uuid::Uuid), Refused> {
+    match actor {
+        Actor::Program { project: own, run, call, .. } if *own == project => Ok((*run, *call)),
+        Actor::Program { .. } => Err((StatusCode::FORBIDDEN, weft_core::program::triggers::OTHER_PROJECTS_TRIGGER.into())),
+        Actor::Operator { .. } => Err((StatusCode::FORBIDDEN, "only a program's own run sends an event to its triggers; `weft run --fire` starts one by hand".into())),
     }
 }
 
@@ -106,6 +133,16 @@ pub(crate) async fn begin_activate(
     Ok(ActivateStarted { task })
 }
 
+/// [`activate_checked`] as a person asks: the dated events of these
+/// triggers that were dropped before are no longer told, the ones of a
+/// trigger already on too.
+pub(crate) async fn activate_for_a_person(state: &DispatcherState, id: uuid::Uuid, request: ActivateRequest) -> Result<ActivateResponse, ActivateError> {
+    let (scope, asked) = (request.scope.clone(), crate::lease::now_unix());
+    let answer = activate_checked(state, id, request).await?;
+    crate::sent_events::seen(&state.pg_pool, id, &scope, asked).await;
+    Ok(answer)
+}
+
 /// Turn on the triggers `request` names that are off, as a person or a
 /// program asks ([`activate_with`]). A port the request names is checked
 /// before anything is activated, so a taken one refuses the activation and
@@ -152,11 +189,15 @@ pub(crate) async fn deactivate(
         .choice
         .resolve()
         .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+    let asked = crate::lease::now_unix();
     // Vanished between the gate and the deactivate (a concurrent rm):
     // same "no project I may see" answer, marker included.
     let Some(taken) = deactivate_scope(state, id, &request.scope, &take_down, actor.take_down_asker(id)).await? else {
         return Err(StatusError::NotMyProject);
     };
+    if matches!(actor, Actor::Operator { .. }) {
+        crate::sent_events::seen(&state.pg_pool, id, &request.scope, asked).await;
+    }
     // The asking run is left alone; it ends with the rest only when it
     // said `StopSelf::Include` and one of them fired it.
     let target = crate::take_down::TakeDownTarget::Activations(taken.keys.clone());
@@ -228,15 +269,24 @@ pub(crate) async fn cancel_activate(
         // writes and its claim are refused), so the activations read below
         // are every one it started.
         let plan = state.projects.give_up_resync(id).await.map_err(|e| internal("give the resync up", e))?;
-        if plan.is_some() {
+        if let Some(plan) = &plan {
             crate::transition::publish_transition_changed(state, id).await;
+            // Its task, which hears it was given up, does the same, so a
+            // failure here, or this process dying, leaves it to that.
+            if let Err(e) = crate::task_kinds::resync::settle_ended(state, id, plan).await {
+                tracing::warn!(
+                    target: "weft_dispatcher::triggers",
+                    project_id = %id, error = %format!("{e:#}"),
+                    "could not cancel the setups a resync given up was trying, or tell the listener of the doors it put back; the resync's task does it"
+                );
+            }
         }
         plan
     } else {
         None
     };
     let rows = state.activations.list(id).await.map_err(|e| internal("activations", e))?;
-    let mut keys = keys_to_take_down(&rows, scope)?;
+    let mut keys = keys_to_take_down(&rows, scope, &[])?;
     // A resync takes down and brings back the triggers of every owner it
     // names as one, so one trigger or one instance cannot leave it. Read
     // after the rows: a
@@ -337,7 +387,7 @@ pub(crate) async fn bake(state: &DispatcherState, actor: &Actor, id: uuid::Uuid,
         // is no longer a request nothing of which ran.
         let answer = |e: Refused| if baked.is_empty() { e } else { crate::api::after_writes(e) };
         prepare_trigger_setup(state, id, &project, &keys).await.map_err(answer)?;
-        let setup = run_trigger_setup(state, id, &project, &keys, &program, None, None).await.map_err(answer)?;
+        let setup = run_trigger_setup(state, id, &project, &keys, &program, SetupFor::Bake, None).await.map_err(answer)?;
         baked.push(setup.summary());
     }
     Ok(BakeAnswer { baked, broken: project.broken.clone() })
@@ -351,7 +401,19 @@ pub(crate) async fn bake(state: &DispatcherState, actor: &Actor, id: uuid::Uuid,
 /// is down and the old version has nothing left running, turned back on
 /// on the new build. A trigger that is off is never turned on: the
 /// answer names the triggers of the build that are off. With nothing
-/// behind, nothing is touched, and the answer says so.
+/// behind and nothing gone from the build, nothing is touched, and the
+/// answer says so.
+///
+/// Each owner's setup is tried on the new build first, with every trigger
+/// still on, and one that fails ends the resync with nothing taken down;
+/// `setup: after` leaves the setup to the bring-back alone.
+///
+/// The triggers the scope names that the build no longer has go down for
+/// good with the rest. One that holds work (arrivals, paused runs) refuses
+/// the resync unless the body drops it: that work has no trigger to go
+/// through any more, and only the person can say it goes. While a part of
+/// the program does not compile, none is taken as gone
+/// ([`removed_from_program`]).
 ///
 /// The scope is the shared triggers by default, the named instances'
 /// (`--instance`) or every instance's (`--all-instances`) otherwise.
@@ -417,7 +479,13 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
         true => instances_with_triggers_on(state, id).await?,
         false => Vec::new(),
     };
-    let keys = request.scope.resolve(registered, &on).map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+    // The ones the build no longer has go down for good: named with
+    // `--trigger`, they are no mistake.
+    let gone = removed_from_program(registered, &activations, &request.scope);
+    let keys = still_there(registered, &on, &request.scope, &gone)
+        .map_or(Ok(Vec::new()), |scope| scope.resolve(registered, &on))
+        .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+    let removed = removed_to_take_down(state, id, &gone, &take_down).await?;
     let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("running hashes: {e:#}"));
     let binary_hash = state.projects.running_binary_hash(id).await.map_err(internal)?;
     let desired = Desired::registered(state, id, &loaded, binary_hash.as_deref()).await?;
@@ -430,7 +498,32 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
         .collect();
     let behind: Vec<weft_core::activation::ActivationKey> =
         keys.iter().filter(|key| row(key).is_some_and(|a| desired.behind(a))).cloned().collect();
-    if behind.is_empty() {
+    let another_binary = || match binary_hash.as_deref() {
+        Some(binary) => {
+            let moving: Vec<weft_core::activation::ActivationKey> = behind.iter().chain(&removed).cloned().collect();
+            let elsewhere = on_another_binary(&activations, &moving, binary);
+            match elsewhere.is_empty() {
+                true => Ok(()),
+                false => Err((StatusCode::CONFLICT, on_another_binary_refusal(registered, &elsewhere))),
+            }
+        }
+        None => Ok(()),
+    };
+    // Asked only to check: every refusal above, and the ones below that hold
+    // whatever the infra has saved, since a deploy is about to upgrade it.
+    // Left to the resync: whether the infra runs, and whether a build or
+    // another change is in flight.
+    if request.check {
+        if !behind.is_empty() || !removed.is_empty() {
+            another_binary()?;
+        }
+        refuse_what_cannot_run(state, id, registered, &runnable, &behind, InfraRead::AllSaved).await?;
+        return Ok(ResyncAnswer::Checked(ResyncChecked {
+            behind: weft_core::activation::by_owner(&behind),
+            removed: weft_core::activation::by_owner(&removed),
+        }));
+    }
+    if behind.is_empty() && removed.is_empty() {
         let brought_back = bring_back().await?;
         // What came back is on now, so no longer among the triggers off.
         let back: Vec<&weft_core::activation::OwnerTriggers> = brought_back.iter().flat_map(|b| &b.turned_on).collect();
@@ -438,23 +531,22 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
             .into_iter()
             .filter(|key| !back.iter().any(|on| on.owner == key.owner && on.triggers.contains(&key.trigger)))
             .collect();
-        return Ok(ResyncAnswer::Done(ResyncResponse { brought_back, ..nothing_to_resync(take_down, weft_core::activation::by_owner(&off)) }));
+        let gone_holding = crate::api::project::gone_holding(state, id, registered, &activations)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("held work: {e:#}")))?;
+        return Ok(ResyncAnswer::Done(ResyncResponse { brought_back, gone_holding, ..nothing_to_resync(take_down, weft_core::activation::by_owner(&off)) }));
     }
     // One binary answers the project's routes: a trigger left on outside
     // this resync, on another build, would split them. Refused before
     // anything comes down.
-    if let Some(binary) = binary_hash.as_deref() {
-        let elsewhere = on_another_binary(&activations, &behind, binary);
-        if !elsewhere.is_empty() {
-            return Err((StatusCode::CONFLICT, on_another_binary_refusal(&elsewhere)));
-        }
-    }
+    another_binary()?;
     let owners: Vec<crate::task_kinds::resync::ResyncOwner> = keys_by_owner(&behind)
         .into_iter()
         .map(|(owner, keys)| crate::task_kinds::resync::ResyncOwner {
             owner,
             on: keys.into_iter().map(|key| key.trigger).collect(),
             down: Vec::new(),
+            tried: None,
         })
         .collect();
 
@@ -463,7 +555,8 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
     //    them down over a condition it could have checked while they
     //    were still up: a build or an infra change in flight, triggers
     //    mid-flip, infra a trigger's setup reads not running, a
-    //    connection not picked, a setup or a fire that could never run
+    //    connection the triggers it brings back need and nobody picked, a
+    //    setup or a fire that could never run
     //    (its cut needs a part that does not compile, a node whose
     //    metadata did not load among them, judged on the program as its
     //    worker runs it, what it left out included). Every owner is
@@ -472,14 +565,8 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
     require_action(state, id, &loaded, &["resync"]).await?;
     for owner in &owners {
         require_trigger_infra(state, id, registered, &owner.keys(&owner.on)).await?;
-        refuse_unrunnable(state, id, &runnable, &owner.keys(&owner.on)).await.map_err(|unrunnable| match unrunnable {
-            Unrunnable::Cannot(why) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{why}\n{RESYNC_TOOK_NOTHING_DOWN}")),
-            Unrunnable::Lacks(why) => (StatusCode::PRECONDITION_FAILED, format!("{why}\n{RESYNC_TOOK_NOTHING_DOWN}")),
-            Unrunnable::Unchecked(failed) => failed,
-        })?;
     }
-    crate::install_picks::require_activation_picks(state, id, registered).await?;
-    refuse_what_cannot_come_up(state, id, &behind).await?;
+    refuse_what_cannot_run(state, id, registered, &runnable, &behind, InfraRead::Saved).await?;
     let brought_back = bring_back().await?;
 
     // 3. Write the resync down and enter the project's `resyncing`
@@ -488,11 +575,21 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
     //    an owner's take-down and its turn back on. Its task does the work,
     //    owner by owner, the program's first, whatever becomes of this
     //    request.
+    //    It holds the build every check above read, whoever named one: a
+    //    build landing since refuses it, since what that one lost or moved
+    //    was not looked at.
+    let build = build_read(&program, &request.build);
     let plan = crate::task_kinds::resync::ResyncPlan {
         driver: uuid::Uuid::now_v7(),
+        // Nothing to bring back sets nothing up.
+        setup_first: request.setup == SetupOrder::First && !owners.is_empty(),
+        nothing_down: true,
+        shut: Vec::new(),
+        removed_runs: 0,
         owners,
+        removed: weft_core::activation::by_owner(&removed),
         take_down,
-        build: request.build.clone(),
+        build,
         resynced: Vec::new(),
         urls: Vec::new(),
         held: Default::default(),
@@ -504,10 +601,25 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
         off: weft_core::activation::by_owner(&off),
         stopped: None,
         given_up: None,
+        aborted: None,
     };
     let task = crate::task_kinds::resync::task(&tenant, id, plan.driver);
     let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("resync transition: {e:#}"));
-    let Some(task) = state.projects.try_begin_resyncing(id, &plan, task).await.map_err(internal)? else {
+    // One that ended since it was settled is settled in turn: each round
+    // lost is another resync of the project that ran to its end meanwhile.
+    let mut settled = crate::task_kinds::resync::settle_last(state, id).await.map_err(internal)?;
+    let begun = loop {
+        let crate::task_kinds::resync::Settled::Over(over) = settled else { break None };
+        if let Some(task) = state.projects.try_begin_resyncing(id, over, &plan, task.clone()).await.map_err(internal)? {
+            break Some(task);
+        }
+        let last = crate::task_kinds::resync::settle_last(state, id).await.map_err(internal)?;
+        if last == settled {
+            break None;
+        }
+        settled = last;
+    };
+    let Some(task) = begun else {
         // What the maintenance had left down came back already; the
         // refusal says so, since nothing else would.
         let back = match &brought_back {
@@ -520,7 +632,7 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
         if let Some(why) = held.refusal() {
             return Err((StatusCode::CONFLICT, format!("cannot resync now: {why}{back}")));
         }
-        require_registered_build(state, id, &request.build).await.map_err(|(status, why)| (status, format!("{why}{back}")))?;
+        require_registered_build(state, id, &plan.build).await.map_err(|(status, why)| (status, format!("{why}{back}")))?;
         return Err((
             StatusCode::CONFLICT,
             format!("cannot resync now: a trigger of the project is being switched on; try again once it has landed{back}"),
@@ -528,6 +640,100 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
     };
     crate::transition::publish_transition_changed(state, id).await;
     Ok(ResyncAnswer::UnderWay { task, brought_back })
+}
+
+/// The build a resync's plan holds: the program it read (`read`), with the
+/// infra the request named, if it named any.
+fn build_read(read: &weft_core::project::hash::ProgramIdentity, named: &weft_core::builds::BuildHashes) -> weft_core::builds::BuildHashes {
+    weft_core::builds::BuildHashes {
+        binary_hash: Some(read.binary_hash.clone()),
+        definition_hash: Some(read.definition_hash.clone()),
+        infra_hash: named.infra_hash.clone(),
+    }
+}
+
+/// What `scope` names in `project` once the triggers `gone` from it are
+/// left out: `None` when every trigger it names is only one of them (an
+/// empty list would name every trigger). A trigger with an activation gone
+/// stays named when the program has one by that name for the same scope: a
+/// `door` that was per instance and is shared now is still the program's
+/// to resync.
+fn still_there(
+    project: &weft_core::ProjectDefinition,
+    on: &[weft_core::instance::InstanceId],
+    scope: &ActivationScope,
+    gone: &[&crate::activation_store::Activation],
+) -> Option<ActivationScope> {
+    let only_gone = |trigger: &String| {
+        let alone = ActivationScope { triggers: vec![trigger.clone()], instances: scope.instances.clone() };
+        gone.iter().any(|a| a.key.trigger == *trigger) && alone.resolve(project, on).is_err()
+    };
+    let triggers: Vec<String> = scope.triggers.iter().filter(|trigger| !only_gone(trigger)).cloned().collect();
+    (scope.triggers.is_empty() || !triggers.is_empty()).then(|| ActivationScope { triggers, instances: scope.instances.clone() })
+}
+
+/// The triggers `gone` from the build a resync has to take down, refusing
+/// the ones that hold work when `take_down` keeps it.
+async fn removed_to_take_down(
+    state: &DispatcherState,
+    id: uuid::Uuid,
+    gone: &[&crate::activation_store::Activation],
+    take_down: &weft_core::take_down::TakeDown,
+) -> Result<Vec<weft_core::activation::ActivationKey>, Refused> {
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+    let still = StillThere::read(state, id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("held work: {e:#}")))?;
+    if take_down.held == weft_core::take_down::Held::Keep {
+        let gone: Vec<weft_core::activation::ActivationKey> = gone.iter().map(|a| a.key.clone()).collect();
+        let holding = crate::api::project::holding(state, id, &gone)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("held work: {e:#}")))?;
+        if !holding.is_empty() {
+            return Err((StatusCode::CONFLICT, removed_holds_work(&holding)));
+        }
+    }
+    Ok(gone.iter().filter(|a| still.to_take_down(a)).map(|a| a.key.clone()).collect())
+}
+
+/// What a resync answers when triggers its build no longer has hold work
+/// it was not told to drop.
+pub(crate) fn removed_holds_work(holding: &[GoneHolding]) -> String {
+    let alone: Vec<String> = GoneHolding::drop_commands(holding).iter().map(|command| format!("`weft {command}`")).collect();
+    format!(
+        "the program no longer has these triggers, and they still hold work: {}. That work can only go through the trigger it came in on.\n\
+         The resync took nothing down. If you want that work gone, `weft resync --held drop` drops it, with what every other trigger it takes \
+         down holds; to drop only this, run {} first, then `weft resync`. If you want it to run, put the trigger back in the program.",
+        GoneHolding::list_words(holding),
+        alone.join(" and "),
+    )
+}
+
+/// Refuse, before a resync takes anything down, when the triggers it brings
+/// back (`behind`) could not run on the build: a part they need does not
+/// compile, or the machine lacks what a node needs (`refuse_unrunnable`), a
+/// connection they use is not picked, or a signal of theirs could not come
+/// up on this install ([`refuse_what_cannot_come_up`]). `registered` is the
+/// build as its source reads, `runnable` as its worker runs it.
+async fn refuse_what_cannot_run(
+    state: &DispatcherState,
+    id: uuid::Uuid,
+    registered: &weft_core::ProjectDefinition,
+    runnable: &weft_core::ProjectDefinition,
+    behind: &[weft_core::activation::ActivationKey],
+    infra: InfraRead,
+) -> Result<(), Refused> {
+    if behind.is_empty() {
+        return Ok(());
+    }
+    refuse_unrunnable(state, id, runnable, behind, infra).await.map_err(|unrunnable| match unrunnable {
+        Unrunnable::Cannot(why) => (StatusCode::UNPROCESSABLE_ENTITY, format!("{why}\n{RESYNC_TOOK_NOTHING_DOWN}")),
+        Unrunnable::Lacks(why) => (StatusCode::PRECONDITION_FAILED, format!("{why}\n{RESYNC_TOOK_NOTHING_DOWN}")),
+        Unrunnable::Unchecked(failed) => failed,
+    })?;
+    let runs = what_they_run(state, id, runnable, behind, infra).await?;
+    crate::install_picks::require_activation_picks(state, id, registered, &runs).await?;
+    refuse_what_cannot_come_up(state, id, behind).await
 }
 
 /// Refuse, before a resync takes anything down, when a signal of the
@@ -605,7 +811,9 @@ fn nothing_to_resync(take_down: weft_core::take_down::TakeDown, off: Vec<weft_co
         urls: Vec::new(),
         resynced: Vec::new(),
         moved_runs: 0,
+        removed: Vec::new(),
         off,
+        gone_holding: Vec::new(),
         brought_back: None,
     }
 }
@@ -667,6 +875,125 @@ mod cannot_come_up_tests {
 }
 
 #[cfg(test)]
+mod removed_tests {
+    use super::*;
+    use crate::activation_store::{Activation, ActivationLifecycle};
+    use weft_core::activation::ActivationKey;
+    use weft_core::instance::{InstanceId, InstanceTarget, Owner};
+    use weft_core::projects::HeldWork;
+
+    fn row(trigger: &str, owner: Owner, lifecycle: ActivationLifecycle) -> Activation {
+        Activation { key: ActivationKey::new(trigger, owner), lifecycle, program: None, source_version: None, driver_task: None, activating: None, cut: None }
+    }
+
+    /// A program with the shared triggers `door` and `feed`, with a part
+    /// that does not compile when `broken`.
+    fn program(broken: bool) -> weft_core::ProjectDefinition {
+        let nodes = ["door", "feed"].map(|id| {
+            serde_json::json!({
+                "id": id, "nodeType": "T", "label": null, "config": {}, "position": { "x": 0, "y": 0 }, "features": { "isTrigger": true },
+            })
+        });
+        let mut project: weft_core::ProjectDefinition =
+            serde_json::from_value(serde_json::json!({ "id": uuid::Uuid::nil(), "nodes": nodes, "edges": [] })).unwrap();
+        if broken {
+            project.broken.push(weft_core::project::Broken { parts: vec!["auth".into()], places: Vec::new(), why: "auth.weft does not compile".into(), hides: true });
+        }
+        project
+    }
+
+    /// The triggers gone from the program are the rows it has no trigger
+    /// for, for their owner and within what is asked; none is gone while a
+    /// part of it does not compile.
+    #[test]
+    fn a_trigger_is_gone_when_a_whole_program_has_it_no_more() {
+        let ada = Owner::Instance(InstanceId::new("ada").unwrap());
+        let rows = [
+            row("door", Owner::Shared, ActivationLifecycle::active()),
+            row("old", Owner::Shared, ActivationLifecycle::active()),
+            row("door", ada.clone(), ActivationLifecycle::active()),
+        ];
+        let keys = |project: &weft_core::ProjectDefinition, scope: &ActivationScope| -> Vec<ActivationKey> {
+            removed_from_program(project, &rows, scope).into_iter().map(|a| a.key.clone()).collect()
+        };
+        let old = ActivationKey::new("old", Owner::Shared);
+        assert_eq!(keys(&program(false), &ActivationScope::shared()), std::slice::from_ref(&old));
+        let everything = ActivationScope { instances: InstanceTarget::Everything, ..Default::default() };
+        assert_eq!(keys(&program(false), &everything), [old, ActivationKey::new("door", ada)], "'door' is shared now, so ada's copy is gone");
+        assert!(keys(&program(false), &ActivationScope { triggers: vec!["feed".into()], ..Default::default() }).is_empty());
+        assert!(keys(&program(true), &everything).is_empty(), "it may be inside the part that does not compile");
+    }
+
+    /// A gone trigger is taken down while it is on, its door holds what
+    /// arrives, it holds work, or its signal still stands; one down with
+    /// nothing left is done with.
+    #[test]
+    fn a_gone_trigger_is_taken_down_until_nothing_of_it_is_left() {
+        let old = ActivationKey::new("old", Owner::Shared);
+        let none = StillThere { now_unix: 10, ..Default::default() };
+        let some = StillThere { held: [(old.clone(), HeldWork { arrivals: 1, paused: 0 })].into(), now_unix: 10, ..Default::default() };
+        let entry = StillThere { entries: [old].into(), now_unix: 10, ..Default::default() };
+        let refusing = ActivationLifecycle::down(&weft_core::TakeDown { door: weft_core::Door::Refuse, ..weft_core::TakeDown::DEFAULT }, 10);
+        assert!(none.to_take_down(&row("old", Owner::Shared, ActivationLifecycle::active())));
+        assert!(none.to_take_down(&row("old", Owner::Shared, ActivationLifecycle::holding())));
+        assert!(some.to_take_down(&row("old", Owner::Shared, refusing.clone())));
+        assert!(entry.to_take_down(&row("old", Owner::Shared, refusing.clone())), "its address is not free yet");
+        assert!(!none.to_take_down(&row("old", Owner::Shared, refusing)));
+    }
+
+    /// Naming only triggers that are gone names no other, never all of
+    /// them; naming one beside others leaves the others.
+    #[test]
+    fn a_scope_that_names_a_gone_trigger_never_widens() {
+        let old = row("old", Owner::Shared, ActivationLifecycle::active());
+        let scope = |triggers: &[&str]| ActivationScope { triggers: triggers.iter().map(|t| t.to_string()).collect(), ..Default::default() };
+        let program = program(false);
+        let left = |scope: &ActivationScope, gone: &[&Activation]| still_there(&program, &[], scope, gone);
+        assert_eq!(left(&scope(&["old"]), &[&old]), None);
+        assert_eq!(left(&scope(&["old", "door"]), &[&old]), Some(scope(&["door"])));
+        assert_eq!(left(&scope(&[]), &[&old]), Some(scope(&[])), "every trigger stays every trigger");
+    }
+
+    /// `door` was per instance and is shared now: ada's old one is gone,
+    /// and a scope that reaches the shared one still names it, while one
+    /// that reaches only ada's names nothing else.
+    #[test]
+    fn a_trigger_shared_now_is_still_named_beside_its_old_copies() {
+        let ada = InstanceId::new("ada").unwrap();
+        let old = row("door", Owner::Instance(ada.clone()), ActivationLifecycle::active());
+        let program = program(false);
+        let door = |instances| ActivationScope { triggers: vec!["door".into()], instances };
+        let everything = still_there(&program, std::slice::from_ref(&ada), &door(InstanceTarget::Everything), &[&old]).expect("the shared door is named");
+        assert_eq!(everything.resolve(&program, std::slice::from_ref(&ada)).unwrap(), [ActivationKey::new("door", Owner::Shared)]);
+        assert_eq!(still_there(&program, &[], &door(InstanceTarget::Named(vec![ada])), &[&old]), None);
+    }
+
+    /// The plan holds the program its checks read, even when the request
+    /// named no build, so a build landing since refuses the resync.
+    #[test]
+    fn a_resync_holds_the_build_it_read() {
+        let read: weft_core::project::hash::ProgramIdentity =
+            serde_json::from_value(serde_json::json!({ "binary_hash": "b", "definition_hash": "d", "implementations": {} })).unwrap();
+        let build = build_read(&read, &Default::default());
+        assert_eq!((build.binary_hash.as_deref(), build.definition_hash.as_deref(), build.infra_hash), (Some("b"), Some("d"), None));
+    }
+
+    /// The refusal names what each gone trigger holds, both ways to drop
+    /// it, and that nothing went down.
+    #[test]
+    fn a_gone_trigger_that_holds_work_names_the_way_through() {
+        let ada = Owner::Instance(InstanceId::new("ada").unwrap());
+        let said = removed_holds_work(&[
+            GoneHolding { trigger: "old".into(), owner: Owner::Shared, held: HeldWork { arrivals: 2, paused: 1 }, dated: 0 },
+            GoneHolding { trigger: "inbox".into(), owner: ada, held: HeldWork { arrivals: 0, paused: 1 }, dated: 2 },
+        ]);
+        assert!(said.contains("'old' (2 arrivals and 1 paused run); 'inbox' of instance 'ada' (1 paused run and 2 dated events)"), "{said}");
+        assert!(said.contains("The resync took nothing down.") && said.contains("`weft resync --held drop`"), "{said}");
+        assert!(said.contains("`weft deactivate --trigger old --held drop` and `weft deactivate --trigger inbox --instance ada --held drop`"), "{said}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tenant::TenantId;
@@ -702,5 +1029,105 @@ mod tests {
         assert!(why.contains("would wait on itself"), "{why}");
         assert!(refuse_own_resync(&program, other).is_ok());
         assert!(refuse_own_resync(&Actor::operator(TenantId::local()), own).is_ok());
+    }
+
+    /// A program sends events to its own triggers, never another
+    /// project's of the same owner.
+    #[test]
+    fn a_program_sends_events_to_its_own_triggers_only() {
+        let (own, other) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let (run, call) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let program = Actor::Program { tenant: TenantId::local(), project: own, run, call };
+        assert_eq!(sending_run(&program, own).unwrap(), (run, call));
+        assert!(sending_run(&program, other).unwrap_err().1.contains("its own triggers only"));
+        assert!(sending_run(&Actor::operator(TenantId::local()), own).is_err());
+    }
+}
+
+// Needs a real Postgres: a module of this name runs under the `db` profile
+// (`.config/nextest.toml`).
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+    use crate::task_kinds::register_signal::db_tests::{arrives, dispatcher_beside, registered, switched_on, trigger, FakeListener, TENANT};
+    use weft_core::primitive::SignalSurface;
+    use weft_task_store::db::Pool;
+
+    /// `weft resync --check` refuses what the resync would refuse whatever
+    /// the infra (work held by a removed trigger, a connection not picked, a
+    /// part that does not compile, something the machine lacks, a signal
+    /// that could not come up), and otherwise says what it would do. It
+    /// takes nothing down either way.
+    #[weft_db_macros::test]
+    async fn a_check_refuses_what_the_resync_would_and_touches_nothing(pool: Pool) {
+        let listener = FakeListener::on(SignalSurface::Internal);
+        let machine = std::sync::Arc::new(weft_platform_traits::FakeMachineNeeds::new());
+        let state = DispatcherState { needs: machine.clone(), ..dispatcher_beside(&pool, listener.clone()).await };
+        let id = uuid::Uuid::new_v4();
+        let actor = Actor::operator(crate::tenant::TenantId(TENANT.into()));
+        let check = || async {
+            let answer = resync(&state, &actor, id, &ResyncRequest { check: true, ..Default::default() }).await;
+            assert_eq!(state.projects.transition(id).await.unwrap().unwrap().as_str(), "none");
+            assert!(state.activations.list(id).await.unwrap().iter().all(|a| a.lifecycle.status == crate::activation_store::ProjectStatus::Active));
+            answer
+        };
+        registered(&state, id, vec![trigger("door", &["account"])]).await;
+        switched_on(&state, id, "door", "door-tok", None).await;
+        switched_on(&state, id, "old", "old-tok", None).await;
+
+        arrives(&pool, "old-tok").await;
+        let (status, why) = check().await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(why.contains("'old' (1 arrival)"), "{why}");
+        pool.execute("DELETE FROM parked_fire WHERE token = 'old-tok'", &[]).await.unwrap();
+
+        let (status, why) = check().await.unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(why.contains("door") && why.contains("weft connect"), "the connection nobody picked: {why}");
+
+        let broken = serde_json::from_value(serde_json::json!({
+            "id": id, "nodes": [trigger("door", &[])], "edges": [], "groups": [],
+            "broken": [{ "parts": ["door"], "why": "src/main.weft:1:1 the door is broken", "hides": false }],
+        }))
+        .unwrap();
+        state
+            .projects
+            .register_with_hashes(broken, "db-rig", "", TENANT, Some("bin-A"), Some("def-2"), None, None, Some(&Default::default()), None, None, None)
+            .await
+            .unwrap();
+        let (status, why) = check().await.unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(why.contains("the door is broken"), "{why}");
+
+        machine.lacks("ffmpeg");
+        let ffmpeg = weft_core::needs::Need {
+            name: "ffmpeg".into(),
+            stage: weft_core::needs::NeedStage::Run,
+            check: vec!["ffmpeg".into()],
+            install: Default::default(),
+            how: None,
+            recipe: None,
+        };
+        let needing = crate::project_store::ProgramCode { node_needs: [("T".to_string(), vec![ffmpeg])].into(), ..Default::default() };
+        let whole = serde_json::from_value(serde_json::json!({ "id": id, "nodes": [trigger("door", &[])], "edges": [], "groups": [] })).unwrap();
+        state
+            .projects
+            .register_with_hashes(whole, "db-rig", "", TENANT, Some("bin-A"), Some("def-3"), None, None, Some(&needing), None, None, None)
+            .await
+            .unwrap();
+        let (status, why) = check().await.unwrap_err();
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert!(why.contains("(node 'door') needs ffmpeg"), "{why}");
+        machine.has("ffmpeg");
+
+        *listener.cannot_come_up.lock().unwrap() = Some("nothing outside can reach this weft".into());
+        let (status, why) = check().await.unwrap_err();
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert!(why.contains("'door' could not come back on this install: nothing outside can reach this weft"), "{why}");
+        *listener.cannot_come_up.lock().unwrap() = None;
+
+        let ResyncAnswer::Checked(checked) = check().await.unwrap() else { panic!("only asked to check") };
+        let shared = |trigger: &str| vec![weft_core::activation::OwnerTriggers { owner: weft_core::instance::Owner::Shared, triggers: vec![trigger.into()] }];
+        assert_eq!(checked, ResyncChecked { behind: shared("door"), removed: shared("old") });
     }
 }

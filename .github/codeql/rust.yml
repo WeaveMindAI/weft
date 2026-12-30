@@ -1,0 +1,33 @@
+# What CodeQL reads and runs for Rust (.github/workflows/codeql.yml).
+name: weft rust
+
+# Files that are only tests. The tests written inside a production file
+# are left out by the workflow, which reads the code with `cfg(test)` off.
+# SYNC: this list <-> .github/codeql/other.yml, which says why each is there
+paths-ignore:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*.test.ts"
+  - "**/*.test.js"
+  - "**/test_*.py"
+  - crates/weft-e2e
+  - crates/weft-core/src/retry/door_tests.rs
+  - crates/weft-engine/src/run_driver_tests
+  - catalog/agents/server/testing
+
+# CodeQL's counts about its own analysis. None is a security query and none
+# of them raises an alert. The ones that say whether the code was read (the
+# files extracted, the errors) stay: the repository's tool status page
+# shows them.
+query-filters:
+  - exclude:
+      id:
+        - rust/diagnostics/ssa-consistency-counts
+        - rust/diagnostics/cfg-consistency-counts
+        - rust/diagnostics/ast-consistency-counts
+        - rust/diagnostics/data-flow-consistency-counts
+        - rust/diagnostics/type-inference-consistency-counts
+        - rust/summary/nodes-at-type-path-length-limit
+        - rust/summary/summary-statistics
+        - rust/summary/reduced-summary-statistics
+        - rust/summary/query-sink-counts

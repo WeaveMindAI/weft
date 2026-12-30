@@ -713,7 +713,7 @@ impl BrokerDoorClient {
     }
 
     pub async fn run_facts(&self, instance: Option<&weft_core::instance::InstanceId>) -> Result<DoorRunFacts> {
-        self.http.post(DOOR_RUN_FACTS, &DoorRunFactsRequest { instance: instance.cloned() }).await
+        self.http.post(DOOR_RUN_FACTS, &DoorRunFactsRequest { instance: instance.cloned(), ..Default::default() }).await
     }
 
     /// Put `fire` in the queue of the trigger `token`; `held_by`: the

@@ -13,7 +13,7 @@
     {
       "name": "instances",
       "type": "List[JsonDict]",
-      "description": "One entry per instance: `{ instance, values, connections, tokens, copies, triggers }`. `values`, `connections` and `tokens` are counts (tokens that still work); `copies` is its infra copies, each `{ node, instance, status, failure? }`; `triggers` is its trigger activations, each `{ trigger, mode, waiting? }`, where `waiting` is `{ fires, reason }` when fires wait on a value not given yet (`reason` names the field)."
+      "description": "One entry per instance: `{ instance, values, connections, tokens, copies, triggers, datedEvents }`. `values`, `connections` and `tokens` are counts (tokens that still work); `copies` is its infra copies, each `{ node, instance, status, failure? }`; `triggers` is its trigger activations, each `{ trigger, mode, waiting? }`, where `waiting` is `{ fires, reason }` when fires wait on a value not given yet (`reason` names the field); `datedEvents` counts the events its runs sent for a date, or that were sent to its own triggers, still waiting for that date."
     },
     {
       "name": "ids",

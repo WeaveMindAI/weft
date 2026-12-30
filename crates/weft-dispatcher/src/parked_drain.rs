@@ -22,7 +22,9 @@
 //!
 //! - the sweep, for heads whose clock came due or whose drain's hold ran
 //!   out ([`drain_due`]), booked at the earliest of them: a wake that
-//!   exists only while something is queued;
+//!   exists only while something is queued. The same look brings the
+//!   events the program sent its triggers for a date
+//!   (`crate::sent_events`) into their queues once it came;
 //! - an activation, once its triggers are Active again, whatever each
 //!   head waits on ([`drain_activations`]);
 //! - a change of an instance's values, for the events waiting on them
@@ -87,7 +89,9 @@ pub(crate) fn waits_on_sql(alias: &str, on: UnclockedWait) -> String {
 /// Drain the queues of the activations `keys`, which just came back
 /// Active: every token of theirs with an event waiting, whatever its head
 /// waits on (the activation is what may have fixed it). An event parked
-/// after this looked is the sweep's, which its parking wakes.
+/// after this looked is the sweep's, which its parking wakes; so are the
+/// dated events that waited for these triggers, due and announced as they
+/// landed (`crate::sent_events::release_in`).
 pub(crate) async fn drain_activations(
     state: &DispatcherState,
     project_id: uuid::Uuid,
@@ -285,10 +289,11 @@ async fn book_look(state: &DispatcherState, at: i64) -> anyhow::Result<()> {
     booking.book_sooner(PARKED_FIRES, at.saturating_mul(1000)).await.map_err(|e| e.context("book the look at queued trigger events"))
 }
 
-/// What [`wake_sweep`] announces on the queue's channel. One word: an
+/// What [`wake_sweep`], and a write that has a dated event looked at now
+/// (`crate::sent_events`), announces on the queue's channel. One word: an
 /// announcement with a space in it names a run, for the line of the run's
 /// worker (`weft_broker::line`), and this one is for the sweep alone.
-const TURN_STAMPED: &str = "stamped";
+pub(crate) const TURN_STAMPED: &str = "stamped";
 
 /// Wake the sweep of every dispatcher of the install, the way a parked
 /// event does (`parked_fires::PARKED_FIRE_CHANNEL`): one row in the
@@ -305,19 +310,31 @@ pub async fn wake_sweep(pool: &db::Pool) -> anyhow::Result<()> {
 /// drained, and every queue a failing hand-over stopped whose project's
 /// worker came alive since ([`worker_back_tokens`]), [`QUEUES_AT_ONCE`]
 /// side by side; then it looks again when the next head comes due, however
-/// far away. A queue that could not be drained (the database) fails the
-/// pass, after the others went.
+/// far away. The dated events whose date came are moved to their queues,
+/// and handed over, beside that (`crate::sent_events::queue_due`), so
+/// neither waits for the other. A queue that could not be drained (the
+/// database) fails the pass, after the others went.
 pub(crate) async fn drain_due(state: &DispatcherState) -> anyhow::Result<DrainStep> {
-    let now = crate::lease::now_unix();
-    let tokens = due_tokens(&state.pg_pool, now).await?;
+    let due = due_now(&state.pg_pool, crate::lease::now_unix()).await?;
     let back = worker_back_tokens(&state.pg_pool).await?;
-    let mut drained = drain_side_by_side(state, &tokens, Due::WhenDue).await;
-    drained.extend(drain_side_by_side(state, &back, Due::Now).await);
+    let queues = async {
+        let mut drained = drain_side_by_side(state, &due.tokens, Due::WhenDue).await;
+        drained.extend(drain_side_by_side(state, &back, Due::Now).await);
+        drained
+    };
+    let dated = async {
+        match due.dated {
+            true => crate::sent_events::queue_due(state).await,
+            false => Ok(()),
+        }
+    };
+    let (drained, dated) = tokio::join!(queues, dated);
     let failed: Vec<String> = drained
         .into_iter()
         .filter_map(|(token, drained)| drained.err().map(|e| format!("{token}: {e:#}")))
         .collect();
     anyhow::ensure!(failed.is_empty(), "these trigger queues could not be drained: {}", failed.join("; "));
+    dated.map_err(|e| e.context("put the dated events whose date came in their triggers' queues"))?;
     let (next, owed) = next_look(&state.pg_pool, crate::lease::now_unix()).await?;
     let asked = match owed {
         true => ask_owed(&state.pg_pool, &Sources::of(state)).await,
@@ -401,22 +418,35 @@ fn head_due_in_sql() -> String {
     )
 }
 
-/// The heads the sweep would drain: of a trigger that is Active (or that
-/// no activation governs), due at `now` ([`head_due_in_sql`]).
-pub async fn due_tokens(pool: &db::Pool, now: i64) -> anyhow::Result<Vec<String>> {
-    Ok(pool
-        .scalars(
+/// What is due when the sweep looks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueNow {
+    /// The queues it drains.
+    pub tokens: Vec<String>,
+    /// Whether an event the program sent a trigger for a date is due
+    /// (`crate::sent_events`).
+    pub dated: bool,
+}
+
+/// The heads the sweep would drain at `now`: of a trigger that is Active
+/// (or that no activation governs), due ([`head_due_in_sql`]); and whether
+/// a dated event is, read in the same statement.
+pub async fn due_now(pool: &db::Pool, now: i64) -> anyhow::Result<DueNow> {
+    let (tokens, dated) = pool
+        .one(
             &format!(
-                "SELECT p.token FROM parked_fire p JOIN signal s ON s.token = p.token {} \
+                "SELECT ARRAY(SELECT p.token FROM parked_fire p JOIN signal s ON s.token = p.token {} \
                  WHERE COALESCE(a.status, 'active') = 'active' \
                    AND p.seq = (SELECT min(q.seq) FROM parked_fire q WHERE q.token = p.token) \
-                   AND {} <= 0",
+                   AND {} <= 0), \
+                 EXISTS (SELECT 1 FROM dated_send d WHERE d.look_unix <= $1)",
                 weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
                 head_due_in_sql(),
             ),
             &[&now],
         )
-        .await?)
+        .await?;
+    Ok(DueNow { tokens, dated })
 }
 
 /// The queues of an Active trigger that a failing hand-over stopped, and
@@ -452,17 +482,19 @@ pub async fn worker_back_tokens(pool: &db::Pool) -> anyhow::Result<Vec<String>> 
 }
 
 /// What the sweep reads as its pass ends, in one statement: in how many
-/// seconds from `now` the earliest head [`due_tokens`] would drain comes
-/// due (zero or less: it is due; `None` when no head waits on a clock or
-/// is held by a drain), and whether a source is still owed an ask
-/// ([`owed_with_room`]).
+/// seconds from `now` the earliest head [`due_now`] would drain comes
+/// due, or the earliest dated event is looked at (`crate::sent_events`)
+/// (zero or less: it is due; `None` when no head waits on a clock or
+/// is held by a drain, and no event waits for a date), and whether a
+/// source is still owed an ask ([`owed_with_room`]).
 pub async fn next_look(pool: &db::Pool, now: i64) -> anyhow::Result<(Option<i64>, bool)> {
     Ok(pool
         .one(
             &format!(
-                "SELECT (SELECT MIN({}) FROM parked_fire p JOIN signal s ON s.token = p.token {} \
+                "SELECT LEAST((SELECT MIN(d.look_unix) - $1 FROM dated_send d), \
+                        (SELECT MIN({}) FROM parked_fire p JOIN signal s ON s.token = p.token {} \
                          WHERE COALESCE(a.status, 'active') = 'active' \
-                           AND p.seq = (SELECT min(q.seq) FROM parked_fire q WHERE q.token = p.token)), \
+                           AND p.seq = (SELECT min(q.seq) FROM parked_fire q WHERE q.token = p.token))), \
                         EXISTS (SELECT 1 FROM signal s WHERE s.kept_back > s.asked_upto AND {ASKABLE_SQL} AND {})",
                 head_due_in_sql(),
                 weft_broker_client::protocol::SIGNAL_ACTIVATION_JOIN,
@@ -711,6 +743,7 @@ async fn drain_heads(pool: &db::Pool, hands: &dyn Hands, token: &str, due: Due, 
             fire_id: head.waiting.fire_id,
             payload: head.waiting.payload.clone(),
             caller: head.waiting.caller.clone(),
+            sender_instance: head.waiting.sender_instance.clone(),
             held_by: None,
             attempts: head.waiting.attempts,
             released: true,
@@ -762,7 +795,7 @@ pub async fn hand_over_held(
     let now = crate::lease::now_unix();
     let (token, waiting) = (&head.token, &head.waiting);
     let turn = match landed {
-        Ok(Landed::Done) => {
+        Ok(Landed::Done | Landed::Dropped { .. }) => {
             return Ok(match weft_task_store::parked_fires::remove_in(pool, head).await? {
                 Some(kept_back) => Settled::Gone { kept_back },
                 None => {
@@ -901,7 +934,7 @@ pub async fn offer_by(
                 ParkRefusal::QueueFull => Ok(Landed::NoRoom { reason }),
                 ParkRefusal::RowGone | ParkRefusal::NotHeld | ParkRefusal::ResumeAlreadyAnswered => {
                     tracing::warn!(target: "weft_dispatcher::parked_drain", %token, %fire_id, ?refusal, "an event whose worker was slow has no trigger to wait for any more; it is dropped");
-                    Ok(Landed::Done)
+                    Ok(Landed::Dropped { reason: "its trigger takes no work any more".into() })
                 }
             });
             // The offer is with the worker and cannot be taken back: it
