@@ -38,6 +38,10 @@ weft_e2e_run_lock="${weft_state_dir}/e2e-run.lock"
 # from parallel worktrees once ran WSL out of memory.
 weft_build_slot_lock="${weft_state_dir}/build-slot.lock"
 _weft_build_slot_what="the build slot (one heavy cargo build at a time on this machine)"
+# On a machine with room for it, WEFT_BUILD_SLOTS says how many builds may
+# go at once. Slot 1 is the lock above and the others are beside it, so a
+# process that allows fewer still counts the builds it may run beside.
+_weft_build_slot_first="${weft_build_slot_lock}"
 
 # The descriptor each lock is held on. Fixed numbers, because bash 3.2
 # cannot pick a free one; `without_machine_locks` closes exactly these.
@@ -96,22 +100,39 @@ _machine_lock_flock() { # fd nb|wait|un
 machine_lock_take() { # lock what
   local lock="$1" what="$2" fd holder
   _machine_lock_held "${lock}" && return 0
+  machine_lock_try "${lock}" && return 0
+  fd="$(_machine_lock_fd "${lock}")" || return 1
+  mkdir -p "$(dirname "${lock}")" || return 1
+  eval "exec ${fd}>>\"\${lock}\"" || return 1
+  holder="$(cat "${lock}.holder" 2>/dev/null)"
+  # A holder killed outright leaves its line behind until the next one
+  # writes its own: a line naming a process that is gone says nothing.
+  kill -0 "${holder%% *}" 2>/dev/null || holder=""
+  echo "waiting for ${what}: held by ${holder:-a process that has not said who it is yet}" >&2
+  if ! _machine_lock_flock "${fd}" wait; then
+    eval "exec ${fd}>&-"
+    return 1
+  fi
+  _machine_lock_note "${lock}"
+}
+
+# Take `lock` if it is free right now, without waiting.
+machine_lock_try() { # lock
+  local lock="$1" fd
   fd="$(_machine_lock_fd "${lock}")" || return 1
   mkdir -p "$(dirname "${lock}")" || return 1
   eval "exec ${fd}>>\"\${lock}\"" || return 1
   if ! _machine_lock_flock "${fd}" nb; then
-    holder="$(cat "${lock}.holder" 2>/dev/null)"
-    # A holder killed outright leaves its line behind until the next one
-    # writes its own: a line naming a process that is gone says nothing.
-    kill -0 "${holder%% *}" 2>/dev/null || holder=""
-    echo "waiting for ${what}: held by ${holder:-a process that has not said who it is yet}" >&2
-    if ! _machine_lock_flock "${fd}" wait; then
-      eval "exec ${fd}>&-"
-      return 1
-    fi
+    eval "exec ${fd}>&-"
+    return 1
   fi
-  printf '%s %s\n' "$$" "$(ps -p "$$" -o command= 2>/dev/null | cut -c1-160)" > "${lock}.holder"
-  _machine_locks_mine="${_machine_locks_mine:+${_machine_locks_mine}:}${lock}"
+  _machine_lock_note "${lock}"
+}
+
+# Write down that this process holds `lock`, for waiters and for the exit trap.
+_machine_lock_note() { # lock
+  printf '%s %s\n' "$$" "$(ps -p "$$" -o command= 2>/dev/null | cut -c1-160)" > "$1.holder"
+  _machine_locks_mine="${_machine_locks_mine:+${_machine_locks_mine}:}$1"
 }
 
 # Hand `lock` back if this process holds it. The explicit unlock frees it
@@ -156,6 +177,13 @@ with_machine_lock() { # lock what cmd...
     return "${rc}"
   fi
   machine_lock_take "${lock}" "${what}" || return 1
+  with_machine_lock_held "${lock}" "$@"
+}
+
+# Run a command under `lock`, taken just before, then hand the lock back.
+with_machine_lock_held() { # lock cmd...
+  local lock="$1" rc=0
+  shift
   without_machine_locks "$@" || rc=$?
   machine_lock_release "${lock}"
   return "${rc}"
@@ -165,7 +193,30 @@ with_machine_lock() { # lock what cmd...
 # command (a batch of builds running side by side): take it, then hand it
 # back when the last of them is done.
 build_slot_take() {
-  machine_lock_take "${weft_build_slot_lock}" "${_weft_build_slot_what}"
+  local slots="${WEFT_BUILD_SLOTS:-1}" n said=""
+  _machine_lock_held "${weft_build_slot_lock}" && return 0
+  case "${slots}" in
+    ''|*[!0-9]*|0) echo "WEFT_BUILD_SLOTS must be a number from 1 up, got '${slots}'" >&2; return 1 ;;
+  esac
+  if [ "${slots}" -eq 1 ]; then
+    weft_build_slot_lock="${_weft_build_slot_first}"
+    machine_lock_take "${weft_build_slot_lock}" "${_weft_build_slot_what}"
+    return
+  fi
+  # Opened once here: a lock file that cannot be is an error, not a wait.
+  mkdir -p "$(dirname "${_weft_build_slot_first}")" && : >> "${_weft_build_slot_first}" || return 1
+  while :; do
+    n=1
+    while [ "${n}" -le "${slots}" ]; do
+      weft_build_slot_lock="${_weft_build_slot_first}"
+      [ "${n}" -eq 1 ] || weft_build_slot_lock="${_weft_build_slot_first%.lock}.${n}.lock"
+      machine_lock_try "${weft_build_slot_lock}" && return 0
+      n=$((n + 1))
+    done
+    [ -n "${said}" ] || echo "waiting for one of the ${slots} build slots of this machine" >&2
+    said=1
+    sleep 1 || return 1
+  done
 }
 build_slot_release() {
   machine_lock_release "${weft_build_slot_lock}"
@@ -173,5 +224,11 @@ build_slot_release() {
 
 # Run one heavy cargo build in the machine's build slot.
 with_build_slot() { # cmd...
-  with_machine_lock "${weft_build_slot_lock}" "${_weft_build_slot_what}" "$@"
+  # The slot this picks is the one `weft_build_slot_lock` names from here on.
+  if _machine_lock_held "${weft_build_slot_lock}"; then
+    without_machine_locks "$@"
+    return
+  fi
+  build_slot_take || return 1
+  with_machine_lock_held "${weft_build_slot_lock}" "$@"
 }

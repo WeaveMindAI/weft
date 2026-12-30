@@ -23,6 +23,9 @@
 #                                           # none fails loudly)
 #   scripts/run-db-tests.sh weft-dispatcher test_name db_lifecycle
 #                                           # and only the tests in this file
+#   scripts/run-db-tests.sh weft-broker::a_claim weft-runtime::schema_agreement
+#                                           # several at once, each a crate and
+#                                           # part of a test's name
 #
 # Set DATABASE_URL yourself and the script uses that server instead of
 # starting a container. The templates of a run stay on such a server until
@@ -35,7 +38,15 @@
 # build on the machine does not wait for them. They run from names of
 # their own for the binaries this build made (lib/frozen-binaries.sh), so
 # a build started in this checkout meanwhile changes nothing they run.
+#
+# WEFT_BUILT_TESTS names a folder holding a build already made
+# (`binaries.json` and `cargo-metadata.json`, as `build` below writes
+# them): then nothing is built and no slot is taken
+# (scripts/check-change.sh, which built once for everything).
 set -uo pipefail
+# The braces make bash read the whole script before it runs any of it, so
+# an edit made during a run cannot change what the rest of the run does.
+{
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR/.." || exit 1
@@ -49,11 +60,15 @@ trap machine_lock_release_mine EXIT
 ALL_CRATES=(weft-dispatcher weft-broker weft-access-store weft-task-store weft-platform-local weft-runtime)
 CRATES=("${ALL_CRATES[@]}")
 
+named=()
+case "${1:-}" in
+  *::*) named=("$@"); set -- ;;
+esac
 only_crate="${1:-}"
 filter="${2:-}"
 test_target="${3:-}"
 if [ "$#" -gt 3 ] || { [ -n "$test_target" ] && { [ -z "$only_crate" ] || [ -z "$filter" ]; }; }; then
-  echo "usage: scripts/run-db-tests.sh [crate [test-name-filter [test-file]]]" >&2
+  echo "usage: scripts/run-db-tests.sh [crate [test-name-filter [test-file]]] | <crate>::<test-name-filter>..." >&2
   exit 1
 fi
 if [ -n "$only_crate" ]; then
@@ -65,6 +80,17 @@ if [ -n "$only_crate" ]; then
   fi
   CRATES=("$only_crate")
 fi
+
+for one in ${named[@]+"${named[@]}"}; do
+  case " ${ALL_CRATES[*]} " in
+    *" ${one%%::*} "*) ;;
+    *) echo "no db tests in '${one%%::*}'; it is one of: ${ALL_CRATES[*]}" >&2; exit 1 ;;
+  esac
+  if [[ ! "${one#*::}" =~ ^[A-Za-z0-9_:]+$ ]]; then
+    echo "scripts/run-db-tests.sh: '$one' is not <crate>::<part of a test's name>" >&2
+    exit 1
+  fi
+done
 
 command -v cargo-nextest >/dev/null 2>&1 || {
   echo "cargo-nextest is missing; install it with: cargo install cargo-nextest --locked" >&2
@@ -122,6 +148,13 @@ if [ -n "$filter" ] && [[ ! "$filter" =~ ^[A-Za-z0-9_:]+$ ]]; then
   exit 1
 fi
 [ -n "$filter" ] && selection="$selection & test(~$filter)"
+if [ "${#named[@]}" -gt 0 ]; then
+  selection=""
+  for one in "${named[@]}"; do
+    crate="${one%%::*}" name="${one#*::}"
+    selection="${selection:+$selection | }(package($crate) & test(~$name))"
+  done
+fi
 
 # Build in the slot, run outside it. The build leaves what it made written
 # down (which test binaries, where), and the run reads that instead of
@@ -137,7 +170,19 @@ build() {
     && cargo metadata --format-version 1 > "$built/cargo-metadata.json" \
     && frozen="$(freeze_test_binaries "$built/binaries.json")"
 }
-with_build_slot build || exit 1
+if [ -n "${WEFT_BUILT_TESTS:-}" ]; then
+  cp "$WEFT_BUILT_TESTS/binaries.json" "$WEFT_BUILT_TESTS/cargo-metadata.json" "$built/" \
+    && frozen="$(freeze_test_binaries "$built/binaries.json")" || exit 1
+else
+  with_build_slot build || exit 1
+fi
+# nextest refuses a run no test matched, but among several names one that
+# matches nothing would hide behind the others: each is looked up first.
+for one in ${named[@]+"${named[@]}"}; do
+  matches="$(cargo nextest list --profile db --binaries-metadata "$built/binaries.json" --cargo-metadata "$built/cargo-metadata.json" \
+    --target-dir-remap "$frozen" -E "package(${one%%::*}) & test(~${one#*::})" --message-format oneline)" || exit 1
+  [ -n "$matches" ] || { echo "scripts/run-db-tests.sh: no database test matches '$one'" >&2; exit 1; }
+done
 rc=0
 cargo nextest run --no-fail-fast --profile db \
   --binaries-metadata "$built/binaries.json" --cargo-metadata "$built/cargo-metadata.json" \
@@ -155,3 +200,4 @@ if [ "$rc" -ne 0 ] && [ -n "${THROWAWAY_PG_CONTAINER:-}" ] && throwaway_postgres
   echo "scripts/run-db-tests.sh: the throwaway postgres filled the ${THROWAWAY_PG_MEMORY_MB} MB of memory its data is kept in, so tests failed on \"No space left on device\"; raise THROWAWAY_PG_MEMORY_MB in scripts/lib/throwaway-postgres.sh" >&2
 fi
 exit "$rc"
+}

@@ -60,6 +60,21 @@ wins over `.env`.
 
 ## Tests
 
+If you want to know whether your change broke anything, run:
+
+```bash
+scripts/check-change.sh          # what your uncommitted change can break
+scripts/check-change.sh --pr     # everything a pull request runs, once before you open one
+```
+
+It looks at which files you changed, works out which tests, type checks and
+docs they reach, builds once, and runs them side by side. You get one line per
+check, then the errors of the ones that failed. `--plan` only says what it would
+run, and `--quick` only tells you whether it compiles. The tests that need a
+Postgres are yours to name, for example `--db weft-broker::a_claim`.
+
+These are the pieces, if you want one alone:
+
 ```bash
 cargo nextest run --workspace                                  # every test but the Postgres ones
 cargo test --workspace --doc                                   # the doc tests, which nextest does not run
@@ -514,6 +529,8 @@ before opening the PR:
 ```bash
 scripts/run-db-tests.sh                    # every crate that has them
 scripts/run-db-tests.sh weft-broker        # just one
+scripts/run-db-tests.sh weft-broker::a_claim weft-runtime::schema_agreement
+                                           # just the tests whose names hold this
 ```
 
 It starts a throwaway Postgres in Docker, runs every crate whose tests need

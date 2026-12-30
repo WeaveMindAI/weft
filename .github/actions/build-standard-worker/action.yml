@@ -1,0 +1,50 @@
+# The standard worker as a program for this machine type: what a local
+# install's projects run when their nodes are all the standard library's,
+# so setup.sh downloads it and a first run compiles nothing. Compiled and
+# uploaded as one artifact, for release.yml's linux-worker and
+# macos-worker jobs. The caller has checked weft out: the CLI compiles the
+# worker from the checkout it stands in.
+name: build-standard-worker
+description: compile the standard worker for this machine type and upload it as an artifact
+inputs:
+  worker:
+    description: The worker's asset name (`weft-worker-<arch>-<os>`).
+    required: true
+  weft:
+    description: >-
+      The `weft` program that compiles it, built from this same checkout.
+      Empty: one is built here first, unoptimized, which takes a small part
+      of the time a release build does; the worker is compiled in release
+      mode whichever `weft` starts it.
+    default: ""
+runs:
+  using: composite
+  steps:
+    # The toolchain the worker compiles with, and a cache holding the
+    # folder it compiles in (the machine's seed), so a release recompiles
+    # what moved in weft and not every dependency under it. The cache is
+    # saved only under a key that does not exist yet (the Cargo.lock and
+    # the manifests are in the key).
+    # SYNC: the seed's folder <-> crates/weft-platform-local/src/layout.rs (compile_caches)
+    - uses: ./.github/actions/setup-rust
+      with:
+        shared-key: standard-worker-seed
+        save-if: "true"
+        cache-directories: ~/.local/share/weft/worker-target
+    - shell: bash
+      if: inputs.weft == ''
+      run: cargo build --locked -p weft-cli
+    # SYNC: the worker asset name (weft- -> weft-worker-) and its layout <->
+    #       setup.sh (install_prebuilt_standard_worker), crates/weft-cli/src/host_programs.rs (pack_standard_program),
+    #       release.yml (the linux-worker and macos-worker matrices)
+    - shell: bash
+      env:
+        WEFT: ${{ inputs.weft || './target/debug/weft' }}
+        WORKER: ${{ inputs.worker }}
+      run: |
+        "$WEFT" build-standard-worker --out "$WORKER"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.worker }}
+        path: ${{ inputs.worker }}
+        if-no-files-found: error
