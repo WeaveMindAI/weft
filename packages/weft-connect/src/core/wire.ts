@@ -31,6 +31,19 @@ export interface CredentialFieldWire {
   /** Render as a password field; default true. */
   secret?: boolean;
   placeholder?: string;
+  /** The values the field takes, when it is a choice: the form draws a
+   *  dropdown of the labels and stores the chosen value. Absent or
+   *  empty for a field the person types. */
+  options?: FieldOptionWire[];
+}
+
+/** One choice of a field with `options`. */
+// SYNC: FieldOptionWire <-> crates/weft-core/src/access/spec.rs FieldOption
+export interface FieldOptionWire {
+  /** What is stored when this choice is made. */
+  value: string;
+  /** What the form shows; the value itself when absent. */
+  label?: string;
 }
 
 /** A how-to-get-it guide: a pre-filled creation link and ordered steps.

@@ -17,5 +17,18 @@
   {
     "kind": "socket",
     "config": { "path": "own", "auth": { "kind": "connection", "access_id": "4c9f2a3b-7d5e-4f60-8b1c-2d3e4f5a6b7c", "service": "jwt_auth" } }
+  },
+  {
+    "kind": "poll_endpoint",
+    "config": { "url": "http://localhost:8188/history/7", "interval_secs": 5, "headers": { "Referer": "https://queue.example" } },
+    "onCancel": { "method": "post", "url": "http://192.168.1.20:9000/jobs/7/cancel" }
+  },
+  {
+    "kind": "poll_endpoint",
+    "config": { "url": "http://169.254.169.254/latest" }
+  },
+  {
+    "kind": "poll_endpoint",
+    "config": { "url": "http://{host}/mint", "headers": { "Referer": "http://{{host}}:8000/x" } }
   }
 ]

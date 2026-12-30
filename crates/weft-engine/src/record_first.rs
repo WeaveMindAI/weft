@@ -120,6 +120,11 @@ impl InfraReader for RecordFirst<dyn InfraReader> {
         self.inner.endpoint_address(run_id, run_instance, infra).await
     }
 
+    async fn own_address(&self, run_id: RunId, url: &str) -> anyhow::Result<Option<weft_task_wire::infra::OwnAddress>> {
+        self.first(run_id).await?;
+        self.inner.own_address(run_id, url).await
+    }
+
     async fn baked_outputs(
         &self,
         run_id: RunId,

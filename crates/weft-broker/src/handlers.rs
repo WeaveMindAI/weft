@@ -17,6 +17,7 @@ use axum::{
 };
 use weft_broker_client::lifecycle_command::{InfraCommandSignal, INFRA_COMMAND_CHANNEL, ISSUED_WAKE};
 use weft_broker_client::protocol::*;
+use weft_platform_traits::PresignAudience;
 use weft_task_store::db::{self, Client as _, Row};
 use weft_task_wire::stopping::Deadline;
 use weft_task_wire::tasks::DedupOutcome;
@@ -655,6 +656,47 @@ pub async fn infra_endpoint_url(
         }
     };
     Ok(Json(InfraEndpointUrlResponse { address }))
+}
+
+/// `POST /v1/infra/own_address`: whether an address is one weft runs for
+/// the asking run (`InfraReader::own_address`): an endpoint of a copy its
+/// program declares and that answers now, the shared one or its own
+/// instance's, or a link weft signed to a stored file.
+pub async fn infra_own_address(
+    State(state): State<Arc<BrokerState>>,
+    AuthedCaller(caller): AuthedCaller,
+    Json(req): Json<weft_broker_client::protocol::InfraOwnAddressRequest>,
+) -> Resp<weft_broker_client::protocol::InfraOwnAddressResponse> {
+    use weft_task_wire::infra::OwnAddress;
+    require_worker(&caller)?;
+    let run = scope::require_run_id_scope(&state.scope_cache, &state.pool, &caller, req.run_id)
+        .await?;
+    let answer = |own| Ok(Json(weft_broker_client::protocol::InfraOwnAddressResponse { own }));
+    let entry_of = |url: &str| url::Url::parse(url).ok().as_ref().and_then(weft_core::outside::HostEntry::of_url);
+    let (Ok(url), Some(asked)) = (url::Url::parse(&req.url), entry_of(&req.url)) else { return answer(None) };
+    if let Some(door) = weft_core::storage::signed_link_door(&url) {
+        // The ways a link goes that only this install opens.
+        let forwarded = |base: &str| PresignAudience::Forwarded { base: base.to_string() };
+        let ways = [Some(PresignAudience::Install), Some(forwarded(&state.own_base_url)), state.container_files_base.as_deref().map(forwarded)];
+        for way in ways.into_iter().flatten() {
+            if state.runtime_store.link_door(way).await.map_err(unavailable_or_internal)?.as_ref() == Some(&door) {
+                return answer(Some(OwnAddress::File));
+            }
+        }
+    }
+    let declared = declared_infra(&state, run.project).await?.ok_or_else(|| {
+        (StatusCode::NOT_FOUND, "the run's project is no longer registered".to_string())
+    })?;
+    let copies = state
+        .infra
+        .addresses(run.project, run.instance.as_ref())
+        .await
+        .map_err(|e| unavailable_or_internal(e.context("read the project's infra addresses")))?;
+    let own = copies
+        .into_iter()
+        .find(|copy| declared.declares(&copy.node_id, copy.of_an_instance) && entry_of(&copy.url).as_ref() == Some(&asked))
+        .map(|copy| if copy.of_an_instance { OwnAddress::OfTheInstance } else { OwnAddress::Shared });
+    answer(own)
 }
 
 /// `POST /v1/infra/baked`: what an infra node's copy saved for its baked
@@ -1436,7 +1478,8 @@ struct ApplyRowState {
     /// `provisioning_since_unix`), false for provisioning (the other way
     /// round). Either way `waiting_on` starts empty.
     stamp_applied_at: bool,
-    /// Where the endpoints answer; empty until the apply succeeds.
+    /// Where the endpoints answer; empty until the apply succeeds, and
+    /// the row then keeps the `endpoints_json` it had (see the write).
     addresses: weft_broker_client::protocol::AppliedEndpoints,
     /// What the host runs differently from what was asked
     /// (`SupervisorSetAppliedRequest::notes`); empty until the apply
@@ -1476,7 +1519,11 @@ async fn write_apply_row(
     // terminate never finished, which this apply finished and replaces:
     // what it saved for its baked outputs is the dead copy's, so it goes
     // (a bake only writes the outputs its setup sent on, over what is
-    // there). The copy's units are written in the same transaction, once
+    // there). Its addresses go with it. Any other row an apply starts on
+    // keeps where it last answered until the apply says where it answers
+    // now, so a run that waits on that address while its infra restarts
+    // still counts it as its program's; whoever hands an address out goes
+    // by the status (`InfraNodeStatus::answers`). The copy's units are written in the same transaction, once
     // the row is ([`crate::lifecycle_writes::write_units`]).
     // One transaction: the row and its units commit together or not at
     // all, and the read after a write that matched nothing wrote nothing.
@@ -1510,7 +1557,8 @@ async fn write_apply_row(
             failure_message    = NULL, \
             applied_spec_hash  = EXCLUDED.applied_spec_hash, \
             applied_at_unix    = EXCLUDED.applied_at_unix, \
-            endpoints_json     = EXCLUDED.endpoints_json, \
+            endpoints_json     = CASE WHEN $6 OR infra_node.status = 'terminating' \
+                                      THEN EXCLUDED.endpoints_json ELSE infra_node.endpoints_json END, \
             public_paths_json  = EXCLUDED.public_paths_json, \
             doors_json         = EXCLUDED.doors_json, \
             notes_json         = EXCLUDED.notes_json, \
@@ -1628,8 +1676,8 @@ pub async fn supervisor_set_provisioning(
         req.command_id,
         &req.replica,
         ApplyRowState {
-            // Not-yet-applied: NULL hash + applied_at, empty
-            // endpoints. set_applied flips these on success.
+            // Not-yet-applied: NULL hash + applied_at, no endpoints
+            // of its own. set_applied flips these on success.
             status: weft_broker_client::protocol::InfraNodeStatus::Provisioning.as_str(),
             applied_spec_hash: None,
             stamp_applied_at: false,

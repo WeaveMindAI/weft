@@ -184,6 +184,125 @@ For an endpoint, start from its address, `client::url(endpoint.url(),
 &["media", &id])?`, or build only the path for `call` with
 `client::url("", &["media", &id])?`, which gives `/media/<id>`.
 
+### Addresses weft refuses
+
+A URL in a program often comes from outside it: a webhook's body, a model's
+answer, a redirect. So every HTTP call a node makes through `ctx` (`http()`,
+`client(..)`, an opened connection, `put_from_url`, reading a file that lives
+at a URL), and every socket it opens through a connection, refuses an address
+that is private: this machine (`localhost`,
+`127.0.0.1`, `::1`), a private network (`10.x`, `172.16` to `172.31`,
+`192.168.x`, `100.64` to `100.127`, `fc00::/7`), and link-local addresses,
+where a cloud keeps its metadata service (`169.254.169.254`). A name is
+judged by the address it resolves to, the call then goes to that very
+address, and every redirect is checked again. An IPv6 address that carries
+an IPv4 one (`::ffff:10.0.0.1`) is read as that IPv4 address.
+
+When a trigger polls an address, or holds a socket or a stream open, and when a
+run waits on one of those, weft makes the calls itself. They are held to the same
+list as the program's nodes, and so is the last call a cancelled run sends. A
+poll or a socket that is refused shows as a failed one on the node, with the
+line to add, and weft tries it again as it would any other.
+
+An address the program's author wrote on purpose is not one of those. If your
+program holds an address that is private as you read it (`localhost`, a private
+address in numbers, a name with no dot like `nas`, or one ending in `.local`,
+`.internal`, `.lan`, `.home` and the like), weft opens its host and port when it
+builds the program, and you have nothing to set. So
+`CustomProvider { baseUrl: "http://localhost:11434/v1" }` works as it is.
+
+The address has to be the whole text of a value: a URL, or a host and a port
+like `"nas.local:5432"`. weft opens nothing for an address in the middle of a
+sentence, nor for a host with no port (`"nas.local"`), since that would open
+every port on it. A URL needs its port too, unless it starts with `http`,
+`https`, `ws` or `wss`, whose usual port weft knows. If your program writes one
+of those and calls it, list it.
+
+Any other private address is refused before anything is sent, and the error is
+the fix:
+
+```text
+weft did not call 'localhost:11434': it is this machine, and a program reaches
+such an address only when its weft.toml lists it. If this program is meant to
+call it, add "localhost:11434" to `private_hosts` under `[network]` in weft.toml
+and build again. In a weft.toml with no such list yet, these two lines make it:
+
+[network]
+private_hosts = ["localhost:11434"]
+```
+
+If your program gets such an address while it runs (from a webhook, from a value
+given to `weft run`, put together from pieces), list it in the project's
+`weft.toml`. If it writes a name that looks public and leads to a private
+address (`models.example.com` answering `10.0.0.5`), list that too: whoever owns
+the name decides where it leads, so writing it in the program does not open it.
+
+An entry is a host name or an address, with a port to open that port only or
+without one to open them all: `"localhost:11434"`, `"nas.local"`,
+`"192.168.1.20:9000"`, `"[::1]:8080"`. Only the person who runs the program
+can write that list. A node cannot add to it.
+
+#### An open address is open to your visitors too
+
+Once a private address is open, written in the program or listed, every node of
+the program can call it, whoever the run is for. Take a program that does both
+of these:
+
+```weft
+status = HttpRequest { url: "http://192.168.1.20:9000/status", method: "GET" }
+page = HttpRequest { url: @instance_filled, method: "GET" }
+```
+
+The first line opens `192.168.1.20:9000`. A visitor can now type
+`http://192.168.1.20:9000/admin` into the second one, and your program calls it:
+what opens is the host and the port, whatever the path.
+
+If your visitors type addresses, or a model or a webhook gives them, put the
+nodes that call your private service in a separate project. If they have to stay
+in one program, make sure the private service asks for a password or a key, and
+list it with its port, so nothing else on that machine opens with it.
+
+#### Addresses that need no entry
+
+Three more kinds of address need no entry:
+
+- **The program's own infrastructure.** The url `ctx.endpoint(..)` answers can
+  be called by any node of the run, and by a trigger or a poll set up with it, so
+  you can wire it into an `HttpRequest`. An
+  instance's own copy opens for that instance's runs and for nobody else's.
+- **A link to a stored file** (`ctx.storage()`), which on a local install points
+  at your own machine.
+- **The address you typed into a connection of your own**, a self-hosted store
+  (a recipe with a [`base_url` step](../connections/declaring-a-service.md#auth-steps)),
+  a mail server or a database. It opens for that connection and for no other
+  call. If a trigger's own setting holds a socket's address, the connection has to
+  hold its port as well as its host, in one field or two. If a visitor of your
+  program typed it into their own connection, it needs an entry like any other
+  private address.
+
+Link-local addresses and a cloud's metadata service (`169.254.169.254`,
+`metadata.google.internal`) are never reached, whatever the program writes or
+lists. If you write one in a program, the build warns you.
+
+If your node connects with a library that dials by itself (a mail client, a
+database driver), weft does not see that connection. Ask the connection first:
+`conn.addresses(host, port).await?` checks the host the same way and gives you
+the addresses to hand the library, and `conn.tls_connect("host:port").await`
+gives you an encrypted stream. If the library can open a unix socket,
+`conn.allows_unix_socket(path)?` refuses a path a visitor typed.
+
+weft does not see what your own Python calls in `ExecPython`, nor what an
+infra container calls. If either gets an address from outside, fetch it in a node
+first and hand over the bytes.
+
+A redirect to another host, port or scheme loses the headers the connection
+added, so a key only goes to the address it was made for.
+
+A node's calls, and the polls, sockets and streams weft runs for a trigger or a
+waiting run, go straight to the address, never through a proxy (`HTTPS_PROXY`):
+weft would then check the proxy's address and not the one the call reaches. weft's own services do use the
+proxy their environment names for the calls they make for themselves.
+
 ## Secrets
 
 If your node hands out a value the run's record must never show, like a
@@ -518,6 +637,17 @@ let status = ctx.cancellation().race(child.wait()).await?.node_err("wait for the
 The work is dropped where it stands, so a child process you spawned with
 `kill_on_drop(true)` is killed with it.
 
+If you want a helper function of your own to end with the run, hand it the
+flag. `ctx.cancellation()` gives an `Arc<weft::CancellationFlag>`, so the
+helper takes `&weft::CancellationFlag` (or the `Arc`, when it outlives the
+call):
+
+```rust
+async fn wait_for_the_job(cancel: &weft::CancellationFlag, job: Job) -> WeftResult<Done> {
+    cancel.race(job.finished()).await?.node_err("wait for the job")
+}
+```
+
 If you turn a request's error into a weft error yourself, check
 `weft::cancellation::is_cancel(&e)` first: `.node_err` makes any outside error
 a failure, a cancel included. `client::send(req, what)` keeps a cancel a
@@ -610,7 +740,7 @@ copy instead of the shared one; `values()`, `connections()` and
 | `values().instance(id).forget().await` | Forgets every value the instance was given |
 | `connections().instance(id).list() / forget()` | Lists an instance's connections, or forgets all of them (the values naming them go too) |
 | `instances().list().await` | Every instance weft holds anything for, one entry each: how many values, connections and live tokens, its infra copies, and its triggers, each with the events waiting on a field not yet filled and why |
-| `costs().instance(id).service(s).since(t).list().await` | The cost records, each saying whose credential paid, narrowed by instance, node, service, run, `paid_by` or `since` (unix seconds). A run's costs are deleted whenever the run is, whether its keep time ran out or something cleaned it (for how long runs are kept, go and read [how long a run is kept](../running/the-journal.md#how-long-a-run-is-kept)) |
+| `costs().instance(id).service(s).since(t).list(limit).await` | One page of the cost records (1 to 200, oldest run first; `.after(mark)` with the page's `next` reads the one after it), each saying whose credential paid, narrowed by instance, node, service, run, `paid_by` or `since` (unix seconds). The first page also carries `totals` (`count`, `usd`, `unpriced`), which cover every matching record and not only the page, so if you want a sum you read it there. It is `None` on a page read with `.after(mark)`. A run's costs are deleted whenever the run is, whether its keep time ran out or something cleaned it (for how long runs are kept, go and read [how long a run is kept](../running/the-journal.md#how-long-a-run-is-kept)) |
 | `runs().instance(id).status(s)?.older_than(d).clean(running, stop_self).await` | Deletes the matching runs and answers how many it deleted, cancelled and left running. If a run is still going, `StillGoing::Leave` leaves it alone and `StillGoing::Cancel` cancels it (its rows go at the next clean). This run is never deleted. If you pass `StopSelf::Include` and this run matches the filters, it is stopped once the rest is cleaned, and the call does not return |
 | `runs()...list(limit).await` / `.count().await` | The newest `limit` matching runs (1 to 200) with how many match in all, or just the count; same filters as `clean` |
 | `tokens().mint_for_instance(id, expires_in).await` | An instance token, value shown once. Made again after a crash, from a state saved before it, it mints a fresh value for the same token, and the value handed out first stops working |

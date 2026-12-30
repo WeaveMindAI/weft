@@ -201,7 +201,7 @@ with no query.
 
 | Key | Default | Set it when |
 |---|---|---|
-| `secret.stripPrefix` | none | The provider's secrets start with a marker that is not part of the key, like `whsec_`. A stored secret without that marker is refused |
+| `secret.stripPrefix` | none | The provider's secrets start with a marker that is not part of the key, like the `whsec_` of Standard Webhooks (Svix, Resend). Stripe's secrets start with `whsec_` too, but there the whole secret is the key, so a Stripe block has no `secret` entry. A stored secret without the marker is refused |
 | `secret.decode` | `raw` (the secret's bytes) | The key is written `base64` (Standard Webhooks) or `hex` |
 | `algorithm` | `sha256` | The provider uses `sha1` (Twilio) or `sha512` |
 | `encoding` | `hex` | The digest or signature is written `base64`. Hex is read in either case, base64 with or without its `=` padding |
@@ -264,6 +264,10 @@ Stripe:
   "concat": "{timestamp}.{body}"
 }
 ```
+
+Stripe keys the HMAC with the whole secret as text, `whsec_` included, so this
+block has no `secret` entry. If you add `stripPrefix` here, every genuine
+event is refused.
 
 Paddle:
 
@@ -358,7 +362,7 @@ logs` on your machine): look for `caller refused` (target
 | `the request's header:X-Timestamp is not a timestamp in the format the scheme declares` | `format` does not match how the provider writes it |
 | `the request carries the webhook-timestamp header more than once with different values, ...` | The sender, or a proxy in front of weft, adds the header twice. The same goes for any header a topic routes by (its `fields`, its account, `idPath` or `tokenPath`) |
 | `no signing secret is configured for this service, ...` | No secret is stored: the connection has no `signingSecret`, or the app's `events` entry has none |
-| `no usable signing secret (it lacks the prefix ...) is configured ...` | The secret was pasted without its `whsec_`: paste it whole |
+| `no usable signing secret (it lacks the prefix ...) is configured ...` | The block has `secret.stripPrefix` (Standard Webhooks' `whsec_`, say) and the secret was pasted without it: paste it whole |
 | `no public key is configured for this service, ...`, or `no usable public key (...) is configured ...` | No public key is stored, or it is not in the form `scheme` expects |
 | `the request's identity token is not usable: ...` | The text after the colon says which check failed: the token expired, came from another issuer or for another audience, or is not signed RS256; on a push, it lacks `email_verified: true` or its `email` is not the app's `pushEmail`. `unknown signing key` or `key fetch failed` means weft could not get the token's key from `jwksUrl`: the text after it says whether the address did not answer in time, answered an error, or answered no key set. A failed fetch is not tried again for a minute, so after you fix the address, tokens keep failing with the same reason for up to that minute |
 | `the issuer's signing keys cannot be fetched: the jwksUrl '...' is not an https:// address, ...` (or `names no host`) | The connection's (or the recipe's) `jwksUrl` is plain `http`, or not an address at all: set it to the issuer's `https://` address |

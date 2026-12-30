@@ -78,9 +78,7 @@ impl ContextHandle for PureHandle {
     /// hands a client rather than a result, so the refusal comes with the
     /// first request.
     fn plain_http(&self) -> reqwest_middleware::ClientWithMiddleware {
-        reqwest_middleware::ClientBuilder::new(crate::access::client::base_client().clone())
-            .with(RefuseRequests { message: not_pure(&self.node_id, "send an HTTP request") })
-            .build()
+        crate::access::client::client_with(vec![std::sync::Arc::new(RefuseRequests { message: not_pure(&self.node_id, "send an HTTP request") })])
     }
 
     async fn keep_state(&self, initial: Value) -> WeftResult<Value> {

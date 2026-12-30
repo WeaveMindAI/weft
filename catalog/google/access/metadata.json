@@ -145,6 +145,55 @@
           "verify": {
             "kind": "token_echo"
           },
+          "verifyExamples": [
+            {
+              "name": "a change notification carrying the token the watch was made with",
+              "request": {
+                "headers": {
+                  "X-Goog-Channel-ID": "4ba78bf0-6a47-11e2-bcfd-0800200c9a66",
+                  "X-Goog-Channel-Token": "398348u3tu83ut8uu38",
+                  "X-Goog-Resource-State": "change"
+                }
+              },
+              "secrets": {
+                "subscriptionToken": "398348u3tu83ut8uu38"
+              },
+              "now": 0,
+              "expect": "accepted"
+            },
+            {
+              "name": "a notification carrying another token",
+              "request": {
+                "headers": {
+                  "X-Goog-Channel-ID": "4ba78bf0-6a47-11e2-bcfd-0800200c9a66",
+                  "X-Goog-Channel-Token": "guessed",
+                  "X-Goog-Resource-State": "change"
+                }
+              },
+              "secrets": {
+                "subscriptionToken": "398348u3tu83ut8uu38"
+              },
+              "now": 0,
+              "expect": {
+                "refused": "does not match"
+              }
+            },
+            {
+              "name": "a notification carrying no token",
+              "request": {
+                "headers": {
+                  "X-Goog-Channel-ID": "4ba78bf0-6a47-11e2-bcfd-0800200c9a66"
+                }
+              },
+              "secrets": {
+                "subscriptionToken": "398348u3tu83ut8uu38"
+              },
+              "now": 0,
+              "expect": {
+                "refused": "token"
+              }
+            }
+          ],
           "routeBy": "subscription",
           "idPath": "header:X-Goog-Channel-ID",
           "tokenPath": "header:X-Goog-Channel-Token",

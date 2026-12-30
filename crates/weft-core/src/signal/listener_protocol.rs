@@ -335,6 +335,11 @@ pub struct CancelCallRequest {
     /// The connection it is sent as; `None` sends it plain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<crate::primitive::AccessRef>,
+    /// The private addresses the call may reach
+    /// (`crate::primitive::SignalSpec::private_hosts`): the ones the run's
+    /// program opens, and the one of the program's own infra it names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_hosts: Vec<String>,
 }
 
 /// What names the `index`th call the node `node_id` at `frames` of
@@ -594,6 +599,7 @@ mod tests {
             for_instance: None,
             call: crate::signal::CancelCall::delete("https://x/uploads/1").always(),
             access: Some(crate::primitive::AccessRef { id: "a1".into(), service: "fal".into(), required_values: Vec::new() }),
+            private_hosts: Vec::new(),
         };
         let wire = serde_json::to_value(&req).unwrap();
         assert_eq!(

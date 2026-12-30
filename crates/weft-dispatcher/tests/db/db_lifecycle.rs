@@ -4694,3 +4694,90 @@ async fn a_bake_whose_captured_values_hold_a_nul_is_kept_exactly(pool: Pool) {
     let source: String = pool.scalar("SELECT source_version FROM trigger_bake WHERE project_id = $1", &[&id]).await.unwrap();
     assert_eq!(source, bake.source_version);
 }
+
+/// The last call of a cancelled run reaches the infra of its program it
+/// was handed, when the run is of a cut that left the infra node out too,
+/// and no other port of that address.
+#[weft_db_macros::test]
+async fn a_cancelled_cut_runs_last_call_reaches_its_programs_infra(pool: Pool) {
+    let (store, projects) = setup(&pool).await;
+    let id = Uuid::new_v4();
+    let node = |name: &str, infra: bool| {
+        json!({ "id": name, "nodeType": "Box", "requiresInfra": infra, "position": { "x": 0.0, "y": 0.0 }, "inputs": [], "outputs": [] })
+    };
+    let program = |nodes: Vec<serde_json::Value>| -> ProjectDefinition {
+        serde_json::from_value(json!({ "id": id, "nodes": nodes, "edges": [], "groups": [] })).unwrap()
+    };
+    projects
+        .register_with_hashes(
+            program(vec![node("box", true), node("render", false)]), "db-rig", "", TENANT, Some("bin-A"), Some("def-1"),
+            None, None, None, None, None, None,
+        )
+        .await
+        .expect("register project");
+    pool.execute(
+        "INSERT INTO infra_node (project_id, node_id, copy_id, status, endpoints_json, health_rules_json_version) \
+         VALUES ($1, 'box', 'box-1', 'running', '{\"api\":\"http://127.0.0.1:5000\"}', 1)",
+        &[&id],
+    )
+    .await
+    .unwrap();
+    let cut = program(vec![node("render", false)]);
+    let runs = weft_journal::record::RunsProgram::of("def-1", id, &cut).unwrap();
+    for (port, opened) in [(5000, vec!["127.0.0.1:5000".to_string()]), (5001, Vec::new())] {
+        let run_id = weft_core::new_run_id();
+        let mut born = birth(run_id, id, weft_core::context::Phase::Fire, "bin-A");
+        if let RunEvent::RunStarted { definition_hash, cut_from, .. } = &mut born {
+            *definition_hash = Some(runs.definition_hash().to_string());
+            *cut_from = runs.cut_from().map(str::to_string);
+        }
+        let owed = RunEvent::EndCallOwed {
+            run_id,
+            node_id: "render".into(),
+            frames: vec![],
+            call: weft_core::signal::CancelCall::put(format!("http://127.0.0.1:{port}/interrupt")),
+            access: None,
+            at_unix: 2,
+        };
+        let queued = Queued {
+            events: &[born, owed], tenant: TENANT, keep_for: weft_core::run_settings::KeepFor::WEFT_DEFAULT, watch_end: false,
+            stale: &[], spec: None, example: None, program: Some(&runs),
+        };
+        assert!(store.queue_run(queued, false).await.unwrap());
+        store.cancel_run(run_id, Some(&cut), &weft_core::run::CancelCause::User).await.unwrap();
+        let payload: weft_task_store::db::JsonText<serde_json::Value> =
+            pool.scalar("SELECT payload FROM task WHERE kind = 'cancel_call' AND run_id = $1", &[&run_id]).await.unwrap();
+        let call: weft_core::signal::listener_protocol::CancelCallRequest = serde_json::from_value(payload.0).unwrap();
+        assert_eq!(call.private_hosts, opened);
+    }
+}
+
+/// The last calls of a run its project's removal cuts short carry the
+/// private hosts its program may reach, so a queue on the program's own
+/// network is told to stop too.
+#[weft_db_macros::test]
+async fn a_removed_projects_last_calls_reach_the_hosts_its_program_reached(pool: Pool) {
+    let (store, projects) = setup(&pool).await;
+    let id = Uuid::new_v4();
+    let mut program = empty_project(id);
+    program.defaults.private_hosts = vec!["localhost:8188".into()];
+    projects
+        .register_with_hashes(program, "db-rig", "", TENANT, Some("bin-A"), Some("def-1"), None, None, None, None, None, None)
+        .await
+        .expect("register project");
+    let run_id = weft_core::new_run_id();
+    let owed = RunEvent::EndCallOwed {
+        run_id,
+        node_id: "render".into(),
+        frames: vec![],
+        call: weft_core::signal::CancelCall::put("http://localhost:8188/interrupt"),
+        access: None,
+        at_unix: 2,
+    };
+    assert!(queue(&store, &[birth(run_id, id, weft_core::context::Phase::Fire, "bin-A"), owed], false).await.unwrap());
+    projects.remove(id).await.unwrap().expect("the project was there");
+    let payload: weft_task_store::db::JsonText<serde_json::Value> =
+        pool.scalar("SELECT payload FROM task WHERE kind = 'cancel_call' AND run_id = $1", &[&run_id]).await.unwrap();
+    let call: weft_core::signal::listener_protocol::CancelCallRequest = serde_json::from_value(payload.0).unwrap();
+    assert_eq!(call.private_hosts, ["localhost:8188"]);
+}

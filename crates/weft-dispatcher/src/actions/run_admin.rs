@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use axum::http::StatusCode;
 use weft_core::program::runs::{EventsRequest, LogsRequest, OutputsRequest, RunList, RunStopped, WakeRequest};
 use weft_core::program::{
-    CleanOutcome, CleanRequest, CostFilter, CostRecord, DeletedRun, NodeState, ParkedWait, ResolvedRun, RunDetail, RunEvents, RunFilter, RunLogs,
-    RunPage, RunStatus, RunSummary, StillGoing, MAX_RUNS_PAGE,
+    CleanOutcome, CleanRequest, CostFilter, CostPage, DeletedRun, NodeState, ParkedWait, ResolvedRun, RunDetail, RunEvents, RunFilter, RunLogs,
+    RunPage, RunStatus, RunSummary, StillGoing, MAX_COSTS_PAGE, MAX_RUNS_PAGE,
 };
 use weft_core::RunId;
 
@@ -1066,15 +1066,28 @@ pub async fn delete(state: &DispatcherState, actor: &Actor, run_id: RunId) -> Re
     Ok(DeletedRun { project: project_id, swept })
 }
 
-/// Cost records of the project's runs, filtered: the rows of `run_cost`
-/// (one per cost a run's record reports) the filter reaches, in the order
-/// the runs started and each run's record's, every filter in the query
+/// One page of the cost records of the project's runs, filtered: the rows
+/// of `run_cost` (one per cost a run's record reports) the filter reaches,
+/// in the order the runs started and each run's record's, the first page
+/// with what they all add up to, every filter in the query
 /// (`weft_journal_store::costs::list`). A cost's instance is its run's, born
-/// with the run and never changed.
-pub async fn costs(state: &DispatcherState, actor: &Actor, project_id: uuid::Uuid, filter: &CostFilter) -> Result<Vec<CostRecord>, Refused> {
+/// with the run and never changed. A page outside 1 to
+/// [`MAX_COSTS_PAGE`] is refused.
+pub async fn costs(
+    state: &DispatcherState,
+    actor: &Actor,
+    project_id: uuid::Uuid,
+    filter: &CostFilter,
+    limit: u32,
+    after: Option<&weft_core::program::CostMark>,
+) -> Result<CostPage, Refused> {
+    if !(1..=MAX_COSTS_PAGE).contains(&limit) {
+        return Err((StatusCode::BAD_REQUEST, format!("a costs listing takes 1 to {MAX_COSTS_PAGE} records, not {limit}")));
+    }
     actor.may_act_on(state, project_id).await?;
     let registered = state.registered(project_id).await.map_err(failed("project"))?;
-    weft_journal_store::costs::list(&state.pg_pool, project_id, registered.as_ref().map(|registered| &*registered.program), filter).await.map_err(failed("costs"))
+    let program = registered.as_ref().map(|registered| &*registered.program);
+    weft_journal_store::costs::list(&state.pg_pool, project_id, program, filter, limit, after).await.map_err(failed("costs"))
 }
 
 // ----- a program's calls on runs ------------------------------------------
@@ -1100,7 +1113,7 @@ pub(crate) async fn program_call(
         }
         RunCall::List(request) => super::answered(&list(state, actor, Some(project), request).await?),
         RunCall::Count { filter } => super::answered(&weft_core::program::RunsCounted { total: count(state, actor, project, filter).await? }),
-        RunCall::Costs { filter } => super::answered(&costs(state, actor, project, filter).await?),
+        RunCall::Costs { filter, limit, after } => super::answered(&costs(state, actor, project, filter, *limit, after.as_ref()).await?),
         RunCall::NodeState { run, node } => super::answered(&node_state(state, actor, *run, node).await?),
         RunCall::Stop { run } => {
             let stopped = stop(state, actor, *run).await?;

@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream;
+pub use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls;
 
 /// Whether a URL points at a loopback-only address (localhost or a
@@ -93,11 +93,30 @@ pub async fn get_body(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, Stri
 }
 
 /// Dial `host:port` and wrap the pipe in TLS, verifying the peer
-/// against the system's trust roots (SNI from the host part).
+/// against the system's trust roots (SNI from the host part). The
+/// address is checked against the process's private hosts
+/// ([`tls_connect_on`]).
 pub async fn tls_connect(address: &str) -> Result<TlsStream<TcpStream>, String> {
-    let tcp = TcpStream::connect(address)
-        .await
-        .map_err(|e| format!("connecting to {address}: {e}"))?;
+    tls_connect_on(crate::outside::process(), address).await
+}
+
+/// Dial `address` (`host:port`) through `hosts`, refusing a private one
+/// the list does not open.
+pub async fn tcp_connect_on(hosts: &std::sync::Arc<crate::outside::PrivateHosts>, address: &str) -> Result<TcpStream, String> {
+    let (host, port) = address
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+        .ok_or_else(|| format!("'{address}' is not a host and a port"))?;
+    hosts.connect(host, port).await.map_err(|e| match crate::outside::Refused::in_error(&e) {
+        Some(refused) => refused.to_string(),
+        None => format!("connecting to {address}: {e}"),
+    })
+}
+
+/// [`tls_connect`] through the list `hosts`: a connection's own
+/// (`crate::access::client::connection_hosts`), or a program's.
+pub async fn tls_connect_on(hosts: &std::sync::Arc<crate::outside::PrivateHosts>, address: &str) -> Result<TlsStream<TcpStream>, String> {
+    let tcp = tcp_connect_on(hosts, address).await?;
     let host = address.rsplit_once(':').map(|(h, _)| h).unwrap_or(address).to_string();
     let server_name = rustls::pki_types::ServerName::try_from(host.clone())
         .map_err(|e| format!("'{host}' is not a valid TLS server name: {e}"))?;

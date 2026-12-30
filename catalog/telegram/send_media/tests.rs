@@ -45,7 +45,7 @@ async fn live_send(rig: LiveRig) -> WeftResult<()> {
 }
 
 async fn sends_photo(rig: FakeRig) -> WeftResult<()> {
-    rig.respond("POST", "/sendPhoto", json!({ "ok": true, "result": { "message_id": 7 } }));
+    rig.respond("POST", "/botfake-token/sendPhoto", json!({ "ok": true, "result": { "message_id": 7 } }));
     let file = rig.store_file("cat.png", "image/png", b"PNGBYTES".to_vec());
     let outcome = rig
         .run(

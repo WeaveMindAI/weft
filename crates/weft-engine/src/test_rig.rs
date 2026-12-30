@@ -225,15 +225,14 @@ impl LiveTestRunner {
         })
     }
 
-    /// A rig for one live test: `connection_id` is the chosen grant
-    /// for the test's declared `service`. The rig carries the runner's
+    /// A rig for one live test: `accesses` are the chosen connections,
+    /// one per service the test declared. The rig carries the runner's
     /// one run identity, so a body that fires the rig several
     /// times attributes every spend to the same run, exactly
     /// like several calls inside one firing would. Must be called from
     /// within a tokio runtime (it spawns the rig's parked-body
     /// watchdog).
-    pub fn rig(&self, connection_id: &str, service: &str, fixtures: std::collections::BTreeMap<String, String>) -> LiveRig {
-        let access = Access::new(connection_id, service, None);
+    pub fn rig(&self, accesses: Vec<Access>, fixtures: std::collections::BTreeMap<String, String>) -> LiveRig {
         let clients = self.clients.clone();
         let record = self.record.clone();
         let replica = self.replica.clone();
@@ -363,7 +362,7 @@ impl LiveTestRunner {
             handles.lock().unwrap().push(handle.clone());
             Ok(handle as Arc<dyn ContextHandle>)
         });
-        LiveRig::new(factory, access, fixtures)
+        LiveRig::new(factory, accesses, fixtures)
     }
 
     /// The run this run's cost is recorded under.
@@ -552,7 +551,7 @@ mod tests {
     impl Live {
         /// The node waits, through a rig of the runner.
         fn waiting(&self) -> tokio::task::JoinHandle<weft_core::node_test::RigOutcome> {
-            waiting_on(Arc::new(self.runner.rig("grant", "svc", Default::default())))
+            waiting_on(Arc::new(self.runner.rig(vec![Access::new("grant", "svc", None)], Default::default())))
         }
 
         /// The wait's token, once the node registered it and its keeper
@@ -636,7 +635,7 @@ mod tests {
         worker_threads: 4,
         async fn body() {
             let live = live().await;
-            let rig = Arc::new(live.runner.rig("grant", "svc", Default::default()));
+            let rig = Arc::new(live.runner.rig(vec![Access::new("grant", "svc", None)], Default::default()));
             let waiting = waiting_on(rig.clone());
             let first = live.asked().await;
             live.answer(first.clone(), json!("first"));

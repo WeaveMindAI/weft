@@ -31,6 +31,21 @@ pub mod media;
 /// and the route that receives it.
 #[cfg(feature = "runtime")]
 pub mod slot;
+#[cfg(feature = "runtime")]
+mod url_read;
+#[cfg(feature = "runtime")]
+pub use url_read::{fetch_url, read_url, Fetched};
+
+/// The door a link weft signed to a stored file goes through: its host
+/// and port, and the first part of its path (the bucket, or the files
+/// door). `None` for a URL with no signature. What tells such a link from
+/// any other address on the same port (`crate::outside::OwnAddresses`).
+#[cfg(feature = "runtime")]
+pub fn signed_link_door(url: &url::Url) -> Option<(crate::outside::HostEntry, String)> {
+    let signed = url.query_pairs().any(|(name, value)| name == "X-Amz-Signature" && !value.is_empty());
+    let first = url.path_segments()?.next().filter(|part| !part.is_empty())?;
+    signed.then(|| Some((crate::outside::HostEntry::of_url(url)?, first.to_string())))?
+}
 
 /// The most one port value may weigh on a wire, as JSON. Bytes belong
 /// in storage (a stored-file value is a few hundred bytes whatever the

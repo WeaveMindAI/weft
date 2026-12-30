@@ -12,11 +12,13 @@ use serde_json::{json, Value};
 
 use weft::{FakeRig, Node, NodeManifest, NodeMetadata, NodeTest, RunContext, WeftError, WeftResult, WeftType};
 
+use tokio_postgres::config::Host;
 use tokio_postgres::types::{Kind, Type};
 
 use super::super::postgres::{
-    carry, moment_from_bytes, numeric_from_bytes, opens_transaction, params_of, placeholders, plan, quote_ident,
-    readable, single, spell_parameters, vector_from_bytes, Carry, Plan, Scalar, Statement, WrittenBy,
+    carry, controls_transaction, dial_config, dialed_at, leaves_a_transaction_open, moment_from_bytes, numeric_from_bytes,
+    only_outside_a_transaction, opens_transaction, params_of, placeholders, plan, plan_files, quote_ident, readable, single, spell_parameters, vector_from_bytes, Carry, Commits, Plan, Scalar,
+    Statement, WrittenBy,
 };
 use super::{answer, emit, PostgresExecuteQueryNode};
 
@@ -39,6 +41,11 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::basic("placeholders_keep_text_in_any_alphabet_as_written", placeholder_unicode),
         NodeTest::basic("plan_reads_the_query_as_a_query_or_a_script", plan_mismatches),
         NodeTest::basic("only_a_statement_that_opens_a_transaction_counts_as_one", opening_statements),
+        NodeTest::basic("files_run_in_order_then_the_query_and_a_refusal_names_file_and_statement", file_plans),
+        NodeTest::basic("a_file_is_split_where_psql_splits_it_and_what_only_psql_runs_is_refused_by_name", psql_files),
+        NodeTest::basic("a_refusal_says_what_really_became_of_the_statements_before_it", what_stays),
+        NodeTest::fake("a_file_that_cannot_run_refuses_before_dialing", file_refusals),
+        NodeTest::fake("neither_a_query_nor_files_is_refused_by_the_node_types_rule", nothing_to_run),
         NodeTest::basic("a_refusal_names_the_port_not_the_position", spelled_parameters),
         NodeTest::basic("placeholders_and_the_metadata_pattern_agree", pattern_agrees),
         NodeTest::basic("a_result_fills_rows_row_and_count", answers),
@@ -54,6 +61,8 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("a_declared_port_that_stayed_silent_is_not_a_refusal", silent_optional_port),
         NodeTest::fake("a_refused_query_fails_the_run_when_error_is_unwired", refused_unwired),
         NodeTest::fake("a_refused_query_comes_out_on_error_when_it_is_wired", refused_wired),
+        NodeTest::fake("a_visitor_s_connection_reaches_no_private_database", visitors_private_host),
+        NodeTest::fake("the_driver_is_handed_the_checked_addresses_and_the_name", dialed_addresses),
         NodeTest::fake("a_bad_connection_setting_fails_the_run_even_with_error_wired", bad_setting_wired),
         NodeTest::fake("a_mistake_in_the_sql_fails_the_run_even_with_error_wired", sql_mistake_wired),
     ]
@@ -164,6 +173,163 @@ fn opening_statements() -> WeftResult<()> {
         panic!("a script naming no port");
     };
     assert!(head.iter().map(String::as_str).chain([last.as_str()]).any(opens_transaction));
+    Ok(())
+}
+
+/// `files` become one ordered run: each file's statements, then the
+/// query's, each knowing where it was written. What cannot run is
+/// refused from the text alone, naming the file and the statement.
+fn file_plans() -> WeftResult<()> {
+    let files = vec![
+        "CREATE TABLE a (x int);\nCREATE TABLE b (y int);".to_string(),
+        "-- indexes\nCREATE INDEX a_x ON a (x)".to_string(),
+    ];
+    let steps = plan_files(&files, Some("INSERT INTO a VALUES ($x); SELECT count(*) FROM a"), Commits::AllOrNothing)?;
+    let placed: Vec<(Option<usize>, usize)> = steps.iter().map(|s| (s.file, s.number)).collect();
+    assert_eq!(placed, vec![(Some(1), 1), (Some(1), 2), (Some(2), 1), (None, 1), (None, 2)]);
+    assert_eq!(steps[1].place(), "file 1 of `files`, statement 2 (`CREATE TABLE b (y int)`)");
+    assert_eq!(steps[2].place(), "file 2 of `files`, statement 1 (`CREATE INDEX a_x ON a (x)`)", "past its comment");
+    assert_eq!(steps[3].statement.names, vec!["x"], "the query still binds the node's ports");
+    assert!(steps[3].place().starts_with("statement 1 of `query`"), "{}", steps[3].place());
+    // A long statement is named by how it starts, on one line.
+    let long = format!("CREATE TABLE wide (\n  {}\n)", vec!["column_name text"; 12].join(",\n  "));
+    let place = plan_files(&[long], None, Commits::AllOrNothing)?[0].place();
+    assert!(place.ends_with("...`)") && !place.contains('\n'), "{place}");
+
+    // A file reads no port: the statement is named, with where it goes.
+    let err = plan_files(&["SELECT 1; DELETE FROM a WHERE x = $x".to_string()], None, Commits::AllOrNothing)
+        .expect_err("a port in a file")
+        .to_string();
+    assert!(err.contains("file 1 of `files`, statement 2") && err.contains("`$x`") && err.contains("`query`"), "{err}");
+    // A mistake in a file's text is named with its file.
+    let err = plan_files(&["SELECT 1".to_string(), "SELECT 'open".to_string()], None, Commits::AllOrNothing)
+        .expect_err("an unclosed quote")
+        .to_string();
+    assert!(err.contains("file 2 of `files`"), "{err}");
+
+    // In one transaction a file may not begin or end one; statement by
+    // statement it may.
+    let own = vec!["CREATE TABLE a (x int)".to_string(), "BEGIN; INSERT INTO a VALUES (1); COMMIT".to_string()];
+    let err = plan_files(&own, None, Commits::AllOrNothing).expect_err("its own BEGIN").to_string();
+    assert!(err.contains("file 2 of `files`, statement 1 (`BEGIN`)") && err.contains("per_statement"), "{err}");
+    assert_eq!(plan_files(&own, None, Commits::PerStatement)?.len(), 4);
+    for controls in ["BEGIN", "start transaction", "COMMIT", "End", "ROLLBACK", "abort", "/* x */ commit"] {
+        assert!(controls_transaction(controls), "{controls:?} begins or ends a transaction");
+    }
+    for stays in ["ROLLBACK TO SAVEPOINT s", "rollback to s", "SAVEPOINT s", "SELECT 'commit'", "DO $$ BEGIN NULL; END $$"] {
+        assert!(!controls_transaction(stays), "{stays:?} does neither");
+    }
+    assert!(Commits::named("sometimes").expect_err("not a setting").to_string().contains("all_or_nothing"));
+    Ok(())
+}
+
+/// A file written for `psql -f`: a `;` inside parentheses or inside a
+/// routine's `BEGIN ATOMIC ... END` body belongs to its statement, and
+/// what only psql can run is refused naming it and the way to a file
+/// this node runs.
+fn psql_files() -> WeftResult<()> {
+    let statements = |sql: &str| -> WeftResult<Vec<String>> {
+        Ok(placeholders(sql)?.statements.into_iter().map(|statement| statement.sql).collect())
+    };
+    // A rule's several actions, in parentheses.
+    let rule = "CREATE RULE r AS ON INSERT TO a DO ALSO (INSERT INTO log VALUES (1); NOTIFY a)";
+    assert_eq!(statements(&format!("{rule};\nSELECT 1;"))?, vec![rule, "SELECT 1"]);
+    // A routine's body in SQL, a CASE inside it ending with its own END.
+    let body = "CREATE OR REPLACE FUNCTION f(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC\n  \
+                SELECT 1;\n  SELECT CASE WHEN x > 0 THEN 1 ELSE 2 END;\nEND";
+    assert_eq!(statements(&format!("{body};\nSELECT 2"))?, vec![body, "SELECT 2"]);
+    let procedure = "create procedure p() begin atomic insert into a values (1); insert into a values (2); end";
+    assert_eq!(statements(&format!("{procedure}; select 3"))?, vec![procedure, "select 3"]);
+    // Only a routine has such a body: a file's own BEGIN ... END is two
+    // statements with what is between them.
+    assert_eq!(statements("BEGIN; INSERT INTO a VALUES (1); END;")?, vec!["BEGIN", "INSERT INTO a VALUES (1)", "END"]);
+    assert_eq!(statements("CREATE TABLE begin_log (x int); SELECT 1")?.len(), 2);
+
+    // The two lines a recent pg_dump writes around a dump are skipped.
+    let dumped = "\\restrict abc123\nCREATE TABLE a (x int);\nINSERT INTO a VALUES (1);\n\\unrestrict abc123\n";
+    assert_eq!(statements(dumped)?, vec!["CREATE TABLE a (x int)", "INSERT INTO a VALUES (1)"]);
+    // Rows fed on the lines after a COPY: named, with the dump that works.
+    let copied = "CREATE TABLE a (x text);\nCOPY public.a (x) FROM stdin;\nit's\n\\.\n";
+    let err = plan_files(&[copied.to_string()], None, Commits::AllOrNothing).expect_err("rows only psql sends").to_string();
+    for part in ["file 1 of `files`", "`COPY ... FROM stdin`", "--inserts", "--column-inserts"] {
+        assert!(err.contains(part), "the refusal names {part}: {err}");
+    }
+    assert_eq!(statements("COPY a TO stdout; COPY a FROM '/tmp/rows'")?.len(), 2, "any other COPY is the server's");
+    // Any other psql command is named as it is written.
+    let err = plan_files(&["SELECT 1;".to_string(), "  \\connect other\nSELECT 2;".to_string()], None, Commits::PerStatement)
+        .expect_err("a psql command")
+        .to_string();
+    assert!(err.contains("file 2 of `files`") && err.contains("`\\connect other`") && err.contains("psql command"), "{err}");
+    // A backslash anywhere else is SQL.
+    assert_eq!(statements("SELECT E'a\\nb', '\n\\.' ; SELECT 'x' \\\\ 2")?.len(), 2);
+
+    // An empty file is said to be one, and where.
+    let err = plan_files(&["SELECT 1".to_string(), "-- nothing yet\n".to_string()], None, Commits::AllOrNothing)
+        .expect_err("an empty file")
+        .to_string();
+    assert!(err.contains("file 2 of `files` is empty") && !err.contains("query"), "{err}");
+    assert!(placeholders(" ").expect_err("an empty query").to_string().contains("the query is empty"));
+    Ok(())
+}
+
+/// What a refusal says of the statements before the one refused holds
+/// for a file that opened its own transaction, and a statement Postgres
+/// runs only outside one is sent to the setting that runs it.
+fn what_stays() -> WeftResult<()> {
+    assert!(!leaves_a_transaction_open(["CREATE TABLE a (x int)", "INSERT INTO a VALUES (1)"]));
+    assert!(leaves_a_transaction_open(["CREATE TABLE a (x int)", "BEGIN", "INSERT INTO a VALUES (1)"]));
+    assert!(!leaves_a_transaction_open(["BEGIN", "INSERT INTO a VALUES (1)", "COMMIT", "SELECT 1"]));
+    assert!(leaves_a_transaction_open(["BEGIN", "COMMIT", "start transaction", "ROLLBACK TO s"]));
+    let inside = only_outside_a_transaction(Some(&tokio_postgres::error::SqlState::ACTIVE_SQL_TRANSACTION));
+    assert!(inside.contains("per_statement") && inside.contains("outside a transaction"), "{inside}");
+    assert_eq!(only_outside_a_transaction(Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE)), "");
+    assert_eq!(only_outside_a_transaction(None), "");
+    Ok(())
+}
+
+/// A run with `files` is refused from its text before anything is
+/// dialed, and one that can run reaches the dial (the fake rig has no
+/// sockets, so failing there proves the files were accepted).
+async fn file_refusals(rig: FakeRig) -> WeftResult<()> {
+    connection(&rig);
+    let err = rig
+        .run(
+            &PostgresExecuteQueryNode,
+            json!({ "account": rig.access("postgres"), "files": ["CREATE TABLE a (x int)", "COMMIT; SELECT 1"] }),
+        )
+        .await
+        .result
+        .expect_err("a file that ends the transaction around it")
+        .to_string();
+    assert!(err.contains("file 2 of `files`, statement 1 (`COMMIT`)"), "{err}");
+    let err = rig
+        .run(
+            &PostgresExecuteQueryNode,
+            json!({
+                "account": rig.access("postgres"),
+                "files": ["CREATE TABLE a (x int)", "COMMIT; SELECT 1"],
+                "transaction": "per_statement",
+            }),
+        )
+        .await
+        .result
+        .expect_err("the fake rig has no database to dial")
+        .to_string();
+    assert!(!err.contains("of `files`"), "the files themselves were accepted: {err}");
+    Ok(())
+}
+
+/// With neither `query` nor `files` the node type's own rule refuses
+/// the run, as the build would.
+async fn nothing_to_run(rig: FakeRig) -> WeftResult<()> {
+    connection(&rig);
+    let err = rig
+        .run(&PostgresExecuteQueryNode, json!({ "account": rig.access("postgres") }))
+        .await
+        .result
+        .expect_err("nothing to run")
+        .to_string();
+    assert!(err.contains("has nothing to run") && err.contains("`files`"), "{err}");
     Ok(())
 }
 
@@ -674,6 +840,66 @@ async fn refused_wired(rig: FakeRig) -> WeftResult<()> {
     Ok(())
 }
 
+/// The same database, typed by a visitor into their own connection: it
+/// is refused before anything is dialed, by name, by number and as a unix
+/// socket, and the program's own list opens it.
+async fn visitors_private_host(rig: FakeRig) -> WeftResult<()> {
+    rig.visitor_connection("postgres");
+    let err = refused_query(&rig).await.failure()?;
+    let port = rig.stored_connection_values("postgres")["port"].clone();
+    assert!(err.contains(&format!("private_hosts = [\"127.0.0.1:{port}\"]")), "{err}");
+    rig.connection_value("postgres", "host", "localhost");
+    let err = run_query(&rig).await.failure()?;
+    assert!(err.contains(&format!("private_hosts = [\"localhost:{port}\"]")), "{err}");
+    rig.connection_value("postgres", "host", "/run/postgresql");
+    let err = run_query(&rig).await.failure()?;
+    assert!(err.contains("did not open '/run/postgresql'"), "{err}");
+    rig.connection_value("postgres", "host", "127.0.0.1");
+    rig.allow_private_host(&format!("127.0.0.1:{port}"));
+    let err = run_query(&rig).await.failure()?;
+    assert!(err.contains("postgres: connect") && !err.contains("private_hosts"), "listed, it is dialed: {err}");
+    Ok(())
+}
+
+/// What the driver is told to dial, for the author's own connection: the
+/// addresses the connection checked, each beside the name its certificate
+/// is checked against, at Postgres's usual port when none was typed. A
+/// unix socket the author typed stays one.
+struct Dials;
+
+impl NodeManifest for Dials {
+    fn manifest(&self) -> &'static NodeMetadata {
+        PostgresExecuteQueryNode.manifest()
+    }
+}
+
+#[async_trait]
+impl Node for Dials {
+    async fn run(&self, ctx: RunContext) -> WeftResult<()> {
+        let conn = ctx.open(&ctx.inputs.get("account")?).await?;
+        let config = dialed_at(&conn, &dial_config(&conn)?).await?;
+        if let [Host::Unix(path)] = config.get_hosts() {
+            assert_eq!(path.to_str(), Some("/run/postgresql"));
+            assert!(config.get_hostaddrs().is_empty());
+            return Ok(());
+        }
+        assert_eq!(config.get_ports(), [5432]);
+        assert!(!config.get_hostaddrs().is_empty() && config.get_hostaddrs().iter().all(|ip| ip.is_loopback()), "{config:?}");
+        assert_eq!(config.get_hosts(), vec![Host::Tcp("localhost".into()); config.get_hostaddrs().len()]);
+        Ok(())
+    }
+}
+
+async fn dialed_addresses(rig: FakeRig) -> WeftResult<()> {
+    connection(&rig);
+    let inputs = |rig: &FakeRig| json!({ "account": rig.access("postgres"), "query": "SELECT 1" });
+    rig.connection_value("postgres", "host", "localhost");
+    rig.run(&Dials, inputs(&rig)).await.ok()?;
+    rig.connection_value("postgres", "host", "/run/postgresql");
+    rig.run(&Dials, inputs(&rig)).await.ok()?;
+    Ok(())
+}
+
 /// A mistake in the program's own SQL (a positional `$1`) is fixed by
 /// editing the program, so it fails the run even with `_error` wired.
 async fn sql_mistake_wired(rig: FakeRig) -> WeftResult<()> {
@@ -788,8 +1014,13 @@ fn answers() -> WeftResult<()> {
 
 /// The node's own emission over a result handed in, under the node's
 /// own manifest: what a query answering these rows sends, through the
-/// rig's emit check, with no database behind it.
+/// rig's emit check, with no database behind it. It runs under the
+/// node's rules too, so each run hands it a `query` ([`ASKED`]).
 struct Answered(Vec<Value>);
+
+/// The query the stand-in is said to have run: the node type refuses a
+/// node with neither a `query` nor `files`.
+const ASKED: &str = "SELECT id, name FROM people";
 
 impl NodeManifest for Answered {
     fn manifest(&self) -> &'static NodeMetadata {
@@ -809,7 +1040,7 @@ fn ty(text: &str) -> WeftType {
 }
 
 async fn no_rows(rig: FakeRig) -> WeftResult<()> {
-    let outcome = rig.run(&Answered(Vec::new()), json!({})).await.ok()?;
+    let outcome = rig.run(&Answered(Vec::new()), json!({ "query": ASKED })).await.ok()?;
     assert_eq!(outcome.output("rows")?, &json!([]));
     assert!(!outcome.outputs.contains_key("row"), "`row` closes: {:?}", outcome.outputs);
     Ok(())
@@ -817,7 +1048,7 @@ async fn no_rows(rig: FakeRig) -> WeftResult<()> {
 
 async fn no_rows_nullable(rig: FakeRig) -> WeftResult<()> {
     rig.output_type("row", ty("JsonDict | Null"));
-    let outcome = rig.run(&Answered(Vec::new()), json!({})).await.ok()?;
+    let outcome = rig.run(&Answered(Vec::new()), json!({ "query": ASKED })).await.ok()?;
     assert_eq!(outcome.output("row")?, &Value::Null);
     assert_eq!(outcome.output("rows")?, &json!([]), "`rows` is filled from the same result");
     Ok(())
@@ -832,7 +1063,7 @@ async fn declared_fits(rig: FakeRig) -> WeftResult<()> {
         json!({ "id": "1", "name": "ada", "joined": "2024-05-01" }),
         json!({ "id": "2", "name": null, "joined": "2024-06-01" }),
     ];
-    let outcome = rig.run(&Answered(rows), json!({})).await.ok()?;
+    let outcome = rig.run(&Answered(rows), json!({ "query": ASKED })).await.ok()?;
     assert_eq!(outcome.output("row")?, &json!({ "id": "1", "name": "ada" }));
     assert_eq!(
         outcome.output("rows")?,
@@ -844,7 +1075,7 @@ async fn declared_fits(rig: FakeRig) -> WeftResult<()> {
 async fn declared_misfits(rig: FakeRig) -> WeftResult<()> {
     rig.output_type("row", ty("{ id: String, email: String, .. }"));
     let err = rig
-        .run(&Answered(vec![json!({ "id": "1", "name": "ada" })]), json!({}))
+        .run(&Answered(vec![json!({ "id": "1", "name": "ada" })]), json!({ "query": ASKED }))
         .await
         .failure()?;
     assert!(err.contains("missing required field 'email'"), "{err}");

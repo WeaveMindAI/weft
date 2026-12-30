@@ -375,6 +375,7 @@
     #[async_trait]
     impl InfraReader for NoopInfra {
         async fn endpoint_address(&self, _c: weft_core::RunId, _r: Option<&weft_core::instance::InstanceId>, _i: &weft_core::infra::InfraHandle) -> anyhow::Result<Option<weft_core::infra::EndpointAddress>> { Ok(None) }
+        async fn own_address(&self, _c: weft_core::RunId, _u: &str) -> anyhow::Result<Option<weft_task_wire::infra::OwnAddress>> { Ok(None) }
         async fn baked_outputs(&self, _c: weft_core::RunId, _r: Option<&weft_core::instance::InstanceId>, _p: &str, _m: Option<&weft_core::instance::InstanceId>) -> anyhow::Result<std::collections::BTreeMap<String, serde_json::Value>> { Ok(Default::default()) }
     }
     pub(super) struct NoopInfraState;

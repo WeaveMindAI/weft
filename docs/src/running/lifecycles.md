@@ -37,6 +37,8 @@ infra for imagebot (a1b2…):
   pg [running] -> postgres://…
 ```
 
+The address shows while the piece is `running` or `flaky`.
+
 | Status | What it means |
 |---|---|
 | `provisioning` | Coming up |

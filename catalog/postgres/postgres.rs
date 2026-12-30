@@ -98,6 +98,33 @@ pub fn dial_config(conn: &OpenedConnection) -> WeftResult<Config> {
     Ok(config)
 }
 
+/// `config` at the addresses its host may be dialed at, one entry per
+/// address, tried in order: the connection checks where its database is,
+/// and the driver dials what was checked rather than the name. The name
+/// stays beside each address, so the certificate is still checked against
+/// it. A path (`/run/postgresql`) is a unix socket and stays as it is.
+pub async fn dialed_at(conn: &OpenedConnection, config: &Config) -> WeftResult<Config> {
+    let mut config = config.clone();
+    let host = conn.value("host")?;
+    if host.starts_with('/') {
+        conn.allows_unix_socket(host)?;
+        return Ok(config);
+    }
+    let port = config.get_ports()[0];
+    let addresses = conn.addresses(host, port).await.map_err(|e| match e {
+        WeftError::NodeFailed(why) => WeftError::NodeFailed(format!("postgres: connect: {why}")),
+        other => other,
+    })?;
+    for (nth, at) in addresses.iter().enumerate() {
+        // `config` already names the host once.
+        if nth > 0 {
+            config.host(host);
+        }
+        config.hostaddr(at.ip());
+    }
+    Ok(config)
+}
+
 /// How long reaching the database's address may take before the dial
 /// gives up. It bounds the TCP connect alone; the sign-in after it is
 /// covered by the keepalive settings the config sets.
@@ -115,7 +142,7 @@ type Connection = tokio_postgres::Connection<
 /// the connection its own way. Through the database's door for watchers
 /// when the connection names one ([`watch_config`]).
 async fn dial_watching(ctx: &RunContext, conn: &OpenedConnection) -> WeftResult<(tokio_postgres::Client, Connection)> {
-    dial_with(ctx, &watch_config(conn)?).await
+    dial_with(ctx, conn, &watch_config(conn)?).await
 }
 
 /// [`dial_config`] for a run that watches: the same database under the
@@ -213,13 +240,14 @@ impl FullWaits {
 /// (`too_many_connections`) refused before anything ran, so the run
 /// waits for one to free up instead of failing: the size of the database
 /// is a limit to slow down at, and the warning names the lever.
-async fn dial_with(ctx: &RunContext, config: &Config) -> WeftResult<(tokio_postgres::Client, Connection)> {
+async fn dial_with(ctx: &RunContext, conn: &OpenedConnection, config: &Config) -> WeftResult<(tokio_postgres::Client, Connection)> {
     let mut wait = FULL_FIRST_WAIT;
     // Counted once for the run, at its first refusal, and no longer once
     // it gets a connection or stops.
     let mut held_back: Option<HeldBack> = None;
     loop {
-        match open(config).await? {
+        // Resolved again on every attempt, so a database that moved is found.
+        match open(&dialed_at(conn, config).await?).await? {
             Ok(opened) => return Ok(opened),
             Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::TOO_MANY_CONNECTIONS) => {
                 if held_back.is_none() {
@@ -346,6 +374,12 @@ impl Session {
         steps_json(client, steps).await
     }
 
+    /// [`placed_json`] on this client.
+    pub async fn placed_json(&mut self, steps: &[(Placed, Vec<Value>)], commits: Commits) -> WeftResult<Answered> {
+        let client = self.sending(steps.iter().map(|(placed, _)| placed.statement.sql.as_str()));
+        placed_json(client, steps, commits).await
+    }
+
     /// Clear what the run left on the session, so the pool can hand it to
     /// the next run; an error lets it go instead.
     async fn cleared(self) -> WeftResult<Self> {
@@ -376,6 +410,27 @@ impl Session {
 /// quoting), [`clear_session`] asks the server itself whether a
 /// transaction was left open.
 pub fn opens_transaction(statement: &str) -> bool {
+    let (word, _) = first_word(statement);
+    word.eq_ignore_ascii_case("begin") || word.eq_ignore_ascii_case("start")
+}
+
+/// Whether `statement` begins or ends a transaction by its own hand:
+/// [`opens_transaction`], or its first word is `COMMIT`, `END`,
+/// `ROLLBACK` or `ABORT`. What files run in one transaction may not
+/// hold ([`plan_files`]): the first `COMMIT` would end the transaction
+/// around every file. `ROLLBACK TO` a savepoint ends nothing and is not
+/// one.
+pub fn controls_transaction(statement: &str) -> bool {
+    let (word, after) = first_word(statement);
+    let is = |name: &str| word.eq_ignore_ascii_case(name);
+    if is("begin") || is("start") || is("commit") || is("end") || is("abort") {
+        return true;
+    }
+    is("rollback") && !first_word(after).0.eq_ignore_ascii_case("to")
+}
+
+/// The first word of `statement`, past any comments, and what follows it.
+fn first_word(statement: &str) -> (&str, &str) {
     let mut rest = statement;
     loop {
         rest = rest.trim_start();
@@ -405,8 +460,8 @@ pub fn opens_transaction(statement: &str) -> bool {
             break;
         }
     }
-    let word: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
-    word.eq_ignore_ascii_case("begin") || word.eq_ignore_ascii_case("start")
+    let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).unwrap_or(rest.len());
+    rest.split_at(end)
 }
 
 /// The column [`clear_session`] reads to find a transaction the run left
@@ -458,7 +513,7 @@ async fn clear_session(client: &tokio_postgres::Client, may_hold_transaction: bo
 /// does.
 pub async fn connect(ctx: &RunContext, access: &weft::access::Access) -> WeftResult<weft::shared::pool::Lease<Session>> {
     ctx.pool(access, |opened: OpenedConnection| async move {
-        let (client, connection) = dial_with(ctx, &dial_config(&opened)?).await?;
+        let (client, connection) = dial_with(ctx, &opened, &dial_config(&opened)?).await?;
         // The connection future must be driven for the client to work; it
         // ends when the client drops. A connection failure surfaces on the
         // next query as a loud error, so the task only logs.
@@ -1018,6 +1073,16 @@ impl Unreadable {
         ))
     }
 
+    /// The refusal of the statement at `place` in a run of SQL files
+    /// ([`placed_json`]); `after` says what became of the ones before it.
+    pub fn placed(&self, place: &str, after: &str) -> WeftError {
+        WeftError::Input(format!(
+            "postgres: {place}: {}, so it was refused before it ran; {} ({after})",
+            self.what(),
+            self.cast()
+        ))
+    }
+
     /// The refusal of statement `number` (from 1) of a script run in one
     /// transaction ([`steps_json`]).
     pub fn in_step(&self, number: usize) -> WeftError {
@@ -1565,6 +1630,113 @@ pub fn ports_read(plan: &Plan) -> Vec<String> {
     }
 }
 
+/// How a run of SQL files commits (`PostgresExecuteQuery`'s
+/// `transaction`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Commits {
+    /// Every file and the query in ONE transaction: a statement that
+    /// fails leaves the database as it was before the first file.
+    AllOrNothing,
+    /// Each statement by itself, the way `psql -f` runs a file: what ran
+    /// before a failure stays, a file's own `BEGIN` and `COMMIT` work,
+    /// and so does a statement Postgres refuses inside a transaction
+    /// (`CREATE INDEX CONCURRENTLY`, `VACUUM`).
+    PerStatement,
+}
+
+impl Commits {
+    /// The setting as the program writes it.
+    pub fn named(raw: &str) -> WeftResult<Self> {
+        match raw {
+            "all_or_nothing" => Ok(Self::AllOrNothing),
+            "per_statement" => Ok(Self::PerStatement),
+            other => weft::input_bail!("`transaction` is '{other}'; it takes `all_or_nothing` or `per_statement`"),
+        }
+    }
+}
+
+/// One statement of a run of SQL files, with where it was written: what
+/// a refusal names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// Which entry of `files` it comes from, from 1; `None` for a
+    /// statement of the node's own `query`, which runs after the files.
+    pub file: Option<usize>,
+    /// Its number within that text, from 1.
+    pub number: usize,
+    pub statement: Statement,
+}
+
+impl Placed {
+    /// Where the statement is, in the author's words, with how it
+    /// starts: ``file 2 of `files`, statement 3 (`CREATE INDEX ...`)``.
+    pub fn place(&self) -> String {
+        const SHOWN: usize = 60;
+        // From its first word, so a comment above it is not what names it.
+        let sql = self.statement.sql.as_str();
+        let (word, after) = first_word(sql);
+        let sql = &sql[sql.len() - word.len() - after.len()..];
+        let line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let shown: String = line.chars().take(SHOWN).collect();
+        let more = if line.chars().count() > SHOWN { "..." } else { "" };
+        match self.file {
+            Some(file) => format!("file {file} of `files`, statement {} (`{shown}{more}`)", self.number),
+            None => format!("statement {} of `query` (`{shown}{more}`)", self.number),
+        }
+    }
+}
+
+/// What a firing with `files` runs, in order: each file's statements,
+/// then the `query`'s. Pure, and BEFORE any connection is opened, so
+/// what cannot run is refused without a dial, naming the file and the
+/// statement.
+///
+/// A file reads no port: its text is whole by itself, the way `psql -f`
+/// would run it, and the ports belong to the `query` (which the compiler
+/// holds them to). Run in one transaction, a file may not begin or end
+/// one itself.
+pub fn plan_files(files: &[String], query: Option<&str>, commits: Commits) -> WeftResult<Vec<Placed>> {
+    let mut steps = Vec::new();
+    for (index, text) in files.iter().enumerate() {
+        let file = index + 1;
+        // The refusal as the splitter words it, with the file it is about.
+        let parsed = split(text).map_err(|e| match e {
+            WeftError::Input(why) => WeftError::Input(format!("file {file} of `files`: {why}")),
+            other => other,
+        })?;
+        let Some(parsed) = parsed else {
+            weft::input_bail!(
+                "file {file} of `files` is empty (nothing but whitespace or comments): take it out of `files`, or put in it the SQL to run"
+            );
+        };
+        for (at, statement) in parsed.statements.into_iter().enumerate() {
+            let placed = Placed { file: Some(file), number: at + 1, statement };
+            if let Some(name) = placed.statement.names.first() {
+                weft::input_bail!(
+                    "{} reads `${name}`, and a file reads no port: move the statement into `query`, which runs after the files and reads the node's ports",
+                    placed.place()
+                );
+            }
+            steps.push(placed);
+        }
+    }
+    if let Some(query) = query {
+        let parsed = placeholders(query)?;
+        steps.extend(
+            parsed.statements.into_iter().enumerate().map(|(at, statement)| Placed { file: None, number: at + 1, statement }),
+        );
+    }
+    if commits == Commits::AllOrNothing {
+        if let Some(placed) = steps.iter().find(|placed| controls_transaction(&placed.statement.sql)) {
+            weft::input_bail!(
+                "{} begins or ends a transaction, and the files already run in one (a failure anywhere undoes them all). Remove it, or set `transaction: \"per_statement\"` to run each statement by itself and let the files open their own",
+                placed.place()
+            );
+        }
+    }
+    Ok(steps)
+}
+
 /// A query's named placeholders resolved to what the driver wants,
 /// one entry per statement: the statement's SQL with every `$name`
 /// rewritten to its positional `$N` (numbered within THAT statement,
@@ -1626,8 +1798,37 @@ fn distinct_names(statements: &[Statement]) -> Vec<String> {
 /// expression in the nodes' `placeholdersAreInputs` (JSON holds no
 /// comment, so this is the only marker); a node test of
 /// PostgresExecuteQuery holds the two to each other.
+///
+/// Statements are split where `psql -f` splits them: a `;` inside
+/// parentheses (a rule's `DO ALSO (a; b)`) or inside the
+/// `BEGIN ATOMIC ... END` body of a function or procedure belongs to its
+/// statement. What only psql runs is refused by name: `COPY ... FROM
+/// stdin`, whose rows are the lines after it, and a line that is a psql
+/// command (`\connect`). The two commands a recent `pg_dump` writes
+/// around every dump, `\restrict` and `\unrestrict`, tell psql to run no
+/// other command of its own; this node runs none, so those two lines are
+/// skipped.
 // SYNC: placeholders <-> catalog/postgres/execute_query/metadata.json placeholdersAreInputs.pattern, catalog/postgres/watch_query/metadata.json placeholdersAreInputs.pattern
 pub fn placeholders(sql: &str) -> WeftResult<PlaceholderSql> {
+    match split(sql)? {
+        Some(parsed) => Ok(parsed),
+        None => weft::input_bail!("the query is empty (nothing but whitespace or comments); write the SQL to run"),
+    }
+}
+
+/// Whether `statement` is a `COPY ... FROM stdin`, whose rows are the
+/// lines that follow it in a file made for psql.
+fn copies_from_stdin(statement: &str) -> bool {
+    let (word, after) = first_word(statement);
+    if !word.eq_ignore_ascii_case("copy") {
+        return false;
+    }
+    let words: Vec<&str> = after.split_whitespace().collect();
+    words.windows(2).any(|pair| pair[0].eq_ignore_ascii_case("from") && pair[1].eq_ignore_ascii_case("stdin"))
+}
+
+/// [`placeholders`], answering `None` for SQL that holds no statement.
+fn split(sql: &str) -> WeftResult<Option<PlaceholderSql>> {
     // Read byte by byte: everything this looks for is ASCII, and no byte
     // of a multi-byte character is, so a run of text between two marks is
     // copied whole, as written, and every mark lands on a character.
@@ -1646,16 +1847,38 @@ pub fn placeholders(sql: &str) -> WeftResult<PlaceholderSql> {
     let mut statement_has_text = false;
     // Close the statement being read: its numbered SQL, trimmed in
     // place, and the ports it names, then start a fresh numbering.
-    fn close_statement(current: &mut String, names: &mut Vec<String>, statements: &mut Vec<Statement>) {
+    fn close_statement(current: &mut String, names: &mut Vec<String>, statements: &mut Vec<Statement>) -> WeftResult<()> {
         let mut sql = std::mem::take(current);
         sql.truncate(sql.trim_end().len());
         let leading = sql.len() - sql.trim_start().len();
         sql.drain(..leading);
         sql.shrink_to_fit();
+        if copies_from_stdin(&sql) {
+            weft::input_bail!(
+                "the SQL holds `COPY ... FROM stdin`, which reads its rows from the lines after it, and only psql can \
+                 send those. Write the rows as INSERT statements: `pg_dump --inserts` (or `--column-inserts`) makes \
+                 such a file"
+            );
+        }
         statements.push(Statement { sql, names: std::mem::take(names) });
+        Ok(())
     }
     let ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
     let ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    // A word as Postgres reads one outside quotes: a letter, `_` or a
+    // byte of a character past ASCII, then those, digits and `$`.
+    let word_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80;
+    let word_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+    // Where a `;` belongs to its statement, counted the way psql counts
+    // (its `psqlscan.l`): open parentheses, and the `BEGIN ... END` body
+    // of a statement that starts `CREATE [OR REPLACE] FUNCTION` or
+    // `PROCEDURE`, where a `CASE` inside the body ends with an `END` too.
+    let mut paren_depth = 0usize;
+    let mut begin_depth = 0usize;
+    // The statement's first four words, each as the letter psql keeps
+    // for it (0 for any other word), and how many words it has so far.
+    let mut head = [0u8; 4];
+    let mut words = 0usize;
     let mut i = 0;
     while i < bytes.len() {
         let next = bytes.get(i + 1).copied();
@@ -1783,9 +2006,71 @@ pub fn placeholders(sql: &str) -> WeftResult<PlaceholderSql> {
                 i = j;
                 statement_has_text = true;
             }
+            b'(' => {
+                paren_depth += 1;
+                current.push('(');
+                statement_has_text = true;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                current.push(')');
+                statement_has_text = true;
+                i += 1;
+            }
+            b if word_start(b) => {
+                let end = bytes[i..].iter().position(|b| !word_char(*b)).map_or(bytes.len(), |at| i + at);
+                let word = &sql[i..end];
+                let is = |name: &str| word.eq_ignore_ascii_case(name);
+                if words < head.len() {
+                    head[words] = match () {
+                        _ if is("create") => b'c',
+                        _ if is("or") => b'o',
+                        _ if is("replace") => b'r',
+                        _ if is("function") => b'f',
+                        _ if is("procedure") => b'p',
+                        _ => 0,
+                    };
+                }
+                words += 1;
+                let routine = |letter: u8| letter == b'f' || letter == b'p';
+                let makes_a_routine =
+                    head[0] == b'c' && (routine(head[1]) || (head[1] == b'o' && head[2] == b'r' && routine(head[3])));
+                if makes_a_routine && paren_depth == 0 {
+                    if is("begin") || (is("case") && begin_depth > 0) {
+                        begin_depth += 1;
+                    } else if is("end") {
+                        begin_depth = begin_depth.saturating_sub(1);
+                    }
+                }
+                current.push_str(word);
+                // A no-break space reads as a word byte, and is no text.
+                statement_has_text |= !word.chars().all(char::is_whitespace);
+                i = end;
+            }
+            // A line that starts with a backslash is a psql command.
+            b'\\' if sql[sql[..i].rfind('\n').map_or(0, |at| at + 1)..i].chars().all(char::is_whitespace) => {
+                let end = sql[i..].find('\n').map_or(sql.len(), |at| i + at);
+                let line = sql[i..end].trim_end();
+                if !matches!(line.split_whitespace().next(), Some("\\restrict" | "\\unrestrict")) {
+                    const SHOWN: usize = 60;
+                    let shown: String = line.chars().take(SHOWN).collect();
+                    let more = if line.chars().count() > SHOWN { "..." } else { "" };
+                    weft::input_bail!(
+                        "the SQL holds the line `{shown}{more}`, a psql command: psql runs those itself, and the \
+                         server this node sends the SQL to does not know them. Remove the line"
+                    );
+                }
+                i = end;
+            }
+            b';' if paren_depth > 0 || begin_depth > 0 => {
+                current.push(';');
+                i += 1;
+            }
             b';' => {
+                (paren_depth, begin_depth, head, words) = (0, 0, [0; 4], 0);
                 if statement_has_text {
-                    close_statement(&mut current, &mut names, &mut statements);
+                    close_statement(&mut current, &mut names, &mut statements)?;
                     statement_has_text = false;
                 } else {
                     // Only whitespace and comments since the last one: the
@@ -1799,7 +2084,7 @@ pub fn placeholders(sql: &str) -> WeftResult<PlaceholderSql> {
                 // mark, copied whole.
                 let end = bytes[i + 1..]
                     .iter()
-                    .position(|b| matches!(b, b'-' | b'/' | b'\'' | b'"' | b'$' | b';'))
+                    .position(|b| matches!(b, b'-' | b'/' | b'\'' | b'"' | b'$' | b';' | b'(' | b')' | b'\\') || word_start(*b))
                     .map_or(bytes.len(), |at| i + 1 + at);
                 let text = &sql[i..end];
                 if !statement_has_text && !text.chars().all(char::is_whitespace) {
@@ -1811,12 +2096,10 @@ pub fn placeholders(sql: &str) -> WeftResult<PlaceholderSql> {
         }
     }
     if statement_has_text {
-        close_statement(&mut current, &mut names, &mut statements);
+        close_statement(&mut current, &mut names, &mut statements)?;
     }
     if statements.is_empty() {
-        weft::input_bail!(
-            "the query is empty (nothing but whitespace or comments); write the SQL to run"
-        );
+        return Ok(None);
     }
     let parsed = PlaceholderSql { statements };
     // A `$1` is weft's own numbering and the author cannot write it,
@@ -1839,7 +2122,7 @@ pub fn placeholders(sql: &str) -> WeftResult<PlaceholderSql> {
             );
         }
     }
-    Ok(parsed)
+    Ok(Some(parsed))
 }
 
 /// Run several statements that name ports, one round trip each
@@ -1889,6 +2172,112 @@ async fn steps_json(
     tx.commit()
         .await
         .map_err(|e| weft::error::node_error(format!("postgres: commit the transaction: {}", pg_detail(&e))))?;
+    Ok(last)
+}
+
+/// Run the statements of a run of SQL files ([`plan_files`]) in order
+/// and answer the rows of the LAST one.
+///
+/// [`Commits::AllOrNothing`]: one transaction around them all, each
+/// statement through the extended protocol, so a failure rolls back
+/// everything before it. [`Commits::PerStatement`]: each statement by
+/// itself, one that binds nothing through the simple protocol (the one
+/// that runs transaction control), so what ran before a failure stays.
+/// Either way a refusal names the file and the statement.
+async fn placed_json(
+    client: &mut tokio_postgres::Client,
+    steps: &[(Placed, Vec<Value>)],
+    commits: Commits,
+) -> WeftResult<Answered> {
+    match commits {
+        Commits::AllOrNothing => {
+            let after = "the transaction was rolled back, so nothing any file did was kept";
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|e| weft::error::node_error(format!("postgres: begin the transaction: {}", pg_detail(&e))))?;
+            let last = run_placed(&tx, steps, after, false).await?;
+            tx.commit().await.map_err(|e| {
+                refusal(format!("postgres: commit the files: {} (nothing any file did was kept)", pg_detail(&e)), &e)
+            })?;
+            Ok(last)
+        }
+        Commits::PerStatement => {
+            let after = "each statement commits by itself, so the ones before it stay as they ran";
+            run_placed(&*client, steps, after, true).await
+        }
+    }
+}
+
+/// What became of the statements before one refused inside a
+/// transaction the files opened themselves ([`run_placed`]).
+const IN_THEIR_OWN_TRANSACTION: &str = "the files opened a transaction themselves and it was still open, so Postgres undid everything since their `BEGIN`; what ran before that `BEGIN` stays";
+
+/// Whether `statements`, run in order each by itself, end inside a
+/// transaction one of them opened: the last of them that begins or ends
+/// one ([`controls_transaction`]) begins it.
+pub fn leaves_a_transaction_open<'a>(statements: impl IntoIterator<Item = &'a str>) -> bool {
+    statements.into_iter().filter(|sql| controls_transaction(sql)).last().is_some_and(opens_transaction)
+}
+
+/// What a refusal adds when Postgres refused a statement for being
+/// inside a transaction (`CREATE INDEX CONCURRENTLY`, `VACUUM`) while
+/// the node itself put one around every file: the setting that runs it.
+/// Empty for any other refusal.
+pub fn only_outside_a_transaction(code: Option<&tokio_postgres::error::SqlState>) -> &'static str {
+    match code == Some(&tokio_postgres::error::SqlState::ACTIVE_SQL_TRANSACTION) {
+        true => ". Postgres runs this statement only outside a transaction, and `transaction: \"all_or_nothing\"` puts one around every file: set `transaction: \"per_statement\"` to run each statement by itself",
+        false => "",
+    }
+}
+
+/// The statements of [`placed_json`], one after the other on `client` (a
+/// transaction, or the bare connection). `simple` sends a statement that
+/// binds nothing through the simple protocol; `after` says, in a
+/// refusal, what became of the statements before the one refused.
+async fn run_placed(
+    client: &(impl GenericClient + Sync),
+    steps: &[(Placed, Vec<Value>)],
+    after: &str,
+    simple: bool,
+) -> WeftResult<Answered> {
+    let mut last = Answered::default();
+    for (index, (placed, params)) in steps.iter().enumerate() {
+        let statement = &placed.statement;
+        // Run each by itself, the statements may have opened a
+        // transaction of their own, and a failure inside it undoes what
+        // ran since its `BEGIN`, whatever `after` says of the others.
+        // Read only once one failed: it rereads every statement before.
+        let after = || match simple && leaves_a_transaction_open(steps[..index].iter().map(|(placed, _)| placed.statement.sql.as_str())) {
+            true => IN_THEIR_OWN_TRANSACTION,
+            false => after,
+        };
+        let failed = |e: tokio_postgres::Error| {
+            let after = after();
+            let alone = if simple { "" } else { only_outside_a_transaction(e.code()) };
+            refusal(
+                format!("postgres: {}: {}{alone} ({after})", placed.place(), spell_parameters(&pg_detail(&e), &statement.names)),
+                &e,
+            )
+        };
+        // Only the last statement's rows are answered, so only its
+        // columns have to be ones a node can read.
+        if index + 1 == steps.len() {
+            last = query_checked(client, &statement.sql, params).await.map_err(|f| match f {
+                Failed::Server(e) => failed(e),
+                Failed::Unreadable(column) => column.placed(&placed.place(), after()),
+                Failed::Cell(e) => {
+                    weft::error::node_error(format!("postgres: {}: read a cell: {e} ({})", placed.place(), after()))
+                }
+            })?;
+        } else if simple && statement.names.is_empty() {
+            client.batch_execute(statement.sql.as_str()).await.map_err(failed)?;
+        } else {
+            let boxed = params_of(params);
+            let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)).collect();
+            client.execute(statement.sql.as_str(), &refs).await.map_err(failed)?;
+        }
+    }
     Ok(last)
 }
 

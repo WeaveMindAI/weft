@@ -81,7 +81,7 @@ impl InfraNodeStatus {
     /// something may be wrong, never that nothing is there: a lookup that
     /// read it as down would tell a run to `weft infra start` a node that
     /// is up. Every read of where a copy answers (the broker's, the
-    /// dispatcher's `/live`, the supervisor asking a node to remove what
+    /// dispatcher's `/live` and public door, the supervisor asking a node to remove what
     /// another put inside it) goes by this one rule.
     pub fn answers(self) -> bool {
         matches!(self, Self::Running | Self::Flaky)

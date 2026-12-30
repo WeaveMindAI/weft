@@ -686,6 +686,15 @@ pub struct FreshPlace {
 }
 
 
+/// Version 3 of a signal's spec gives a wait the private addresses it
+/// names (`weft_core::primitive::SIGNAL_SPEC_UPGRADES`). A trigger is
+/// registered again on the new weft, which reads them off its program, so
+/// its row is only labelled: the step never sees it.
+pub const SIGNAL_SPEC_FILLS: &[weft_task_store::documents::Fill] = &[weft_task_store::documents::Fill {
+    from: 2,
+    sql: "UPDATE signal SET spec_json_version = 3 WHERE spec_json_version = 2 AND NOT is_resume",
+}];
+
 impl SignalRegistration {
     /// The signal's spec, read off `spec_json`.
     pub fn spec(&self) -> anyhow::Result<weft_core::primitive::SignalSpec> {
@@ -708,6 +717,7 @@ impl SignalRegistration {
                 .map(|instance| weft_core::instance::InstanceScope { project_id: self.project_id, instance }),
             call,
             access: spec.access,
+            private_hosts: spec.private_hosts,
         }))
     }
 

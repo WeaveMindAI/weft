@@ -82,7 +82,7 @@ impl Node for ReceiveEmailNode {
                 let imap = super::mailbox::imap(&conn)?;
                 let raw = ctx
                     .cancellation()
-                    .race(fetch_unseen(&imap.address, &imap.user, &imap.password))
+                    .race(fetch_unseen(&conn, &imap.address, &imap.user, &imap.password))
                     .await?
                     .map_err(|e| weft::WeftError::NodeFailed(format!("reading the inbox over IMAP: {e}")))?;
                 Ok(raw.iter().map(|m| parse_message(m)).collect::<Vec<_>>())
@@ -120,11 +120,12 @@ impl Node for ReceiveEmailNode {
 /// marks them seen, which is the cursor: the next fire only reads
 /// what arrived since.
 pub async fn fetch_unseen(
+    conn: &weft::access::OpenedConnection,
     address: &str,
     user: &str,
     password: &str,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let pipe = weft::net::tls_connect(address).await?;
+    let pipe = conn.tls_connect(address).await?;
     let mut client = async_imap::Client::new(pipe);
     // The server speaks first; its greeting must be consumed before
     // the first command or every later reply is read one answer off.

@@ -20,6 +20,7 @@ pub(crate) mod line_watch;
 pub mod listen;
 pub(crate) mod metering;
 pub(crate) mod outside_waits;
+mod own_addresses;
 pub(crate) mod plan;
 pub mod profile;
 pub(crate) mod record_first;

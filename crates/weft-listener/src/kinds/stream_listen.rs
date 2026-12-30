@@ -118,26 +118,17 @@ async fn prepare_cycle(
     access: &Option<AccessRef>,
     ctx: &SpawnCtx,
 ) -> Result<StreamPlan, PrepareError> {
-    let values: BTreeMap<String, String> = match access {
-        None => BTreeMap::new(),
-        Some(access) => {
-            let resolved = crate::listener_access::resolve(access, ctx)
-                .await
-                .map_err(PrepareError::of_resolve)?;
-            let mut v = resolved.source.values;
-            v.extend(resolved.source.recipe_values);
-            v
-        }
-    };
+    let stored = crate::listener_access::stored(access, ctx).await.map_err(PrepareError::of_resolve)?;
+    let values = &stored.values;
 
-    let address = interpolate_frame(&cfg.address, &values)
+    let address = interpolate_frame(&cfg.address, values)
         .map_err(|e| PrepareError::Fatal(anyhow::anyhow!(e)))?;
     let script = cfg
         .script
         .iter()
         .map(|step| {
             Ok(PlanStep {
-                send: frame_bytes(&step.send, &values)?,
+                send: frame_bytes(&step.send, values)?,
                 until: compiled(&step.until)?,
             })
         })
@@ -148,17 +139,18 @@ async fn prepare_cycle(
         .map(|reply| {
             Ok(PlanReply {
                 when: compiled(&reply.when)?,
-                frame: frame_bytes(&reply.frame, &values)?,
+                frame: frame_bytes(&reply.frame, values)?,
             })
         })
         .collect::<Result<Vec<_>, PrepareError>>()?;
     let heartbeat = cfg
         .heartbeat
         .as_ref()
-        .map(|f| frame_bytes(f, &values))
+        .map(|f| frame_bytes(f, values))
         .transpose()?;
 
     Ok(StreamPlan {
+        hosts: stored.pipe_hosts(&ctx.hosts, &address),
         address,
         tls: cfg.tls,
         framing: cfg.framing.clone(),

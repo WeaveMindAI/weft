@@ -1,12 +1,14 @@
 //! InstanceCosts: what one instance's runs cost, narrowed by the optional
-//! filters, with the measured total and how many calls it is missing.
+//! filters: one page of the records, and on the first page the measured
+//! total of EVERY matching record and how many calls it is missing (both
+//! worked out by the query, so they hold however many records there are).
 
 use async_trait::async_trait;
 
 use weft::instance::InstanceId;
 use weft::node::NodeOutput;
-use weft::program::PaidBy;
-use weft::{RunContext, RunId, Node, NodeManifest, WeftResult};
+use weft::program::{CostMark, PaidBy, MAX_COSTS_PAGE};
+use weft::{Node, NodeManifest, RunContext, RunId, WeftError, WeftResult};
 
 
 #[derive(NodeManifest)]
@@ -44,17 +46,28 @@ impl Node for InstanceCostsNode {
         if let Some(since) = ctx.inputs.opt::<u64>("since")? {
             query = query.since(since);
         }
-        let records = query.list().await?;
-        // Folded from 0.0: `Sum` for f64 starts at -0.0, so an instance
-        // with no records would read a total of -0.
-        let total: f64 = records.iter().filter_map(|r| r.amount_usd).fold(0.0, |sum, amount| sum + amount);
-        let unpriced = records.iter().filter(|r| r.amount_usd.is_none()).count();
-        ctx.pulse_downstream(
-            NodeOutput::new()
-                .set_serialized("records", &records)?
-                .set("totalUsd", total)
-                .set("unpricedCalls", unpriced),
-        )
-        .await
+        if let Some(after) = ctx.inputs.opt::<CostMark>("after")? {
+            query = query.after(after);
+        }
+        let limit = ctx.inputs.opt::<u32>("limit")?;
+        let page = query.list(limit.unwrap_or(MAX_COSTS_PAGE)).await?;
+        // A program that reads `records` and never said how many it wants
+        // would take the first page for all of them, so that is said
+        // here. One that reads the totals alone has everything.
+        if limit.is_none() && page.next.is_some() && ctx.is_output_wired("records") {
+            return Err(WeftError::Input(format!(
+                "InstanceCosts: {}more calls match than the {MAX_COSTS_PAGE} `records` holds at most. Set `limit` \
+                 to say how many one page holds, and wire `next` back into `after` to read the page after it. \
+                 The first page's `totalUsd`, `unpricedCalls` and `count` already cover every matching call, so a \
+                 program that only totals can leave `records` unwired.",
+                page.totals.map_or(String::new(), |totals| format!("{} calls match, ", totals.count)),
+            )));
+        }
+        let mut output = NodeOutput::new().set_serialized("records", &page.costs)?.set_serialized("next", &page.next)?;
+        // A page read with `after` adds nothing up, and its totals close.
+        if let Some(totals) = page.totals {
+            output = output.set("totalUsd", totals.usd).set("unpricedCalls", totals.unpriced).set("count", totals.count);
+        }
+        ctx.pulse_downstream(output).await
     }
 }

@@ -91,6 +91,11 @@ impl InfraReader for HeldInfra {
         Ok((*address).clone())
     }
 
+    async fn own_address(&self, run_id: weft_core::RunId, url: &str) -> anyhow::Result<Option<weft_task_wire::infra::OwnAddress>> {
+        // What it answers is kept by `crate::own_addresses`.
+        self.inner.own_address(run_id, url).await
+    }
+
     async fn baked_outputs(
         &self,
         run_id: weft_core::RunId,
@@ -280,6 +285,10 @@ mod tests {
         ) -> anyhow::Result<Option<EndpointAddress>> {
             self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.address.clone())
+        }
+
+        async fn own_address(&self, _run_id: weft_core::RunId, _url: &str) -> anyhow::Result<Option<weft_task_wire::infra::OwnAddress>> {
+            Ok(None)
         }
 
         async fn baked_outputs(

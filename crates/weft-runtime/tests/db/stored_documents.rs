@@ -178,3 +178,33 @@ async fn a_waiting_version_builds_inputs_are_carried(pool: Pool) {
         assert_eq!(serde_json::to_value(&read).unwrap(), *want);
     }
 }
+
+/// A run waiting across the update from before a signal said which
+/// private addresses it may reach goes on reaching the ones it names. A
+/// trigger's row is left as it was: it is registered again.
+#[weft_db_macros::test]
+async fn a_wait_from_before_keeps_the_private_addresses_it_names(pool: Pool) {
+    weft_runtime::schema::apply(&pool).await.unwrap();
+    pool.execute("UPDATE weft_document_version SET version = 2 WHERE table_name = 'signal' AND column_name = 'spec_json'", &[])
+        .await
+        .unwrap();
+    let spec = serde_json::json!({ "kind": "poll_endpoint", "config": { "url": "http://localhost:8188/history/7" } });
+    let project = uuid::Uuid::new_v4();
+    for (token, run) in [("wait", Some(uuid::Uuid::new_v4())), ("trigger", None)] {
+        pool.execute(
+            "INSERT INTO signal (token, tenant_id, project_id, run_id, node_id, is_resume, spec_json, created_at, \
+             spec_json_version, program_json_version) VALUES ($1, 'local', $2, $3, $1, $4, $5, 0, 2, 1)",
+            &[&token, &project, &run, &run.is_some(), &spec.to_string()],
+        )
+        .await
+        .unwrap();
+    }
+    weft_runtime::schema::apply(&pool).await.unwrap();
+    for (token, opened) in [("wait", &["localhost:8188"][..]), ("trigger", &[])] {
+        let (json, version): (String, i32) =
+            pool.one("SELECT spec_json, spec_json_version FROM signal WHERE token = $1", &[&token]).await.unwrap();
+        assert_eq!(version, weft_core::primitive::SignalSpec::STORED.version(), "{token}");
+        let read = weft_core::primitive::SignalSpec::STORED.decode(json.as_str(), version).unwrap();
+        assert_eq!(read.private_hosts, opened, "{token}");
+    }
+}

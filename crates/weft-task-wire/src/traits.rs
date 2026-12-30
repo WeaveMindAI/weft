@@ -55,6 +55,13 @@ pub trait InfraReader: Send + Sync {
         infra: &weft_core::infra::InfraHandle,
     ) -> Result<Option<weft_core::infra::EndpointAddress>>;
 
+    /// Whether `url` is an address weft runs for the run `run_id`: an
+    /// endpoint of infra its program declares, shared or its own
+    /// instance's, or a link weft signed to a stored file. `None` when it
+    /// is none of them. Asked only about an address the run's calls were
+    /// refused (`weft_core::outside::OwnAddresses`).
+    async fn own_address(&self, run_id: weft_core::RunId, url: &str) -> Result<Option<crate::infra::OwnAddress>>;
+
     /// What the copy of the infra node at `place` (spelled) saved for its
     /// baked outputs (`weft_core::infra::bake`), port to value, for the
     /// run `run_id` that runs it: the shared copy (`copy` `None`) or

@@ -71,6 +71,46 @@
         assert!(events.iter().any(|e| matches!(e, RunEvent::NodeSkipped { node_id, .. } if node_id == "sink")), "{events:?}");
     }
 
+    /// Fills `{{host}}` in its template with its input.
+    struct Fill;
+    test_manifest!(Fill, "Fill");
+    #[async_trait]
+    impl Node for Fill {
+        async fn run(&self, ctx: RunContext) -> WeftResult<()> {
+            let (template, host): (String, String) = (ctx.inputs.get("template")?, ctx.inputs.get("host")?);
+            ctx.pulse_downstream(NodeOutput::new().set("out", json!(template.replace("{{host}}", &host)))).await
+        }
+    }
+
+    /// Answers the one program it holds.
+    struct OneProgram(ProjectDefinition);
+    #[async_trait]
+    impl crate::context::ProjectClient for OneProgram {
+        async fn fetch_definition(&self, _: uuid::Uuid, _: &str) -> anyhow::Result<Option<ProjectDefinition>> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    /// An address the program builds from a template lists no host: the
+    /// worker loads the program its build wrote, and the run fills it.
+    #[tokio::test]
+    async fn a_program_with_an_address_template_loads_and_runs() {
+        let mut fill = super::engine_test_rig::node_json("fill", "Fill", &[("template", "String"), ("host", "String")], &[("out", "String")]);
+        fill["portLiterals"] = json!({ "template": "http://{{host}}:8000/api", "host": "nas" });
+        let mut program: ProjectDefinition =
+            serde_json::from_value(json!({ "id": uuid::Uuid::new_v4(), "nodes": [fill], "edges": [], "groups": [] })).unwrap();
+        program.open_written_hosts();
+        let clients = crate::context::EngineClients {
+            project: Arc::new(OneProgram(program.clone())),
+            ..super::engine_test_rig::clients(Arc::new(super::engine_test_rig::MemJournal::default()))
+        };
+        let plans = crate::plan::Plans::new(program.id, "t1".into(), Box::leak(Box::default()));
+        let loaded = plans.project(&clients, "v1").await.unwrap_or_else(|_| panic!("the worker loads it"));
+        let (outcome, events) = drive((*loaded).clone(), catalog(vec![("Fill", Box::new(Fill))]), &["fill"]).await;
+        assert!(matches!(outcome, RunOutcome::Completed), "{outcome:?}");
+        assert!(events.iter().any(|e| format!("{e:?}").contains("http://nas:8000/api")), "{events:?}");
+    }
+
     /// Emits `first` (a String, as declared), then a NUMBER on `out`,
     /// which is declared String: the second call fails, and the node
     /// returns that error.

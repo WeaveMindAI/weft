@@ -331,8 +331,10 @@ pub struct TestRequest {
 /// What a live test needs besides the node and the test.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LiveRequest {
-    /// The connection (grant) id resolving the test's declared service.
-    pub connection: String,
+    /// The connection (grant) id for each service the test declares, by
+    /// service.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub connections: std::collections::BTreeMap<String, String>,
     /// The run the test is: this process bears it, and its cost
     /// attributes to it.
     pub run_id: uuid::Uuid,
@@ -386,7 +388,16 @@ async fn run_one(
         )),
         (TestTier::Live, Some(live)) => {
             let env = live_env.ok_or_else(|| "a live test runs only in the install's test server".to_string())?;
-            let service = declared.service.expect("NodeTest::live always carries its service");
+            // Held to the test's own declaration: a service it names
+            // with no connection handed would fail later, mid-test, as
+            // a missing grant.
+            let mut accesses = Vec::new();
+            for service in &declared.services {
+                let connection = live.connections.get(*service).ok_or_else(|| {
+                    format!("test '{test}' on node '{node}' declares the service '{service}', and the request hands no connection for it")
+                })?;
+                accesses.push(weft_core::access::Access::new(connection, *service, None));
+            }
             let token = weft_broker_client::TokenSource::worker(env.identity.clone(), live.replica.clone());
             let clients = crate::EngineClients::from_broker(
                 &env.broker_url,
@@ -407,7 +418,8 @@ async fn run_one(
                 env.run_cap,
             )
             .await?;
-            let rig = runner.rig(&live.connection, service, live.fixtures);
+            open_fixture_hosts(&live.fixtures);
+            let rig = runner.rig(accesses, live.fixtures);
             let result = declared.run_live(rig).await;
             // Release leased connections + wait out in-flight cost records
             // BEFORE reporting: money first.
@@ -430,6 +442,16 @@ async fn run_one(
     }
 }
 
+/// Open the private hosts the fixtures of a live test name, each as the
+/// whole of its text (a URL, or a host and a port): the person running
+/// the test wrote them, as a program's author writes a literal in its
+/// source.
+fn open_fixture_hosts(fixtures: &std::collections::BTreeMap<String, String>) {
+    for host in fixtures.values().filter_map(|value| weft_core::hosts::HostEntry::written_private(value)) {
+        weft_core::outside::process().allow(&host.to_string()).expect("a host read off an address is one a list takes");
+    }
+}
+
 /// Serve one test per `POST /_weft/test`, and the package's listing at
 /// `GET /_weft/tests`, until the platform stops the process. A test's
 /// answer is the report as JSON (200), or the reason the request could
@@ -444,6 +466,9 @@ async fn serve(
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
+    // A node under test is held to what a program is held to, before the
+    // first test runs.
+    weft_core::outside::process().guard_node_tests();
     #[derive(Clone)]
     struct Served {
         catalog: &'static dyn NodeCatalog,
@@ -476,4 +501,26 @@ async fn serve(
     let listener = crate::listen::bind(port).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A live test's node is refused what a program is refused: only a
+    /// whole address in a fixture (a URL, or a host and a port) opens its
+    /// host, on its port, and the refusal names the rig's own way to open
+    /// another.
+    #[test]
+    fn a_live_tests_node_reaches_the_private_hosts_its_fixtures_name() {
+        let process = weft_core::outside::process();
+        process.guard_node_tests();
+        let fixtures = [("WEFT_NODE_TEST_URL", "http://localhost:8123/x"), ("WEFT_NODE_TEST_SERVER", "localhost:9999"), ("WEFT_NODE_TEST_NAME", "localhost")];
+        open_fixture_hosts(&fixtures.map(|(name, value)| (name.to_string(), value.to_string())).into());
+        let check = |url: &str| process.check_url(&url.parse().unwrap());
+        assert!(check("http://localhost:8123/").is_ok());
+        assert!(check("http://localhost:9999/").is_ok());
+        let refused = check("http://localhost:7777/").unwrap_err().to_string();
+        assert!(refused.contains("rig.allow_private_host(\"localhost:7777\")"), "a host with no port opens nothing: {refused}");
+    }
 }

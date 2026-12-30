@@ -186,10 +186,11 @@ pub struct RunNodeTestPayload {
     pub node: String,
     /// Declared test name.
     pub test: String,
-    /// Live tier: the connection (grant) id resolving the test's
-    /// declared service. Absent for basic/fake runs.
+    /// Present for a live test: the connection (grant) id for each
+    /// service it declares, by service (empty for a test that declares
+    /// none). Absent for basic/fake runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_connection: Option<String>,
+    pub live_connections: Option<std::collections::BTreeMap<String, String>>,
     /// Live-test fixture variables (`WEFT_NODE_TEST_*` only; a test reads
     /// them through `LiveRig::fixture`). Values a test cannot
     /// self-provision, like a chat id the tester's bot may message.

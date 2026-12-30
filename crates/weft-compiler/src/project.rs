@@ -29,6 +29,9 @@ pub struct ProjectManifest {
     /// own inputs set them.
     #[serde(default, skip_serializing_if = "TriggersSection::is_empty")]
     pub triggers: TriggersSection,
+    /// `[network]`: the private addresses the program's nodes may call.
+    #[serde(default, skip_serializing_if = "NetworkSection::is_empty")]
+    pub network: NetworkSection,
     /// The one-target spelling `[targets]` replaced. Read only to refuse
     /// it by name at load: ignored, a `url` in it would silently send
     /// every command to the local install instead.
@@ -74,6 +77,27 @@ pub struct TriggersSection {
     pub calls_at_once: Option<u32>,
 }
 
+/// `[network]` in weft.toml.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSection {
+    /// The private hosts a node of the program may call over HTTP: this
+    /// machine, the network around it. Each is a host, or a host and a
+    /// port to open that port only: `["localhost:11434", "nas.local"]`.
+    /// An address handed to the program that names any other is refused
+    /// (`weft_core::outside`). A private address the program writes itself
+    /// (`ProjectDefinition::open_written_hosts`), its own infra and the
+    /// address a connection was given need no entry.
+    #[serde(default)]
+    pub private_hosts: Vec<String>,
+}
+
+impl NetworkSection {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 impl RunsSection {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
@@ -97,6 +121,7 @@ impl ProjectManifest {
                 per_minute: self.triggers.calls_per_minute,
                 at_once: self.triggers.calls_at_once,
             },
+            private_hosts: self.network.private_hosts.clone(),
         }
     }
 }
@@ -238,6 +263,13 @@ impl Project {
             normalize_install_url(&target.url).map_err(|e| {
                 BuildError::Project(format!("{}: target '{name}': {e}", manifest_path.display()))
             })?;
+        }
+        // A host weft cannot read is refused here, naming it, and not on
+        // the worker that would have opened it.
+        #[cfg(feature = "build")]
+        for host in &manifest.network.private_hosts {
+            weft_core::outside::HostEntry::parse(host)
+                .map_err(|e| BuildError::Project(format!("{}: [network] private_hosts: {e}", manifest_path.display())))?;
         }
         if let Some(distro) = &manifest.build.worker.distro {
             weft_core::needs::check_distro_key(distro)
@@ -498,6 +530,7 @@ pub fn scaffold_files(name: &str, id: Uuid) -> BuildResult<Vec<(String, Vec<u8>)
         build: BuildSection::default(),
         runs: RunsSection::default(),
         triggers: TriggersSection::default(),
+        network: NetworkSection::default(),
         dispatcher: None,
     };
     let toml = toml::to_string_pretty(&manifest)
@@ -580,6 +613,15 @@ mod find_tests {
         let (_d, p) = project_with("[targets.prod]\nurl = \"weft.example.com\"\n");
         let error = p.unwrap_err().to_string();
         assert!(error.contains("target 'prod'"), "{error}");
+    }
+
+    #[test]
+    fn the_private_hosts_a_project_lists_are_carried_and_a_bad_one_is_refused_at_load() {
+        let (_d, p) = project_with("[network]\nprivate_hosts = [\"localhost:11434\", \"nas.local\"]\n");
+        assert_eq!(p.unwrap().manifest.defaults().private_hosts, vec!["localhost:11434", "nas.local"]);
+        let (_d, p) = project_with("[network]\nprivate_hosts = [\"http://localhost:11434/v1\"]\n");
+        let error = p.unwrap_err().to_string();
+        assert!(error.contains("[network] private_hosts") && error.contains("http://localhost:11434/v1"), "{error}");
     }
 
     #[test]

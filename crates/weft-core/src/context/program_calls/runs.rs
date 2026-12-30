@@ -4,8 +4,8 @@
 
 use crate::program::runs::{EventsRequest, LogsRequest, OutputsRequest, PageMark, RunCall, RunList, RunStopped, WakeRequest};
 use crate::program::{
-    CleanOutcome, CostFilter, CostRecord, DeletedRun, NodeState, PaidBy, RunDetail, RunEvents, RunFilter, RunLogs, RunPage, RunsCounted,
-    StillGoing, MAX_RUNS_PAGE,
+    CleanOutcome, CostFilter, CostPage, DeletedRun, NodeState, PaidBy, RunDetail, RunEvents, RunFilter, RunLogs, RunPage, RunsCounted,
+    StillGoing, MAX_COSTS_PAGE, MAX_RUNS_PAGE,
 };
 use crate::run_spec::Expected;
 use crate::RunId;
@@ -18,10 +18,10 @@ use super::{instance_id, ProjectCalls};
 
 impl<'a> ProjectCalls<'a> {
     /// What the project's calls cost, narrowed by the filters chained on
-    /// it, read with `.list()`. Weft reports the price it measured; what
-    /// anybody is billed is the program's to decide.
+    /// it, read a page at a time with `.list(limit)`. Weft reports the
+    /// price it measured; what anybody is billed is the program's to decide.
     pub fn costs(self) -> CostQuery<'a> {
-        CostQuery { at: self, instance: None, filter: CostFilter::default() }
+        CostQuery { at: self, instance: None, filter: CostFilter::default(), after: None }
     }
 
     /// The project's runs, narrowed by the filters chained on it: listed
@@ -36,6 +36,7 @@ pub struct CostQuery<'a> {
     at: ProjectCalls<'a>,
     instance: Option<String>,
     filter: CostFilter,
+    after: Option<crate::program::CostMark>,
 }
 
 impl CostQuery<'_> {
@@ -76,9 +77,27 @@ impl CostQuery<'_> {
         self
     }
 
-    pub async fn list(mut self) -> WeftResult<Vec<CostRecord>> {
+    /// The page after the one that answered `mark` as its
+    /// [`CostPage::next`].
+    pub fn after(mut self, mark: crate::program::CostMark) -> Self {
+        self.after = Some(mark);
+        self
+    }
+
+    /// The first `limit` of them (1 to [`MAX_COSTS_PAGE`]), oldest run
+    /// first. The first page also says how many match in all and what
+    /// they all add up to ([`CostPage::totals`]). While records are left,
+    /// the page says where the next one starts (`next`).
+    pub async fn list(mut self, limit: u32) -> WeftResult<CostPage> {
+        if !(1..=MAX_COSTS_PAGE).contains(&limit) {
+            return Err(WeftError::Input(format!(
+                "costs list: a limit of {limit} is out of range; give 1 to {MAX_COSTS_PAGE}, and read further \
+                 records with `.after(page.next)` (the first page's totals already cover every record)"
+            )));
+        }
         self.filter.instance = instance_id(&self.instance)?;
-        self.at.call(ProgramCall::Runs(RunCall::Costs { filter: self.filter }), StopSelf::Keep).await
+        let call = RunCall::Costs { filter: self.filter, limit, after: self.after };
+        self.at.call(ProgramCall::Runs(call), StopSelf::Keep).await
     }
 }
 

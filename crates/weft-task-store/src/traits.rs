@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::db::{Client as _, JsonText, Pool};
+use crate::db::{Client, JsonText, Pool};
 use crate::pg_signal::PgSignalWatch;
 use weft_task_wire::tasks::{DedupOutcome, NewTask, TaskOutcome};
 use weft_task_wire::TaskStoreClient;
@@ -83,6 +83,19 @@ pub struct StoredEndpoint {
     pub public_path: Option<String>,
 }
 
+/// One address of a copy of an infra node
+/// ([`PostgresInfraReader::addresses`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyAddress {
+    pub node_id: String,
+    /// Whether the copy is an instance's, else the shared one.
+    pub of_an_instance: bool,
+    /// Whether the copy answers there now
+    /// ([`InfraNodeStatus::answers`](weft_core::infra::InfraNodeStatus::answers)).
+    pub answers: bool,
+    pub url: String,
+}
+
 /// Where an endpoint answers now ([`PostgresInfraReader::reach`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reached {
@@ -127,6 +140,48 @@ impl PostgresInfraReader {
             Some((status, row)) if status.answers() => stored_endpoint(&row, endpoint_name),
             _ => Ok(None),
         }
+    }
+
+    /// Every address the copies a run of `instance` may reach answer at
+    /// now: the shared ones, and that instance's own. An endpoint inside
+    /// another node's is at that one's address, so it adds none.
+    pub async fn addresses(&self, project_id: Uuid, instance: Option<&weft_core::instance::InstanceId>) -> Result<Vec<CopyAddress>> {
+        let mut addresses = Self::addresses_in(&self.pool, project_id, instance).await?;
+        addresses.retain(|copy| copy.answers);
+        Ok(addresses)
+    }
+
+    /// [`Self::addresses`] on the caller's own client (a transaction),
+    /// with where a copy that does not answer now last answered too
+    /// ([`CopyAddress::answers`]): one stopped, going down, or being
+    /// started again. A copy that never came up has none.
+    pub async fn addresses_in(
+        db: &impl Client,
+        project_id: Uuid,
+        instance: Option<&weft_core::instance::InstanceId>,
+    ) -> Result<Vec<CopyAddress>> {
+        let rows: Vec<crate::db::Row> = db
+            .all(
+                "SELECT node_id, instance_id, status, endpoints_json FROM infra_node \
+                 WHERE project_id = $1 AND (instance_id IS NULL OR instance_id = $2)",
+                &[&project_id, &instance.map(|i| i.as_str())],
+            )
+            .await?;
+        let mut addresses = Vec::new();
+        for row in rows {
+            let status: String = row.try_get("status")?;
+            let answers = weft_core::infra::InfraNodeStatus::parse(&status).is_some_and(|status| status.answers());
+            let node_id: String = row.try_get("node_id")?;
+            let of_an_instance = row.try_get::<_, Option<String>>("instance_id")?.is_some();
+            let endpoints = row
+                .try_get::<_, JsonText<std::collections::BTreeMap<String, weft_core::infra::EndpointRecord>>>("endpoints_json")?
+                .0;
+            addresses.extend(endpoints.into_values().filter_map(|record| match record {
+                weft_core::infra::EndpointRecord::Url(url) => Some(CopyAddress { node_id: node_id.clone(), of_an_instance, answers, url }),
+                weft_core::infra::EndpointRecord::Within(_) => None,
+            }));
+        }
+        Ok(addresses)
     }
 
     /// The status of the copy (`instance`) of the infra node `node_id`

@@ -4687,7 +4687,9 @@ name = "weft-catalog"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "minillmlib",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -4695,6 +4697,7 @@ dependencies = [
  "toml",
  "tracing",
  "weft-core",
+ "weft-jwt",
  "weft-workspace-hack",
 ]
 
@@ -4776,6 +4779,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper-util",
  "indexmap",
  "inventory",
  "lru 0.19.2",
@@ -4795,6 +4799,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "tower",
  "tracing",
  "url",
  "uuid",

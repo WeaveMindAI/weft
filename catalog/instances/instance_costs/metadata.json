@@ -1,7 +1,7 @@
 {
   "type": "InstanceCosts",
   "label": "Instance costs",
-  "description": "Read what one instance's runs cost, per priced call with whose credential paid, plus the total and how many calls had no measurable price; narrow by run, service, node, payer, or start time. Weft only reports; billing is up to the program.",
+  "description": "Read what one instance's runs cost: the priced calls with whose credential paid (page by page when there are many), and, on the first page, the total of every matching call and how many had no measurable price; narrow by run, service, node, payer, or start time. Weft only reports; billing is up to the program.",
   "tags": [
     "instances",
     "costs",
@@ -50,23 +50,49 @@
         "min": 0,
         "step": 1
       }
+    },
+    {
+      "name": "limit",
+      "type": "Number",
+      "description": "How many records `records` holds at most, 1 to 200. It does not change `totalUsd`, `unpricedCalls` and `count`, which cover every matching call. Left unset, `records` holds every matching call, and the node fails when there are more than 200 of them and `records` is wired: set `limit` and read page by page with `after`.",
+      "widget": {
+        "kind": "number",
+        "min": 1,
+        "max": 200,
+        "step": 1
+      }
+    },
+    {
+      "name": "after",
+      "type": "{ startedAt: Number, run: String, seq: Number, idx: Number } | Null",
+      "description": "The page after this mark: wire the `next` of the page before. Unset or null reads the first page, so stop once a page's `next` is null."
     }
   ],
   "outputs": [
     {
       "name": "records",
       "type": "List[{ run: String, instance?: String, node: String, service: String, model?: String, amountUsd: Number | Null, paidBy: String, atUnix: Number }]",
-      "description": "One entry per priced call: `{ run, instance, node, service, model?, amountUsd, paidBy, atUnix }`. `amountUsd` is null when the service's price could not be measured."
+      "description": "One entry per priced call, oldest run first, at most `limit` of them: `{ run, instance, node, service, model?, amountUsd, paidBy, atUnix }`. `amountUsd` is null when the service's price could not be measured."
     },
     {
       "name": "totalUsd",
       "type": "Number",
-      "description": "Sum of every non-null `amountUsd`. Short of the real cost when `unpricedCalls` is above 0."
+      "description": "Sum of every measured `amountUsd` among ALL matching calls, not only the ones in `records`. Short of the real cost when `unpricedCalls` is above 0. Only on the first page: closed when `after` names one."
     },
     {
       "name": "unpricedCalls",
       "type": "Number",
-      "description": "How many of `records` have a null `amountUsd`, so are missing from `totalUsd`. 0 means the total is complete."
+      "description": "How many of all matching calls have a null `amountUsd`, so are missing from `totalUsd`. 0 means the total is complete. Only on the first page: closed when `after` names one."
+    },
+    {
+      "name": "count",
+      "type": "Number",
+      "description": "How many calls match in all. Above the length of `records` when there are more than `limit`. Only on the first page: closed when `after` names one."
+    },
+    {
+      "name": "next",
+      "type": "{ startedAt: Number, run: String, seq: Number, idx: Number } | Null",
+      "description": "Where the page after this one starts, to wire into `after`. Null when `records` reached the last matching call. A call booked by a run the pages are already past is in none of them."
     }
   ],
   "validate": [

@@ -5,9 +5,13 @@
 //! and fetched again when the outside refuses it ([`refused`]), before it
 //! stops being good, or when a connection changed.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use weft_broker_client::protocol::{ListenerResolveRequest, ListenerResolvedSource};
-use weft_core::access::client::{authed_client, plain_client, resolve_steps};
+use weft_core::access::client::{client_on, connection_client_with, dialed_hosts, dialed_url_hosts, resolve_steps, TypedBy};
+use weft_core::outside::PrivateHosts;
 use weft_core::primitive::AccessRef;
 use weft_core::reqwest_middleware;
 
@@ -18,6 +22,58 @@ use crate::kinds::SpawnCtx;
 pub struct Resolved {
     pub source: ListenerResolvedSource,
     pub fresh: bool,
+}
+
+impl Resolved {
+    /// Who typed the addresses the connection stores.
+    fn typed_by(&self) -> TypedBy {
+        TypedBy::of_connection(&self.source.owner, self.source.published_by.as_deref())
+    }
+
+    /// What the signal's frames, addresses and mint call interpolate.
+    pub fn stored(&self) -> Stored {
+        let mut values = self.source.values.clone();
+        values.extend(self.source.recipe_values.clone());
+        Stored { values, typed_by: self.typed_by(), fresh: self.fresh }
+    }
+}
+
+/// The values a signal's connection stores, who typed them, and whether
+/// they were fetched just now.
+#[derive(Clone)]
+pub struct Stored {
+    pub values: BTreeMap<String, String>,
+    pub typed_by: TypedBy,
+    pub fresh: bool,
+}
+
+impl Stored {
+    /// The list a pipe to `address` (`host:port`) is dialed through: the
+    /// signal's, and that address when whoever runs the program typed it
+    /// in the connection.
+    pub fn pipe_hosts(&self, on: &Arc<PrivateHosts>, address: &str) -> Arc<PrivateHosts> {
+        match address.rsplit_once(':').and_then(|(host, port)| Some((host, port.parse().ok()?))) {
+            Some((host, port)) => dialed_hosts(on, &self.values, self.typed_by, host, port),
+            // The dial says what is wrong with it.
+            None => on.clone(),
+        }
+    }
+
+    /// The list a socket at `url` (`ws(s)://`) is dialed through: the
+    /// signal's, and that host and port when whoever runs the program
+    /// typed both in the connection.
+    pub fn socket_hosts(&self, on: &Arc<PrivateHosts>, url: &str) -> Arc<PrivateHosts> {
+        dialed_url_hosts(on, &self.values, self.typed_by, url)
+    }
+}
+
+/// What the signal's connection stores; nothing for a signal that has
+/// none.
+pub async fn stored(access: &Option<AccessRef>, ctx: &SpawnCtx) -> Result<Stored> {
+    match access {
+        Some(access) => Ok(resolve(access, ctx).await?.stored()),
+        None => Ok(Stored { values: BTreeMap::new(), typed_by: TypedBy::AVisitor, fresh: false }),
+    }
 }
 
 /// What the broker is asked for: the signal's tenant and instance (both
@@ -55,16 +111,20 @@ pub fn refused(ctx: &SpawnCtx) {
 
 /// The client one outbound use of this signal makes its calls with:
 /// signed in through the signal's connection when one is set, plain
-/// otherwise, and whether its credentials were fetched just now.
+/// otherwise, and whether its credentials were fetched just now. Its
+/// addresses are checked against the signal's program's private hosts
+/// (`SpawnCtx::hosts`); an address typed in the connection opens for
+/// this client alone, and only when whoever runs the program typed it
+/// or its own infra published it.
 pub async fn client_for(
     access: &Option<AccessRef>,
     ctx: &SpawnCtx,
 ) -> Result<(reqwest_middleware::ClientWithMiddleware, bool)> {
-    let Some(access) = access else { return Ok((plain_client(), false)) };
+    let Some(access) = access else { return Ok((client_on(&ctx.hosts, Vec::new()), false)) };
     let resolved = resolve(access, ctx).await?;
     let steps = resolve_steps(&resolved.source.auth, &resolved.source.values)
         .map_err(|e| anyhow::anyhow!("applying the connection's sign-in: {e}"))?;
-    Ok((authed_client(steps), resolved.fresh))
+    Ok((connection_client_with(&ctx.hosts, Vec::new(), steps, resolved.typed_by()), resolved.fresh))
 }
 
 /// Whether the broker's answer about a signal's connection is one that

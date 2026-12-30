@@ -16,7 +16,6 @@ use std::time::Instant;
 
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, Duration, MissedTickBehavior};
 use tracing::{info, warn};
@@ -53,6 +52,10 @@ pub struct PlanReply {
 pub struct StreamPlan {
     /// `host:port` to dial.
     pub address: String,
+    /// The private addresses the dial may reach: the signal's
+    /// (`crate::kinds::SpawnCtx::hosts`), and the one its connection's
+    /// owner typed (`crate::listener_access::Stored::pipe_hosts`).
+    pub hosts: std::sync::Arc<weft_core::outside::PrivateHosts>,
     pub tls: bool,
     pub framing: Framing,
     pub script: Vec<PlanStep>,
@@ -258,10 +261,10 @@ pub fn unit_payload(unit: &[u8]) -> serde_json::Value {
 /// shared pipe helper (system trust roots, ring provider).
 async fn dial(plan: &StreamPlan) -> anyhow::Result<Box<dyn Pipe>> {
     if !plan.tls {
-        return Ok(Box::new(TcpStream::connect(&plan.address).await?));
+        return Ok(Box::new(weft_core::net::tcp_connect_on(&plan.hosts, &plan.address).await.map_err(|e| anyhow::anyhow!(e))?));
     }
     Ok(Box::new(
-        weft_core::net::tls_connect(&plan.address)
+        weft_core::net::tls_connect_on(&plan.hosts, &plan.address)
             .await
             .map_err(|e| anyhow::anyhow!(e))?,
     ))

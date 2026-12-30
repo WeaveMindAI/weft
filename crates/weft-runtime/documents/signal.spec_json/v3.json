@@ -1,0 +1,35 @@
+[
+  {
+    "kind": "route",
+    "config": { "path": "hook", "method": "POST" },
+    "match": [{ "field": "text", "op": "contains", "value": "hello" }],
+    "keeping": "durable"
+  },
+  {
+    "kind": "provider_events",
+    "config": { "service": "slack", "topic": "messages" },
+    "access": { "id": "7e2b9a41-0c3d-4e5f-8a6b-1c2d3e4f5a6b", "service": "slack" }
+  },
+  {
+    "kind": "route",
+    "config": { "path": "secure", "method": "POST", "auth": { "kind": "connection", "access_id": "3b8e1f2a-6c4d-4e5f-9a0b-1c2d3e4f5a6b", "service": "api_key_auth", "verify": { "kind": "api_keys" } } }
+  },
+  {
+    "kind": "socket",
+    "config": { "path": "own", "auth": { "kind": "check_not_kept", "access_id": "4c9f2a3b-7d5e-4f60-8b1c-2d3e4f5a6b7c", "service": "jwt_auth" } }
+  },
+  {
+    "kind": "poll_endpoint",
+    "config": { "url": "http://localhost:8188/history/7", "interval_secs": 5, "headers": { "Referer": "https://queue.example" } },
+    "onCancel": { "method": "post", "url": "http://192.168.1.20:9000/jobs/7/cancel" },
+    "privateHosts": ["192.168.1.20:9000", "localhost:8188"]
+  },
+  {
+    "kind": "poll_endpoint",
+    "config": { "url": "http://169.254.169.254/latest" }
+  },
+  {
+    "kind": "poll_endpoint",
+    "config": { "url": "http://{host}/mint", "headers": { "Referer": "http://{{host}}:8000/x" } }
+  }
+]

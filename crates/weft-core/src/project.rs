@@ -303,10 +303,60 @@ pub struct ProjectDefinition {
     pub metadata_wires: Vec<Edge>,
 }
 
+/// The part of a program a value is written on
+/// ([`ProjectDefinition::written_strings`]).
+#[derive(Debug, Clone, Copy)]
+pub enum WrittenOn<'a> {
+    Node(&'a NodeDefinition),
+    Group(&'a GroupDefinition),
+}
+
 impl ProjectDefinition {
     /// A program as weft keeps it (`project_definition.project_json`, a
     /// project's current one in `project.project_json`).
     pub const STORED: crate::stored::Kind<ProjectDefinition> = crate::stored::Kind::new("program", PROJECT_DEFINITION_UPGRADES);
+
+    /// Every string the program's text gives a node or a group, with the
+    /// part it is written on and its field: what a person wrote in the
+    /// source, at any depth of a list or an object.
+    pub fn written_strings(&self) -> impl Iterator<Item = (WrittenOn<'_>, &str, &str)> {
+        fn inside(value: &serde_json::Value) -> Vec<&str> {
+            match value {
+                serde_json::Value::String(text) => vec![text],
+                serde_json::Value::Array(items) => items.iter().flat_map(inside).collect(),
+                serde_json::Value::Object(fields) => fields.values().flat_map(inside).collect(),
+                _ => Vec::new(),
+            }
+        }
+        let on_nodes = self.nodes.iter().flat_map(|node| {
+            let config = node.config.as_object().into_iter().flatten();
+            config.chain(&node.port_literals).map(move |(key, value)| (WrittenOn::Node(node), key, value))
+        });
+        let on_groups = self.groups.iter().flat_map(|group| {
+            group.port_literals.iter().map(move |(key, value)| (WrittenOn::Group(group), key, value))
+        });
+        on_nodes.chain(on_groups).flat_map(|(on, key, value)| inside(value).into_iter().map(move |text| (on, key.as_str(), text)))
+    }
+
+    /// Open the private hosts the program's own text names, for the whole
+    /// program: a literal that is a whole address of one
+    /// (`http://localhost:11434/v1`, `localhost:11434`) counts as its host
+    /// and port listed under `[network] private_hosts`
+    /// ([`crate::hosts::HostEntry::written_private`]). Read once, when the
+    /// program is compiled for a build.
+    pub fn open_written_hosts(&mut self) {
+        let written: std::collections::BTreeSet<String> = self
+            .written_strings()
+            .filter_map(|(_, _, text)| crate::hosts::HostEntry::written_private(text))
+            .map(|entry| entry.to_string())
+            .collect();
+        let listed = &mut self.defaults.private_hosts;
+        for host in written {
+            if !listed.contains(&host) {
+                listed.push(host);
+            }
+        }
+    }
 
     /// Whether a broken part may hide nodes ([`Broken::hides`]), so a
     /// trigger or an infra copy this program does not declare is not
@@ -484,19 +534,27 @@ pub enum GivenOrigin {
 }
 
 /// What a project says once, in `weft.toml`, for all its runs and
-/// triggers: how long an ended run is kept (`[runs] keep_for`), and the
+/// triggers: how long an ended run is kept (`[runs] keep_for`), the
 /// limits a trigger has when its own inputs leave them unset
 /// (`[triggers] calls_per_minute_per_caller`, `calls_per_minute`,
-/// `calls_at_once`). Carried in the program's definition, so the runs and
-/// the triggers of a version read the defaults that version was built
-/// with.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// `calls_at_once`), and the private hosts its nodes may call
+/// (`[network] private_hosts`). Carried in the program's definition, so
+/// the runs and the triggers of a version read the defaults that version
+/// was built with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_for: Option<crate::run_settings::KeepFor>,
     #[serde(default, skip_serializing_if = "crate::signal::EntryLimits::is_default")]
     pub triggers: crate::signal::EntryLimits,
+    /// The private hosts the program's nodes may call, each a host or a
+    /// host and a port (`localhost:11434`), as `crate::outside` reads
+    /// them: the ones `weft.toml` lists, and the ones the program writes
+    /// itself ([`ProjectDefinition::open_written_hosts`]). Empty, every
+    /// private address is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_hosts: Vec<String>,
 }
 
 impl ProjectDefaults {

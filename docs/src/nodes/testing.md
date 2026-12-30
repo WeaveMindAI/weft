@@ -1,8 +1,9 @@
 # Testing a node
 
 Tests live beside the node, in a `tests.rs` in its own folder. An access node
-has none: the `access_node!` macro is its whole body, so there is nothing of
-yours to test.
+has no `tests.rs`: the `access_node!` macro is its whole body. What it does
+have to prove is its recipe, and a `verify` block is proven with
+[example requests](#testing-a-verify-block) written beside it.
 
 `tests.rs`:
 
@@ -80,10 +81,15 @@ attaches, a signal nobody answers.
 | Run its trigger setup, or its infra | `rig.run_setup_trigger(...)`, `rig.run_provision_infra(...)` |
 | Run its body the way weft does right after an apply (`ctx.is_setup()` true) | `rig.run_infra_setup(&node, json!({...}))` |
 | Canned HTTP | `rig.respond(method, path, body)`, `rig.respond_status(...)`, `rig.respond_raw(...)`, `rig.respond_with_headers(...)` for an answer that lives partly in a header (a created id, an ETag) |
+| An answer for one host only, or for one body | `rig.respond_to(Route::new(method, "https://host/path").when_body(json!({...})), Answer::json(...))` ([routes and answers](#routes-and-answers)) |
+| An answer that changes call after call (a job polled until done, a 429 and then a 200) | `rig.respond_in_order(Route::new(method, path), [Answer::status(429, ...), Answer::json(...)])` |
+| A redirect | `Answer::redirect(302, "https://other.host/path")`, which the rig follows as the real client does |
 | A server it cannot reach at all | `rig.fail_connection(method, path)`: the call errors with no status and no body |
+| A private address the program allows | `rig.allow_private_host("localhost:11434")`, standing for the project's [`private_hosts`](ctx.md#addresses-weft-refuses) |
 | Check what it sent | `rig.requests()`, `rig.assert_sent(method, path)` |
 | What it saved, and a resume | `rig.saved_state(&node)` is the state its body last saved. Run the node a second time on the same rig and it picks the firing up the way a resumed run does: the body gets that state back, a wait it already made hands back its answer, and a stream input skips what it took. So a publish that must happen once is something you can prove: two runs, one request. Each node keeps its own, so two nodes on one rig never pick up each other's |
 | A connection | `rig.access("slack")`, `rig.connection_value(...)`, `rig.connection_permissions(...)` |
+| A connection a visitor made | `rig.visitor_connection("postgres")`: a private address typed in it is refused, where one in the author's own connection is reached |
 | A trigger's event | `rig.wake(payload)`, `rig.signal(payload)` |
 | A live caller | `rig.attach_caller(conn)` |
 | A bus going in | `rig.seed_bus(opts)`, giving you a writer and a marker |
@@ -94,6 +100,67 @@ attaches, a signal nobody answers.
 | A port's type, for a node that takes added ports | `rig.output_type(port, ty)`, `rig.input_type(port, ty)` |
 | An output something downstream reads | `rig.wire_output(port)`. Nothing is wired unless you say so. `rig.wire_output("_error")` makes a failure come out on `_error`, as it would in a run, and `outcome.output("_error")` reads it |
 | A server that is there and will not talk, for a node that opens its own socket | `rig.hang_up_server()`, a local port that hangs up on every connection. It is for raw socket clients (a database driver, a mail client): web calls in a fake test never reach the network, so for those use `rig.fail_connection`. If you want a refused connection, use this rather than a closed port: on some machines a closed port hangs until a timeout |
+
+Three things the rig does without being asked, so a test sees what a run
+would:
+
+- **It checks the node's own rules first.** The `validate` rules in the
+  node's `metadata.json` run on the inputs you hand `rig.run`, before the
+  body, and a rule that fires fails the run with its own message. A rule
+  about a value, or about which outputs are wired (`rig.wire_output`), is
+  decided; one that asks about the program around the node (another wire,
+  the install) cannot be, and says nothing.
+- **It sends a connection's requests through the service's recipe.** The
+  `auth` steps of the service (its headers, its query parameters, its
+  `path_prefix`, its `base_url`, its signing) are applied before the canned
+  routes are looked at, so `rig.requests()` shows the header the provider
+  would get and the address it would get it at. A value the steps need that
+  you did not set with `rig.connection_value` stands in as `fake-<name>`
+  (`https://fake-<name>.test` when it is a whole base address): a Telegram
+  route is declared as `/botfake-token/sendMessage`. A rig built with
+  `FakeRig::new()` knows no recipe and sends requests as the node wrote
+  them.
+- **It refuses a private address**, as a run does
+  ([addresses weft refuses](ctx.md#addresses-weft-refuses)), on the first
+  request and on every redirect. `rig.allow_private_host(..)` opens one, and
+  an address you declared an endpoint at, or set as a connection's base
+  address, needs nothing.
+
+A file that lives at a URL reads from the canned routes too, so declare a
+route for its address and `ctx.storage()` reads it, a byte range included.
+
+### Routes and answers
+
+`rig.respond` and its siblings answer one method and path on any host, the
+same way every time. For more, declare a `Route` and an `Answer`:
+
+```rust
+use weft::{Answer, Route};
+
+// One host only. A route with a full address wins over one with a path.
+rig.respond_to(Route::new("GET", "https://eu.api.example.com/v1/me"), Answer::json(json!({"region": "eu"})));
+
+// One body only: the request's JSON holds these fields (others may sit beside them).
+rig.respond_to(
+    Route::new("POST", "/v1/chat").when_body(json!({"model": "small"})),
+    Answer::json(json!({"text": "hi"})),
+);
+
+// One answer per call. A call after the last one fails, naming the route.
+rig.respond_in_order(
+    Route::new("GET", "/v1/jobs/7"),
+    [Answer::json(json!({"state": "running"})), Answer::json(json!({"state": "done"}))],
+);
+```
+
+`when_body_text("...")` matches a body that is not JSON by a piece of its
+text. Several routes on one address may each carry a condition, and one
+without a condition answers whatever the others did not. An `Answer` is
+`json(body)`, `status(code, body)`, `raw(code, content_type, bytes)`,
+`redirect(code, location)` or `connection_failure()`, and `.header(name,
+value)` adds a response header. An endpoint's answers
+(`rig.answer_endpoint`) work the same way as `respond_in_order`: one per
+call, and a call with none left fails.
 
 The outcome gives you `.ok()` for the happy path, `.failure()` for the error
 string, `.paused()` for a run that paused in the body, `.output(port)` for one port, `.infra_spec()` for an infra run, and
@@ -161,6 +228,9 @@ Setting the run up:
 | `respond_raw(&self, method: &str, path: &str, status: u16, content_type: &str, body: impl Into<Bytes>)` | Raw bytes with a content type (XML, CSV, a picture, an event stream) |
 | `respond_with_headers(&self, method: &str, path: &str, status: u16, content_type: &str, headers: &[(&str, &str)], body: impl Into<Bytes>)` | The same plus response headers. The content type is its own argument, never a header here |
 | `fail_connection(&self, method: &str, path: &str)` | A matching request fails before any response, like a server that is down |
+| `respond_to(&self, route: Route, answer: Answer)` | `route` answers `answer` on every call. The route may name a full address and a body condition |
+| `respond_in_order(&self, route: Route, answers: impl IntoIterator<Item = Answer>)` | `route` answers the first of `answers` on its first call, the next on its second, and fails a call after the last |
+| `allow_private_host(&self, host: &str)` | Lets runs on this rig call a private address, written as in `weft.toml` (`"localhost:11434"`) |
 | `signal(&self, payload: Value)` | Queues the answer to the node's next `state.wait`, in order |
 | `signal_paused(&self)` | Queues a pause instead: the node's next `state.wait` pauses the run there (`outcome.paused()` is true), and the next `rig.run` of the node picks it up at that wait with the next queued answer |
 | `signal_given_up(&self)` | Queues a wait given up instead: the node's next `state.wait` fails with `WeftError::WaitGaveUp`, the way it does when a run that cannot pause holds the wait past its `holdSecs` |
@@ -169,6 +239,7 @@ Setting the run up:
 | `attach_caller(&self, conn: Arc<FakeCallerConnection>)` | Puts a scripted live caller on the runs, what a Route or Socket run carries |
 | `seed_bus(&self, opts: BusOptions) -> WeftResult<(BusHandle, Value)>` | A bus you write into, and its marker to put on a `Bus` input |
 | `access(&self, service: &str) -> Value` | A connection marker for an access input |
+| `visitor_connection(&self, service: &str)` | Makes that service's connection one a visitor made, for the runs that follow |
 | `connection_value(&self, service: &str, name: &str, value: &str)` | A value the opened connection answers (`conn.value(name)`) |
 | `connection_way(&self, service: &str, way: &str)` | The way to sign in the connection was made with, what `conn.way()` answers. With none declared, `way()` answers `None` |
 | `connection_renewal(&self, service: &str, renewal: Result<&[(&str, &str)], &str>)` | What renewing the connection hands (`ctx.renew`): `Ok(values)` replaces those values, `Err(why)` is the provider refusing. With none declared, the connection is one weft cannot renew (a pasted key), and a renewal fails the way it does in a real run |
@@ -226,10 +297,12 @@ Looking at what happened:
 
 | Signature | What it does |
 |---|---|
-| `access(&self, service: &str) -> Value` | The test's connection marker. The service must be the one the test declared |
+| `access(&self, service: &str) -> Value` | The connection marker for one of the services the test declared |
 | `fixture(&self, name: &str) -> WeftResult<String>` | The value of `WEFT_NODE_TEST_<name>`, or a failure naming the variable to set |
+| `allow_private_host(&self, host: &str)` | Lets the node call a private address, written as in `weft.toml` (`"localhost:11434"`) |
 | `store_file(&self, filename: &str, mime_type: &str, bytes: impl Into<Vec<u8>>) -> WeftResult<Value>` (async) | Stores a real file and gives its value |
-| `connect(&self) -> WeftResult<OpenedConnection>` (async) | Opens the test's connection, for setup and cleanup calls of your own around the node |
+| `connect(&self) -> WeftResult<OpenedConnection>` (async) | Opens the test's connection, for setup and cleanup calls of your own around the node. For a test that declared one service |
+| `connect_to(&self, service: &str) -> WeftResult<OpenedConnection>` (async) | The same for one of several declared services |
 | `bus(&self, opts: BusOptions) -> WeftResult<(BusHandle, Value)>` | A real bus you write into, and its marker |
 | `wire_output(&self, port: &str)` | Wires an output downstream |
 | `run(&self, node: &dyn Node, inputs: Value) -> RigOutcome` (async) | Runs the node against the real runtime |
@@ -256,11 +329,12 @@ Looking at what happened:
 | Field or method | What it is |
 |---|---|
 | `method: String` | Uppercase, `"POST"` |
+| `url: String` | The whole address the request went to, query included, after the connection's steps aimed it |
 | `path: String` | The path, no query |
 | `query: Option<String>` | The raw query string |
-| `body_text: Option<String>` | The body as text, when it was sent whole |
+| `body_text: Option<String>` | The body as text. A streamed body (an upload from storage) is read whole |
 | `body: Option<Value>` | The body parsed as JSON, when it parses |
-| `body_streamed: bool` | True when the body was streamed, which the rig cannot read: `body` and `body_text` are then `None` even though there was a body |
+| `body_streamed: bool` | True when the body was streamed instead of sent whole |
 | `headers: Vec<(String, String)>` | The headers, names lowercased |
 | `header(&self, name: &str) -> Option<&str>` | One header's first value, any case |
 
@@ -293,6 +367,14 @@ with the same header and install line as a refused run when something is missing
 go and read [what nodes need from your
 machine](../running/cli.md#what-nodes-need-from-your-machine)).
 
+A live test says which services it needs a connection to: one
+(`NodeTest::live("posts", "slack", posts)`), several
+(`NodeTest::live("summarises", ["slack", "openai"], summarises)`), or none
+(`NodeTest::live("renders", [], renders)`, for a node that needs no
+connection and still has to run for real). `rig.access("slack")` gives the
+marker of each. With several, pass `--connection` or `--key` once per
+service.
+
 For credentials, `--connection slack=<grant-id>` uses one you already have, and
 `--key slack` takes a throwaway one: each field comes from
 `WEFT_NODE_TEST_SLACK_<FIELD>` if it is set, or a prompt, never from the
@@ -310,11 +392,65 @@ the shell you run `weft test-node` from, and the test reads it with
 `rig.fixture("CHAT_ID")`. If any fixture is missing, the runner lists every
 variable to set, with its label, before it runs anything.
 
+If your live test calls something on your own machine or network, put its URL, or
+its host and port (`localhost:9999`), in a fixture and [weft lets the node call
+it](ctx.md#addresses-weft-refuses). For an address that is in no fixture, or a
+host with no port, call `rig.allow_private_host("nas.local")` first.
+
 If your node waits on a signal (`state.wait`), a live test keeps the
 node's call open and waits for the real answer, the way [a run that cannot
 pause](durable-execution.md#when-the-run-cannot-pause) does, except that it
 always holds for the longest time allowed, 30 days, whatever `holdSecs` the
 project sets.
+
+## Testing a `verify` block
+
+A `verify` block is written from a provider's documentation, and a wrong one
+refuses every real event. So write the provider's own documented request
+beside the block, in the access node's `metadata.json`:
+
+```json
+"webhook": {
+  "verify": { "kind": "hmac", "signature": { "in": "header:X-Sig" }, "concat": "{body}" },
+  "verifyExamples": [
+    {
+      "name": "the request in the provider's guide",
+      "request": { "headers": { "X-Sig": "5d5d..." }, "body": "{\"id\":1}" },
+      "secrets": { "signingSecret": "the secret the guide uses" },
+      "now": 1531420620,
+      "expect": "accepted"
+    },
+    {
+      "name": "the same request with its body changed",
+      "request": { "headers": { "X-Sig": "5d5d..." }, "body": "{\"id\":2}" },
+      "secrets": { "signingSecret": "the secret the guide uses" },
+      "now": 1531420620,
+      "expect": { "refused": "does not match" }
+    }
+  ]
+}
+```
+
+Each example is run exactly as a real push is, at the clock `now` gives (Unix
+seconds), so a guide's request from years ago is not refused as a replay.
+`expect` is `"accepted"`, or `{ "refused": "<part of the refusal>" }`. A
+`request` has `headers`, `body` (the exact text), and `method` and `url` when
+the block signs them. `secrets` holds what the receiving side holds:
+
+| Scheme | In `secrets` |
+|---|---|
+| `hmac` | `signingSecret` |
+| `signature` | `publicKey` |
+| `token_echo` | `subscriptionToken`, the token weft would have minted |
+| `oidc` | `jwks` (the key set the issuer would publish, so nothing is fetched), `audience`, and `pushEmail` when the app pins one |
+
+An example that does not end as it expects stops the node from loading, with
+an error naming the topic, the example and what happened instead. `weft
+test-node <AccessNode>` lists each example as a test named `verify <topic>:
+<name>`. At least one example has to be accepted, or the node does not load: a
+block that refuses everything would pass the rest. Write a refused one too,
+since a block that accepts everything passes the first alone, and say which
+refusal you expect (an empty `refused` does not load either).
 
 ## What to write
 

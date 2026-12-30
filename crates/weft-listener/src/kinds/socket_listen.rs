@@ -16,6 +16,7 @@ use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use weft_core::access::client::RecipeFrom;
 use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::socket_listen::interpolate_frame;
 use weft_core::signal::{Signal, SocketFrame, SocketListen};
@@ -125,28 +126,19 @@ async fn prepare_cycle(
     access: &Option<AccessRef>,
     ctx: &SpawnCtx,
 ) -> Result<CyclePlan, PrepareError> {
-    let (values, fresh): (BTreeMap<String, String>, bool) = match access {
-        None => (BTreeMap::new(), false),
-        Some(access) => {
-            let resolved = crate::listener_access::resolve(access, ctx)
-                .await
-                .map_err(PrepareError::of_resolve)?;
-            let mut v = resolved.source.values;
-            v.extend(resolved.source.recipe_values);
-            (v, resolved.fresh)
-        }
-    };
+    let stored = crate::listener_access::stored(access, ctx).await.map_err(PrepareError::of_resolve)?;
 
     let url = match (&cfg.minted.connect, access) {
         (None, _) => cfg.url.clone(),
-        (Some(_), Some(_)) => socket_engine::mint_signed_in(&cfg.minted, &values, fresh, ctx).await?,
-        (Some(_), None) => socket_engine::mint_socket_url(&cfg.minted, &values).await?,
+        (Some(_), Some(_)) => socket_engine::mint_signed_in(&cfg.minted, RecipeFrom::TheSignal, &stored, ctx).await?,
+        (Some(_), None) => socket_engine::mint_socket_url(&cfg.minted, RecipeFrom::TheSignal, &stored, &ctx.hosts).await?,
     };
 
     Ok(CyclePlan {
+        hosts: stored.socket_hosts(&ctx.hosts, &url),
         url,
-        handshake: prepare_frame(cfg.handshake.as_ref(), &values)?,
-        heartbeat: prepare_frame(cfg.heartbeat.as_ref(), &values)?,
+        handshake: prepare_frame(cfg.handshake.as_ref(), &stored.values)?,
+        heartbeat: prepare_frame(cfg.heartbeat.as_ref(), &stored.values)?,
         heartbeat_secs: cfg.heartbeat_secs,
         replies: cfg.minted.replies.clone(),
     })

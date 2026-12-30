@@ -752,6 +752,16 @@ struct FollowUpLane {
 }
 
 impl FollowUpLane {
+    /// The lane of the connection `steps` sign in: it reaches what the
+    /// connection's own calls reach, the address its owner typed included.
+    fn signed_in(
+        reach: &weft_core::outside::Reach,
+        steps: Vec<weft_core::access::client::AppliedStep>,
+        shared: Arc<weft_core::shared::Shared>,
+    ) -> Self {
+        Self { http: weft_core::access::client::follow_up_client(reach, steps, FOLLOW_UP_WITHIN), shared }
+    }
+
     fn follow_up<'a>(&'a self, base_url: &'a str) -> FollowUp<'a> {
         FollowUp { http: &self.http, base_url, shared: &self.shared }
     }
@@ -763,13 +773,16 @@ impl FollowUpLane {
 /// already resolved against the connection's values. Fails loud when
 /// the connection is relayed but no meter is registered for the
 /// service: routing to a relay needs the service's base URL to strip,
-/// and only a meter knows it.
+/// and only a meter knows it. `reach` is the connection's own
+/// (`weft_core::access::client::connection_hosts`): its calls and its
+/// meter's follow-ups are both held to it.
 pub fn connection_client(
     service: &str,
     steps: Vec<weft_core::access::client::AppliedStep>,
     relay_url: Option<&str>,
     sink: Arc<CostSink>,
     shared: Arc<weft_core::shared::Shared>,
+    reach: &weft_core::outside::Reach,
 ) -> WeftResult<reqwest_middleware::ClientWithMiddleware> {
     let meter = weft_providers::meter_for(service);
     if relay_url.is_some() && meter.is_none() {
@@ -791,12 +804,7 @@ pub fn connection_client(
              for the service"
         )));
     }
-    let follow_up = FollowUpLane {
-        http: reqwest_middleware::ClientBuilder::new(follow_up_client().clone())
-            .with(weft_core::access::client::AuthMiddleware::new(steps.clone()))
-            .build(),
-        shared,
-    };
+    let follow_up = FollowUpLane::signed_in(reach, steps.clone(), shared);
     let middleware = MeteringMiddleware {
         meter,
         relay_url: relay_url.map(str::to_string),
@@ -806,32 +814,18 @@ pub fn connection_client(
     // Metering OUTER (classifies the URL the node wrote, rewrites to
     // the relay), auth INNER (the credential lands on the final
     // request either lane).
-    // The pool is the shared connection hygiene base (standard
-    // redirect handling included, on both lanes).
-    Ok(reqwest_middleware::ClientBuilder::new(
-        weft_core::access::client::base_client().clone(),
-    )
-    .with(middleware)
-    .with(weft_core::access::client::AuthMiddleware::new(steps))
-    .build())
+    // The connection's own client: the check on private addresses on
+    // both lanes, and redirects followed by the sign-in layer.
+    Ok(weft_core::access::client::signed_in(
+        reach,
+        vec![Arc::new(middleware)],
+        weft_core::access::client::AuthMiddleware::new(steps),
+    ))
 }
 
-/// The client a meter's own follow-up query rides. Separate from the
-/// shared pool on purpose: a follow-up must be bounded (the
-/// pending-record tracker relies on every resolve finishing), so it
-/// carries a total request timeout. Redirects are disabled because a
-/// follow-up addresses the provider's own fixed origins (its base_url,
-/// its rate catalog) and must never be bounced anywhere else.
-fn follow_up_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        weft_core::net::http_client()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("metering follow-up client")
-    })
-}
+/// How long a meter's own follow-up query may take, end to end: the
+/// pending-record tracker relies on every resolve finishing.
+const FOLLOW_UP_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn middleware_err(msg: String) -> reqwest_middleware::Error {
     reqwest_middleware::Error::Middleware(anyhow::anyhow!(msg))
@@ -1872,8 +1866,15 @@ pub(crate) mod tests {
             cancellation: weft_core::cancellation::CancellationFlag::new_arc(),
         };
         let client =
-            connection_client("no_such_meterless_service", steps, None, Arc::new(sink), weft_core::shared::Shared::new(std::time::Duration::MAX))
-                .expect("builds");
+            connection_client(
+                "no_such_meterless_service",
+                steps,
+                None,
+                Arc::new(sink),
+                weft_core::shared::Shared::new(std::time::Duration::MAX),
+                &weft_core::outside::Reach::of(weft_core::outside::process()),
+            )
+            .expect("builds");
 
         chunk_tx.send(Bytes::from("data: [DONE]\n\n")).unwrap();
         drop(chunk_tx);
@@ -1910,6 +1911,7 @@ pub(crate) mod tests {
             Some("http://relay"),
             Arc::new(sink2),
             weft_core::shared::Shared::new(std::time::Duration::MAX),
+            &weft_core::outside::Reach::of(weft_core::outside::process()),
         )
         .unwrap_err();
         assert!(err.to_string().contains("no meter is registered"), "{err}");
@@ -2321,60 +2323,53 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("cannot be relayed"), "{err}");
     }
 
-    /// L3, the redirect policy: STANDARD library handling, nothing
-    /// custom. A redirect is followed (this is what un-broke
-    /// redirect-serving endpoints like Google's CSV export), and the
-    /// request's headers ride along per ordinary HTTP-client
-    /// convention: a custom auth header reaches the hop's origin. The
-    /// only convention exception is the library's own (the well-known
-    /// `Authorization`/cookie headers drop when the host changes),
-    /// which is every HTTP tool's behavior, not a weft rule.
+    /// L3, the redirect policy. A redirect is followed (this is what
+    /// un-broke redirect-serving endpoints like Google's CSV export),
+    /// and what the connection's sign-in added goes only to the origin
+    /// it was made for: a hop that stays on the origin carries the
+    /// connection's custom header, a hop to another origin arrives
+    /// without it, so a service cannot send a credential elsewhere by
+    /// answering with a redirect.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_redirect_hop_carries_the_connections_auth_to_the_new_origin() {
+    async fn a_redirect_carries_the_connections_auth_only_within_its_origin() {
         use axum::routing::get;
 
-        // Target server (origin B): records the auth header it saw.
-        let seen: Arc<Mutex<Option<String>>> = Arc::default();
-        let seen_in = seen.clone();
-        let target_app = axum::Router::new().route(
-            "/landed",
-            get(move |headers: axum::http::HeaderMap| {
-                let seen_in = seen_in.clone();
-                async move {
-                    *seen_in.lock().unwrap() = headers
-                        .get("x-custom-token")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    "ok"
-                }
-            }),
-        );
-        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_url = format!("http://{}/landed", target.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(target, target_app).await.unwrap() });
+        // Each server records the auth header its `/landed` saw, and
+        // redirects `/start?to=<url>` there.
+        type Seen = Arc<Mutex<Option<Option<String>>>>;
+        async fn origin() -> (String, Seen) {
+            let seen: Seen = Arc::default();
+            let seen_in = seen.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/landed",
+                    get(move |headers: axum::http::HeaderMap| {
+                        let seen_in = seen_in.clone();
+                        async move {
+                            *seen_in.lock().unwrap() =
+                                Some(headers.get("x-custom-token").and_then(|v| v.to_str().ok()).map(str::to_string));
+                            "ok"
+                        }
+                    }),
+                )
+                .route(
+                    "/start",
+                    get(|axum::extract::RawQuery(to): axum::extract::RawQuery| async move {
+                        axum::response::Response::builder()
+                            .status(307)
+                            .header("location", to.expect("where to"))
+                            .body(axum::body::Body::empty())
+                            .unwrap()
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (base, seen)
+        }
+        let (here, seen_here) = origin().await;
+        let (elsewhere, seen_elsewhere) = origin().await;
 
-        // Source server (origin A): answers 307 to origin B.
-        let redirect_to = target_url.clone();
-        let source_app = axum::Router::new().route(
-            "/start",
-            get(move || {
-                let redirect_to = redirect_to.clone();
-                async move {
-                    axum::response::Response::builder()
-                        .status(307)
-                        .header("location", redirect_to)
-                        .body(axum::body::Body::empty())
-                        .unwrap()
-                }
-            }),
-        );
-        let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let source_url = format!("http://{}/start", source.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(source, source_app).await.unwrap() });
-
-        // A custom auth header, forwarded across the hop per standard
-        // client convention (only the well-known Authorization/cookie
-        // headers are host-scoped).
         let steps = weft_core::access::client::resolve_steps(
             &[weft_core::access::spec::AuthStep::Header {
                 name: "x-custom-token".into(),
@@ -2383,15 +2378,44 @@ pub(crate) mod tests {
             &[("token".to_string(), "42".to_string())].into_iter().collect(),
         )
         .unwrap();
-        let client = weft_core::access::client::authed_client(steps);
+        let client =
+            weft_core::access::client::authed_client(steps, weft_core::access::client::TypedBy::WhoRunsTheProgram);
 
-        let resp = client.get(&source_url).send().await.expect("follow the hop");
+        let resp = client.get(format!("{here}/start?/landed")).send().await.expect("follow the hop");
         assert!(resp.status().is_success());
         assert_eq!(
-            seen.lock().unwrap().as_deref(),
-            Some("tok-42"),
-            "the hop re-applied the connection's auth on the new origin"
+            seen_here.lock().unwrap().clone(),
+            Some(Some("tok-42".to_string())),
+            "a hop within the origin keeps the connection's auth"
         );
+
+        let resp = client.get(format!("{here}/start?{elsewhere}/landed")).send().await.expect("follow the hop");
+        assert!(resp.status().is_success());
+        assert_eq!(
+            seen_elsewhere.lock().unwrap().clone(),
+            Some(None),
+            "a hop to another origin arrives without what the sign-in added"
+        );
+    }
+
+    /// A connection its owner aimed at their own network: the meter's
+    /// question goes to that same address, in a process that guards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_meter_asks_the_private_address_its_connection_was_given() {
+        use weft_core::access::client::{connection_hosts, AppliedStep, TypedBy};
+        let app = axum::Router::new().fallback(|| async { "0.25" });
+        let store = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let steps = vec![AppliedStep::BaseUrl { value: format!("http://{}", store.local_addr().unwrap()) }];
+        tokio::spawn(async move { axum::serve(store, app).await.unwrap() });
+        let process = weft_core::outside::process();
+        process.guard_a_program();
+        let ask = |typed_by| {
+            let reach = weft_core::outside::Reach::of(&connection_hosts(process, &steps, typed_by));
+            let lane = FollowUpLane::signed_in(&reach, steps.clone(), weft_core::shared::Shared::new(std::time::Duration::MAX));
+            async move { lane.follow_up("https://service").http.get("https://service/usage").send().await }
+        };
+        assert_eq!(ask(TypedBy::WhoRunsTheProgram).await.expect("asked").text().await.unwrap(), "0.25");
+        assert!(ask(TypedBy::AVisitor).await.unwrap_err().to_string().contains("private_hosts"));
     }
 
     /// The follow-up client never leaves its origin: a redirect answer
@@ -2436,7 +2460,12 @@ pub(crate) mod tests {
         let source_url = format!("http://{}/generation", source.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(source, source_app).await.unwrap() });
 
-        let resp = follow_up_client().get(&source_url).send().await.expect("answers");
+        let resp = weft_core::access::client::follow_up_client(
+            &weft_core::outside::Reach::of(weft_core::outside::process()),
+            Vec::new(),
+            FOLLOW_UP_WITHIN,
+        )
+        .get(&source_url).send().await.expect("answers");
         assert_eq!(resp.status(), 307, "the redirect is an answer, not a hop");
         assert!(!*landed.lock().unwrap(), "the hop's target was never contacted");
     }

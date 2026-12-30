@@ -161,6 +161,9 @@ pub struct OpenedConnection {
     /// The runtime's WebSocket dialer for this connection (signed
     /// handshake, routing, session metering). Behind [`Self::socket`].
     socket: std::sync::Arc<dyn socket::SocketDial>,
+    /// What a dial that is not HTTP may reach ([`Self::addresses`]): the
+    /// program's list, and who typed this connection's values.
+    dials: (std::sync::Arc<crate::outside::PrivateHosts>, client::TypedBy),
 }
 
 #[cfg(feature = "runtime")]
@@ -176,8 +179,9 @@ impl OpenedConnection {
         way: Option<String>,
         client: reqwest_middleware::ClientWithMiddleware,
         socket: std::sync::Arc<dyn socket::SocketDial>,
+        dials: (std::sync::Arc<crate::outside::PrivateHosts>, client::TypedBy),
     ) -> Self {
-        Self { service: service.into(), values, auth, identity, owner, way, client, socket }
+        Self { service: service.into(), values, auth, identity, owner, way, client, socket, dials }
     }
 
     pub fn service(&self) -> &str {
@@ -236,6 +240,53 @@ impl OpenedConnection {
     /// hand-rolled session is invisible to the cost trail.
     pub async fn socket(&self, url: &str) -> crate::error::WeftResult<socket::ProviderSocket> {
         self.socket.dial(url).await
+    }
+
+    /// The addresses `host:port` may be dialed at, for a protocol library
+    /// that opens its own connection (a mail client): resolved and checked
+    /// as this connection's calls are, so hand the library these and not
+    /// the name. A private host is reached when it is a value of this
+    /// connection and whoever runs the program typed it, or when the
+    /// program's `weft.toml` lists it; the error otherwise names the line
+    /// to add.
+    pub async fn addresses(&self, host: &str, port: u16) -> crate::error::WeftResult<Vec<std::net::SocketAddr>> {
+        let (on, typed_by) = &self.dials;
+        client::dialed_hosts(on, &self.values, *typed_by, host, port).addresses(host, port).await.map_err(|e| {
+            crate::error::WeftError::NodeFailed(match crate::outside::Refused::in_error(&e) {
+                Some(refused) => refused.to_string(),
+                None => format!("connecting to {host}:{port}: {e}"),
+            })
+        })
+    }
+
+    /// Whether a library may open the unix socket at `path` (a database on
+    /// the worker's own machine): only when whoever runs the program typed
+    /// it in this connection. A visitor's connection never does, and there
+    /// is nothing to list: a socket has no host.
+    pub fn allows_unix_socket(&self, path: &str) -> crate::error::WeftResult<()> {
+        let typed = self.values.values().any(|value| value.trim() == path);
+        match typed && self.dials.1 == client::TypedBy::WhoRunsTheProgram {
+            true => Ok(()),
+            false => Err(crate::error::WeftError::NodeFailed(format!(
+                "weft did not open '{path}': it is a socket on the machine the program runs on, and only a connection \
+                 the program's author made reaches one. Connect by a host name instead"
+            ))),
+        }
+    }
+
+    /// Open a TLS connection to `address` (`host:port`), checked as
+    /// [`Self::addresses`] checks one, for a protocol library that takes a
+    /// connected stream.
+    pub async fn tls_connect(
+        &self,
+        address: &str,
+    ) -> Result<crate::net::TlsStream<tokio::net::TcpStream>, String> {
+        let (on, typed_by) = &self.dials;
+        let hosts = match address.rsplit_once(':').and_then(|(host, port)| Some((host, port.trim().parse().ok()?))) {
+            Some((host, port)) => client::dialed_hosts(on, &self.values, *typed_by, host, port),
+            None => on.clone(),
+        };
+        crate::net::tls_connect_on(&hosts, address).await
     }
 
     /// One stored value of the connection, by name (a host, a port,
@@ -368,7 +419,57 @@ mod tests {
             None,
             client,
             std::sync::Arc::new(NoDial),
+            (std::sync::Arc::default(), client::TypedBy::WhoRunsTheProgram),
         )
+    }
+
+    /// A mail server on a private network, dialed by a library that opens
+    /// its own connection: sending (`addresses`) and receiving
+    /// (`tls_connect`) both reach the host the owner typed, and neither
+    /// reaches it for a visitor's connection, nor a host the owner did not
+    /// type.
+    #[tokio::test]
+    async fn a_private_mail_server_is_dialed_when_its_owner_typed_it() {
+        crate::net::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let port = at.port().to_string();
+        let connection = |typed_by| {
+            let mut conn = opened(vec![], &[("smtpHost", "localhost"), ("smtpPort", &port)]);
+            conn.dials.1 = typed_by;
+            conn
+        };
+        let own = connection(client::TypedBy::WhoRunsTheProgram);
+        assert!(own.addresses("localhost", at.port()).await.unwrap().iter().all(|to| to.ip().is_loopback() && to.port() == at.port()));
+        assert!(own.addresses("127.0.0.1", at.port()).await.unwrap_err().to_string().contains("private_hosts"));
+        let visitors = connection(client::TypedBy::AVisitor);
+        let refused = visitors.addresses("localhost", at.port()).await.unwrap_err().to_string();
+        assert!(refused.contains(&format!("localhost:{port}")) && refused.contains("private_hosts"), "{refused}");
+        let refused = visitors.tls_connect(&format!("localhost:{port}")).await.expect_err("refused");
+        assert!(refused.contains("private_hosts"), "{refused}");
+        // The owner's is dialed: it reaches the listener, which speaks no
+        // TLS and hangs up.
+        let hang_up = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
+        let failed = own.tls_connect(&format!("localhost:{port}")).await.expect_err("no TLS there");
+        assert!(!failed.contains("private_hosts"), "{failed}");
+        hang_up.await.unwrap();
+    }
+
+    /// A host typed with no port (a database at its usual one) opens at
+    /// the port the node dials; typed as `host:port`, at that port only. A
+    /// unix socket opens for the owner who typed its path alone.
+    #[tokio::test]
+    async fn a_typed_host_opens_with_no_port_typed_beside_it() {
+        let own = opened(vec![], &[("host", "localhost"), ("whole", "127.0.0.1:81"), ("socket", "/run/postgresql")]);
+        assert!(own.addresses("localhost", 5432).await.unwrap().iter().all(|to| to.port() == 5432));
+        assert!(own.addresses("127.0.0.1", 81).await.is_ok());
+        assert!(own.addresses("127.0.0.1", 82).await.unwrap_err().to_string().contains("private_hosts"));
+        assert!(own.allows_unix_socket("/run/postgresql").is_ok());
+        assert!(own.allows_unix_socket("/run/other").is_err());
+        let mut visitors = opened(vec![], &[("host", "localhost"), ("socket", "/run/postgresql")]);
+        visitors.dials.1 = client::TypedBy::AVisitor;
+        assert!(visitors.addresses("localhost", 5432).await.unwrap_err().to_string().contains("localhost:5432"));
+        assert!(visitors.allows_unix_socket("/run/postgresql").unwrap_err().to_string().contains("/run/postgresql"));
     }
 
     /// A named stored value is handed out as-is; a name the

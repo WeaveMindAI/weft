@@ -22,7 +22,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -2025,6 +2024,11 @@ impl RunnerHandle {
                     "the '{service}' connection's auth steps do not resolve: {e}"
                 ))
             })?;
+        // The connection's own list, which everything opened on it goes
+        // through: its calls, its meter's, its sockets, its dials.
+        let typed_by = weft_core::access::client::TypedBy::of_connection(&resp.owner, resp.published_by.as_deref());
+        let run = self.reach();
+        let reach = run.over(weft_core::access::client::connection_hosts(run.hosts(), &steps, typed_by));
         let sink = Arc::new(crate::metering::CostSink {
             journal: self.record.journal.clone(),
             writer: self.clients.writer.clone(),
@@ -2044,11 +2048,13 @@ impl RunnerHandle {
             resp.relay_url.as_deref(),
             sink.clone(),
             self.clients.shared.clone(),
+            &reach,
         )?;
         let dialer = Arc::new(crate::socket::ConnectionSocketDial::new(
             steps,
             resp.relay_url.clone(),
             sink,
+            reach.clone(),
         ));
         Ok(weft_core::access::OpenedConnection::assemble(
             service,
@@ -2059,7 +2065,14 @@ impl RunnerHandle {
             resp.way,
             client,
             dialer,
+            (reach.hosts().clone(), typed_by),
         ))
+    }
+
+    /// What this firing's calls may reach: the program's private hosts,
+    /// and what weft runs for its run ([`crate::own_addresses`]).
+    fn reach(&self) -> weft_core::outside::Reach {
+        crate::own_addresses::reach_of(&self.clients.infra, self.run_id, self.run_instance.as_ref())
     }
 
     /// This firing's wait-liveness identity: the node id plus its loop
@@ -3067,6 +3080,10 @@ pub async fn ship_port_closed(
 
 #[async_trait]
 impl ContextHandle for RunnerHandle {
+    fn plain_http(&self) -> weft_core::reqwest_middleware::ClientWithMiddleware {
+        weft_core::access::client::client_in(&self.reach(), Vec::new())
+    }
+
     async fn keep_state(&self, initial: Value) -> WeftResult<Value> {
         if self.kept.swap(true, Ordering::SeqCst) {
             return Err(weft_core::context::kept_twice());
@@ -3239,53 +3256,14 @@ impl ContextHandle for RunnerHandle {
                 return Ok(weft_core::storage::StoredFile::from(&meta).to_value());
             }
         }
-        // Reuse the process-wide pooled client (a fresh Client::new()
-        // per fetch rebuilds the connection pool; see http_client).
-        let resp = http_client()
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| WeftError::NodeFailed(format!("fetch {url}: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(WeftError::NodeFailed(format!(
-                "fetch {url} returned {status}: {}",
-                weft_core::truncate_user_string(&body, 512)
-            )));
-        }
-        // The caller's stated type wins over what the server says.
-        let mime = match mime {
-            Some(mime) => mime.to_string(),
-            None => weft_core::storage::normalize_content_type(
-                resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
-            ),
-        };
-        // The caller's name wins; then whatever the server calls the
-        // file (a media route serving `/media/<id>` still says
-        // `voice.ogg` in its Content-Disposition); the URL last.
-        let name = filename
-            .filter(|f| !f.is_empty())
-            .map(String::from)
-            .or_else(|| {
-                resp.headers()
-                    .get(reqwest::header::CONTENT_DISPOSITION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(weft_core::storage::filename_from_disposition)
-            })
-            .unwrap_or_else(|| weft_core::storage::filename_from_url(url));
-        // A sized response body (Content-Length) is declared up front so the
-        // whole quota charge happens before the first byte moves.
-        let declared_size = resp.content_length();
-        // Stream the body straight through (never buffer the whole
-        // file), so a multi-gigabyte download stays bounded-memory.
-        let stream: weft_core::storage::ByteStream = Box::pin(
-            resp.bytes_stream()
-                .map_err(|e| std::io::Error::other(format!("fetch stream: {e}"))),
-        );
+        // An address the program was handed: fetched on the guarded
+        // client, which refuses a private one (`weft_core::outside`).
+        // The body streams straight through (never buffered whole), so a
+        // multi-gigabyte download stays bounded-memory.
+        let fetched = weft_core::storage::fetch_url(&self.plain_http(), url, mime, filename).await?;
         self.clients
             .storage
-            .put(self.run_id, scope, identity, &mime, &name, keep, declared_size, stream)
+            .put(self.run_id, scope, identity, &fetched.mime_type, &fetched.filename, keep, fetched.size, fetched.bytes)
             .await
     }
 
@@ -3305,111 +3283,8 @@ impl ContextHandle for RunnerHandle {
         declared_size: u64,
         range: Option<weft_core::storage::ByteRange>,
     ) -> WeftResult<(weft_core::storage::StoredFileMeta, weft_core::storage::ByteStream)> {
-        // Fetch the external URL directly, from the worker. A byte range
-        // is passed through as a Range header so a piecewise read never buffers
-        // the whole resource; a server that ignores Range answers 200 with the
-        // full body, and that body is sliced here (`slice_to_range`).
-        let mut req = http_client().get(url);
-        if let Some(r) = range {
-            let header = match r.end {
-                Some(e) if e < r.start => {
-                    return Err(WeftError::NodeFailed(format!(
-                        "invalid byte range: end {e} precedes start {}",
-                        r.start
-                    )));
-                }
-                // Nothing to read, so nothing is asked: the size is the
-                // declared one, the only one known without a request.
-                Some(e) if e == r.start => {
-                    let meta = weft_core::storage::StoredFileMeta {
-                        key: String::new(),
-                        mime_type: declared_mime.to_string(),
-                        size_bytes: declared_size,
-                        filename: declared_filename.to_string(),
-                        expires_at_unix: None,
-                        keep_ttl_secs: None,
-                        created_at_unix: 0,
-                        // A file at a URL is not in storage: nothing
-                        // versions it, and nothing edits it.
-                        version: weft_core::storage::FIRST_FILE_VERSION,
-                    };
-                    return Ok((meta, weft_core::storage::bytes_stream(bytes::Bytes::new())));
-                }
-                Some(e) => format!("bytes={}-{}", r.start, e - 1),
-                None => format!("bytes={}-", r.start),
-            };
-            req = req.header("range", header);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| WeftError::NodeFailed(format!("fetch {url}: {e}")))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(WeftError::NodeFailed(format!(
-                "fetch {url} returned {status}: {}",
-                weft_core::truncate_user_string(&body, 512)
-            )));
-        }
-        // The response's own Content-Type is authoritative for the bytes; fall
-        // back to the marker's declared mime when the server omits one (rather
-        // than the generic octet-stream `normalize_content_type` would give).
-        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok());
-        let mime = match ct {
-            Some(ct) => weft_core::storage::normalize_content_type(Some(ct)),
-            None => declared_mime.to_string(),
-        };
-        // The size is the whole file's, as a stored file's range read
-        // answers, read off the answer (a URL's declared size is often 0):
-        // a whole body's Content-Length, or a part's Content-Range total;
-        // the declared one only when the server says neither. A part is
-        // read from where it starts: a server may answer more than was
-        // asked (rounded to its blocks), never a later start.
-        let (size, body_starts_at) = match resp.status() {
-            reqwest::StatusCode::PARTIAL_CONTENT => {
-                let Some((starts_at, total)) =
-                    resp.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(content_range)
-                else {
-                    return Err(WeftError::NodeFailed(format!(
-                        "fetch {url}: a partial answer with no readable Content-Range"
-                    )));
-                };
-                (total.unwrap_or(declared_size), starts_at)
-            }
-            _ => (resp.content_length().unwrap_or(declared_size), 0),
-        };
-        let range = match range {
-            Some(r) if body_starts_at > r.start => {
-                return Err(WeftError::NodeFailed(format!(
-                    "fetch {url}: asked for bytes from {}, the server answered from {body_starts_at}",
-                    r.start
-                )));
-            }
-            Some(r) => Some(weft_core::storage::ByteRange {
-                start: r.start - body_starts_at,
-                end: r.end.map(|e| e - body_starts_at),
-            }),
-            None => None,
-        };
-        let meta = weft_core::storage::StoredFileMeta {
-            key: String::new(),
-            mime_type: mime,
-            size_bytes: size,
-            filename: declared_filename.to_string(),
-            expires_at_unix: None,
-            keep_ttl_secs: None,
-            created_at_unix: 0,
-            version: weft_core::storage::FIRST_FILE_VERSION,
-        };
-        let stream: weft_core::storage::ByteStream = Box::pin(
-            resp.bytes_stream()
-                .map_err(|e| std::io::Error::other(format!("fetch stream: {e}"))),
-        );
-        match range {
-            Some(range) => Ok((meta, slice_to_range(stream, range))),
-            None => Ok((meta, stream)),
-        }
+        // Fetched directly, from the worker, on the guarded client.
+        weft_core::storage::read_url(&self.plain_http(), url, declared_mime, declared_filename, declared_size, range).await
     }
 
     async fn storage_delete(&self, key: &str) -> WeftResult<()> {
@@ -3466,7 +3341,13 @@ impl ContextHandle for RunnerHandle {
         ttl_secs: Option<u64>,
         reach: weft_core::storage::LinkReach,
     ) -> WeftResult<weft_core::storage::LinkAnswer> {
-        self.clients.storage.link(self.run_id, key, ttl_secs, reach).await
+        let answer = self.clients.storage.link(self.run_id, key, ttl_secs, reach).await?;
+        // A link weft signed for this install: the program may read it
+        // itself, private as its address is.
+        if !answer.link.public {
+            crate::own_addresses::open_files(&answer.link.url);
+        }
+        Ok(answer)
     }
 
     async fn storage_copy(
@@ -3544,6 +3425,9 @@ impl ContextHandle for RunnerHandle {
             ))
         })?;
         self.wait_until_routable_logging(&address.url, &infra.to_string()).await?;
+        // The node may call it with any client, private as it is, and so
+        // may a node the url is wired to: for the runs this copy is for.
+        crate::own_addresses::open_infra(&address.url, infra.instance());
         Ok(address)
     }
 
@@ -4165,11 +4049,14 @@ async fn enqueue_register_signal_task(
         "{}/{}/{}/{}/{}",
         run_id, node_id, frames_key, is_resume, wait_index,
     );
+    // Read only for a node test's run, which has no program the
+    // dispatcher could read them from.
+    let private_hosts = weft_core::outside::process().written();
     let payload = serde_json::to_value(weft_task_wire::RegisterSignalPayload {
         run_id,
         node_id: node_id.to_string(),
         frames: frames.clone(),
-        spec: spec.clone(),
+        spec: SignalSpec { private_hosts, ..spec.clone() },
         is_resume,
         wait_index,
         port_snapshot,
@@ -4337,11 +4224,13 @@ where
     }
 }
 
-/// Process-wide `reqwest::Client` for the engine's outbound HTTP
-/// (endpoint calls + storage put_from_url fetches). One per worker
-/// process so the connection pool stays warm across calls inside a
-/// loop body (the anti-pattern is `Client::new()` per request: every
-/// call rebuilds the pool).
+/// Process-wide `reqwest::Client` for the calls the engine makes to
+/// the program's own infra endpoints, addresses weft itself keeps. One
+/// per worker process so the connection pool stays warm across calls
+/// inside a loop body (the anti-pattern is `Client::new()` per request:
+/// every call rebuilds the pool). An address a program is handed goes
+/// through [`weft_core::access::client::base_client`] instead, which
+/// refuses private ones.
 fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -4349,50 +4238,6 @@ fn http_client() -> &'static reqwest::Client {
             .build()
             .expect("an HTTP client with no custom settings always builds")
     })
-}
-
-/// Where a partial answer's body starts in the whole resource, and the
-/// whole resource's size when the server knows it, read off its
-/// `Content-Range` (`bytes 6-11/40`, `bytes 6-11/*`).
-fn content_range(header: &str) -> Option<(u64, Option<u64>)> {
-    let (unit, rest) = header.trim().split_once(' ')?;
-    if !unit.eq_ignore_ascii_case("bytes") {
-        return None;
-    }
-    let (span, total) = rest.split_once('/')?;
-    let (start, _) = span.split_once('-')?;
-    let total = match total.trim() {
-        "*" => None,
-        total => Some(total.parse().ok()?),
-    };
-    Some((start.trim().parse().ok()?, total))
-}
-
-/// Only `range` out of a stream of the resource from its first byte, for a
-/// server that ignored the Range header or answered more than was asked
-/// (the range is then counted from where the answer starts). Chunks before
-/// the range are dropped, the edge chunks trimmed, and the stream ends at
-/// the range's end without downloading the rest.
-fn slice_to_range(
-    stream: weft_core::storage::ByteStream,
-    range: weft_core::storage::ByteRange,
-) -> weft_core::storage::ByteStream {
-    let end = range.end.unwrap_or(u64::MAX);
-    let sliced = futures::StreamExt::scan(stream, 0u64, move |at, chunk| {
-        std::future::ready(match chunk {
-            Err(e) => Some(Err(e)),
-            Ok(_) if *at >= end => None,
-            Ok(chunk) => {
-                let chunk_start = *at;
-                *at += chunk.len() as u64;
-                let len = chunk.len() as u64;
-                let from = range.start.saturating_sub(chunk_start).min(len);
-                let to = end.saturating_sub(chunk_start).min(len).max(from);
-                Some(Ok(chunk.slice(from as usize..to as usize)))
-            }
-        })
-    });
-    Box::pin(sliced.try_filter(|chunk| std::future::ready(!chunk.is_empty())))
 }
 
 #[cfg(test)]
@@ -5033,7 +4878,7 @@ mod runner_tests {
         )
         .await
         .expect("the test's run is born");
-        let rig = runner.rig("id-1", "openrouter", Default::default());
+        let rig = runner.rig(vec![weft_core::access::Access::new("id-1", "openrouter", None)], Default::default());
         rig.run(&OpensConnection, serde_json::json!({})).await.ok().expect("rig opens");
 
         // The two resolve requests must match on every field that
@@ -5410,7 +5255,32 @@ mod runner_tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+        // The server stands for one out on the internet, and a worker
+        // reaches this machine only where its program allows it.
+        weft_core::outside::process().allow_url(&base);
         (base, seen)
+    }
+
+    /// A file whose URL names this machine is not read: the address is
+    /// one a program reaches only when its `weft.toml` allows it, and the
+    /// refusal names the host and the lines that do.
+    #[tokio::test]
+    async fn a_url_backed_file_on_this_machine_is_refused_until_the_program_allows_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = fresh();
+        // What a worker does as it starts (`worker::serve`).
+        weft_core::outside::process().guard_a_program();
+        for url in [format!("http://127.0.0.1:{port}/a.bin"), format!("http://localhost:{port}/a.bin")] {
+            // Nothing answers there, so a read that is sent never ends.
+            let read = tokio::time::timeout(std::time::Duration::from_secs(5), handle.storage_get_url(&url, "text/plain", "a.bin", 0, None));
+            let Err(err) = read.await.expect("refused before anything is sent") else {
+                panic!("{url} is not read");
+            };
+            let err = err.to_string();
+            let host = url.trim_start_matches("http://").trim_end_matches("/a.bin");
+            assert!(err.contains(&format!("private_hosts = [\"{host}\"]")), "{err}");
+        }
     }
 
     /// A file at `url` as an `@asset("https://...")` names one: its size
@@ -5486,24 +5356,6 @@ mod runner_tests {
         // only the range reaches the node.
         assert_eq!(&read("/blocks.bin", 10, Some(12)).await[..], b"nd");
         assert_eq!(&read("/blocks.bin", 6, Some(12)).await[..], b"behind");
-    }
-
-    /// The slice of a whole body holds across chunk edges: a range that
-    /// starts in one chunk and ends in another, and one inside a single
-    /// chunk; the stream stops at the range's end.
-    #[tokio::test]
-    async fn a_whole_body_is_sliced_to_the_range_across_chunks() {
-        let slice = |start, end| async move {
-            let chunks = ["bytes ", "behind ", "the link"]
-                .map(|c| Ok::<_, std::io::Error>(bytes::Bytes::from_static(c.as_bytes())));
-            let whole: weft_core::storage::ByteStream = Box::pin(futures::stream::iter(chunks));
-            let range = weft_core::storage::ByteRange { start, end };
-            weft_core::storage::collect_stream(slice_to_range(whole, range)).await.unwrap()
-        };
-        assert_eq!(&slice(3, Some(9)).await[..], b"es beh");
-        assert_eq!(&slice(7, Some(10)).await[..], b"ehi");
-        assert_eq!(&slice(13, None).await[..], b"the link");
-        assert_eq!(&slice(0, Some(21)).await[..], URL_FILE_BODY);
     }
 
     /// A url that answers anything but 2xx fails the read, naming the

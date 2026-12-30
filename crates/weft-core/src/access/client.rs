@@ -26,23 +26,312 @@ use super::spec::{AnswerReader, AuthStep, RefusalPaths, SignKind, Template};
 
 /// The shared hygiene base for every connection HTTP client:
 /// connection establishment bounded, NO total timeout (streams run
-/// long, and user-facing waits take no deadline). Redirects follow the
-/// library's STANDARD handling, nothing custom: the hop is followed
-/// with the request's headers, and the well-known auth headers are
-/// dropped when the host changes, exactly as every ordinary HTTP tool
-/// does. Whether a redirecting service is acceptable is the caller's
-/// call, like anywhere else.
+/// long, and user-facing waits take no deadline). Redirects are
+/// followed (ten at most) with the request's headers, the well-known
+/// auth headers dropped when the host changes, as every ordinary HTTP
+/// tool does.
+///
+/// It is the process's guarded client (`crate::outside`): a private,
+/// loopback, link-local or cloud-metadata address is refused, at the
+/// first address and at every redirect hop, unless the process's list
+/// allows it ([`crate::outside::process`]).
 pub fn base_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        crate::net::http_client()
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            // Some APIs (GitHub) refuse UA-less requests outright.
-            .user_agent("weft")
-            .build()
-            .expect("client construction only parses defaults")
+    crate::outside::process().client()
+}
+
+/// Who typed the address a connection's `base_url` step holds, which
+/// decides whether it may be a private one. The program's author and
+/// the install's operator run the program, so an address they typed
+/// (a store on their network, a model on their machine) is reached, by
+/// that connection's client alone. A visitor of a published program
+/// connects their own account to somebody else's program: an address
+/// they typed opens nothing, or they could aim the program's worker at
+/// its own network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedBy {
+    WhoRunsTheProgram,
+    AVisitor,
+}
+
+impl TypedBy {
+    /// Who typed the addresses of a connection `owner` owns.
+    pub fn of(owner: &super::CredentialOwner) -> Self {
+        match owner {
+            super::CredentialOwner::Platform | super::CredentialOwner::Author => TypedBy::WhoRunsTheProgram,
+            super::CredentialOwner::Instance(_) => TypedBy::AVisitor,
+        }
+    }
+
+    /// [`Self::of`] for a stored connection: one an infra node of the
+    /// program published (`published_by`) holds what that node made, for
+    /// an instance's copy too, so no visitor typed it.
+    pub fn of_connection(owner: &super::CredentialOwner, published_by: Option<&str>) -> Self {
+        match published_by {
+            Some(_) => TypedBy::WhoRunsTheProgram,
+            None => TypedBy::of(owner),
+        }
+    }
+}
+
+/// The list a connection's own client checks its addresses against:
+/// `on`, and the host of the connection's `base_url` when whoever runs
+/// the program typed it. The opening is that client's alone
+/// (`crate::outside::PrivateHosts::opening`): no other connection and
+/// no plain call of the process reaches the host through it.
+pub fn connection_hosts(
+    on: &std::sync::Arc<crate::outside::PrivateHosts>,
+    steps: &[AppliedStep],
+    typed_by: TypedBy,
+) -> std::sync::Arc<crate::outside::PrivateHosts> {
+    let typed = steps.iter().find_map(|step| match step {
+        AppliedStep::BaseUrl { value } if typed_by == TypedBy::WhoRunsTheProgram => Some(value.as_str()),
+        _ => None,
+    });
+    match typed {
+        Some(url) => on.opening_for_url(url),
+        None => on.clone(),
+    }
+}
+
+/// The list a connection opens for `host:port`, dialed as something that
+/// is not HTTP (a mail server, a database): `on`, and that host and port
+/// when whoever runs the program typed them in the connection's stored
+/// `values`. A host in a field of its own opens at the port the node
+/// dials, since a connection may leave the port to the protocol's usual
+/// one; `host:port` in one field, or a URL, opens that port only.
+pub fn dialed_hosts(
+    on: &std::sync::Arc<crate::outside::PrivateHosts>,
+    values: &BTreeMap<String, String>,
+    typed_by: TypedBy,
+    host: &str,
+    port: u16,
+) -> std::sync::Arc<crate::outside::PrivateHosts> {
+    use crate::outside::HostEntry;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let spelled = if bare.contains(':') { format!("[{bare}]:{port}") } else { format!("{bare}:{port}") };
+    let Ok(wanted) = HostEntry::parse(&spelled) else { return on.clone() };
+    let typed = typed_by == TypedBy::WhoRunsTheProgram
+        && (holds_host(values, bare) || holds_address(values, &wanted));
+    match typed {
+        true => on.opening([wanted]),
+        false => on.clone(),
+    }
+}
+
+/// Whether one of a connection's `values` is `host`, alone.
+fn holds_host(values: &BTreeMap<String, String>, host: &str) -> bool {
+    values.values().any(|value| value.trim().trim_start_matches('[').trim_end_matches(']').eq_ignore_ascii_case(host))
+}
+
+/// Whether one of a connection's `values` is the whole of `wanted`, its
+/// port included: `host:port`, or a URL.
+fn holds_address(values: &BTreeMap<String, String>, wanted: &crate::outside::HostEntry) -> bool {
+    use crate::outside::HostEntry;
+    values.values().map(|value| value.trim()).any(|value| {
+        HostEntry::parse(value).is_ok_and(|entry| entry == *wanted)
+            || url::Url::parse(value).ok().as_ref().and_then(HostEntry::of_url).is_some_and(|entry| entry == *wanted)
     })
+}
+
+/// The list a connection opens for `url`, an address that came from
+/// somewhere else than its own fields (a signal's settings, a service's
+/// answer): `on`, and the host and port of `url` when whoever runs the
+/// program typed both in the connection's `values`, in one field or in a
+/// field each. The host alone opens nothing here, where [`dialed_hosts`]
+/// would open it at any port: whoever filled `url` chose the port. `on`
+/// for a text that is no URL (whoever dials it fails on its own).
+pub fn dialed_url_hosts(
+    on: &std::sync::Arc<crate::outside::PrivateHosts>,
+    values: &BTreeMap<String, String>,
+    typed_by: TypedBy,
+    url: &str,
+) -> std::sync::Arc<crate::outside::PrivateHosts> {
+    let Some((host, port, wanted)) = whole_url(url) else { return on.clone() };
+    let port_beside = || values.values().any(|value| value.trim().parse() == Ok(port));
+    let typed = typed_by == TypedBy::WhoRunsTheProgram
+        && !wanted.never_reached()
+        && (holds_address(values, &wanted) || (holds_host(values, &host) && port_beside()));
+    match typed {
+        true => on.opening([wanted]),
+        false => on.clone(),
+    }
+}
+
+/// The host (no brackets) and port of `url`, and the entry opening them.
+fn whole_url(url: &str) -> Option<(String, u16, crate::outside::HostEntry)> {
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_start_matches('[').trim_end_matches(']').to_string();
+    Some((host, url.port_or_known_default()?, crate::outside::HostEntry::of_url(&url)?))
+}
+
+/// Who wrote the recipe of a call a signal declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipeFrom {
+    /// The connection's own service, as the connection stores it.
+    TheConnection,
+    /// The signal's settings, built by a node's code from any value it
+    /// was handed.
+    TheSignal,
+}
+
+/// The list a signal makes a declared call through
+/// ([`run_connect_call_on`]). The recipe a connection stores is part of
+/// what whoever runs the program connected, so it opens the address it
+/// writes, and the one it builds from the values they typed. A visitor's
+/// connection opens nothing, whatever its recipe says, and a recipe out
+/// of the signal's settings opens only what [`dialed_url_hosts`] does.
+pub fn connect_call_hosts<A>(
+    on: &std::sync::Arc<crate::outside::PrivateHosts>,
+    call: &crate::access::spec::ConnectCall<A>,
+    values: &BTreeMap<String, String>,
+    typed_by: TypedBy,
+    recipe: RecipeFrom,
+) -> std::sync::Arc<crate::outside::PrivateHosts> {
+    // A call that cannot be built says so itself.
+    let Ok(url) = call.url.resolve_url(values) else { return on.clone() };
+    match (typed_by, recipe) {
+        (TypedBy::AVisitor, _) => on.clone(),
+        (TypedBy::WhoRunsTheProgram, RecipeFrom::TheSignal) => dialed_url_hosts(on, values, typed_by, &url),
+        (TypedBy::WhoRunsTheProgram, RecipeFrom::TheConnection) => {
+            let on = on.opening(crate::outside::HostEntry::written_private(&call.url.0));
+            match whole_url(&url) {
+                Some((host, port, _)) => dialed_hosts(&on, values, typed_by, &host, port),
+                None => on,
+            }
+        }
+    }
+}
+
+/// Refuses a request whose address is private as written (an address in
+/// numbers, `localhost`) before anything is dialed, and says every
+/// refusal under it, a name's or a redirect's included, as itself: the
+/// error a caller prints is then the refusal
+/// ([`crate::outside::Refused`]), with the line that opens the host. The
+/// innermost layer of every client built on [`base_client`], so it sees
+/// the address the auth steps settled on. An address weft runs for the
+/// run ([`crate::outside::OwnAddresses`]) goes out on its own list's
+/// client.
+struct OutsideGuard {
+    reach: crate::outside::Reach,
+    /// Whether the client under it follows redirects.
+    follows: bool,
+}
+
+fn refused_error(refused: crate::outside::Refused) -> reqwest_middleware::Error {
+    reqwest_middleware::Error::Middleware(anyhow::Error::new(refused))
+}
+
+/// `e`, or the refusal it holds as the whole error. A name is refused as
+/// it resolves, where no port is known: when it is the one `asked` for,
+/// the line to add names the port of the call.
+fn said_as_refusal(e: reqwest_middleware::Error, asked: Option<crate::outside::HostEntry>) -> reqwest_middleware::Error {
+    match refusal_in(&e).cloned() {
+        Some(refused) => refused_error(refused.on_the_port_of(asked)),
+        None => e,
+    }
+}
+
+#[async_trait::async_trait]
+impl reqwest_middleware::Middleware for OutsideGuard {
+    async fn handle(
+        &self,
+        req: reqwest::Request,
+        extensions: &mut http::Extensions,
+        next: reqwest_middleware::Next<'_>,
+    ) -> reqwest_middleware::Result<reqwest::Response> {
+        let hosts = self.reach.hosts_for(req.url()).await.map_err(refused_error)?;
+        let asked = crate::outside::HostEntry::of_url(req.url());
+        let sent = match std::sync::Arc::ptr_eq(&hosts, self.reach.hosts()) {
+            true => next.run(req, extensions).await,
+            false if self.follows => hosts.client().execute(req).await.map_err(Into::into),
+            false => hosts.client_following_nothing().execute(req).await.map_err(Into::into),
+        };
+        sent.map_err(|e| said_as_refusal(e, asked))
+    }
+}
+
+/// Bounds each request end to end, its body included, for calls nobody
+/// may be left waiting on.
+struct Within(std::time::Duration);
+
+#[async_trait::async_trait]
+impl reqwest_middleware::Middleware for Within {
+    async fn handle(
+        &self,
+        mut req: reqwest::Request,
+        extensions: &mut http::Extensions,
+        next: reqwest_middleware::Next<'_>,
+    ) -> reqwest_middleware::Result<reqwest::Response> {
+        *req.timeout_mut() = Some(self.0);
+        next.run(req, extensions).await
+    }
+}
+
+/// `layers` (outermost first) over the process's client, with
+/// [`OutsideGuard`] under them: a client that signs nothing in.
+pub fn client_with(layers: Vec<std::sync::Arc<dyn reqwest_middleware::Middleware>>) -> reqwest_middleware::ClientWithMiddleware {
+    client_on(crate::outside::process(), layers)
+}
+
+/// [`client_with`] on the list `hosts` and its client.
+pub fn client_on(
+    hosts: &std::sync::Arc<crate::outside::PrivateHosts>,
+    layers: Vec<std::sync::Arc<dyn reqwest_middleware::Middleware>>,
+) -> reqwest_middleware::ClientWithMiddleware {
+    client_in(&crate::outside::Reach::of(hosts), layers)
+}
+
+/// [`client_with`] for whatever `reach` reaches.
+pub fn client_in(
+    reach: &crate::outside::Reach,
+    layers: Vec<std::sync::Arc<dyn reqwest_middleware::Middleware>>,
+) -> reqwest_middleware::ClientWithMiddleware {
+    let mut builder = reqwest_middleware::ClientBuilder::new(reach.hosts().client().clone());
+    for layer in layers {
+        builder = builder.with_arc(layer);
+    }
+    builder.with(OutsideGuard { reach: reach.clone(), follows: true }).build()
+}
+
+/// The client of one connection: `outer` (outermost first), then the
+/// connection's sign-in ([`AuthMiddleware`]), then [`OutsideGuard`], on
+/// the connection's own list ([`connection_hosts`] on `on`). The client
+/// under them follows no redirect: the sign-in layer does, so it decides
+/// what a hop to another origin still carries.
+pub fn connection_client_with(
+    on: &std::sync::Arc<crate::outside::PrivateHosts>,
+    outer: Vec<std::sync::Arc<dyn reqwest_middleware::Middleware>>,
+    steps: Vec<AppliedStep>,
+    typed_by: TypedBy,
+) -> reqwest_middleware::ClientWithMiddleware {
+    let reach = crate::outside::Reach::of(&connection_hosts(on, &steps, typed_by));
+    signed_in(&reach, outer, AuthMiddleware::new(steps))
+}
+
+/// [`connection_client_with`] for a connection whose reach (its own list,
+/// [`connection_hosts`]) the caller already has.
+pub fn signed_in(
+    reach: &crate::outside::Reach,
+    outer: Vec<std::sync::Arc<dyn reqwest_middleware::Middleware>>,
+    auth: AuthMiddleware,
+) -> reqwest_middleware::ClientWithMiddleware {
+    let mut builder = reqwest_middleware::ClientBuilder::new(reach.hosts().client_following_nothing().clone());
+    for layer in outer {
+        builder = builder.with_arc(layer);
+    }
+    builder.with(auth).with(OutsideGuard { reach: reach.clone(), follows: false }).build()
+}
+
+/// The client of a meter's own follow-up query on a connection: signed in
+/// and held to the same reach as the connection's calls, each request
+/// bounded by `within`, and following no redirect, since it only ever
+/// addresses the provider's own origins.
+pub fn follow_up_client(
+    reach: &crate::outside::Reach,
+    steps: Vec<AppliedStep>,
+    within: std::time::Duration,
+) -> reqwest_middleware::ClientWithMiddleware {
+    signed_in(reach, vec![std::sync::Arc::new(Within(within))], AuthMiddleware::following_nothing(steps))
 }
 
 /// Why a declared call ([`run_connect_call`]) did not answer what was
@@ -150,13 +439,40 @@ impl RefusalKind {
 /// ever.
 pub const CONNECT_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// `text`, something a provider answered, with every one of `values` in
+/// it hidden, as sent or percent-encoded: a refusal travels to whoever
+/// connects, and a provider that quotes the request back would hand them
+/// the secret it was signed with. A value under six characters is left
+/// (a region, a flag), since hiding it would only garble the text.
+pub fn without_values<'v>(text: &str, values: impl IntoIterator<Item = &'v str>) -> String {
+    let mut hidden: Vec<String> = values
+        .into_iter()
+        .filter(|value| value.len() >= 6)
+        .flat_map(|value| [value.to_string(), super::spec::percent_encode(value)])
+        .collect();
+    // The longest first, so a value holding another is hidden whole.
+    hidden.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    hidden.iter().fold(text.to_string(), |text, value| text.replace(value.as_str(), "[hidden]"))
+}
+
 /// Execute one declared authenticated call ([`ConnectCall`]): resolve
 /// the URL, the body and the auth against `values`, send, refuse a
 /// non-success answer loudly with the provider's own words, and hand
 /// back the JSON body (Null when the provider answers empty, which
 /// several stop calls do). The one executor behind every recipe call
-/// (socket mints, subscribe/unsubscribe), wherever it runs.
+/// (socket mints, subscribe/unsubscribe), wherever it runs. This is a
+/// service's own call, on its process's list; one made for a program's
+/// signal goes through [`run_connect_call_on`].
 pub async fn run_connect_call<A: AnswerReader>(
+    call: &crate::access::spec::ConnectCall<A>,
+    values: &BTreeMap<String, String>,
+) -> Result<serde_json::Value, ConnectCallError> {
+    run_connect_call_on(crate::outside::process(), call, values).await
+}
+
+/// [`run_connect_call`] checked against the list `hosts`.
+pub async fn run_connect_call_on<A: AnswerReader>(
+    hosts: &std::sync::Arc<crate::outside::PrivateHosts>,
     call: &crate::access::spec::ConnectCall<A>,
     values: &BTreeMap<String, String>,
 ) -> Result<serde_json::Value, ConnectCallError> {
@@ -167,7 +483,8 @@ pub async fn run_connect_call<A: AnswerReader>(
     // travel to logs and the user.
     let shown = &call.url.0;
     let steps = resolve_steps(&call.auth, values).map_err(ConnectCallError::Unbuildable)?;
-    let client = authed_client(steps);
+    // The call's address is the recipe's own, so its steps open none.
+    let client = connection_client_with(hosts, Vec::new(), steps, TypedBy::AVisitor);
     let mut req = match call.method {
         TestMethod::Get => client.get(&url),
         TestMethod::Post => client.post(&url),
@@ -198,25 +515,40 @@ pub async fn run_connect_call<A: AnswerReader>(
         .map_err(|e| ConnectCallError::Unreached(format!("the answer from {shown} did not arrive: {}", e.without_url())))?;
     let body: serde_json::Value = serde_json::from_str(&body_text).unwrap_or(serde_json::Value::Null);
     let paths = call.answer.refusal_paths();
+    // The client id is public, and naming it helps.
+    let said = |text: &str| without_values(text, values.iter().filter(|(name, _)| *name != "client_id").map(|(_, value)| value.as_str()));
     if !status.is_success() {
         return Err(ConnectCallError::Refused {
             kind: RefusalKind::of(status, paths, &body),
-            why: format!("{shown} answered {status}: {}", crate::truncate_user_string(&body_text, 300)),
+            why: format!("{shown} answered {status}: {}", crate::truncate_user_string(&said(&body_text), 300)),
         });
     }
     // A refusal answered with a success status, where the call's reader
     // says it sits: the one check of every declared call.
     if let Some(why) = paths.refusal(&body) {
-        return Err(ConnectCallError::Refused { kind: RefusalKind::of(status, paths, &body), why: format!("{shown} refused: {why}") });
+        return Err(ConnectCallError::Refused { kind: RefusalKind::of(status, paths, &body), why: format!("{shown} refused: {}", said(&why.to_string())) });
     }
     Ok(body)
+}
+
+/// The refused address inside a send failure, when that is why it failed.
+pub fn refusal_in(e: &reqwest_middleware::Error) -> Option<&crate::outside::Refused> {
+    match e {
+        reqwest_middleware::Error::Reqwest(e) => crate::outside::Refused::in_error(e),
+        reqwest_middleware::Error::Middleware(e) => e.chain().find_map(|cause| crate::outside::Refused::in_error(cause)),
+    }
 }
 
 /// A send failure's text with the URL stripped: reqwest prints the full
 /// URL (query and path included) in its errors, and by the time a send
 /// fails the auth steps have landed on the request, so that URL can
-/// carry a credential (a query token, a path-prefix token).
+/// carry a credential (a query token, a path-prefix token). A call
+/// refused for its address (`crate::outside`) reads as that refusal
+/// alone, which names the host and how to allow it.
 pub fn send_error(e: reqwest_middleware::Error) -> String {
+    if let Some(refused) = refusal_in(&e) {
+        return refused.to_string();
+    }
     match e {
         reqwest_middleware::Error::Reqwest(e) => e.without_url().to_string(),
         e => e.to_string(),
@@ -1005,19 +1337,10 @@ pub fn apply_plain_step(
                 .map_err(|e| format!("the access's base URL does not parse: {e}"))?;
             // A stored base decides where this connection's credential
             // travels, so plain http may carry it only inside a private
-            // network (loopback, RFC-1918, link-local, unique-local: a
-            // local or internal S3-compatible store, a LAN service);
-            // any host reachable from the public internet must be https.
-            let private = match base.host() {
-                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-                Some(url::Host::Ipv4(ip)) => {
-                    ip.is_loopback() || ip.is_private() || ip.is_link_local()
-                }
-                Some(url::Host::Ipv6(ip)) => {
-                    ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
-                }
-                None => false,
-            };
+            // network (this machine, a local or internal S3-compatible
+            // store, a LAN service); any host reachable from the public
+            // internet must be https.
+            let private = crate::outside::HostEntry::of_url(&base).is_some_and(|host| host.is_private_as_written());
             if base.scheme() != "https" && !private {
                 return Err(format!(
                     "the access's base URL must be https (its scheme is '{}'); a stored \
@@ -1094,10 +1417,8 @@ pub fn apply_steps(
 /// connection's values) to every request. What the store uses for test
 /// calls and lookups; the worker composes [`AuthMiddleware`] with its
 /// metering middleware instead.
-pub fn authed_client(steps: Vec<AppliedStep>) -> reqwest_middleware::ClientWithMiddleware {
-    reqwest_middleware::ClientBuilder::new(base_client().clone())
-        .with(AuthMiddleware::new(steps))
-        .build()
+pub fn authed_client(steps: Vec<AppliedStep>, typed_by: TypedBy) -> reqwest_middleware::ClientWithMiddleware {
+    connection_client_with(crate::outside::process(), Vec::new(), steps, typed_by)
 }
 
 /// A middleware-shaped client with NO auth at all, for a node whose
@@ -1105,19 +1426,96 @@ pub fn authed_client(steps: Vec<AppliedStep>) -> reqwest_middleware::ClientWithM
 /// link-shared resources anonymously). Same hygiene base as every
 /// connection client, same type, so node code has one client shape.
 pub fn plain_client() -> reqwest_middleware::ClientWithMiddleware {
-    reqwest_middleware::ClientBuilder::new(base_client().clone()).build()
+    client_with(Vec::new())
 }
 
 /// The auth application as a composable middleware, so the worker can
 /// stack it with metering (auth and measurement on ONE client).
 pub struct AuthMiddleware {
     steps: Vec<AppliedStep>,
+    follows: bool,
 }
 
 impl AuthMiddleware {
+    /// The sign-in of one connection. It follows redirects itself, so
+    /// it sits on a client that follows none
+    /// ([`connection_client_with`]).
     pub fn new(steps: Vec<AppliedStep>) -> Self {
-        Self { steps }
+        Self { steps, follows: true }
     }
+
+    /// The same sign-in following no redirect: an answer that redirects
+    /// is handed back as it is, for a caller that only ever addresses
+    /// fixed origins.
+    pub fn following_nothing(steps: Vec<AppliedStep>) -> Self {
+        Self { steps, follows: false }
+    }
+}
+
+/// The headers every HTTP tool drops when a redirect leaves the origin,
+/// whoever set them.
+const NEVER_CARRIED_ELSEWHERE: [reqwest::header::HeaderName; 4] = [
+    reqwest::header::AUTHORIZATION,
+    reqwest::header::COOKIE,
+    reqwest::header::PROXY_AUTHORIZATION,
+    reqwest::header::WWW_AUTHENTICATE,
+];
+
+/// Where `answer` to a request for `asked` redirects to, when it does.
+fn redirect_of(answer: &reqwest::Response, asked: &url::Url) -> Option<url::Url> {
+    if !matches!(answer.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let to = asked.join(answer.headers().get(reqwest::header::LOCATION)?.to_str().ok()?).ok()?;
+    matches!(to.scheme(), "http" | "https").then_some(to)
+}
+
+/// Whether the redirect `status` of a `method` request is followed with
+/// a GET and no body.
+fn becomes_get(status: u16, method: &reqwest::Method) -> bool {
+    match status {
+        301 | 302 => method == reqwest::Method::POST,
+        303 => method != reqwest::Method::HEAD,
+        _ => false,
+    }
+}
+
+/// `req` without its body, for a hop that carries none.
+fn without_body(req: &reqwest::Request) -> reqwest::Request {
+    let mut bare = reqwest::Request::new(req.method().clone(), req.url().clone());
+    *bare.headers_mut() = req.headers().clone();
+    *bare.timeout_mut() = req.timeout().copied();
+    *bare.version_mut() = req.version();
+    bare
+}
+
+/// The request that follows `sent` (a copy of the one just answered
+/// `status`) to `to`. A hop to another origin (another host, port or
+/// scheme, so https going down to http too) loses every header the
+/// connection's sign-in `added` and the ones no tool carries elsewhere:
+/// a credential travels to the origin it was made for and nowhere else.
+/// A POST answered 301 or 302, and anything but a HEAD answered 303, is
+/// followed with a GET and no body, as reqwest's own client does.
+pub fn redirected(mut sent: reqwest::Request, status: u16, to: url::Url, added: &[reqwest::header::HeaderName]) -> reqwest::Request {
+    if becomes_get(status, sent.method()) {
+        *sent.method_mut() = reqwest::Method::GET;
+        *sent.body_mut() = None;
+        for name in [
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::CONTENT_ENCODING,
+            reqwest::header::TRANSFER_ENCODING,
+        ] {
+            sent.headers_mut().remove(name);
+        }
+    }
+    if sent.url().origin() != to.origin() {
+        for name in added.iter().chain(&NEVER_CARRIED_ELSEWHERE) {
+            sent.headers_mut().remove(name);
+        }
+    }
+    *sent.url_mut() = to;
+    sent
 }
 
 #[async_trait::async_trait]
@@ -1128,10 +1526,35 @@ impl reqwest_middleware::Middleware for AuthMiddleware {
         extensions: &mut http::Extensions,
         next: reqwest_middleware::Next<'_>,
     ) -> reqwest_middleware::Result<reqwest::Response> {
+        let before = req.headers().clone();
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         apply_steps(&mut req, &self.steps, chrono::Utc::now(), &nonce)
             .map_err(|e| reqwest_middleware::Error::Middleware(anyhow::anyhow!(e)))?;
-        next.run(req, extensions).await
+        let added: Vec<reqwest::header::HeaderName> =
+            req.headers().keys().filter(|name| before.get(*name) != req.headers().get(*name)).cloned().collect();
+        for _ in 0..crate::outside::MAX_REDIRECTS {
+            // A body that streams cannot be sent twice, so a redirect
+            // that keeps it is handed to the node as the answer it is;
+            // one that drops it is followed.
+            let copy = req.try_clone();
+            let streamed = copy.is_none();
+            let again = copy.unwrap_or_else(|| without_body(&req));
+            let asked = req.url().clone();
+            let answer = next.clone().run(req, extensions).await?;
+            if !self.follows {
+                return Ok(answer);
+            }
+            let Some(to) = redirect_of(&answer, &asked) else { return Ok(answer) };
+            if streamed && !becomes_get(answer.status().as_u16(), again.method()) {
+                return Ok(answer);
+            }
+            req = redirected(again, answer.status().as_u16(), to, &added);
+        }
+        Err(reqwest_middleware::Error::Middleware(anyhow::anyhow!(
+            "the request was redirected more than {} times, the last time to {}",
+            crate::outside::MAX_REDIRECTS,
+            req.url().host_str().unwrap_or("an address with no host")
+        )))
     }
 }
 
@@ -1454,6 +1877,29 @@ mod tests {
         assert!(err.contains("{client_secret}"), "names the template: {err}");
         assert!(!err.contains("s3cr3t-value"), "echoed the secret: {err}");
         drop(held);
+    }
+
+    /// A provider that quotes the request back in its refusal does not
+    /// hand the secret on: not as sent, not percent-encoded.
+    #[cfg(feature = "runtime")]
+    #[tokio::test]
+    async fn a_refusal_that_quotes_the_request_back_hides_its_secrets() {
+        let refusing = serve_raw(|head| {
+            let asked = head.split(' ').nth(1).unwrap_or_default();
+            let said = format!("bad request: {asked} with s3cr3t/value for app-id-1 in eu");
+            format!("HTTP/1.1 400 Bad Request\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{said}", said.len())
+        })
+        .await;
+        let call: crate::access::spec::ConnectCall = serde_json::from_value(serde_json::json!({
+            "url": format!("http://{refusing}/exchange?secret={{client_secret}}"),
+        }))
+        .unwrap();
+        let err = run_connect_call(&call, &values(&[("client_secret", "s3cr3t/value"), ("client_id", "app-id-1"), ("region", "eu")]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("s3cr3t"), "{err}");
+        assert!(err.contains("[hidden]") && err.contains("app-id-1") && err.contains("in eu"), "the rest still reads: {err}");
     }
 
     /// A declared call's refusal carries what fixes it: a credential
@@ -2254,5 +2700,268 @@ mod tests {
         let auth = req.headers()["authorization"].to_str().unwrap();
         assert!(auth.ends_with(&format!("Signature={expected}")), "{auth}");
     }
-}
 
+    fn typed(base: &str) -> Vec<AppliedStep> {
+        vec![
+            AppliedStep::BaseUrl { value: base.to_string() },
+            AppliedStep::Header { name: "x-api-key".into(), value: "s3cret".into() },
+        ]
+    }
+
+    /// An address typed in a connection opens for that connection's own
+    /// list, and only when whoever runs the program typed it: a
+    /// visitor's opens nothing, and neither reaches the list under it.
+    #[test]
+    fn a_typed_address_opens_for_its_own_connection_and_never_for_a_visitors() {
+        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
+        let there = url::Url::parse("http://192.168.1.20:9000/v1/models").unwrap();
+        let steps = typed("http://192.168.1.20:9000/v1");
+        let own = connection_hosts(&on, &steps, TypedBy::WhoRunsTheProgram);
+        assert!(own.check_url(&there).is_ok());
+        assert!(own.check_url(&url::Url::parse("http://192.168.1.20:22/").unwrap()).is_err(), "its port only");
+        assert!(on.check_url(&there).is_err(), "the list under it opens nothing");
+        let other = connection_hosts(&on, &typed("http://10.0.0.5:8080"), TypedBy::WhoRunsTheProgram);
+        assert!(other.check_url(&there).is_err(), "another connection does not reach it");
+        let visitors = connection_hosts(&on, &steps, TypedBy::AVisitor);
+        assert!(std::sync::Arc::ptr_eq(&visitors, &on), "a visitor's address opens nothing");
+        assert!(visitors.check_url(&there).is_err());
+
+        use crate::access::CredentialOwner;
+        assert_eq!(TypedBy::of(&CredentialOwner::Platform), TypedBy::WhoRunsTheProgram);
+        assert_eq!(TypedBy::of(&CredentialOwner::Author), TypedBy::WhoRunsTheProgram);
+        assert_eq!(TypedBy::of(&CredentialOwner::own(Some("i1".parse().unwrap()))), TypedBy::AVisitor);
+    }
+
+    /// An address filled in somewhere else than the connection opens only
+    /// when the connection holds its port too; one built from the
+    /// connection's own fields opens on the host alone.
+    #[test]
+    fn a_host_alone_opens_no_port_somebody_else_chose() {
+        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
+        let url = "ws://192.168.1.20:9000/live";
+        let opens = |hosts: &std::sync::Arc<crate::outside::PrivateHosts>| {
+            hosts.check_url(&url::Url::parse(&url.replace("ws", "http")).unwrap()).is_ok()
+        };
+        let through = |held: &[(&str, &str)], typed_by| opens(&dialed_url_hosts(&on, &values(held), typed_by, url));
+        let author = TypedBy::WhoRunsTheProgram;
+        assert!(!through(&[("host", "192.168.1.20")], author), "the port is not the connection's");
+        assert!(!through(&[("host", "192.168.1.20"), ("port", "22")], author));
+        for held in [
+            &[("host", "192.168.1.20"), ("port", "9000")][..],
+            &[("server", "192.168.1.20:9000")],
+            &[("endpoint", "http://192.168.1.20:9000/v1")],
+        ] {
+            assert!(through(held, author), "{held:?}");
+            assert!(!through(held, TypedBy::AVisitor), "{held:?}");
+        }
+        assert!(opens(&dialed_hosts(&on, &values(&[("host", "192.168.1.20")]), author, "192.168.1.20", 9000)));
+    }
+
+    /// The address a recipe writes opens when the connection storing that
+    /// recipe is the author's. A visitor's opens nothing, and neither does
+    /// a recipe a node put in the signal's settings.
+    #[test]
+    fn a_recipe_opens_its_address_only_from_the_authors_connection() {
+        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
+        let mint = |url: &str| -> crate::access::spec::ConnectCall { serde_json::from_value(serde_json::json!({ "url": url })).unwrap() };
+        let there = url::Url::parse("http://192.168.1.20:9000/mint").unwrap();
+        let opens = |url: &str, held: &[(&str, &str)], typed_by, recipe| {
+            connect_call_hosts(&on, &mint(url), &values(held), typed_by, recipe).check_url(&there).is_ok()
+        };
+        use {RecipeFrom::*, TypedBy::*};
+        let (written, built, host) = ("http://192.168.1.20:9000/mint", "http://{host}:9000/mint", &[("host", "192.168.1.20")][..]);
+        for (url, held) in [(written, &[][..]), (built, host)] {
+            assert!(opens(url, held, WhoRunsTheProgram, TheConnection), "{url}");
+            assert!(!opens(url, held, AVisitor, TheConnection), "{url}");
+            assert!(!opens(url, held, WhoRunsTheProgram, TheSignal), "{url}");
+            assert!(!opens(url, held, AVisitor, TheSignal), "{url}");
+        }
+        assert!(opens("http://{host}:{port}/mint", &[("host", "192.168.1.20"), ("port", "9000")], WhoRunsTheProgram, TheSignal));
+    }
+
+    /// A hop to another origin loses what the sign-in added and the
+    /// headers no tool carries elsewhere; https going down to http on
+    /// the same host is another origin too. A hop within the origin
+    /// keeps them.
+    #[test]
+    fn a_redirect_to_another_origin_loses_what_the_sign_in_added() {
+        let added = [reqwest::header::HeaderName::from_static("x-api-key")];
+        let sent = || {
+            let mut req = reqwest::Request::new(reqwest::Method::POST, "https://api.example.com/v1/jobs".parse().unwrap());
+            for (name, value) in [("x-api-key", "s3cret"), ("authorization", "Bearer t"), ("cookie", "c=1"), ("accept", "text/csv")] {
+                req.headers_mut().insert(name, value.parse().unwrap());
+            }
+            *req.body_mut() = Some("{}".into());
+            req
+        };
+        let names = |req: &reqwest::Request| {
+            let mut names: Vec<String> = req.headers().keys().map(|name| name.to_string()).collect();
+            names.sort();
+            names
+        };
+        let within = redirected(sent(), 307, "https://api.example.com/v2/jobs".parse().unwrap(), &added);
+        assert_eq!(names(&within), ["accept", "authorization", "cookie", "x-api-key"]);
+        assert_eq!(within.method(), reqwest::Method::POST);
+        assert!(within.body().is_some(), "a 307 sends the body again");
+        for elsewhere in ["https://files.example.net/x", "http://api.example.com/v1/jobs", "https://api.example.com:8443/v1/jobs"] {
+            let hop = redirected(sent(), 307, elsewhere.parse().unwrap(), &added);
+            assert_eq!(names(&hop), ["accept"], "{elsewhere}");
+            assert_eq!(hop.url().as_str(), elsewhere);
+        }
+        // A 303 is followed with a GET and no body.
+        let mut posted = sent();
+        posted.headers_mut().insert("content-type", "application/json".parse().unwrap());
+        let got = redirected(posted, 303, "https://api.example.com/done".parse().unwrap(), &added);
+        assert_eq!(got.method(), reqwest::Method::GET);
+        assert!(got.body().is_none());
+        assert!(!got.headers().contains_key("content-type"));
+    }
+
+    /// A loopback server answering each request with what `answer`
+    /// makes of its head: a whole HTTP answer, written as it is.
+    #[cfg(feature = "runtime")]
+    async fn serve_raw(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let reply = answer(&String::from_utf8_lossy(&buf[..n]));
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        addr
+    }
+
+    #[cfg(feature = "runtime")]
+    fn ok(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+    }
+
+    #[cfg(feature = "runtime")]
+    fn hop(to: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+    }
+
+    /// The connection's client, end to end on a list that guards: the
+    /// typed address is reached by its owner's connection and by no
+    /// visitor's, a redirect from it to another private address is
+    /// refused, and a redirect to another origin arrives without the
+    /// connection's key.
+    #[cfg(feature = "runtime")]
+    #[tokio::test]
+    async fn a_connections_client_reaches_its_typed_address_and_follows_no_hop_inside() {
+        let heads: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let log = heads.clone();
+        let inside = serve_raw(move |head| {
+            log.lock().unwrap().push(head.to_string());
+            ok("inside")
+        })
+        .await;
+        let front = serve_raw(move |head| match head.split(' ').nth(1) {
+            Some("/hop") => hop(&format!("http://{inside}/secret")),
+            _ => ok("front"),
+        })
+        .await;
+        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
+        let steps = || typed(&format!("http://{front}"));
+
+        let visitors = connection_client_with(&on, Vec::new(), steps(), TypedBy::AVisitor);
+        let err = visitors.get("https://service.example/x").send().await.unwrap_err();
+        let refused = refusal_in(&err).unwrap_or_else(|| panic!("a refusal, not {err:?}"));
+        assert_eq!(refused.entry.as_ref().unwrap().to_string(), front.to_string());
+
+        let own = connection_client_with(&on, Vec::new(), steps(), TypedBy::WhoRunsTheProgram);
+        let body = own.get("https://service.example/x").send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "front");
+        // Where the typed address sends the call next is not opened by it.
+        let err = own.get("https://service.example/hop").send().await.unwrap_err();
+        let refused = refusal_in(&err).unwrap_or_else(|| panic!("a refusal, not {err:?}"));
+        assert_eq!(refused.entry.as_ref().unwrap().to_string(), inside.to_string());
+        // The connection's meter asks on the same reach, so a figure read
+        // from the typed store is read, and no visitor's is.
+        let asks = |typed_by| {
+            let reach = crate::outside::Reach::of(&connection_hosts(&on, &steps(), typed_by));
+            follow_up_client(&reach, steps(), std::time::Duration::from_secs(5)).get("https://service.example/usage").send()
+        };
+        assert_eq!(asks(TypedBy::WhoRunsTheProgram).await.unwrap().text().await.unwrap(), "front");
+        let err = asks(TypedBy::AVisitor).await.unwrap_err();
+        assert!(refusal_in(&err).is_some(), "{err:?}");
+        assert!(heads.lock().unwrap().is_empty(), "nothing reached the address behind the hop");
+        // A plain client on the same list reaches neither.
+        let err = client_on(&on, Vec::new()).get(format!("http://{front}/x")).send().await.unwrap_err();
+        assert!(refusal_in(&err).is_some(), "{err:?}");
+
+        // With the address behind the hop opened by the program, the hop
+        // is followed, and the connection's key stays behind: it is
+        // another origin.
+        on.allow(&inside.to_string()).unwrap();
+        let body = own.get("https://service.example/hop").send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "inside");
+        let head = heads.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(head.starts_with("get /secret"), "{head}");
+        assert!(!head.contains("x-api-key") && !head.contains("s3cret"), "{head}");
+    }
+
+    /// A name that leads inside, and a redirect that does, print as the
+    /// refusal itself, line to add included: a node prints the error with
+    /// `{e}`, and reqwest's own text says only that sending failed.
+    #[cfg(feature = "runtime")]
+    #[tokio::test]
+    async fn a_refusal_is_the_whole_error_whatever_refused() {
+        crate::net::install_crypto_provider();
+        struct Inside;
+        impl reqwest::dns::Resolve for Inside {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let refused = crate::outside::PrivateHosts::default()
+                    .admit_resolved(name.as_str(), vec!["10.0.0.1:0".parse().unwrap()])
+                    .unwrap_err();
+                Box::pin(async move { Err(Box::new(refused) as Box<dyn std::error::Error + Send + Sync>) })
+            }
+        }
+        let named = reqwest::Client::builder().dns_resolver(std::sync::Arc::new(Inside)).build().unwrap();
+        let err = named.get("http://models.example/v1").send().await.unwrap_err();
+        assert!(!err.to_string().contains("private_hosts"), "reqwest says nothing of it: {err}");
+        let asked = crate::outside::HostEntry::of_url(&"http://models.example/v1".parse().unwrap());
+        let said = said_as_refusal(err.into(), asked).to_string();
+        assert!(said.contains("the name leads to an address on a private network (10.0.0.1)"), "{said}");
+        assert!(said.contains("private_hosts = [\"models.example:80\"]"), "{said}");
+
+        let inside = serve_raw(|_| ok("inside")).await;
+        let front = serve_raw(move |_| hop(&format!("http://{inside}/"))).await;
+        let on = std::sync::Arc::new(crate::outside::PrivateHosts::of([front.to_string().as_str()]).unwrap());
+        let said = client_on(&on, Vec::new()).get(format!("http://{front}/")).send().await.unwrap_err().to_string();
+        assert!(said.contains(&format!("private_hosts = [\"{inside}\"]")), "{said}");
+    }
+
+    /// An upload that streams cannot be sent twice, and a 301, 302 or 303
+    /// after it asks for no such thing: it is followed with a GET and no
+    /// body. A 307 asks for the body again, so it is handed back.
+    #[cfg(feature = "runtime")]
+    #[tokio::test]
+    async fn a_streamed_upload_follows_a_redirect_that_drops_its_body() {
+        let front = serve_raw(|head| match head.split(' ').nth(1) {
+            Some("/done") => ok(head.split(' ').next().unwrap()),
+            Some(status) => format!(
+                "HTTP/1.1 {} Moved\r\nlocation: /done\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                status.trim_start_matches('/')
+            ),
+            None => unreachable!("a request names a path"),
+        })
+        .await;
+        let on = std::sync::Arc::new(crate::outside::PrivateHosts::default());
+        let client = connection_client_with(&on, Vec::new(), typed(&format!("http://{front}")), TypedBy::WhoRunsTheProgram);
+        let upload = |status: u16| {
+            let body = reqwest::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>("part")]));
+            client.post(format!("https://service.example/{status}")).body(body).send()
+        };
+        for status in [301, 302, 303] {
+            let answer = upload(status).await.unwrap();
+            assert_eq!((answer.status().as_u16(), answer.text().await.unwrap().as_str()), (200, "GET"), "after a {status}");
+        }
+        assert_eq!(upload(307).await.unwrap().status().as_u16(), 307);
+    }
+}

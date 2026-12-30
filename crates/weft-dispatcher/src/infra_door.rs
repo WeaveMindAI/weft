@@ -53,6 +53,11 @@ pub async fn forward(State(state): State<DispatcherState>, request: Request) -> 
     let Some(row) = rows.iter().find(|r| r.copy_id == copy_id) else {
         return (StatusCode::NOT_FOUND, "no infra endpoint at this path").into_response();
     };
+    // A copy that is not up has nothing behind its address, or somebody
+    // else's process by now.
+    if !row.status.answers() {
+        return (StatusCode::SERVICE_UNAVAILABLE, format!("the node behind this path is {}, so nothing answers here now", row.status.as_str())).into_response();
+    }
     let Some((endpoint, under)) = route(row.public_paths.iter(), &path) else {
         return (StatusCode::NOT_FOUND, "no public endpoint at this path").into_response();
     };
@@ -63,7 +68,7 @@ pub async fn forward(State(state): State<DispatcherState>, request: Request) -> 
         Some(weft_core::infra::EndpointRecord::Within(_)) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, "a public endpoint lives inside another node's endpoint, which is never public").into_response()
         }
-        None => return (StatusCode::SERVICE_UNAVAILABLE, "the endpoint has no address yet; its node is still starting").into_response(),
+        None => return (StatusCode::SERVICE_UNAVAILABLE, "the endpoint has no address").into_response(),
     };
     let path_and_query = match request.uri().query() {
         Some(q) => format!("{under}?{q}"),
@@ -99,5 +104,45 @@ mod tests {
         assert_eq!(route(paths.iter(), &format!("/infra/{P}/wn-1/apix")), Some(("root", "/apix".into())));
         paths.remove("root");
         assert_eq!(route(paths.iter(), &format!("/infra/{P}/wn-1/other")), None);
+    }
+}
+
+// Needs a real Postgres: a module of this name runs under the `db` profile
+// (`.config/nextest.toml`).
+#[cfg(test)]
+mod db_tests {
+    use super::*;
+    use weft_task_store::db::{Client as _, Pool};
+
+    /// The door passes a call on only while the copy answers: one that is
+    /// stopped or being started again keeps where it last answered, where
+    /// another process may listen by now.
+    #[weft_db_macros::test]
+    async fn the_door_calls_nothing_while_the_copy_does_not_answer(pool: Pool) {
+        let state = crate::task_kinds::register_signal::db_tests::dispatcher(&pool).await;
+        let project = uuid::Uuid::new_v4();
+        let unit = axum::Router::new().fallback(|| async { "here" });
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoints = serde_json::json!({ "api": format!("http://{}", socket.local_addr().unwrap()) }).to_string();
+        tokio::spawn(async move { axum::serve(socket, unit).await.unwrap() });
+        let path = format!("/infra/{project}/wn-1/api");
+        pool.execute(
+            "INSERT INTO infra_node (project_id, node_id, copy_id, status, endpoints_json, public_paths_json, health_rules_json_version) \
+             VALUES ($1, 'box', 'wn-1', 'running', $2, $3, 1)",
+            &[&project, &endpoints, &serde_json::json!({ "api": path }).to_string()],
+        )
+        .await
+        .unwrap();
+        for (status, code) in [
+            ("running", StatusCode::OK),
+            ("provisioning", StatusCode::SERVICE_UNAVAILABLE),
+            ("stopped", StatusCode::SERVICE_UNAVAILABLE),
+            ("flaky", StatusCode::OK),
+        ] {
+            pool.execute("UPDATE infra_node SET status = $2 WHERE project_id = $1", &[&project, &status]).await.unwrap();
+            let mut request = Request::get(&path).body(axum::body::Body::empty()).unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 9))));
+            assert_eq!(forward(State(state.clone()), request).await.status(), code, "{status}");
+        }
     }
 }

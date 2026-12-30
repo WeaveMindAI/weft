@@ -957,6 +957,7 @@ mod fs_hashes {
         // What weft.toml says for every run and trigger rides in the
         // program, so a version reads the defaults it was built with.
         compiled.definition.defaults = project.manifest.defaults();
+        compiled.definition.open_written_hosts();
         Ok((compiled, catalog))
     }
 

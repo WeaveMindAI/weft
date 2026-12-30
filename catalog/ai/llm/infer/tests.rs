@@ -46,12 +46,30 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("a_conversation_keeps_its_own_system_prompt", history_system_wins),
         NodeTest::fake("anthropic_speaks_its_native_wire", anthropic_wire),
         NodeTest::fake("a_custom_endpoint_runs_without_a_connection", custom_no_account),
+        NodeTest::fake("a_refused_address_says_what_to_add", refused_address),
         NodeTest::fake("openrouter_routing_pins_ride_the_provider_key", routing_pins),
         NodeTest::fake("a_refused_call_fails_the_run_when_error_is_unwired", refused_unwired),
         NodeTest::fake("a_refused_call_comes_out_on_error_when_it_is_wired", refused_wired),
         NodeTest::fake("a_provider_without_connection_fails_the_run_even_with_error_wired", mistake_wired),
         NodeTest::live("one_real_completion", "openrouter", live_completion),
     ]
+}
+
+/// A model on a private address the program neither writes nor lists: the
+/// node's error is the refusal, with the line that opens it.
+async fn refused_address(rig: FakeRig) -> WeftResult<()> {
+    let err = rig
+        .run(
+            &LlmInferenceNode,
+            json!({
+                "provider": { "kind": "custom", "model": "llama3", "name": "Ollama", "baseUrl": "http://localhost:11434/v1" },
+                "prompt": "hi"
+            }),
+        )
+        .await
+        .failure()?;
+    assert!(err.contains("private_hosts = [\"localhost:11434\"]"), "{err}");
+    Ok(())
 }
 
 fn reasoning_states() -> WeftResult<()> {

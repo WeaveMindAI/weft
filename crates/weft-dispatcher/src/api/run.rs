@@ -365,12 +365,14 @@ pub fn cancel_terminal_events(
 /// `weft_journal::OwedCalls`), as the listener sends it
 /// (`weft_task_wire::TaskKind::CancelCall`): every call, since its
 /// firings end without their worker. One request per call, named by the
-/// run, the node and its number, so each is queued once.
+/// run, the node and its number, so each is queued once. `private_hosts`
+/// is the list of the run's program, empty when the program is gone.
 pub fn owed_call_requests(
     run_id: RunId,
     mut owed: weft_journal::OwedCalls,
     tenant_id: &str,
     project_id: uuid::Uuid,
+    private_hosts: &[String],
 ) -> Vec<weft_core::signal::listener_protocol::CancelCallRequest> {
     let for_instance = owed.instance().cloned().map(|instance| weft_core::instance::InstanceScope { project_id, instance });
     owed.take_all()
@@ -382,6 +384,7 @@ pub fn owed_call_requests(
             for_instance: for_instance.clone(),
             call: owed.call,
             access: owed.access,
+            private_hosts: private_hosts.to_vec(),
         })
         .collect()
 }
@@ -683,7 +686,7 @@ mod cancel_tests {
             let kinds: Vec<&str> = writes.iter().map(RunEvent::kind_str).collect();
             assert_eq!(&kinds[kinds.len() - 2..], ["end_calls_settled", "run_cancelled"]);
             let project = uuid::Uuid::new_v4();
-            let calls = owed_call_requests(run_id, owed, "acme", project);
+            let calls = owed_call_requests(run_id, owed, "acme", project, &[]);
             assert_eq!(calls.len(), 2, "both go: the cancel ends the firing");
             assert_eq!(calls[0].call, weft_core::signal::CancelCall::delete("https://x/uploads/1").always());
             assert_eq!(calls[1].access, access);

@@ -159,7 +159,11 @@ pub(crate) fn filed_under(
     match found {
         ProgramLookup::Found(program) => {
             let (place, node) = registered_place(program, node_id, frames)?;
-            Ok(Filed { place, tags: node.tags(), entry_defaults: (!is_resume).then_some(program.defaults) })
+            Ok(Filed {
+                place,
+                tags: node.tags(),
+                entry_defaults: (!is_resume).then(|| program.defaults.clone()),
+            })
         }
         ProgramLookup::NoProgram => {
             anyhow::ensure!(is_resume, "an entry registers only from a run with a program, and this run has none");
@@ -275,6 +279,7 @@ impl RegisterSignalExecutor {
         for (at, mut spec) in first.branches.into_iter().enumerate() {
             let branch = u32::try_from(at).context("a wait with more branches than a u32 counts")?;
             spec.branch_of = Some(core_signal::first_of::BranchOf { wait: wait.clone(), branch });
+            spec.private_hosts.clone_from(&payload.spec.private_hosts);
             match Self::arm(state, RegisterSignalPayload { spec, ..payload.clone() }, false).await {
                 Ok(one) => armed.push(one),
                 Err(e) => {
@@ -349,6 +354,22 @@ impl RegisterSignalExecutor {
         if let Some(defaults) = entry_defaults {
             payload.spec.limits = payload.spec.limits.under(&defaults.triggers);
             payload.spec.settings = payload.spec.settings.keeping_for(Some(payload.spec.settings.kept_for(defaults.keep_for())));
+        }
+        // The private addresses it may send to are its program's, read
+        // here: whatever the worker wrote in their place is dropped. Read
+        // off the registered program, since a cut may have left out the
+        // infra whose address it was handed. A run with no program is a
+        // node test's, and there the test's own list stands for the
+        // program's.
+        match crate::projection::registered_program(state, run_id, &owner).await? {
+            crate::projection::ProgramLookup::Found(program) => {
+                payload.spec.private_hosts =
+                    crate::signal_hosts::of_signal(&state.pg_pool, project_id, instance.as_ref(), &program, &payload.spec).await?;
+            }
+            crate::projection::ProgramLookup::NoProgram => {}
+            crate::projection::ProgramLookup::Unreadable(why) | crate::projection::ProgramLookup::ProgramGone(why) => {
+                anyhow::bail!("the program the run was started on is unavailable: {why}")
+            }
         }
 
         // Resume tokens derive from the wait's identity so a retry of
@@ -1409,5 +1430,206 @@ mod tests {
     fn non_public_surfaces_have_no_mount_path() {
         assert!(mount_path_for(&SignalSurface::TaskCallback, under("alice", ONE)).is_none());
         assert!(mount_path_for(&SignalSurface::Internal, under("alice", ONE)).is_none());
+    }
+}
+
+// These tests need a real Postgres. A module named `db_tests` is how
+// `.config/nextest.toml` finds database tests inside a library: the
+// default profile leaves them out, the `db` profile runs them.
+#[cfg(test)]
+pub(crate) mod db_tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+    use weft_core::primitive::{SignalAuth, SignalRouting, SignalSurface};
+    use weft_core::signal::listener_protocol::PrepareResponse;
+    use weft_platform_traits::config::{
+        EdgeConfig, Listen, LocalPlatform, ObjectStoreSettings, ProxyHops, S3StoreSettings, DEFAULT_ALERT_AFTER_MINUTES,
+    };
+    use weft_platform_traits::{InstallConfig, PlatformConfig};
+    use weft_task_store::db::{Client as _, Pool};
+    use weft_task_store::pg_signal::{Listening, PgSignalWatch};
+
+    use super::RegisterSignalExecutor;
+    use crate::state::DispatcherState;
+
+    const TENANT: &str = "local";
+
+    fn config() -> InstallConfig {
+        let nowhere = "http://127.0.0.1:1";
+        InstallConfig {
+            install: Default::default(),
+            platform: PlatformConfig::Local(Box::new(LocalPlatform {
+                data_dir: std::env::temp_dir(),
+                container_internal_url: nowhere.into(),
+                runtime_image: "weft-runtime:test".into(),
+                worker_idle_stop_seconds: None,
+                listen: Listen { public: "127.0.0.1:1".parse().unwrap(), internal: "127.0.0.1:1".parse().unwrap(), outside: None, network: None },
+                project_ports: None,
+                internal_url: nowhere.into(),
+                network_url: None,
+                quick_tunnel_metrics: None,
+            })),
+            public_url: nowhere.into(),
+            internet_url: None,
+            roles: Default::default(),
+            role_urls: Default::default(),
+            workers: Default::default(),
+            holders: Default::default(),
+            max_copies: Default::default(),
+            edge: EdgeConfig { trusted_proxy_hops: ProxyHops { public: 0, outside: 0, domains: 0 }, invalid_tokens_per_minute: None },
+            object_store: ObjectStoreSettings::S3(S3StoreSettings {
+                endpoint: nowhere.into(),
+                bucket: "weft".into(),
+                region: "us-east-1".into(),
+                force_path_style: true,
+                public_endpoint: None,
+                public_internet: false,
+            }),
+            source: None,
+            alert_after_minutes: DEFAULT_ALERT_AFTER_MINUTES,
+        }
+    }
+
+    /// A dispatcher on `pool`, beside a listener that takes every signal
+    /// it is handed.
+    pub(crate) async fn dispatcher(pool: &Pool) -> DispatcherState {
+        use weft_platform_traits as p;
+        weft_task_store::db::testing::with_groups(pool, crate::app::DISPATCHER_GROUPS).await;
+        let prepared = PrepareResponse {
+            routing: SignalRouting { surface: SignalSurface::Internal, auth: SignalAuth::None, auth_config: json!(null) },
+            kind_state: json!({}),
+            rendered: json!(null),
+            holds: false,
+        };
+        let listener = axum::Router::new()
+            .route("/prepare", axum::routing::post(move || async move { axum::Json(prepared) }))
+            .route("/start", axum::routing::post(|| async { axum::Json(json!({})) }));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", socket.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(socket, listener).await.unwrap() });
+
+        let tokens: Arc<dyn weft_process::IdentityTokens> = Arc::new(weft_process::FixedToken("t".into()));
+        let config = config();
+        let settings = crate::app::DispatcherSettings {
+            config: &config,
+            replica: "test".into(),
+            pool: pool.clone(),
+            lock_pool: pool.clone(),
+            signals: PgSignalWatch::start(pool.config(), crate::app::DISPATCHER_CHANNELS, Listening::Always).await.unwrap(),
+            runner: Arc::new(p::FakeRunner::new("http://worker.test")),
+            needs: Arc::new(p::FakeMachineNeeds::new()),
+            host: Arc::new(p::FakeInfraHost::new()),
+            images: Arc::new(p::FakeImageBuilder::new()),
+            frontends: Arc::new(p::FakeFrontendHosting::default()),
+            domains: Arc::new(p::FakeDomainHosting::default()),
+            holder_pool: Arc::new(p::FakeHolderPool::default()),
+            holder_news: Arc::new(p::FakeHolderNews::default()),
+            tokens: tokens.clone(),
+            booking: None,
+            stopping: Default::default(),
+        };
+        let defaults = crate::app::Defaults::for_install("an-install-key-for-a-test-0123456789").unwrap();
+        let mut state = crate::app::build_state(settings, defaults).await.unwrap();
+        let role = crate::role_client::RoleClient::new(weft_process::CoreRole::Listener, at, tokens, state.http.clone());
+        state.listener = crate::listener::ListenerClient::new(role);
+        // Kept until the test's runtime ends: its loops crash the process
+        // when what they follow closes under them.
+        let kept = state.clone();
+        tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(kept);
+        });
+        state
+    }
+
+    /// A run started with bounds may leave out the infra node whose
+    /// address it was handed: its wait on that address is still told it
+    /// may reach it, while the infra stops and starts again too, and is
+    /// told of no other port.
+    #[weft_db_macros::test]
+    async fn a_cut_runs_wait_reaches_its_programs_infra(pool: Pool) {
+        let state = dispatcher(&pool).await;
+        let id = uuid::Uuid::new_v4();
+        let node = |name: &str, infra: bool| {
+            json!({ "id": name, "nodeType": "Box", "requiresInfra": infra, "position": { "x": 0.0, "y": 0.0 }, "inputs": [], "outputs": [] })
+        };
+        let program = |nodes: Vec<serde_json::Value>| -> weft_core::ProjectDefinition {
+            serde_json::from_value(json!({ "id": id, "nodes": nodes, "edges": [], "groups": [] })).unwrap()
+        };
+        state
+            .projects
+            .register_with_hashes(
+                program(vec![node("box", true), node("wait", false)]), "db-rig", "", TENANT, Some("bin-A"), Some("def-1"),
+                None, None, Some(&Default::default()), None, None, None,
+            )
+            .await
+            .unwrap();
+        pool.execute(
+            "INSERT INTO infra_node (project_id, node_id, copy_id, status, endpoints_json, health_rules_json_version) \
+             VALUES ($1, 'box', 'box-1', 'running', '{\"api\":\"http://127.0.0.1:5000\"}', 1)",
+            &[&id],
+        )
+        .await
+        .unwrap();
+        let runs = weft_journal::record::RunsProgram::of("def-1", id, &program(vec![node("wait", false)])).unwrap();
+        assert!(runs.cut_from().is_some(), "the run is of a cut");
+        let run_id = weft_core::new_run_id();
+        let birth = weft_journal::RunEvent::RunStarted {
+            given: Default::default(),
+            run_id,
+            project_id: id,
+            entry_node: "wait".into(),
+            phase: weft_core::context::Phase::Fire,
+            definition_hash: Some(runs.definition_hash().to_string()),
+            binary_hash: Some("bin-A".into()),
+            source_version: None,
+            run_kind: weft_core::run::RunKind::Project,
+            cut_from: runs.cut_from().map(str::to_string),
+            seed: None,
+            instance: None,
+            stand_in: None,
+            fired_trigger: None,
+            instance_values: Default::default(),
+            picks: Default::default(),
+            at_unix: 1,
+            settings: Default::default(),
+        };
+        let queued = weft_journal_store::record::Queued {
+            events: &[birth],
+            tenant: TENANT,
+            keep_for: weft_core::run_settings::KeepFor::WEFT_DEFAULT,
+            watch_end: false,
+            stale: &[],
+            spec: None,
+            example: None,
+            program: Some(&runs),
+        };
+        assert!(state.runs.queue_run(queued, false).await.unwrap());
+
+        let cases = [("running", 5000, vec!["127.0.0.1:5000"]), ("stopping", 5000, vec!["127.0.0.1:5000"]), ("running", 5001, vec![])];
+        for (wait_index, (status, port, opened)) in (0u32..).zip(cases) {
+            pool.execute("UPDATE infra_node SET status = $2 WHERE project_id = $1", &[&id, &status]).await.unwrap();
+            let mut spec = weft_core::signal::to_spec(weft_core::signal::PollEndpoint {
+                url: format!("http://127.0.0.1:{port}/jobs/7"),
+                interval_secs: 60,
+                ..Default::default()
+            });
+            // Whatever the worker sends in their place is dropped.
+            spec.private_hosts = vec!["10.0.0.5:80".into()];
+            let payload = weft_task_wire::RegisterSignalPayload {
+                run_id,
+                node_id: "wait".into(),
+                frames: Default::default(),
+                spec,
+                is_resume: true,
+                wait_index,
+                port_snapshot: None,
+                asked_at_unix_ms: 0,
+            };
+            let armed = RegisterSignalExecutor::arm(&state, payload, false).await.unwrap();
+            let filed = state.registrations.signal_get(&armed.token).await.unwrap().expect("the wait's row").spec().unwrap();
+            assert_eq!(filed.private_hosts, opened, "{status} {port}");
+        }
     }
 }

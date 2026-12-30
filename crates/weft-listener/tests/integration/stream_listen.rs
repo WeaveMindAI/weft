@@ -160,7 +160,8 @@ async fn spawn_broker_with(values: Value) -> String {
                     "values": values,
                     "auth": [],
                     "events": {},
-                    "recipe_values": {}
+                    "recipe_values": {},
+                    "owner": "author"
                 }))
             }
         }),
@@ -249,10 +250,13 @@ async fn bring_up_mailbox(state: &ListenerState, sig_token: &str, peer_address: 
     .step(SocketFrame::Text { body: "a2 IDLE\r\n".into() }, r"^\+");
     // The peer is plaintext: an in-process pipe has no certificate.
     kind.tls = false;
+    let mut spec = to_spec(kind);
+    // The program writes the peer's address, so its build opens it.
+    spec.private_hosts = vec![peer_address.to_string()];
 
     let row = json!({
         "token": sig_token, "tenant_id": "tenant-a", "for_instance": null, "node_id": "node-1",
-        "spec_json": serde_json::to_string(&to_spec(kind)).unwrap(), "is_resume": false, "run_id": null,
+        "spec_json": serde_json::to_string(&spec).unwrap(), "is_resume": false, "run_id": null,
         "surface_kind": "internal", "mount_path": null, "mount_methods": [], "auth_kind": "none",
         "auth_config": null, "kind_state": {}, "kind_state_seq": 1, "holds": true, "serving": null
     });

@@ -13,10 +13,8 @@ repository.workspace = true
 jsonwebtoken = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
-weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
-
-[dev-dependencies]
 serde_json = { workspace = true }
+weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 
 [lints]
 workspace = true

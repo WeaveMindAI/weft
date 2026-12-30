@@ -124,6 +124,7 @@ fn api(state: Arc<BrokerState>) -> Router {
             "/v1/infra/endpoint_url",
             post(handlers::infra_endpoint_url),
         )
+        .route("/v1/infra/own_address", post(handlers::infra_own_address))
         .route("/v1/infra/baked", post(handlers::infra_baked))
         .route("/v1/infra/bake", post(handlers::infra_bake))
         // A machine running a project's infra asking for a look at it.

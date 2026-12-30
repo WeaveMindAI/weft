@@ -461,6 +461,26 @@ pub struct InfraLookRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InfraLookResponse {}
 
+/// Whether an address is one weft runs for a run. Harmless twice: it
+/// only reads.
+pub const INFRA_OWN_ADDRESS: BrokerCall = BrokerCall { path: "/v1/infra/own_address", twice: Twice::Harmless };
+
+/// `POST /v1/infra/own_address`: a private address a run's call names,
+/// asked about before the call is refused (`InfraReader::own_address`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InfraOwnAddressRequest {
+    /// The asking run, whose project and instance the broker goes by.
+    pub run_id: weft_core::RunId,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InfraOwnAddressResponse {
+    /// Whose address it is; `None` when weft runs nothing there for this
+    /// run.
+    pub own: Option<weft_task_wire::infra::OwnAddress>,
+}
+
 /// Where an infra node answers. Harmless twice: it only reads.
 pub const INFRA_ENDPOINT_URL: BrokerCall = BrokerCall { path: "/v1/infra/endpoint_url", twice: Twice::Harmless };
 
@@ -3834,6 +3854,8 @@ mod supervisor_protocol_tests {
                 name: "Authorization".into(),
                 value: weft_core::access::spec::Template::new("Bearer {token}"),
             }],
+            owner: weft_core::access::CredentialOwner::Author,
+            published_by: Some("bridge".into()),
             events: serde_json::from_value(json!({
                 "messages": {
                     "fields": { "text": "text" },
@@ -3850,6 +3872,8 @@ mod supervisor_protocol_tests {
         };
         let v = serde_json::to_value(&src).unwrap();
         assert_eq!(v["values"], json!({ "token": "xoxb-1" }));
+        assert_eq!(v["owner"], "author");
+        assert_eq!(v["published_by"], "bridge");
         assert_eq!(
             v["auth"],
             json!([{ "kind": "header", "name": "Authorization", "value": "Bearer {token}" }])

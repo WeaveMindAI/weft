@@ -860,18 +860,17 @@ async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Resu
                 continue;
             }
         };
-        let mut values = resolved.source.values;
-        values.extend(resolved.source.recipe_values);
+        let stored = resolved.stored();
         for sub in seated {
             let topic = resolved.source.events.get(&sub.topic_name);
-            let Some(topic) = topic.filter(|t| socket_identity(t, &sub.topic_name, &values).is_ok_and(|now| now == identity)) else {
+            let Some(topic) = topic.filter(|t| socket_identity(t, &sub.topic_name, &stored.values).is_ok_and(|now| now == identity)) else {
                 if sub.leave(subscribers) {
                     sub.moved.notify_one();
                 }
                 continue;
             };
             let socket = topic.socket.as_ref().expect("a topic with a socket identity has a socket recipe");
-            mint_as.get_or_insert_with(|| (sub.clone(), socket.minted.clone(), values.clone(), resolved.fresh));
+            mint_as.get_or_insert_with(|| (sub.clone(), socket.minted.clone(), stored.clone()));
             if let Some(mut seat) = subscribers.get_mut(sub.token()).filter(|seat| seat.registration() == sub.registration()) {
                 *seat = Arc::new(Subscriber {
                     recipe: Arc::new(topic.clone()),
@@ -881,16 +880,17 @@ async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Resu
             }
         }
     }
-    let Some((sub, minted, values, fresh)) = mint_as else {
+    let Some((sub, minted, stored)) = mint_as else {
         return Err(for_now.map_or(CycleFailed::NobodyLeft, CycleFailed::ForNow));
     };
-    let url = socket_engine::mint_signed_in(&minted, &values, fresh, &sub.ctx).await.map_err(|e| match e {
+    let url = socket_engine::mint_signed_in(&minted, weft_core::access::client::RecipeFrom::TheConnection, &stored, &sub.ctx).await.map_err(|e| match e {
         PrepareError::Transient(e) => CycleFailed::ForNow(e),
         PrepareError::Fatal(e) => CycleFailed::Refused(e),
     })?;
     // The socket has one set of replies (its identity covers them), so a
     // frame is acknowledged once, whatever topics ride on it.
-    Ok(CyclePlan { url, handshake: None, heartbeat: None, heartbeat_secs: 30, replies: minted.replies })
+    let hosts = stored.socket_hosts(&sub.ctx.hosts, &url);
+    Ok(CyclePlan { url, handshake: None, heartbeat: None, heartbeat_secs: 30, replies: minted.replies, hosts })
 }
 
 /// Hand one frame to every subscription whose topic takes it

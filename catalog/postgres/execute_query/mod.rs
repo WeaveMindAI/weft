@@ -18,6 +18,20 @@
 //! protocol, each with the ports it names, inside one transaction.
 //! Either way the rows of the LAST statement come back.
 //!
+//! `files` takes whole SQL files, run in the order they are listed and
+//! before the query:
+//!
+//!     schema = PostgresExecuteQuery {
+//!       account: db.access
+//!       files: [@file("assets/sql/001_tables.sql"), @file("assets/sql/002_indexes.sql")]
+//!     }
+//!
+//! By default they and the query run in ONE transaction, so a statement
+//! that fails anywhere leaves the database as it was; `transaction:
+//! "per_statement"` runs each statement by itself instead. A refusal
+//! names the file by its place in the list and the statement by its
+//! number and how it starts (`plan_files`).
+//!
 //! They come back twice from the one result: every row on `rows`, the
 //! first on `row`. Both are narrowable, so a program that knows the
 //! shape declares it (`-> (row: User)` with `type User = { id: String,
@@ -30,7 +44,7 @@ use serde_json::Value;
 
 use weft::{Access, RunContext, Node, NodeManifest, NodeOutput, WeftResult};
 
-use super::postgres::{connect, plan, ports_read, Plan, Statement, WrittenBy};
+use super::postgres::{connect, plan, plan_files, ports_read, Commits, Placed, Plan, Statement, WrittenBy};
 
 #[derive(NodeManifest)]
 pub struct PostgresExecuteQueryNode;
@@ -47,7 +61,13 @@ impl Node for PostgresExecuteQueryNode {
 
     async fn run(&self, ctx: RunContext) -> WeftResult<()> {
         let account: Access = ctx.inputs.get("account")?;
-        let query: String = ctx.inputs.get("query")?;
+        let files: Vec<String> = ctx.inputs.opt("files")?.unwrap_or_default();
+        if !files.is_empty() {
+            return run_files(&ctx, &account, &files).await;
+        }
+        let Some(query) = ctx.inputs.opt::<String>("query")? else {
+            weft::input_bail!("there is nothing to run: write the SQL in `query`, or list SQL files in `files`");
+        };
         let plan = plan(&query)?;
         // The placeholders and the inputs the program added have to
         // match both ways. The compiler checks the query written in the
@@ -88,19 +108,65 @@ impl Node for PostgresExecuteQueryNode {
                 client.steps_json(&bound).await?
             }
         };
-        // A wire carries at most 100 KB, and the SQL is where the bound
-        // goes: said here, before the emission, with the fix. Only the
-        // rows that fit were ever kept (`Answered`).
-        if let Some(weight) = answered.over_wire() {
-            weft::node_bail!(
-                "the query answered {} rows weighing {weight}. Add a `LIMIT` and read the rest a page \
-                 at a time (`OFFSET`, or `WHERE id > $after` with the last id of the page before), \
-                 or select only the columns you need. Anything the statement wrote stays written",
-                answered.count
-            );
-        }
-        emit(&ctx, answered.rows).await
+        answer_within_a_wire(&ctx, answered).await
     }
+}
+
+/// Run `files` in order, then the `query` when there is one, and answer
+/// the last statement's rows. Everything that can be refused from the
+/// text alone is, before the dial.
+async fn run_files(ctx: &RunContext, account: &Access, files: &[String]) -> WeftResult<()> {
+    let query: Option<String> = ctx.inputs.opt("query")?;
+    let commits = Commits::named(&ctx.inputs.get::<String>("transaction")?)?;
+    let steps = plan_files(files, query.as_deref(), commits)?;
+    // Only the query reads ports (`plan_files`), held to the inputs the
+    // program added the same way a query alone is.
+    let mut names: Vec<String> = Vec::new();
+    for name in steps.iter().flat_map(|placed| &placed.statement.names) {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    let values: Vec<&Value> = ctx.inputs.for_holes(
+        &names,
+        "query",
+        |name| format!("${name}"),
+        |name| format!("PostgresExecuteQuery({name}: String) {{ ... }}"),
+    )?;
+    let bound: Vec<(Placed, Vec<Value>)> = steps
+        .into_iter()
+        .map(|placed| {
+            let params = placed
+                .statement
+                .names
+                .iter()
+                .map(|wanted| {
+                    let at = names.iter().position(|name| name == wanted).expect("every name was collected from the steps");
+                    values[at].clone()
+                })
+                .collect();
+            (placed, params)
+        })
+        .collect();
+    let mut client = connect(ctx, account).await?;
+    let answered = client.placed_json(&bound, commits).await?;
+    answer_within_a_wire(ctx, answered).await
+}
+
+/// Emit what a run answered, or fail it when its rows weigh more than a
+/// wire carries. A wire carries at most 100 KB, and the SQL is where the
+/// bound goes: said here, before the emission, with the fix. Only the
+/// rows that fit were ever kept (`Answered`).
+async fn answer_within_a_wire(ctx: &RunContext, answered: super::postgres::Answered) -> WeftResult<()> {
+    if let Some(weight) = answered.over_wire() {
+        weft::node_bail!(
+            "the query answered {} rows weighing {weight}. Add a `LIMIT` and read the rest a page \
+             at a time (`OFFSET`, or `WHERE id > $after` with the last id of the page before), \
+             or select only the columns you need. Anything the statement wrote stays written",
+            answered.count
+        );
+    }
+    emit(ctx, answered.rows).await
 }
 
 /// Send one answered result ([`answer`]), reading off the program's

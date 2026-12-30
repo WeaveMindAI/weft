@@ -135,6 +135,8 @@ mod tests {
         ListenerResolvedSource {
             values: Default::default(),
             auth: vec![],
+            owner: weft_core::access::CredentialOwner::Author,
+            published_by: None,
             events: Default::default(),
             recipe_values: Default::default(),
             provider_account: None,

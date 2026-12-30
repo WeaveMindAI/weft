@@ -35,7 +35,7 @@ pub async fn run(
         image_ref: body.image_ref,
         node: body.node,
         test: body.test,
-        live_connection: body.live_connection,
+        live_connections: body.live_connections,
         fixtures: body.fixtures,
     };
     let task_id = weft_task_store::tasks::enqueue(

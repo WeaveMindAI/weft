@@ -29,7 +29,6 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use weft_core::access::spec::percent_encode;
 
-use crate::sse::DataLineScanner;
 use crate::{
     CallObservation, FollowUp, MeasuredCost, ObservedCall, Pricing, ProviderMeter, RouteClass,
 };
@@ -120,7 +119,7 @@ impl ProviderMeter for OpenRouterMeter {
         // `usage` block with the inline charge), streaming or not, so
         // one observation shape serves chat, embeddings, rerank and
         // decisions.
-        Box::new(OpenRouterObservation::new())
+        Box::new(observation())
     }
 
     // One resolve pipeline for every billable route: the inline
@@ -134,7 +133,7 @@ impl ProviderMeter for OpenRouterMeter {
         follow_up: FollowUp<'_>,
     ) -> MeasuredCost {
         let data = &observed.data;
-        let status = data["status"].as_u64().unwrap_or(0);
+        let status = u64::from(observed.status);
         let model = data["model"].as_str().map(str::to_string);
         let generation_id = data["id"].as_str().unwrap_or("").to_string();
 
@@ -272,161 +271,21 @@ async fn query_ledger(follow_up: &FollowUp<'_>, generation_id: &str) -> Option<(
 }
 
 /// Cap on a buffered non-streaming response body. Chat completions are far
-/// under this; past it we keep what we have (the id and model live at the
-/// front) and resolve through the ledger instead.
+/// under this; past it the observation keeps the id (it sits at the front)
+/// and the charge resolves through the ledger instead.
 const MAX_BUFFERED_BODY: usize = 16 * 1024 * 1024;
 
-/// Per-call response tap. Sniffs the body's first non-whitespace byte to
-/// pick a mode: `{` = one JSON document (non-streaming; buffered up to
-/// [`MAX_BUFFERED_BODY`]), anything else = SSE (scanned incrementally,
-/// tracking the generation id, the model, and the LATEST usage frame; memory
-/// stays O(one line) no matter how long the stream runs).
-struct OpenRouterObservation {
-    status: Option<u16>,
-    mode: Mode,
-    id: Option<String>,
-    model: Option<String>,
-    usage: Option<Value>,
-    truncated: bool,
-}
-
-enum Mode {
-    Sniffing,
-    Json(Vec<u8>),
-    Sse(DataLineScanner),
-}
-
-impl OpenRouterObservation {
-    fn new() -> Self {
-        Self {
-            status: None,
-            mode: Mode::Sniffing,
-            id: None,
-            model: None,
-            usage: None,
-            truncated: false,
-        }
-    }
-
-    fn ingest_frame(id: &mut Option<String>, model: &mut Option<String>, usage: &mut Option<Value>, frame: &Value) {
-        if id.is_none() {
-            if let Some(gen_id) = frame["id"].as_str().filter(|s| !s.is_empty()) {
-                *id = Some(gen_id.to_string());
-            }
-        }
-        if model.is_none() {
-            if let Some(m) = frame["model"].as_str().filter(|s| !s.is_empty()) {
-                *model = Some(m.to_string());
-            }
-        }
-        if !frame["usage"].is_null() {
-            *usage = Some(frame["usage"].clone());
-        }
-    }
-}
-
-impl CallObservation for OpenRouterObservation {
-    fn on_status(&mut self, status: u16) {
-        self.status = Some(status);
-    }
-
-    fn on_chunk(&mut self, mut bytes: &[u8]) {
-        if let Mode::Sniffing = self.mode {
-            // Skip leading whitespace while deciding the mode.
-            while let Some((first, rest)) = bytes.split_first() {
-                if first.is_ascii_whitespace() {
-                    bytes = rest;
-                } else {
-                    break;
-                }
-            }
-            let Some(first) = bytes.first() else { return };
-            self.mode = if *first == b'{' {
-                Mode::Json(Vec::new())
-            } else {
-                Mode::Sse(DataLineScanner::new())
-            };
-        }
-        match &mut self.mode {
-            Mode::Sniffing => unreachable!("mode decided above when bytes are non-empty"),
-            Mode::Json(buffer) => {
-                let room = MAX_BUFFERED_BODY.saturating_sub(buffer.len());
-                if bytes.len() > room {
-                    self.truncated = true;
-                }
-                buffer.extend_from_slice(&bytes[..bytes.len().min(room)]);
-            }
-            Mode::Sse(scanner) => {
-                let (id, model, usage) = (&mut self.id, &mut self.model, &mut self.usage);
-                scanner.feed(bytes, |payload| {
-                    if payload == "[DONE]" {
-                        return;
-                    }
-                    if let Ok(frame) = serde_json::from_str::<Value>(payload) {
-                        Self::ingest_frame(id, model, usage, &frame);
-                    }
-                });
-            }
-        }
-    }
-
-    fn end(mut self: Box<Self>, interrupted: bool) -> ObservedCall {
-        if let Mode::Json(buffer) = &self.mode {
-            match serde_json::from_slice::<Value>(buffer) {
-                Ok(body) => {
-                    let (id, model, usage) = (&mut self.id, &mut self.model, &mut self.usage);
-                    Self::ingest_frame(id, model, usage, &body);
-                }
-                Err(_) if !self.truncated => {
-                    // A complete but unparseable body: nothing to extract;
-                    // resolve falls through to status / unknown handling.
-                }
-                Err(_) => {
-                    // Truncated at the cap: the front of the body (id,
-                    // model) is still recoverable from the valid prefix.
-                    if let Ok(front) = std::str::from_utf8(&buffer[..buffer.len().min(4096)])
-                    {
-                        let (id, model) = (&mut self.id, &mut self.model);
-                        if id.is_none() {
-                            if let Some(found) = extract_string_field(front, "id") {
-                                *id = Some(found);
-                            }
-                        }
-                        if model.is_none() {
-                            if let Some(found) = extract_string_field(front, "model") {
-                                *model = Some(found);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let sse_overflow = matches!(&self.mode, Mode::Sse(s) if s.overflowed());
-        ObservedCall {
-            interrupted,
-            status: self.status.unwrap_or(0),
-            data: serde_json::json!({
-                "status": self.status,
-                "id": self.id,
-                "model": self.model,
-                "usage": self.usage,
-                "truncated": self.truncated || sse_overflow,
-            }),
-        }
-    }
-}
-
-/// Pull `"field": "value"` out of a JSON text prefix that failed to parse as
-/// a whole (a truncated buffered body). Textual on purpose: the prefix is
-/// not a complete document.
-fn extract_string_field(text: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\"");
-    let at = text.find(&needle)? + needle.len();
-    let rest = text[at..].trim_start().strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let value = &rest[..end];
-    (!value.is_empty() && !value.contains('\\')).then(|| value.to_string())
+/// The per-call response tap, declared on the shared one:
+/// the generation id and the model as the first frame names them, and the
+/// LATEST usage block (a stream carries it in its final frame, a JSON
+/// answer in its one document).
+fn observation() -> super::JsonBodyObservation {
+    super::JsonBodyObservation::new()
+        .document_cap(MAX_BUFFERED_BODY)
+        .first_field("id", "/id")
+        .first_field("model", "/model")
+        .field("usage", "/usage")
+        .note_outcome()
 }
 
 #[cfg(test)]

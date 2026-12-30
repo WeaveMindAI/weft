@@ -186,7 +186,7 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
         )
         .route(
             "/v1/access/listener-resolve",
-            post(move |State(_s): State<S>, axum::Json(req): axum::Json<Value>| async move {
+            post(move |State(s): State<S>, axum::Json(req): axum::Json<Value>| async move {
                 assert_eq!(req["service"], "fakechat");
                 let connect = json!({
                     "url": mint_url,
@@ -198,10 +198,13 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
                 let replies = json!([{ "whenField": "envelope_id",
                                        "frame": "{\"envelope_id\":\"{value}\"}" }]);
                 axum::Json(json!({
-                    "values": { "token": "tok-api" },
+                    // The author typed the gateway's address, so the
+                    // socket may be on their own network.
+                    "values": { "token": "tok-api", "gateway": s.gateway_url },
                     "auth": [{ "kind": "header", "name": "Authorization",
                                "value": "Bearer {token}" }],
                     "recipe_values": { "appToken": "xapp-1" },
+                    "owner": "author",
                     // The connection's own provider account, what an
                     // account-scoped subscriber is matched against on
                     // a multi-account socket.
@@ -864,6 +867,7 @@ async fn spawn_webhook_broker(check: Result<(), &'static str>) -> (String, Arc<M
                     "values": { "token": "tok-api" },
                     "auth": [],
                     "recipe_values": {},
+                    "owner": "author",
                     "events": {
                         "messages": {
                             "fields": { "text": "text" },

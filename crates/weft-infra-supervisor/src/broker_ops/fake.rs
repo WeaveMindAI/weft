@@ -1363,9 +1363,15 @@ impl BrokerSupervisorOps for FakeBroker {
         // a flat Provisioning (the node IS mid-apply, whatever a frozen
         // or carried unit says); set_applied derives from the roster.
         // A failure and what an earlier change waited on go; the
-        // provisioning start is stamped.
+        // provisioning start is stamped. Where the copy last answered is
+        // kept, unless a terminate had started on it.
+        let key = copy_key(project_id, node_id, instance);
+        let urls = match inner.infra_nodes.get(&key) {
+            Some(row) if row.node.status != weft_broker_client::protocol::InfraNodeStatus::Terminating => row.node.addresses.urls.clone(),
+            _ => BTreeMap::new(),
+        };
         inner.infra_nodes.insert(
-            copy_key(project_id, node_id, instance),
+            key,
             CopyRow {
                 node: SupervisorInfraNode {
                     node_id: node_id.to_string(),
@@ -1373,7 +1379,7 @@ impl BrokerSupervisorOps for FakeBroker {
                     status: weft_broker_client::protocol::InfraNodeStatus::Provisioning,
                     applied_spec_hash: None,
                     applied_at_unix: None,
-                    addresses: Default::default(),
+                    addresses: weft_broker_client::protocol::AppliedEndpoints { urls, ..Default::default() },
                     keep_disks,
                     units,
                     instance: instance.cloned(),

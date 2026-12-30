@@ -4472,6 +4472,15 @@ impl RuntimeStore {
             .map_err(RuntimeStoreError::Other)
     }
 
+    /// The door links for `audience` go through
+    /// ([`weft_core::storage::signed_link_door`]), read off one signed
+    /// here for no file (signing asks the store nothing).
+    pub async fn link_door(&self, audience: PresignAudience) -> Result<Option<(weft_core::outside::HostEntry, String)>> {
+        let link = GetLink { audience, signed_at: std::time::SystemTime::now(), ttl_secs: 60, content_type: None, disposition: None };
+        let signed = self.bucket.presign_get("door", &link).await.context("runtime link: sign")?;
+        Ok(url::Url::parse(&signed).ok().as_ref().and_then(weft_core::storage::signed_link_door))
+    }
+
     /// Wipe every file under a wall-validated prefix (a `weft files rm` of a
     /// scope, or a tenant-delete). Deletes rows + objects; returns the count.
     /// The prefix MUST have passed `validate_wipe_prefix` at the edge. Rows

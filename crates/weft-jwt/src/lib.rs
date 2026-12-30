@@ -38,6 +38,77 @@ pub fn decode<T: serde::de::DeserializeOwned>(token: &str, key: &DecodingKey, va
     jsonwebtoken::decode(token, key, validation)
 }
 
+/// Why a token did not pass against a published key set
+/// ([`decode_identity`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySetRefusal {
+    UnreadableHeader(String),
+    NoKeyId,
+    UnknownKey,
+    UnusableKey(String),
+    /// The signature or a claim: the library's own wording.
+    Refused(String),
+}
+
+impl std::fmt::Display for KeySetRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnreadableHeader(e) => write!(f, "unreadable header: {e}"),
+            Self::NoKeyId => write!(f, "no key id"),
+            Self::UnknownKey => write!(f, "unknown signing key"),
+            Self::UnusableKey(e) => write!(f, "unusable key: {e}"),
+            Self::Refused(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// The id of the key `token` says it was signed with, read before any
+/// check: what a verifier looks up in the issuer's key set.
+pub fn key_id(token: &str) -> std::result::Result<String, KeySetRefusal> {
+    let header = decode_header(token).map_err(|e| KeySetRefusal::UnreadableHeader(e.to_string()))?;
+    header.kid.ok_or(KeySetRefusal::NoKeyId)
+}
+
+/// The claims of the identity token `token`, once its RS256 signature
+/// checks out against the key of `keys` it names, one of `issuers`
+/// issued it, for one of `audiences`, and it has not expired at `now`
+/// (Unix seconds). The clock is the caller's, so a token signed long ago
+/// is checked at the moment it was valid exactly as a live one is at
+/// this moment ([`unix_now`]). The one check of every identity token
+/// weft takes against a published key set.
+pub fn decode_identity<T: serde::de::DeserializeOwned>(
+    token: &str,
+    keys: &jwk::JwkSet,
+    issuers: &[impl ToString],
+    audiences: &[impl ToString],
+    now: u64,
+) -> std::result::Result<T, KeySetRefusal> {
+    let kid = key_id(token)?;
+    let jwk = keys.find(&kid).ok_or(KeySetRefusal::UnknownKey)?;
+    let key = DecodingKey::from_jwk(jwk).map_err(|e| KeySetRefusal::UnusableKey(e.to_string()))?;
+    let refused = |e: errors::Error| KeySetRefusal::Refused(e.to_string());
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_issuer(issuers);
+    validation.set_audience(audiences);
+    // The library only reads the machine's clock, so the expiry is held
+    // to `now` here, with the library's leeway. It still refuses a token
+    // that names none.
+    validation.validate_exp = false;
+    let claims = decode::<serde_json::Value>(token, &key, &validation).map(|data| data.claims).map_err(refused)?;
+    let expires = claims.get("exp").and_then(|exp| exp.as_u64().or_else(|| exp.as_f64().map(|exp| exp.round() as u64)));
+    match expires {
+        Some(exp) if exp.saturating_add(validation.leeway) >= now => {}
+        Some(_) => return Err(refused(ErrorKind::ExpiredSignature.into())),
+        None => return Err(refused(ErrorKind::MissingRequiredClaim("exp".to_string()).into())),
+    }
+    serde_json::from_value(claims).map_err(|e| KeySetRefusal::Refused(e.to_string()))
+}
+
+/// This moment, as [`decode_identity`] takes it.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
 fn install() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
@@ -214,6 +285,46 @@ NQIDAQAB
         let forged = format!("{head}.{}", "A".repeat(342));
         let refused = decode::<serde_json::Value>(&forged, &public, &validation).unwrap_err();
         assert_eq!(*refused.kind(), errors::ErrorKind::InvalidSignature, "{refused}");
+    }
+
+    /// An identity token passes for its issuer, its audience and its time,
+    /// and is refused for any other, by name. The clock is the caller's,
+    /// with the library's leeway, and an expiry written with a fraction
+    /// reads as the library reads it.
+    #[test]
+    fn an_identity_token_is_held_to_its_issuer_its_audience_and_the_given_clock() {
+        let keys: jwk::JwkSet = serde_json::from_value(serde_json::json!({ "keys": [
+            { "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "k1", "n": MODULUS, "e": EXPONENT }
+        ] }))
+        .unwrap();
+        let signed = |kid: Option<&str>, exp: serde_json::Value| {
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = kid.map(str::to_string);
+            let mut claims = serde_json::json!({ "iss": "https://i", "aud": "a", "sub": "x" });
+            if !exp.is_null() {
+                claims["exp"] = exp;
+            }
+            encode(&header, &claims, &EncodingKey::from_rsa_pem(PRIVATE.trim().as_bytes()).unwrap()).unwrap()
+        };
+        let check = |token: &str, issuer: &str, audience: &str, now: u64| {
+            decode_identity::<serde_json::Value>(token, &keys, &[issuer], &[audience], now).map(|claims| claims["sub"].clone())
+        };
+        let token = signed(Some("k1"), serde_json::json!(1_000));
+        assert_eq!(check(&token, "https://i", "a", 900).unwrap(), "x");
+        assert_eq!(check(&token, "https://i", "a", 1_060).unwrap(), "x", "within the leeway");
+        let refusals = [
+            (check(&token, "https://i", "a", 1_061), "ExpiredSignature"),
+            (check(&token, "https://other", "a", 900), "InvalidIssuer"),
+            (check(&token, "https://i", "b", 900), "InvalidAudience"),
+            (check(&signed(Some("k1"), serde_json::Value::Null), "https://i", "a", 900), "exp"),
+            (check(&signed(Some("k2"), serde_json::json!(1_000)), "https://i", "a", 900), "unknown signing key"),
+            (check(&signed(None, serde_json::json!(1_000)), "https://i", "a", 900), "no key id"),
+        ];
+        for (got, why) in refusals {
+            let refused = got.unwrap_err().to_string();
+            assert!(refused.contains(why), "{why}: {refused}");
+        }
+        assert_eq!(check(&signed(Some("k1"), serde_json::json!(1_000.4)), "https://i", "a", 1_060).unwrap(), "x");
     }
 
     /// HS256 signs and checks with one shared secret, and refuses another.
