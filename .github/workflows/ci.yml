@@ -30,10 +30,10 @@ env:
   CARGO_TERM_COLOR: always
   # The cargo-nextest the test jobs download, prebuilt, from the project's
   # own install script. scripts/check-pins.sh reads it from here.
-  NEXTEST_VERSION: 0.9.154
+  NEXTEST_VERSION: 0.9.155
   # The cargo-hakari the workspace-hack job downloads, prebuilt, from the
   # project's own release. scripts/check-pins.sh reads it from here.
-  HAKARI_VERSION: 0.9.39
+  HAKARI_VERSION: 0.9.40
 
 # Read-only token for every job: nothing here writes to the repo.
 permissions:
@@ -241,38 +241,37 @@ jobs:
         run: |
           terraform init -backend=false -input=false
           terraform validate
-      # What the install workflow's targeted applies add for every
-      # `moved` block, read from the files above.
-      - run: scripts/terraform-moved-targets.test.sh
-      # Which revisions of the roles the install workflow deletes after
-      # its apply, with a fake gcloud.
-      - run: scripts/delete-old-role-revisions.test.sh
-      # What the install workflow's database history job is run with,
-      # and what each reset_leftovers choice asks of it, with a fake gcloud.
-      - run: scripts/database-history-job.test.sh
-      # When the install workflow stops a first install because the
-      # Google project already holds a weft install, with fakes.
-      - run: scripts/another-install.test.sh
-      # Where a deploy finds its CLI: the install, then weft's release,
-      # then a build, with a fake web standing in for both.
-      - run: scripts/release-cli.test.sh
-      # What a release asks the Chrome Web Store and how it reads each
-      # answer, with a fake store.
-      - run: scripts/publish-chrome.test.sh
-      # Which changes need no Rust check (the `changes` job above).
-      - run: scripts/ci-rust-checks-needed.test.sh
-      # When release.yml may take a pull request's checks as its own,
-      # with a fake GitHub.
-      - run: scripts/release-gate.test.sh
-      # The database tests run from names of their own for the binaries
-      # their build made, whatever builds beside them.
-      - run: scripts/lib/frozen-binaries.test.sh
-      # A throwaway Postgres that ran out of room says so, with a fake
-      # docker.
-      - run: scripts/lib/throwaway-postgres.test.sh
+
+  # Every script test there is, side by side: a new `*.test.sh` runs here
+  # with nothing to add. All of them use fakes, so none needs a secret or a
+  # service.
+  scripts:
+    name: script tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # SYNC: which files are script tests <-> scripts/check-change.sh (--pr)
+      - run: |
+          logs="$(mktemp -d)"
+          tests=(scripts/*.test.sh scripts/lib/*.test.sh)
+          for test in "${tests[@]}"; do
+            ( "$test" > "$logs/${test//\//_}" 2>&1 && touch "$logs/${test//\//_}.ok" ) &
+          done
+          wait
+          failed=()
+          for test in "${tests[@]}"; do
+            log="$logs/${test//\//_}"
+            [ -e "$log.ok" ] || failed+=("$test")
+            echo "::group::$([ -e "$log.ok" ] && echo ok || echo FAILED) $test"
+            cat "$log"
+            echo "::endgroup::"
+          done
+          if [ "${#failed[@]}" -gt 0 ]; then echo "::error::failed: ${failed[*]}"; exit 1; fi
+          echo "${#tests[@]} script tests passed"
 
   # The name the main ruleset requires: green only when every Rust check
-  # above is, and the Terraform the install runs validates. It runs whatever happened above (unless the run was
+  # above is, the Terraform the install runs validates and the script tests
+  # pass. It runs whatever happened above (unless the run was
   # cancelled), so a failure there shows here as a failure, never as a
   # skip the ruleset would wait on.
   #
@@ -281,7 +280,7 @@ jobs:
   # reads changed.
   rust:
     name: cargo test + clippy
-    needs: [changes, test, sweep, doc, clippy, parse-only, examples, workspace-hack, terraform]
+    needs: [changes, test, sweep, doc, clippy, parse-only, examples, workspace-hack, terraform, scripts]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     env:

@@ -19,6 +19,7 @@
 use std::fmt::Write as _;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Result;
 use sha2::{Digest, Sha256};
@@ -178,14 +179,42 @@ async fn pull_one(image_ref: &str) -> Result<std::result::Result<(), String>> {
     Ok(Err(stderr.lines().last().unwrap_or("unknown error").trim().to_string()))
 }
 
-/// `docker push`, loud on failure. Used by `weft build-images` (the
-/// release workflow); a local install never pushes.
+/// How long a refused push waits before each new try. A registry
+/// sometimes refuses a layer it was just handed (ghcr's `unknown blob`)
+/// and takes the same push a moment later; pushing again is safe, since
+/// the tag names the content and the layers that arrived are skipped.
+const PUSH_PAUSES: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(20), Duration::from_secs(60)];
+
+/// `docker push`, tried again after each of [`PUSH_PAUSES`] and loud once
+/// the last try failed. Used by `weft build-images` (the release
+/// workflow); a local install never pushes.
 pub async fn docker_push(image_ref: &str) -> Result<()> {
-    let status = docker().args(["push", image_ref]).status().await?;
-    anyhow::ensure!(status.success(), "docker push {image_ref} failed with {status}");
-    Ok(())
+    push_with_retries(image_ref, &PUSH_PAUSES, async || Ok(docker().args(["push", image_ref]).status().await?)).await
 }
 
+/// Run `push` until it succeeds, waiting each of `pauses` in turn after a
+/// refusal. Every refusal is said on stderr, under what docker itself
+/// printed there. A `push` that could not be started at all (no docker)
+/// is not tried again.
+async fn push_with_retries(
+    image_ref: &str,
+    pauses: &[Duration],
+    mut push: impl AsyncFnMut() -> Result<std::process::ExitStatus>,
+) -> Result<()> {
+    let tries = pauses.len() + 1;
+    for (done, pause) in pauses.iter().map(Some).chain([None]).enumerate() {
+        let status = push().await?;
+        if status.success() {
+            return Ok(());
+        }
+        let Some(pause) = pause else {
+            anyhow::bail!("docker push {image_ref} failed {tries} times, the last with {status}; docker's reasons are above");
+        };
+        eprintln!("docker push {image_ref} failed with {status} (try {} of {tries}); trying again in {}s", done + 1, pause.as_secs());
+        tokio::time::sleep(*pause).await;
+    }
+    unreachable!("the last try returns either way")
+}
 
 /// The builder base's content-addressed ref for the current checkout: what
 /// a cloud install's worker images compile in.
@@ -1230,6 +1259,50 @@ pub async fn remove_install_images(install: &weft_core::infra::Install) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Push against a registry that refuses the first `refusals` pushes;
+    /// answers what came of it and how many pushes it took.
+    #[cfg(unix)]
+    async fn push_refused(refusals: usize) -> (Result<()>, usize) {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut pushes = 0;
+        let pushed = push_with_retries("ghcr.io/w/x:1", &[Duration::ZERO; 3], async || {
+            pushes += 1;
+            // A wait status holds the exit code in its second byte.
+            Ok(std::process::ExitStatus::from_raw(if pushes <= refusals { 1 << 8 } else { 0 }))
+        })
+        .await;
+        (pushed, pushes)
+    }
+
+    /// A push the registry refuses is tried again and goes through; one it
+    /// keeps refusing fails after the last try, naming the image.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_push_is_tried_again_then_fails_loudly() {
+        for refusals in 0..=3 {
+            let (pushed, pushes) = push_refused(refusals).await;
+            assert!(pushed.is_ok(), "{refusals} refusals: {pushed:?}");
+            assert_eq!(pushes, refusals + 1);
+        }
+        let (pushed, pushes) = push_refused(usize::MAX).await;
+        let e = pushed.unwrap_err().to_string();
+        assert!(e.contains("ghcr.io/w/x:1") && e.contains("failed 4 times"), "{e}");
+        assert_eq!(pushes, 4);
+    }
+
+    /// A push that cannot even start (no docker) is not tried again.
+    #[tokio::test]
+    async fn a_push_that_cannot_start_is_not_tried_again() {
+        let mut pushes = 0;
+        let pushed = push_with_retries("x:1", &[Duration::ZERO; 3], async || {
+            pushes += 1;
+            anyhow::bail!("no docker")
+        })
+        .await;
+        assert_eq!(pushed.unwrap_err().to_string(), "no docker");
+        assert_eq!(pushes, 1);
+    }
 
     /// A binary built on this machine goes into the runtime image when
     /// this machine's glibc is no newer than the image's, and is compiled

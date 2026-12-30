@@ -804,7 +804,7 @@ esac
 runtime_asset="${cli_asset:+${cli_asset/weft-/weft-runtime-}}"
 # The standard worker published beside each CLI: the program a local
 # install's projects run when their nodes are all the standard library's.
-# SYNC: the worker asset name and layout <-> .github/actions/build-binaries, crates/weft-cli/src/host_programs.rs (pack_standard_program)
+# SYNC: the worker asset name and layout <-> .github/actions/build-standard-worker, crates/weft-cli/src/host_programs.rs (pack_standard_program)
 worker_asset="${cli_asset:+${cli_asset/weft-/weft-worker-}}"
 # One string value out of the fetched manifest, empty when the key is
 # absent (an asset key missing means "not published; build locally

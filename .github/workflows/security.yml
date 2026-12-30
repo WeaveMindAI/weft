@@ -1,7 +1,11 @@
-# Once a week: the Rust advisories against Cargo.lock, and the version pins
-# Dependabot cannot see (scripts/check-pins.sh). Off every push and pull
+# Once a week: the Rust advisories against Cargo.lock, the version pins
+# Dependabot cannot see (scripts/check-pins.sh), and whether the weekly code
+# scan (codeql.yml, which runs before this) ran and left an alert open. Off every push and pull
 # request on purpose, so no pipeline waits on it; run it by hand from the
 # Actions tab when you want an answer now.
+#
+# What it finds reaches the owner as one issue, kept up to date and closed
+# by the `report` job (scripts/security-issue.sh).
 name: security
 
 on:
@@ -16,6 +20,7 @@ permissions:
 jobs:
   rust-advisories:
     name: rust advisories
+    if: github.repository == 'WeaveMindAI/weft'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -26,13 +31,111 @@ jobs:
       # Called as `cargo-audit` rather than `cargo audit`: through cargo,
       # rustup would first install the toolchain rust-toolchain.toml pins,
       # which reading Cargo.lock does not need.
-      - run: cargo-audit audit --file Cargo.lock
+      # `shell: bash` so that a failure survives the pipe.
+      # Left out, until its crate has a fixed release: RUSTSEC-2026-0733,
+      # eventsource-stream panicking on a stream that starts with a byte
+      # order mark. minillmlib drops the mark first (0.6.2), and the CLI
+      # reads only the dispatcher's own events with it, which start with none.
+      - run: cargo-audit audit --file Cargo.lock --ignore RUSTSEC-2026-0733 2>&1 | tee advisories.txt
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: advisories
+          path: advisories.txt
 
   pins:
     name: pins Dependabot cannot see
+    if: github.repository == 'WeaveMindAI/weft'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: scripts/check-pins.sh
+      - run: scripts/check-pins.sh 2>&1 | tee pins.txt
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: pins
+          path: pins.txt
+
+  code-scan:
+    name: code scan
+    if: github.repository == 'WeaveMindAI/weft'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: read
+    steps:
+      # The issue this ends up in is public and an open alert is not, so it
+      # says how many there are and where, never what they are.
+      - run: |
+          {
+            ran="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow codeql.yml --branch main --limit 1 --json conclusion,url)"
+            open="$(gh api --paginate "repos/$GITHUB_REPOSITORY/code-scanning/alerts?state=open&ref=refs/heads/main&per_page=100" --jq '.[].number' | wc -l)"
+            failed=0
+            if [ "$(jq -r '.[0].conclusion' <<< "$ran")" != success ]; then
+              echo "the last code scan did not end well: $(jq -r '.[0].url // "it never ran"' <<< "$ran")"
+              failed=1
+            fi
+            if [ "$open" -gt 0 ]; then
+              echo "$open open code scanning alerts: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/security/code-scanning"
+              failed=1
+            fi
+          } > code-scan.txt 2>&1
+          cat code-scan.txt
+          exit "$failed"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: code-scan
+          path: code-scan.txt
+
+  # The only job that may write, and it runs nothing it downloaded. From
+  # main alone, so a run by hand on a branch leaves the issue as it is.
+  report:
+    name: tell the owner
+    needs: [rust-advisories, pins, code-scan]
+    # In weft's own repository alone: a fork (a cloud install) has nobody to tell.
+    if: ${{ !cancelled() && github.repository == 'WeaveMindAI/weft' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      # A check that died before printing left no file: the script says so.
+      # Each by its name: asked for all of them, one found alone would be
+      # unpacked somewhere else than when there are two.
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: advisories
+          path: found/advisories
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: pins
+          path: found/pins
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: code-scan
+          path: found/code-scan
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: qfeuilla
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ADVISORIES: ${{ needs.rust-advisories.result }}
+          PINS: ${{ needs.pins.result }}
+          CODE_SCAN: ${{ needs.code-scan.result }}
+        run: |
+          scripts/security-issue.sh "$GITHUB_REPOSITORY" "$OWNER" "$RUN_URL" \
+            "$ADVISORIES:found/advisories/advisories.txt:Rust advisories" \
+            "$PINS:found/pins/pins.txt:Version pins behind" \
+            "$CODE_SCAN:found/code-scan/code-scan.txt:Code scan"

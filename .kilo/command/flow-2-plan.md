@@ -12,10 +12,14 @@ Keep it as one clean delivery per the [decision framework]: no shippable phases,
 
 Before you write the steps, run the extension analysis from the [decision framework] ("Before adding a new concept, look for an existing one to extend") over everything the plan introduces, and write it into the plan's shape section, in the plan's own voice: what gets extended, what is genuinely new because it survives the substitution test, and what requires building the shared parent Z first (build Z, reshape the existing concept onto it, then build the new thing on it). State which of the three each new thing is, so the implementer never has to guess. Reshaping existing code to make room for the clean shape is expected work, not scope creep.
 
+Then walk the design through the [hole list] in the `mode-code` skill, line by line, before any code exists: the thing you are designing crashes halfway, is asked twice, goes down, is renamed, piles up for a year. Most of what review rounds find is a case the design never decided, and deciding it here costs a sentence where finding it later costs a round. Each line that applies gets its answer in the plan; a line whose answer is a genuine fork is a question for me now.
+
 You are not the one who will execute this plan. Your entire job here is to load a fresh session with enough context to implement it end to end, cold, with zero memory of our conversation. Over-explain; don't assume the reader was in the room. Structure it so that fresh session can execute cold:
 - **Goal**: what we're building and why, a few lines.
 - **Shape**: the architecture and data flow we agreed on, drawn out. The most important part: the implementer has to understand the intended shape, not just a task list.
 - **Steps**: ordered, each concrete enough to act on, referencing real files and symbols where you know them.
+- **What happens when**: the answers from the [hole list], one line each, for every line that applies.
+- **How it splits**: which steps can be written at the same time by different agents (no shared file), and which must come first because the others build on them. Say "no split" when it is one piece.
 - **Tests**: what to test and at which layer of the testing pyramid (load the `mode-code` skill when writing this section).
 - **Decisions and open questions**: what we explicitly settled so it doesn't get re-litigated, plus anything genuinely still open.
 

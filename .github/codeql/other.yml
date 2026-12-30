@@ -1,0 +1,21 @@
+# What CodeQL reads and runs for every language but Rust
+# (.github/workflows/codeql.yml). It holds `paths-ignore` and nothing else
+# on purpose: with a query filter in it, CodeQL reads the whole code base
+# again on every pull request instead of only what changed.
+name: weft
+
+# Files that are only tests: an alert in one is about a made-up secret or
+# a server no one but the test calls. A name is listed only when every
+# file it matches is a test (crates/weft-dispatcher/src/api/node_tests.rs
+# is not one).
+# SYNC: this list <-> .github/codeql/rust.yml
+paths-ignore:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*.test.ts"
+  - "**/*.test.js"
+  - "**/test_*.py"
+  - crates/weft-e2e
+  - crates/weft-core/src/retry/door_tests.rs
+  - crates/weft-engine/src/run_driver_tests
+  - catalog/agents/server/testing

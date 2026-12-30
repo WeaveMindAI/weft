@@ -1,0 +1,73 @@
+# CodeQL's security queries over main, once a week: the same ones GitHub's
+# default setup runs, except that code that is only a test is not read. Off
+# every push and pull request on purpose, so nothing waits on it; run it by
+# hand from the Actions tab when you want an answer now.
+#
+# What it finds is in the repository's Security tab, and the weekly
+# `security` workflow, which runs after it, tells the owner while any alert
+# is open.
+#
+# GitHub refuses these uploads while its default setup is on, so that one
+# is off for this repository (Settings, Code security).
+name: codeql
+
+on:
+  schedule:
+    # Mondays, 04:30 UTC, ahead of security.yml.
+    - cron: "30 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+
+jobs:
+  rust:
+    name: rust
+    # In weft's own repository alone: every cloud install is a fork, and
+    # its owner has no use for reading weft's code again.
+    if: github.repository == 'WeaveMindAI/weft'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      # Without this the extractor reads the code as a test build, and most
+      # alerts are about the made-up secrets in `#[cfg(test)]` modules.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: "-test"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: rust
+          build-mode: none
+          config-file: ./.github/codeql/rust.yml
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:rust
+
+  other:
+    name: ${{ matrix.language }}
+    if: github.repository == 'WeaveMindAI/weft'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, python]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config-file: ./.github/codeql/other.yml
+      # The category GitHub's default setup used, so the alerts it raised,
+      # and the ones dismissed, carry on.
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}

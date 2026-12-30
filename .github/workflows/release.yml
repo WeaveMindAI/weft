@@ -153,7 +153,7 @@ jobs:
           # ubuntu-22.04: oldest supported runner glibc, so the binary
           # runs on every distro at least that new, and in the image.
           # SYNC: CLI asset names <-> setup.sh (prebuilt artifacts
-          #       block: the uname case), the macos job's matrix, the linux job's matrix
+          #       block: the uname case), the macos-binaries job's matrix, the linux job's matrix
           - { runner: ubuntu-22.04, asset: weft-x86_64-linux, arch: amd64 }
           - { runner: ubuntu-22.04-arm, asset: weft-aarch64-linux, arch: arm64 }
     runs-on: ${{ matrix.runner }}
@@ -162,7 +162,6 @@ jobs:
       - uses: ./.github/actions/build-binaries
         with:
           asset: ${{ matrix.asset }}
-          standard-worker: false
 
   # The standard worker as a program for each Linux machine type: what a
   # local install's projects run when their nodes are all the standard
@@ -183,34 +182,16 @@ jobs:
           - { runner: ubuntu-22.04-arm, asset: weft-aarch64-linux, worker: weft-worker-aarch64-linux }
     runs-on: ${{ matrix.runner }}
     steps:
-      # The checkout is what the CLI compiles the worker from: it finds
-      # the weft it stands in.
       - uses: actions/checkout@v7
-      # The toolchain the worker compiles with, and a cache of this job's
-      # own holding the folder the worker compiles in (the machine's
-      # seed), so a release recompiles what moved in weft and not every
-      # dependency under it.
-      # SYNC: the seed's folder <-> crates/weft-platform-local/src/layout.rs (compile_caches), .github/actions/build-binaries
-      - uses: ./.github/actions/setup-rust
-        with:
-          shared-key: standard-worker
-          save-if: "true"
-          cache-directories: ~/.local/share/weft/worker-target
       - uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.asset }}
           path: ${{ runner.temp }}/bin
       - run: chmod +x "$RUNNER_TEMP"/bin/*
-      # SYNC: the worker asset name (weft- -> weft-worker-) and its layout <->
-      #       setup.sh (install_prebuilt_standard_worker), crates/weft-cli/src/host_programs.rs (pack_standard_program),
-      #       .github/actions/build-binaries
-      - run: |
-          "$RUNNER_TEMP/bin/${{ matrix.asset }}" build-standard-worker --out "${{ matrix.worker }}"
-      - uses: actions/upload-artifact@v7
+      - uses: ./.github/actions/build-standard-worker
         with:
-          name: ${{ matrix.worker }}
-          path: ${{ matrix.worker }}
-          if-no-files-found: error
+          worker: ${{ matrix.worker }}
+          weft: ${{ runner.temp }}/bin/${{ matrix.asset }}
 
   # The images push to ghcr, so they wait on the gate; the binaries they
   # carry come from the linux-binaries leg.
@@ -273,13 +254,13 @@ jobs:
           path: image-refs.txt
           if-no-files-found: error
 
-  # ---- macOS binaries --------------------------------------------------
+  # ---- macOS binaries and workers --------------------------------------
   #
-  # Their own job, so nothing waits on them: the latest release goes out
+  # Their own jobs, so nothing waits on them: the latest release goes out
   # with the Linux binaries and the images, and release-macos adds these
   # once they are built. The Intel runner is the slowest machine in the
   # whole release by far.
-  macos:
+  macos-binaries:
     name: ${{ matrix.asset }}
     if: github.repository == 'WeaveMindAI/weft'
     strategy:
@@ -289,7 +270,7 @@ jobs:
           # macos-latest is arm64 (Apple silicon); macos-15-intel is
           # the x86_64 runner GitHub keeps until August 2027.
           # SYNC: CLI asset names <-> setup.sh (prebuilt artifacts
-          #       block: the uname case), the linux job's matrix
+          #       block: the uname case), the linux-binaries job's matrix
           - { runner: macos-latest, asset: weft-aarch64-macos }
           - { runner: macos-15-intel, asset: weft-x86_64-macos }
     runs-on: ${{ matrix.runner }}
@@ -298,6 +279,27 @@ jobs:
       - uses: ./.github/actions/build-binaries
         with:
           asset: ${{ matrix.asset }}
+
+  # The standard worker for each Mac, beside the binaries instead of after
+  # them. The CLI that compiles it is one this job builds for itself,
+  # unoptimized: waiting for the release build of it (25 minutes on the
+  # Intel runner) would put the two back in a row.
+  macos-worker:
+    name: ${{ matrix.worker }}
+    if: github.repository == 'WeaveMindAI/weft'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # SYNC: the matrix <-> the macos-binaries job's matrix
+          - { runner: macos-latest, worker: weft-worker-aarch64-macos }
+          - { runner: macos-15-intel, worker: weft-worker-x86_64-macos }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-standard-worker
+        with:
+          worker: ${{ matrix.worker }}
 
   # The bare `<ref>` becomes a multi-arch manifest list over the two
   # halves the linux job pushed.
@@ -368,7 +370,7 @@ jobs:
   # saves any more goes on its own after seven days unused.
   prune-caches:
     name: keep one copy of each build cache
-    needs: [ci, linux-binaries, linux-worker, macos]
+    needs: [ci, linux-binaries, linux-worker, macos-binaries, macos-worker]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
@@ -574,7 +576,7 @@ jobs:
   release-macos:
     name: add the macOS binaries to the latest release
     runs-on: ubuntu-latest
-    needs: [release, macos]
+    needs: [release, macos-binaries, macos-worker]
     # Whichever macOS legs succeeded, as long as the release they join
     # went out.
     if: ${{ !cancelled() && needs.release.result == 'success' }}
