@@ -604,7 +604,15 @@ async fn end_activating_in(
             ],
         )
         .await?;
+    if to.status == ProjectStatus::Active {
+        crate::sent_events::release_in(tx, project_id, &owned_keys(moved.clone())?).await?;
+    }
     ended.extend(moved);
+    if to.status != ProjectStatus::Active && !ended.is_empty() {
+        // An instance's row that goes takes its mark along: a dated event
+        // that waited for the trigger to be back is looked at again.
+        crate::sent_events::look_again_in(tx, project_id, Some(&owned_keys(ended.clone())?)).await?;
+    }
     if ended.is_empty() {
         return Ok(None);
     }
@@ -1111,6 +1119,7 @@ impl ActivationStoreOps for PostgresActivationStore {
         let tx = conn.transaction().await?;
         let ended = end_activating_in(&tx, project_id, run_id, to, remove_entries, values).await?;
         tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(ended)
     }
 
@@ -1138,6 +1147,7 @@ impl ActivationStoreOps for PostgresActivationStore {
             true => end_activating_in(&tx, project_id, run_id, &ActivationLifecycle::refused(), true, None).await?,
         };
         tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(ended)
     }
 
@@ -1346,6 +1356,16 @@ impl ActivationStoreOps for PostgresActivationStore {
             ],
         )
         .await?;
+        // What is held is dropped: the events the program sent these
+        // triggers for a later date with it.
+        if matches!(signals, SignalsGoing::HeldArrivals | SignalsGoing::Activations) {
+            crate::sent_events::drop_dated(&tx, project_id, keys).await?;
+        } else if went_down.is_none() {
+            // Nothing brings them back by itself any more: a dated event
+            // that waited for that is looked at now, for the door to
+            // decide.
+            crate::sent_events::look_again_in(&tx, project_id, Some(keys)).await?;
+        }
         let mut room = Vec::new();
         let unlisten = match signals {
             SignalsGoing::Kept => Vec::new(),
@@ -1366,6 +1386,7 @@ impl ActivationStoreOps for PostgresActivationStore {
             SignalsGoing::Activations => crate::store::postgres::remove_entry_signals(&tx, project_id, keys).await?,
         };
         tx.commit().await?;
+        weft_task_store::announce::committed(&self.pool);
         Ok(LifecycleWrite::Applied { keys: keys.to_vec(), tokens, unlisten, held, commands, room })
     }
 

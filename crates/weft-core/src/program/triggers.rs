@@ -1,16 +1,21 @@
 //! A program's calls on a project's trigger activations
 //! (`ctx.trigger(..)`, `ctx.triggers()`): turning them on and off,
 //! cancelling one being turned on, preparing their settings, and bringing
-//! the ones on onto the registered build.
+//! the ones on onto the registered build. And the events a program sends to
+//! its own triggers: now, at a date, or a dated one taken back.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::activation::{ActivateRequest, ActivationScope, BakeRequest};
 use crate::deactivation::{DeactivateRequest, ResyncRequest};
+use crate::instance::InstanceId;
 
-/// One call on triggers' activations, each carrying the request its
-/// command sends (`weft activate`, `weft deactivate`, `weft
-/// cancel-activate`, `weft bake`, `weft resync`).
+/// One call on triggers: on their activations, each carrying the request
+/// its command sends (`weft activate`, `weft deactivate`, `weft
+/// cancel-activate`, `weft bake`, `weft resync`), or an event the program
+/// sends to one of its own.
 // SYNC: TriggerCall <-> crates/weft-dispatcher/src/actions/triggers.rs (`program_call`'s match)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "call", rename_all = "snake_case")]
@@ -28,6 +33,53 @@ pub enum TriggerCall {
     Resync { request: ResyncRequest },
     /// Take up again the resync the project holds, where it stopped.
     ResumeResync,
+    /// Hand an event to one of the program's own triggers now.
+    Send { to: SendTo, payload: Option<Value> },
+    /// Hand one to it at a date; the same `key` for the same trigger
+    /// replaces the one waiting.
+    SendAt { to: SendTo, at: DateTime<Utc>, key: String, payload: Option<Value> },
+    /// Take back the dated event waiting under `key`.
+    CancelSend { to: SendTo, key: String },
+}
+
+/// The trigger an event is sent to: one of the asking run's own project,
+/// named the way the program writes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendTo {
+    pub trigger: String,
+    /// Whose copy, for a trigger that exists once per instance. `None`:
+    /// the asking run's own instance's copy, or the shared trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<InstanceId>,
+}
+
+/// Why an event sent to another project's trigger is refused.
+pub const OTHER_PROJECTS_TRIGGER: &str = "a program sends events to its own triggers only, and `ctx.project(..)` names another project: call one \
+     of that project's routes, or start a run of it with `ctx.project(..).code().run(..)`";
+
+/// What a send answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sent {
+    /// The run the event starts, once it is let in (for a dated one, once
+    /// its date came).
+    pub run_id: crate::RunId,
+}
+
+/// What taking a dated event back answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendCancelled {
+    /// Whether one was waiting under that key.
+    pub cancelled: bool,
+}
+
+/// What dropping the events an instance sent answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendsForgotten {
+    pub forgotten: u64,
 }
 
 impl TriggerCall {
@@ -38,6 +90,9 @@ impl TriggerCall {
         "weft.triggers.bake",
         "weft.triggers.resync",
         "weft.triggers.resume_resync",
+        "weft.triggers.send",
+        "weft.triggers.send_at",
+        "weft.triggers.cancel_send",
     ];
 
     pub fn name(&self) -> &'static str {
@@ -48,6 +103,9 @@ impl TriggerCall {
             TriggerCall::Bake { .. } => "weft.triggers.bake",
             TriggerCall::Resync { .. } => "weft.triggers.resync",
             TriggerCall::ResumeResync => "weft.triggers.resume_resync",
+            TriggerCall::Send { .. } => "weft.triggers.send",
+            TriggerCall::SendAt { .. } => "weft.triggers.send_at",
+            TriggerCall::CancelSend { .. } => "weft.triggers.cancel_send",
         }
     }
 
@@ -111,5 +169,16 @@ mod tests {
         });
         assert_eq!((resync["call"].as_str(), resync["request"]["definitionHash"].as_str()), (Some("resync"), Some("d")));
         assert_eq!(round_trip(TriggerCall::ResumeResync)["call"], "resume_resync");
+        let shared = SendTo { trigger: "followUp".into(), instance: None };
+        let send = round_trip(TriggerCall::Send { to: shared.clone(), payload: Some(serde_json::json!({ "chatId": "c1" })) });
+        assert_eq!((send["call"].as_str(), send["payload"]["chatId"].as_str()), (Some("send"), Some("c1")));
+        assert_eq!(send["to"], serde_json::json!({ "trigger": "followUp" }));
+        assert!(round_trip(TriggerCall::Send { to: shared.clone(), payload: None })["payload"].is_null());
+        let ada = SendTo { instance: Some(InstanceId::new("ada").unwrap()), ..shared };
+        let at = "2026-09-03T09:00:00Z".parse().unwrap();
+        let dated = round_trip(TriggerCall::SendAt { to: ada.clone(), at, key: "k".into(), payload: None });
+        assert_eq!((dated["call"].as_str(), dated["at"].as_str()), (Some("send_at"), Some("2026-09-03T09:00:00Z")));
+        assert_eq!(dated["to"]["instance"], "ada");
+        assert_eq!(round_trip(TriggerCall::CancelSend { to: ada, key: "k".into() })["call"], "cancel_send");
     }
 }

@@ -69,6 +69,7 @@ pub mod run_ends;
 pub mod reclaim;
 pub mod retention;
 pub mod search_index;
+pub mod sent_events;
 pub(crate) mod signal_hosts;
 pub mod state;
 pub mod store;

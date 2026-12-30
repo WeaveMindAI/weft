@@ -67,6 +67,10 @@ pub static DISPATCHER_GROUPS: &[&weft_task_store::SchemaGroup] = &[
     &crate::frontends::GROUP,
     // Hangs off `project` (its rows cascade with the project).
     &crate::activation_store::GROUP,
+    // The events programs send their own triggers: the dated ones waiting,
+    // and how many sends in a row led to a run. After the projects, whose
+    // rows they reference.
+    &crate::sent_events::GROUP,
     // Whether the install is in maintenance, and the infra copies it
     // stopped (they cascade with their project).
     &crate::maintenance::GROUP,

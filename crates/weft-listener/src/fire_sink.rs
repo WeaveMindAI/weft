@@ -165,7 +165,7 @@ impl FireSignalSink {
             let run_id = target.run_id.ok_or_else(|| anyhow::anyhow!("the wait {token} names no run"))?;
             return self.enqueue_answer(token, tenant_id, held_by, run_id, payload, fire_id).await;
         }
-        let fire = DoorFire { token: token.to_string(), fire_id, payload, caller: None, held_by: held_by.map(str::to_string), attempts: 0, released: false };
+        let fire = DoorFire { token: token.to_string(), fire_id, payload, caller: None, sender_instance: None, held_by: held_by.map(str::to_string), attempts: 0, released: false };
         let (unreached, on) = match (to, target.address.as_deref()) {
             (HandTo::Queue { why }, _) => (why.to_string(), WaitsOn::Room),
             (HandTo::Worker, None) => ("its project serves no address now".to_string(), WaitsOn::Failure),
@@ -215,6 +215,7 @@ impl FireSignalSink {
         let parked = weft_task_wire::parked_fires::waiting(
             fire.fire_id,
             fire.payload,
+            None,
             None,
             0,
             on,

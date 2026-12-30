@@ -24,7 +24,7 @@ use weft_dispatcher::activation_store::{
 use weft_dispatcher::api::signal::{signals_visible_to, waiting_fires};
 use weft_core::door_fire::{UnclockedWait, WaitsOn};
 use weft_task_wire::parked_fires::{Turn, WaitsFor};
-use weft_dispatcher::parked_drain::{due_tokens, next_look};
+use weft_dispatcher::parked_drain::{due_now, next_look};
 use weft_journal_store::record::{Queued, Then};
 use weft_journal::RunEvent;
 use weft_task_store::parked_fires::{park, ParkAppend, ParkRefusal};
@@ -1894,7 +1894,7 @@ async fn referenced_images_cover_projects_runs_workers_maps_and_unit_refs(
 /// An event waiting for its trigger, its `attempts`-th failure behind it,
 /// due at `not_before`.
 fn parked(attempts: u32, not_before: i64) -> Waiting {
-    Waiting { fire_id: Uuid::new_v4(), payload: json!({ "v": 1 }), caller: None, attempts, not_before, waits_for: None, failures: 0, skipped: false }
+    Waiting { fire_id: Uuid::new_v4(), payload: json!({ "v": 1 }), caller: None, sender_instance: None, attempts, not_before, waits_for: None, failures: 0, skipped: false }
 }
 
 /// Seed one signal row for `token`. Entry rows are keyed by
@@ -2684,7 +2684,7 @@ async fn the_sweep_selects_only_due_heads_on_active_triggers(pool: Pool) {
     seed_parked_signal(&store, "tok-inactive", inactive).await;
     park(&pool, "tok-inactive", &parked(0, now - 10), None).await.unwrap();
 
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-due"],
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok-due"],
         "due heads on live triggers only; a backing-off head holds its queue, and a parked trigger's queue is left alone");
     assert_eq!(next_due(&pool, now).await.unwrap(), Some(now - 10));
 }
@@ -2734,7 +2734,7 @@ async fn two_drains_never_take_one_head_and_events_leave_in_order(pool: Pool) {
     // hold is held against the database's clock, never the caller's.
     assert!(take_head(&pool, "tok", now + 3600).await.unwrap().is_none(), "a held head is skipped, and nothing overtakes it");
     assert!(take_head_now(&pool, "tok").await.unwrap().is_none(), "whatever would hand it over");
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "nothing for the sweep while it is held");
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty(), "nothing for the sweep while it is held");
     let due = next_due(&pool, now).await.unwrap().expect("a look is due");
     assert!(about(due, now, head_hold_secs()), "the sweep looks again when the hold runs out: {due} at {now}");
 
@@ -2743,7 +2743,7 @@ async fn two_drains_never_take_one_head_and_events_leave_in_order(pool: Pool) {
     // The stamp it remembers moves back with the row's: time passing
     // leaves it older than the one the next drain writes.
     let head = weft_task_store::parked_fires::Head { held_until: head.held_until - (head_hold_secs() + 1), ..head };
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok"]);
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok"]);
     let again = take_head(&pool, "tok", now).await.unwrap().expect("handed over again");
     assert_eq!(again.waiting.fire_id, first.fire_id, "the same event, under the same fire id");
 
@@ -2839,7 +2839,7 @@ async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
     let head = take_head(&pool, "tok-ada", now).await.unwrap().expect("the head");
     assert_eq!(restamp_in(&pool, &head, &waits_on_values(&head)).await.unwrap(), Restamped::AsGiven);
 
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-timer"], "only the timer-retried head is due");
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok-timer"], "only the timer-retried head is due");
     assert_eq!(next_due(&pool, now).await.unwrap(), Some(0), "the next-due read sees the timer head alone");
 
     let ada = InstanceId::new("ada").unwrap();
@@ -2854,7 +2854,7 @@ async fn fires_waiting_on_an_instance_value_wait_for_the_instance(pool: Pool) {
     let bob = InstanceId::new("bob").unwrap();
     assert!(release_waiting_on(&pool, UnclockedWait::Instance, Some(project), Some(&bob)).await.unwrap().is_empty());
     assert!(release_waiting_on(&pool, UnclockedWait::Instance, Some(Uuid::new_v4()), Some(&ada)).await.unwrap().is_empty());
-    assert!(!due_tokens(&pool, now).await.unwrap().contains(&"tok-ada".to_string()), "so it waits on");
+    assert!(!due_now(&pool, now).await.unwrap().tokens.contains(&"tok-ada".to_string()), "so it waits on");
     // Ada's values change: her event waits no more.
     assert_eq!(release_waiting_on(&pool, UnclockedWait::Instance, Some(project), Some(&ada)).await.unwrap(), ["tok-ada"]);
     // A drain hands it over, and her values change again while its
@@ -2886,22 +2886,22 @@ async fn a_first_park_writes_no_wait_that_no_clock_brings(pool: Pool) {
     };
     let down = "infra 'db' is not running";
 
-    let event = waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Infra, down);
+    let event = waiting(Uuid::new_v4(), json!({}), None, None, 0, WaitsOn::Infra, down);
     assert!(event.waits_for.is_some(), "the worker says what it waits on");
     park(&pool, "tok", &event, None).await.unwrap();
     assert_eq!(waits_of(event.fire_id).await, None, "and the park does not write it");
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok"], "due at once: the sweep hands it over");
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok"], "due at once: the sweep hands it over");
     // Handed over from the queue, with nothing released since: written.
     let head = take_head(&pool, "tok", now).await.unwrap().expect("the head");
     let turn = Turn::next(head.waiting.attempts, head.waiting.failures, WaitsOn::Infra, down, now);
     assert_eq!(restamp_in(&pool, &head, &turn).await.unwrap(), Restamped::AsGiven);
     assert!(waits_of(event.fire_id).await.is_some());
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "now no clock brings it");
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty(), "now no clock brings it");
     // Only the head costs that hand-over: an event parked behind it is
     // not taken while the head waits.
-    let behind = waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Infra, down);
+    let behind = waiting(Uuid::new_v4(), json!({}), None, None, 0, WaitsOn::Infra, down);
     park(&pool, "tok", &behind, None).await.unwrap();
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty() && take_head(&pool, "tok", now + 3600).await.unwrap().is_none());
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty() && take_head(&pool, "tok", now + 3600).await.unwrap().is_none());
 }
 
 /// An event queued held by its own late offer had its worker asked before
@@ -2959,7 +2959,7 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     seed_project(&projects, project, "bin-A").await;
     seed_parked_signal(&store, "tok-fail", project).await;
     seed_parked_signal(&store, "tok-infra", project).await;
-    let failed = waiting(Uuid::new_v4(), json!({}), None, 0, WaitsOn::Failure, "the worker could not be reached");
+    let failed = waiting(Uuid::new_v4(), json!({}), None, None, 0, WaitsOn::Failure, "the worker could not be reached");
     park(&pool, "tok-fail", &failed, None).await.unwrap();
     park(&pool, "tok-fail", &parked(0, 0), None).await.unwrap();
     park(&pool, "tok-infra", &parked(0, 0), None).await.unwrap();
@@ -2968,7 +2968,7 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     // Handed over from its queue, the event waits on infra.
     let head = take_head(&pool, "tok-infra", now).await.unwrap().expect("the head");
     restamp_in(&pool, &head, &Turn::next(0, 0, WaitsOn::Infra, "infra 'db' is not running", now)).await.unwrap();
-    assert!(due_tokens(&pool, now).await.unwrap().is_empty(), "the first failure waits a few seconds; infra waits on no clock");
+    assert!(due_now(&pool, now).await.unwrap().tokens.is_empty(), "the first failure waits a few seconds; infra waits on no clock");
     assert_eq!(next_due(&pool, now).await.unwrap(), Some(failed.not_before));
     for tried in 2..=3 {
         let head = take_head(&pool, "tok-fail", failed.not_before + 3600).await.unwrap().expect("due again");
@@ -2976,14 +2976,14 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
         assert_eq!(turn.failures, tried);
         restamp_in(&pool, &head, &turn).await.unwrap();
     }
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "stopped: no clock brings it, and its queue waits behind it");
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty(), "stopped: no clock brings it, and its queue waits behind it");
     assert_eq!(next_due(&pool, now).await.unwrap(), None, "nothing to book a look at");
 
     let waits = waiting_fires(&pool, project).await.unwrap();
     let stopped = waits.get(&ActivationKey::new("trigger-tok-fail", Owner::Shared)).expect("shown");
     assert_eq!((stopped.fires, stopped.on, stopped.reason.as_str()), (2, UnclockedWait::Failure, "the worker could not be reached"), "the stopped head and the event held up behind it");
     assert!(release_waiting_on(&pool, UnclockedWait::Failure, Some(Uuid::new_v4()), None).await.unwrap().is_empty(), "another project's fix is not this one's");
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty(), "so it stays stopped");
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty(), "so it stays stopped");
 
     let head = take_head_now(&pool, "tok-fail").await.unwrap().expect("what may have fixed it takes it");
     assert_eq!(head.waiting.fire_id, failed.fire_id);
@@ -2993,14 +2993,14 @@ async fn a_failing_event_stops_its_queue_until_something_may_have_fixed_it(pool:
     let due = next_due(&pool, now).await.unwrap().expect("a look is due");
     assert!(about(due, now, weft_task_store::parked_fires::head_hold_secs()), "{due} at {now}");
     hold_ran_out(&pool, "tok-fail").await;
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-fail"]);
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok-fail"]);
     let again = take_head(&pool, "tok-fail", now).await.unwrap().expect("handed over again");
     assert_eq!(again.waiting.fire_id, failed.fire_id);
 
     // Infra coming back hands over what waited on it.
-    assert!(due_tokens(&pool, now).await.unwrap().is_empty());
+    assert!(due_now(&pool, now).await.unwrap().tokens.is_empty());
     assert_eq!(release_waiting_on(&pool, UnclockedWait::Infra, None, None).await.unwrap().iter().filter(|token| *token == "tok-infra").count(), 1);
-    assert_eq!(due_tokens(&pool, now).await.unwrap(), ["tok-infra"]);
+    assert_eq!(due_now(&pool, now).await.unwrap().tokens, ["tok-infra"]);
 }
 
 /// What a queued event waits on happening reaches the event whoever holds
@@ -3037,7 +3037,7 @@ async fn a_release_reaches_the_events_behind_a_held_head_and_the_wait_its_hand_o
     park(&pool, "tok-quiet", &parked(0, 0), None).await.unwrap();
     let quiet = take_head(&pool, "tok-quiet", now).await.unwrap().expect("the head");
     assert_eq!(restamp_in(&pool, &quiet, &infra_wait(&quiet)).await.unwrap(), Restamped::AsGiven, "nothing happened meanwhile: it waits on infra");
-    assert_eq!(due_tokens(&pool, now + 3600).await.unwrap(), ["tok"], "and no clock brings it: only the other queue is due");
+    assert_eq!(due_now(&pool, now + 3600).await.unwrap().tokens, ["tok"], "and no clock brings it: only the other queue is due");
 
     let head = take_head(&pool, "tok", now).await.unwrap().expect("the head");
     assert_eq!(head.waiting.fire_id, first.fire_id);
@@ -3132,7 +3132,7 @@ async fn a_late_offer_is_the_hand_over_of_its_own_queued_event(pool: Pool) {
     assert!(weft_dispatcher::api::signal::named_gate(&pool, "no-such-token", event.fire_id).await.unwrap().is_none());
     assert!(take_head(&pool, "tok", now + 3600).await.unwrap().is_none(), "held by its offer: no drain hands it over a second time");
     assert!(take_head_now(&pool, "tok").await.unwrap().is_none(), "whatever would hand it over");
-    assert!(due_tokens(&pool, now + 3600).await.unwrap().is_empty());
+    assert!(due_now(&pool, now + 3600).await.unwrap().tokens.is_empty());
     // The same event brought again meanwhile is the queue's already.
     let (again_go, again_hears, again) = offer(event.clone(), Landed::Done);
     assert!(matches!(again_hears.await.unwrap().unwrap(), Landed::Waits { .. }), "a copy already queued waits there");

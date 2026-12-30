@@ -94,6 +94,7 @@ run --fire` cannot tell you what to send.
 | `SseSubscribe` | A server-sent-event stream weft subscribes to. One event can be at most 8 MiB: if the stream sends more than that without the blank line that ends an event, the trigger stops and gives the size limit as its error |
 | `PollEndpoint` | An address weft checks on a timer. For waiting on the status address of a job your node started, go and read [waiting on a job a service runs](durable-execution.md#waiting-on-a-job-a-service-runs) |
 | `ProviderEvents` | A service's own events, by topic, through its recipe |
+| `ProgramEvent` | An event the program sends itself. Nothing listens for it: go and read [sending an event to a trigger](ctx.md#sending-an-event-to-a-trigger) |
 
 If your node registers a `SocketListen` or `StreamListen` with a connection,
 the text frames it sends (and a stream's address) can name the connection's

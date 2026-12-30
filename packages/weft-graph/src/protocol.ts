@@ -1694,6 +1694,25 @@ export type TriggerState = 'off' | 'turning_on' | 'on' | 'behind';
 // SYNC: DownWith <-> crates/weft-core/src/projects.rs DownWith
 export type DownWith = 'health' | 'infra' | 'maintenance';
 
+/// The events a program sent one of its triggers for a date, still waiting:
+/// how many wait for their date and the earliest one (absent for none), and
+/// how many are past it and wait for the trigger to be back.
+// SYNC: DatedEvents <-> crates/weft-core/src/projects.rs DatedEvents
+export interface DatedEvents {
+  count: number;
+  nextUnix?: number;
+  due: number;
+}
+
+/// The dated events dropped once their date came, since a person last
+/// turned the trigger on or off: how many, when the last one was, and why.
+// SYNC: DatedDropped <-> crates/weft-core/src/projects.rs DatedDropped
+export interface DatedDropped {
+  count: number;
+  lastUnix: number;
+  why: string;
+}
+
 /// One owner's activation of a trigger.
 // SYNC: TriggerCopy <-> crates/weft-core/src/projects.rs TriggerCopy
 export interface TriggerCopy {
@@ -1712,6 +1731,11 @@ export interface TriggerCopy {
   /// What it holds while down. Absent when it holds nothing.
   held?: HeldWork;
   waiting?: WaitingFires;
+  /// The events the program sent it for a date, still waiting.
+  dated?: DatedEvents;
+  /// The ones dropped once their date came, since a person last turned it
+  /// on or off.
+  datedDropped?: DatedDropped;
   /// The version of the source its fires run, once its setup finished.
   version?: string;
   /// While it turns on: since when, and what its activation waits on.
@@ -1828,6 +1852,9 @@ export interface InstanceHoldings {
   tokens: number;
   copies: InfraCopy[];
   triggers: InstanceTrigger[];
+  /// The events its runs sent a trigger for a date, and the ones sent to
+  /// its own copy of one, still waiting.
+  datedEvents: number;
   lastRunUnix?: number;
 }
 

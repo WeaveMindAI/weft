@@ -529,6 +529,52 @@ pub fn fire_payload_type(
         .ok_or_else(|| format!("firesWith does not describe a record: `{record}`"))
 }
 
+/// What a trigger whose added outputs ARE its event's fields
+/// (`features.firesWithAddedOutputs`) fires with, in `firesWith`'s own
+/// spelling: each output's name and type, with a `?` on the name of one
+/// that may hold nothing (`note: String | Null` is `note?: String`). The
+/// types carry their declared bodies ([`crate::weft_type::WeftType::wire_string`]),
+/// so whoever reads them needs no registry. An output whose type is
+/// still open is left out (its program does not compile). `Err` names an
+/// output no event can carry.
+pub fn fires_with_outputs(outputs: &[crate::project::PortDefinition]) -> Result<std::collections::BTreeMap<String, String>, String> {
+    outputs
+        .iter()
+        .filter(|port| port.name != ERROR_PORT && !port.port_type.contains_unresolved_leaf())
+        .map(|port| {
+            if let Some(bound) = port.port_type.bound_to_its_run() {
+                return Err(format!(
+                    "output '{}' is a {}, and an event cannot carry one: it only means something inside the run that holds it. \
+                     Send what the other run needs to make its own (an id, a name, a stored file)",
+                    port.name, bound
+                ));
+            }
+            let sure = port.port_type.without_null();
+            let optional = if sure == port.port_type { "" } else { "?" };
+            Ok((format!("{}{optional}", port.name), sure.wire_string()))
+        })
+        .collect()
+}
+
+/// Hold an event handed to the trigger `node` of a program, by hand or by
+/// the program itself, to what it fires with: [`check_fire_payload`], and
+/// a trigger whose outputs are its event's fields and that has none takes
+/// an event carrying nothing.
+pub fn check_event(node: &crate::project::NodeDefinition, payload: &Value) -> Result<(), String> {
+    if node.features.fires_with_added_outputs && node.fires_with.is_empty() {
+        let carried = match payload {
+            Value::Object(fields) if fields.is_empty() => return Ok(()),
+            Value::Object(fields) => format!("'{}'", fields.keys().map(String::as_str).collect::<Vec<_>>().join("', '")),
+            other => other.to_string(),
+        };
+        return Err(format!(
+            "this trigger declares no field, so its event is `{{}}`, and this one carries {carried}: declare each field on its \
+             arrow (`-> (name: Type)`)"
+        ));
+    }
+    check_fire_payload(&node.fires_with, Some(payload))
+}
+
 /// Hold one firing's wake payload to what the trigger declared. `Ok`
 /// when nothing is declared (the shape is unknown, so nothing is
 /// refused) and when the payload matches EXACTLY; `Err` naming the
@@ -1359,9 +1405,15 @@ impl NodeMetadata {
                 of.iter().try_for_each(|c| self.check_condition(c))
             }
             Condition::Not { of } => self.check_condition(of),
-            Condition::CustomInputsDeclared {} | Condition::CustomInputsFit { .. } if !self.features.can_add_input_ports => {
+            Condition::CustomInputsDeclared {} | Condition::CustomInputsFit { .. } | Condition::CustomInputsFitEvent { .. }
+                if !self.features.can_add_input_ports =>
+            {
                 Err("a validate rule asks for added inputs, and this node takes none (`canAddInputPorts`)".into())
             }
+            Condition::CustomInputsFitEvent { trigger } => match self.inputs.iter().any(|i| i.name == *trigger) {
+                true => Ok(()),
+                false => Err(format!("a validate rule reads the trigger named in input '{trigger}', which this node does not have")),
+            },
             Condition::CustomOutputsDeclared {} if !self.features.can_add_output_ports => {
                 Err("a validate rule asks for added outputs, and this node takes none (`canAddOutputPorts`)".into())
             }
@@ -1391,6 +1443,19 @@ impl NodeMetadata {
             return Err("firesWith describes what a trigger fires with; only a trigger (features.isTrigger) declares it".into());
         }
         fire_payload_type(&self.fires_with)?;
+        if self.features.has_own_event && !self.features.is_trigger {
+            return Err("features.hasOwnEvent is for a trigger; declare isTrigger too, or remove it".into());
+        }
+        if self.features.fires_with_added_outputs {
+            if !(self.features.is_trigger && self.features.can_add_output_ports) {
+                return Err("features.firesWithAddedOutputs is for a trigger that takes added outputs; declare isTrigger and canAddOutputPorts too".into());
+            }
+            // The outputs ARE the event's fields: one declared here would
+            // be a field every program has to send.
+            if !self.fires_with.is_empty() || self.outputs.iter().any(|o| o.name != ERROR_PORT) {
+                return Err("features.firesWithAddedOutputs makes the trigger fire with the outputs a program adds; remove `firesWith` and the declared outputs".into());
+            }
+        }
         if !self.requires_infra {
             if let Some(output) = self.outputs.iter().find(|o| o.baked) {
                 return Err(format!(
@@ -2491,6 +2556,18 @@ pub enum Condition {
         #[serde(rename = "oneOf")]
         one_of: Vec<WeftType>,
     },
+    /// The inputs the source added beyond the metadata's own (a node with
+    /// `canAddInputPorts`), taken together as one record, are an event
+    /// the trigger named in this node's input `trigger` takes: each is a
+    /// field of what that trigger fires with, of a type that fits it, and
+    /// every field the trigger needs is there. For a node that sends an
+    /// event to a trigger of its own program. `{names}` in the message
+    /// lists what is wrong, field by field. True when nothing was added
+    /// and the trigger has an event of its own for that
+    /// (`features.hasOwnEvent`), and when the name is not known before the
+    /// run (wired) or names no trigger; the send holds the event to the
+    /// trigger either way.
+    CustomInputsFitEvent { trigger: String },
     /// The run this node is part of holds a node `with` a feature, in
     /// the given direction. `downstream`: every run started from this
     /// node (a trigger's fire, or a run seeded at the node) contains
@@ -2986,12 +3063,17 @@ impl<'de> Deserialize<'de> for Unique {
 #[serde(rename_all = "snake_case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Named {
     /// A node. `role` narrows it to an infra node or a trigger;
-    /// `perInstance` to a node that is (or is not) per instance.
+    /// `perInstance` to a node that is (or is not) per instance;
+    /// `takesEvents` to a trigger that takes (or does not take) an event
+    /// its program sends it, which is every one but those a caller waits
+    /// on (`liveConnection`).
     Node {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<NodeRole>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         per_instance: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        takes_events: Option<bool>,
     },
     /// A field of a node, `node.field`: the node exists and has that
     /// field (an input, or a key written on it). `instanceFilled`
@@ -3055,12 +3137,14 @@ mod condition_tests {
                     { "kind": "value", "field": "grid", "each": { "each": { "range": { "max": 9 } } } },
                     { "kind": "output_type_fits", "port": "body", "within": "JsonDict | String" },
                     { "kind": "custom_inputs_fit", "oneOf": ["Json", "List[Image]"] },
+                    { "kind": "custom_inputs_fit_event", "trigger": "trigger" },
                     { "kind": "run_reaches", "direction": "downstream", "with": { "answersCaller": true } },
                     { "kind": "run_reaches", "direction": "upstream", "with": { "liveConnection": ["http"] } },
                     { "kind": "downstream_of", "with": { "answersCaller": ["stream"] } },
                     { "kind": "per_instance" },
                     { "kind": "input_names", "port": "node", "names": { "node": {} } },
                     { "kind": "input_names", "port": "infra", "names": { "node": { "role": "infra", "perInstance": true } } },
+                    { "kind": "input_names", "port": "trigger", "names": { "node": { "role": "trigger", "takesEvents": true } } },
                     { "kind": "input_names", "port": "values", "names": { "field": { "instanceFilled": true } } },
                     { "kind": "input_names", "port": "clear", "names": { "field": {} } }
                 ] }
@@ -3316,6 +3400,25 @@ pub struct NodeFeatures {
     /// caller and does not either. Backend-only, like `liveConnection`.
     #[serde(default, rename = "calledFromOutside", skip_serializing_if = "std::ops::Not::not")]
     pub called_from_outside: bool,
+    /// The trigger fires with the outputs a program adds to it
+    /// (`-> (chatId: String)`): each is a field of the event it wakes on,
+    /// of that type, and one that may hold nothing (`note: String | Null`)
+    /// may be left out. The compiler writes them down as the node's
+    /// `firesWith`, so the event is held to them like any trigger's. For
+    /// a trigger whose event the program itself describes; it declares
+    /// no output and no `firesWith` of its own. Backend-only, like
+    /// `liveConnection`.
+    #[serde(default, rename = "firesWithAddedOutputs", skip_serializing_if = "std::ops::Not::not")]
+    pub fires_with_added_outputs: bool,
+    /// The trigger has an event of its own to run on when it is sent one
+    /// that carries nothing: a timer's tick, for the moment it is sent.
+    /// True for a trigger of a kind its listener can wake by hand
+    /// (`KindHandler::wake_by_hand`). Without it, a program that sends it
+    /// nothing is refused when it is built. Backend-only, like
+    /// `liveConnection`.
+    // SYNC: hasOwnEvent <-> crates/weft-listener/src/kinds/*.rs wake_by_hand
+    #[serde(default, rename = "hasOwnEvent", skip_serializing_if = "std::ops::Not::not")]
+    pub has_own_event: bool,
     /// The node opens a bus whose recording its users may tune, so the
     /// language gives it the journal settings (`journalEphemeral`,
     /// `journalWindowMs`, [`crate::stream_journal::JournalPolicy::node_inputs`])
@@ -3379,6 +3482,13 @@ impl NodeFeatures {
     /// to count: a live connection, or a trigger that says so.
     pub fn has_outside_caller(&self) -> bool {
         self.live_connection.is_some() || self.called_from_outside
+    }
+
+    /// Whether the program may send this trigger an event itself
+    /// (`ctx.trigger(..).send(..)`): any trigger, but one whose caller
+    /// waits for the answer of the run it starts, since an event has none.
+    pub fn takes_sent_events(&self) -> bool {
+        self.is_trigger && self.live_connection.is_none()
     }
 }
 
@@ -5623,9 +5733,10 @@ mod input_semantics_tests {
         for (condition, feature) in [
             (json!({ "kind": "custom_inputs_declared" }), "canAddInputPorts"),
             (json!({ "kind": "custom_inputs_fit", "oneOf": ["Json"] }), "canAddInputPorts"),
+            (json!({ "kind": "custom_inputs_fit_event", "trigger": "trigger" }), "canAddInputPorts"),
             (json!({ "kind": "custom_outputs_declared" }), "canAddOutputPorts"),
         ] {
-            let mut m = metadata_with(vec![]);
+            let mut m = metadata_with(vec![input("trigger", WeftType::parse("String").unwrap())]);
             m.validate.push(
                 serde_json::from_value(json!({ "when": { "kind": "not", "of": condition }, "then": { "message": "m" } }))
                     .expect("a rule"),
@@ -5635,6 +5746,50 @@ mod input_semantics_tests {
             m.features.can_add_output_ports = true;
             m.validate_semantics().expect("a node that takes added ports");
         }
+    }
+
+    /// Added outputs become the event's fields, one that may hold nothing
+    /// a field that may be left out; and the event is held to them, an
+    /// empty one being all a trigger with no field takes.
+    #[test]
+    fn a_programs_own_event_is_the_outputs_it_declares() {
+        let node = |ports: serde_json::Value| -> crate::project::NodeDefinition {
+            let mut node: crate::project::NodeDefinition = serde_json::from_value(json!({
+                "id": "followUp", "nodeType": "Box", "position": { "x": 0.0, "y": 0.0 }, "inputs": [], "outputs": ports,
+                "features": { "isTrigger": true, "canAddOutputPorts": true, "firesWithAddedOutputs": true },
+            }))
+            .unwrap();
+            node.fires_with = fires_with_outputs(&node.outputs).unwrap();
+            node
+        };
+        let follow_up = node(json!([{ "name": "chatId", "portType": "String", "required": false }, { "name": "note", "portType": "String | Null", "required": false }]));
+        assert_eq!(follow_up.fires_with, [("chatId".to_string(), "String".to_string()), ("note?".into(), "String".into())].into());
+        assert!(check_event(&follow_up, &json!({ "chatId": "c" })).is_ok());
+        assert!(check_event(&follow_up, &json!({ "note": "n" })).unwrap_err().contains("chatId"));
+        assert!(check_event(&follow_up, &json!({ "chatId": "c", "chat": 1 })).unwrap_err().contains("chat"));
+        let bare = node(json!([]));
+        assert!(check_event(&bare, &json!({})).is_ok());
+        assert!(check_event(&bare, &json!({ "chatId": "c" })).unwrap_err().contains("carries 'chatId'"));
+        let mut bus = follow_up.outputs[0].clone();
+        bus.port_type = WeftType::Bus;
+        assert!(fires_with_outputs(&[bus]).unwrap_err().contains("an event cannot carry one"));
+    }
+
+    /// A trigger that fires with the outputs a program adds has none of
+    /// its own, and no `firesWith` beside them.
+    #[test]
+    fn a_trigger_firing_with_its_added_outputs_declares_nothing_itself() {
+        let mut m = metadata_with(vec![]);
+        m.features.fires_with_added_outputs = true;
+        assert!(m.validate_semantics().unwrap_err().contains("isTrigger and canAddOutputPorts"));
+        m.features.is_trigger = true;
+        m.features.can_add_output_ports = true;
+        m.validate_semantics().expect("the outputs are the program's");
+        m.fires_with.insert("when".into(), "String".into());
+        assert!(m.validate_semantics().unwrap_err().contains("remove `firesWith`"));
+        let mut m = metadata_with(vec![]);
+        m.features.has_own_event = true;
+        assert!(m.validate_semantics().unwrap_err().contains("hasOwnEvent is for a trigger"));
     }
 
     /// The wire shape of a metadata port and the two features, as a

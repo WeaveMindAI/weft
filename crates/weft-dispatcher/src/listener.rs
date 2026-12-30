@@ -130,12 +130,14 @@ impl ListenerClient {
         Ok(Self::ok(resp, "/match_push").await?.json::<weft_core::signal::listener_protocol::MatchPushResponse>().await?.matched)
     }
 
-    /// What one signal wakes with when a person wakes it by hand, or
-    /// `None` when its kind cannot be woken that way. The wake payload is a
-    /// kind's own shape, so the listener answers it.
-    pub async fn wake_by_hand(&self, token: &str) -> Result<Option<Value>> {
+    /// What one signal wakes with when it is woken by hand, by a person or
+    /// by its own program, at the moment it was planned for (`None`: now),
+    /// or `None` when its kind cannot be woken that way. The wake payload
+    /// is a kind's own shape, so the listener answers it.
+    pub async fn wake_by_hand(&self, token: &str, aimed_at: Option<chrono::DateTime<chrono::Utc>>) -> Result<Option<Value>> {
+        let request = weft_core::signal::listener_protocol::WakeByHandRequest { token: token.to_string(), aimed_at };
         let resp = self
-            .post("/wake_by_hand", Some(LISTENER_LOOKUP_TIMEOUT), &weft_core::signal::listener_protocol::WakeByHandRequest { token: token.to_string() })
+            .post("/wake_by_hand", Some(LISTENER_LOOKUP_TIMEOUT), &request)
             .await?;
         Ok(Self::ok(resp, "/wake_by_hand")
             .await?

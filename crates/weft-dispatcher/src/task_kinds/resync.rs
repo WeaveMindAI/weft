@@ -326,6 +326,11 @@ impl ResyncPlan {
         self.owners.get(self.resynced.len()..).unwrap_or_default()
     }
 
+    /// Whether this resync took `key` down and has yet to bring it back.
+    pub fn brings_back(&self, key: &ActivationKey) -> bool {
+        self.given_up.is_none() && self.remaining().iter().any(|owner| owner.owner == key.owner && owner.down.contains(&key.trigger))
+    }
+
     /// What its task answers once every owner is back.
     fn answer(self) -> weft_core::deactivation::ResyncResponse {
         let keys: Vec<ActivationKey> = self.owners.iter().flat_map(|owner| owner.keys(&owner.down)).collect();

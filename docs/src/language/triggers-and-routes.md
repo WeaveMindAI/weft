@@ -592,11 +592,57 @@ Only the ones a provider **pushes** to.
 `./setup.sh --public-url` opens one. Go and read
 [a public address](../build/public-address.md).
 
+## Sending an event to your own trigger
+
+If one part of your program should start another, now or later, give the second
+part a `ProgramEvent` and send to it with `SendToTrigger`:
+
+```weft
+inbox = TelegramReceiveMessage { account: telegram.access }
+
+remind = SendToTrigger(chatId: String) {
+  trigger: "followUp"
+  chatId: inbox.chatId
+  at: "2026-09-03T09:00:00Z"
+  key: inbox.chatId
+}
+
+followUp = ProgramEvent -> (chatId: String)
+```
+
+The ports on `followUp`'s arrow are the event's fields, and the inputs you add
+to `SendToTrigger` fill them in. A missing field, one of the wrong type or one
+`followUp` does not have is a compile error. A field typed `| Null` on the arrow
+may be left out.
+
+- **To send it now**, leave out `at` and `key`.
+- **To send it at a date**, set both. The event waits under its `key`, and
+  sending again with the same key replaces it, so here each chat has one
+  reminder at most.
+- **To take a dated one back**, use `CancelSend` with the same `trigger` and
+  `key`. Its `wasWaiting` output says whether one was still waiting.
+- **To run a schedule now**, name a `Cron` in `trigger` and add no input. Its
+  own schedule does not move.
+
+The event starts a run of its own: the run that sent it does not wait for it.
+`runId` is the id of that run. A `Route` or a `Socket` cannot be sent an event,
+because its caller waits for an answer.
+
+The fields of the node itself are `trigger`, `at`, `key` and `instance`, so an
+event sent this way cannot have a field with one of those names. Give the
+trigger's port another name.
+
+A program that keeps sending itself events is stopped after 100 in a row, and one
+trigger has 100,000 dated events waiting at most. For how to change both, what
+happens when a date comes while the trigger is down, and sending from your own
+node, go and read [sending an event to a
+trigger](../nodes/ctx.md#sending-an-event-to-a-trigger).
+
 ## What a trigger cannot do
 
 | | Why |
 |---|---|
-| Be wired from another trigger | A trigger's inputs are frozen at setup, so another trigger's output could never reach it |
+| Be wired from another trigger | A trigger's inputs are frozen at setup, so another trigger's output could never reach it. To start one from a run, [send it an event](#sending-an-event-to-your-own-trigger) |
 | Have an infra node downstream | Provisioning happens before any event exists |
 | Sit inside a loop | It registers once for the project, not once per item |
 

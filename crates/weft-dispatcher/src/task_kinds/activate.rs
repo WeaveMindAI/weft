@@ -171,7 +171,7 @@ impl TaskExecutor<DispatcherState> for ActivateExecutor {
         let id = task.project_id.ok_or_else(|| anyhow::anyhow!("an activate task names no project"))?;
         let ActivatePayload { request, asker } = serde_json::from_value(task.payload.clone())?;
         let ended = match asker {
-            TaskAsker::Outside => crate::actions::triggers::activate_checked(state, id, request).await,
+            TaskAsker::Outside => crate::actions::triggers::activate_for_a_person(state, id, request).await,
             TaskAsker::InfraBack => crate::api::project::activate_with(state, id, request, ActivateAsker::InfraBack).await.map(|answer| answer.0),
             TaskAsker::Rearm { change } => {
                 let store = change.as_ref().map(|change| crate::activation_store::ValuesStore {

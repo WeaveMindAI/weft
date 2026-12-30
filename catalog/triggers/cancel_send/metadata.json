@@ -1,0 +1,58 @@
+{
+  "type": "CancelSend",
+  "label": "Cancel a sent event",
+  "description": "Take back an event SendToTrigger sent for a date that is still waiting, by its trigger and its `key`. `wasWaiting` says whether one was: false when none was sent under that key, or when it already went to its trigger. Instances' keys are their own: a run of an instance takes back only what that instance's runs sent.",
+  "tags": [
+    "trigger",
+    "event",
+    "cancel",
+    "schedule",
+    "reminder"
+  ],
+  "icon": "CalendarX",
+  "color": "#f59e0b",
+  "inputs": [
+    {
+      "name": "trigger",
+      "type": "String",
+      "required": true,
+      "label": "Trigger",
+      "description": "The trigger the event was sent to, named as the program writes it: `followUp`, `work.followUp` inside a group, `one.followUp` inside an included file."
+    },
+    {
+      "name": "key",
+      "type": "String",
+      "required": true,
+      "label": "Key",
+      "description": "The key the event was sent under."
+    },
+    {
+      "name": "instance",
+      "type": "String",
+      "keepsBlank": true,
+      "label": "Instance",
+      "description": "Whose copy of the trigger, when it exists once per instance. Unwired: the instance this run is for, or the shared trigger."
+    }
+  ],
+  "outputs": [
+    {
+      "name": "wasWaiting",
+      "type": "Boolean",
+      "description": "Whether an event was waiting under that key. It never goes now."
+    }
+  ],
+  "validate": [
+    {
+      "when": {
+        "kind": "not",
+        "of": { "kind": "input_names", "port": "trigger", "names": { "node": { "role": "trigger" } } }
+      },
+      "then": {
+        "message": "CancelSend '{id}' names {names} in `trigger`, which is no trigger of this program. Name it the way the program writes it: `followUp`, `work.followUp` inside a group, or `one.followUp` inside an included file.",
+        "level": "structural",
+        "severity": "error",
+        "port": "trigger"
+      }
+    }
+  ]
+}

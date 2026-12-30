@@ -2469,7 +2469,7 @@ impl FakeRig {
     /// `weft.connections.list`, `weft.costs.list`, `weft.runs.clean`, ...).
     /// Answers are used once each, in order. A call that reads something
     /// with no answer declared fails naming this; a call that only acts
-    /// (start, stop, activate, pick) answers without one.
+    /// (start, stop, activate, pick, send) answers without one.
     pub fn answer_program_call(&self, name: &str, value: Value) {
         self.state.program_answers.lock().unwrap().entry(name.to_string()).or_default().push_back(value);
     }
@@ -3425,7 +3425,8 @@ impl ContextHandle for TestHandle {
         let name = call.name();
         // A call that only acts, left unanswered by the test, answers the
         // way the runtime answers one it carried out: a start is queued, a
-        // copy taken down, a change of values set nothing up again.
+        // copy taken down, a change of values set nothing up again, an
+        // event sent starts a run of some id.
         let unanswered = match call {
             ProgramCall::Infra(InfraCall::Start { .. }) => serde_json::to_value(crate::program::InfraStartAnswer::Started),
             ProgramCall::Infra(InfraCall::Stop { .. } | InfraCall::Terminate { .. }) => {
@@ -3434,14 +3435,20 @@ impl ContextHandle for TestHandle {
             ProgramCall::Instances(InstanceCall::ValuesChange { .. } | InstanceCall::ValuesForget { .. }) => {
                 serde_json::to_value(crate::instance_door::ValuesChanged::default())
             }
+            ProgramCall::Instances(InstanceCall::SendsForget { .. }) => serde_json::to_value(crate::program::triggers::SendsForgotten::default()),
+            ProgramCall::Triggers(TriggerCall::Send { .. } | TriggerCall::SendAt { .. }) => {
+                serde_json::to_value(crate::program::triggers::Sent { run_id: uuid::Uuid::new_v4() })
+            }
             _ => Ok(serde_json::json!({})),
         }
         .expect("a program call answer serializes");
         let acts_only = matches!(
             call,
             ProgramCall::Infra(InfraCall::Start { .. } | InfraCall::Stop { .. } | InfraCall::Terminate { .. })
-                | ProgramCall::Triggers(TriggerCall::Activate { .. } | TriggerCall::Deactivate { .. })
-                | ProgramCall::Instances(InstanceCall::ValuesChange { .. } | InstanceCall::ValuesForget { .. })
+                | ProgramCall::Triggers(
+                    TriggerCall::Activate { .. } | TriggerCall::Deactivate { .. } | TriggerCall::Send { .. } | TriggerCall::SendAt { .. }
+                )
+                | ProgramCall::Instances(InstanceCall::ValuesChange { .. } | InstanceCall::ValuesForget { .. } | InstanceCall::SendsForget { .. })
         );
         self.state.program_calls.lock().unwrap().push((call, stop_self));
         if let Some(answer) = self.state.program_answers.lock().unwrap().get_mut(name).and_then(VecDeque::pop_front) {

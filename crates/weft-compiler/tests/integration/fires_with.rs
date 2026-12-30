@@ -62,6 +62,12 @@ fn every_catalog_trigger_declares_a_fire_payload_that_parses() {
             continue;
         }
         triggers += 1;
+        // One whose event is the outputs a program adds to it says so, and
+        // the compiler writes its `firesWith` for each program.
+        if raw.pointer("/features/firesWithAddedOutputs").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+            assert!(raw.get("firesWith").is_none(), "{}: its added outputs are what it fires with", path.display());
+            continue;
+        }
         let node_type = raw.get("type").and_then(serde_json::Value::as_str).unwrap_or_default();
         let fires: std::collections::BTreeMap<String, String> = match raw.get("firesWith") {
             Some(v) => serde_json::from_value(v.clone())

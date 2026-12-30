@@ -666,6 +666,12 @@ what it needs between two events, and the listener does exactly that:
 - **A schedule, a delay or a poll** needs a timer. It asks for its next wake,
   and the install's alarm delivers it (a table in Postgres on your machine,
   Cloud Tasks on a cloud install), even across a restart of the runtime.
+- **An event the program sends itself** needs nothing either: the dispatcher
+  puts it straight in. One sent for a later date waits as a row in the database,
+  and the same alarm wakes the dispatcher when the date comes, which moves the
+  event into its trigger's queue. If weft has that trigger down (an update, say),
+  the event waits with no alarm set, until the trigger is on again, you turn it
+  off yourself, or a build without it is registered.
 - **A stream or a socket** needs an open connection, so it needs a process
   that stays up between events. weft calls that process a holder, and it runs
   the listener's code. On

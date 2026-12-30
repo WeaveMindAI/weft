@@ -1339,18 +1339,22 @@ pub(crate) struct TriggerTraffic {
     pub waiting: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::program::WaitingFires>,
     pub dropped: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::Dropped>,
     pub missed: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::Missed>,
+    pub dated: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::DatedEvents>,
+    pub dated_dropped: std::collections::BTreeMap<weft_core::activation::ActivationKey, weft_core::projects::DatedDropped>,
 }
 
 impl TriggerTraffic {
     /// The project's, as the status answer shows it.
     pub(crate) async fn of(pool: &weft_task_store::db::Pool, project_id: uuid::Uuid, now_unix: i64) -> anyhow::Result<Self> {
-        let (held, waiting, dropped, missed) = tokio::try_join!(
+        let (held, waiting, dropped, missed, dated, dated_dropped) = tokio::try_join!(
             crate::store::postgres::held_by_activation(pool, project_id),
             crate::api::signal::waiting_fires(pool, project_id),
             crate::entry_limits::dropped(pool, project_id, now_unix),
             crate::store::postgres::missed_by_activation(pool, project_id),
+            crate::sent_events::waiting_by_activation(pool, project_id),
+            crate::sent_events::lost_by_activation(pool, project_id),
         )?;
-        Ok(Self { held, waiting, dropped, missed })
+        Ok(Self { held, waiting, dropped, missed, dated, dated_dropped })
     }
 }
 
@@ -1388,6 +1392,8 @@ pub(crate) fn trigger_entries(
         }),
         held: traffic.held.get(&activation.key).copied().unwrap_or_default(),
         waiting: traffic.waiting.get(&activation.key).cloned(),
+        dated: traffic.dated.get(&activation.key).copied(),
+        dated_dropped: traffic.dated_dropped.get(&activation.key).cloned(),
         version: activation.source_version.clone(),
         progress: activation.activating.zip(activation.lifecycle.activating_run_id).map(|(activating, run)| {
             weft_core::infra::wire::ChangeProgress { since_unix: activating.since_unix, as_of_unix: now_unix, waiting: Some(activating.step.waiting(run)) }
@@ -1395,19 +1401,26 @@ pub(crate) fn trigger_entries(
         dropped: traffic.dropped.get(&activation.key).cloned(),
         missed: traffic.missed.get(&activation.key).cloned(),
     };
-    let never_on = || TriggerCopy {
-        instance: None,
+    let never_on = |key: &weft_core::activation::ActivationKey| TriggerCopy {
+        instance: key.instance().cloned(),
         state: TriggerState::Off,
         mode: weft_core::activation::ActivationMode::Registered,
         down_with: None,
         held_back: None,
         held: Default::default(),
         waiting: None,
+        dated: traffic.dated.get(key).copied(),
+        dated_dropped: traffic.dated_dropped.get(key).cloned(),
         version: None,
         progress: None,
         dropped: None,
         missed: None,
     };
+    // The copies no activation has a row for that still have dated events
+    // to tell of: a trigger never turned on, or an instance's copy that was
+    // turned off.
+    let no_row: std::collections::BTreeSet<&weft_core::activation::ActivationKey> =
+        traffic.dated.keys().chain(traffic.dated_dropped.keys()).filter(|key| !activations.iter().any(|a| &a.key == *key)).collect();
     // Each trigger place by the way its activation is keyed, kept with the
     // place itself.
     let places: std::collections::BTreeMap<String, Located> = weft_core::project::trigger_places(project)
@@ -1426,8 +1439,16 @@ pub(crate) fn trigger_entries(
                 // The registered build has it and the source the caller
                 // compiled has it no more.
                 gone: !desired.trigger_cuts.contains_key(node),
-                shared: (!per_instance).then(|| shared.map(copy).unwrap_or_else(never_on)),
-                copies: rows.iter().copied().filter(|a| a.key.instance().is_some()).map(copy).collect(),
+                shared: (!per_instance).then(|| {
+                    shared.map(copy).unwrap_or_else(|| never_on(&weft_core::activation::ActivationKey::new(node.clone(), weft_core::instance::Owner::Shared)))
+                }),
+                copies: rows
+                    .iter()
+                    .copied()
+                    .filter(|a| a.key.instance().is_some())
+                    .map(copy)
+                    .chain(no_row.iter().filter(|key| &key.trigger == node && key.instance().is_some()).map(|key| never_on(key)))
+                    .collect(),
                 depends_on: match shared {
                     Some(shared) => crate::infra_reach::depends_on(shared, cuts),
                     None => crate::infra_reach::registered_depends_on(cuts, node),
@@ -1439,14 +1460,24 @@ pub(crate) fn trigger_entries(
     for activation in activations.iter().filter(|a| !places.contains_key(&a.key.trigger)) {
         gone.entry(activation.key.trigger.as_str()).or_default().push(activation);
     }
+    for key in no_row.iter().filter(|key| !places.contains_key(&key.trigger)) {
+        gone.entry(key.trigger.as_str()).or_default();
+    }
     entries.extend(gone.into_iter().map(|(node, rows)| {
+        let left = || no_row.iter().filter(move |key| key.trigger == node);
         let shared = rows.iter().copied().find(|a| a.key.instance().is_none());
         TriggerEntry {
             node: node.to_string(),
-            per_instance: shared.is_none(),
+            per_instance: shared.is_none() && !left().any(|key| key.instance().is_none()),
             gone: true,
-            shared: shared.map(copy),
-            copies: rows.iter().copied().filter(|a| a.key.instance().is_some()).map(copy).collect(),
+            shared: shared.map(copy).or_else(|| left().find(|key| key.instance().is_none()).map(|key| never_on(key))),
+            copies: rows
+                .iter()
+                .copied()
+                .filter(|a| a.key.instance().is_some())
+                .map(copy)
+                .chain(left().filter(|key| key.instance().is_some()).map(|key| never_on(key)))
+                .collect(),
             depends_on: shared.and_then(|a| a.cut.as_ref()).map(|cut| cut.depends_on.clone()).unwrap_or_default(),
         }
     }));
@@ -2236,13 +2267,15 @@ fn resolve_against(
 /// dropped, or an instance's copy of one the program no longer runs per
 /// instance, still has a row, and taking it down is the only way to stop
 /// it. A named trigger with no row for any owner named is refused: nothing
-/// of it is on, so the name is a mistake.
+/// of it is on, so the name is a mistake, unless it is among `known`, which
+/// have something else the verb acts on.
 pub(crate) fn keys_to_take_down(
     rows: &[crate::activation_store::Activation],
     scope: &weft_core::activation::ActivationScope,
+    known: &[weft_core::activation::ActivationKey],
 ) -> Result<Vec<weft_core::activation::ActivationKey>, (StatusCode, String)> {
     let keys: Vec<weft_core::activation::ActivationKey> = rows.iter().map(|a| &a.key).filter(|key| scope.admits(key)).cloned().collect();
-    if let Some(unknown) = scope.triggers.iter().find(|name| !keys.iter().any(|key| &&key.trigger == name)) {
+    if let Some(unknown) = scope.triggers.iter().find(|name| !keys.iter().chain(known).any(|key| &&key.trigger == name)) {
         let whose = match &scope.instances {
             weft_core::instance::InstanceTarget::Shared => "the program".to_string(),
             weft_core::instance::InstanceTarget::Named(ids) => {
@@ -3543,11 +3576,11 @@ async fn hold_activation(
 
 /// Drop what the activations `keys` held while they were down, when an
 /// activate is asked to (`weft activate --held drop`, `drops`): their held
-/// arrivals, in a write under the activation's claim, and the runs their
+/// arrivals and dated events, in a write under the activation's claim, and the runs their
 /// triggers fired that are paused, cancelled. Answers whether they still
 /// govern signals (an entry row of a trigger that was down, a wait of a
 /// run its trigger fired), which a failed activation must never cost.
-async fn drop_held(
+pub(crate) async fn drop_held(
     state: &DispatcherState,
     project_id: uuid::Uuid,
     keys: &[weft_core::activation::ActivationKey],
@@ -3560,6 +3593,7 @@ async fn drop_held(
         let mut conn = state.pg_pool.get().await.map_err(|e| conflict(e.to_string()))?;
         let tx = conn.transaction().await.map_err(|e| conflict(e.to_string()))?;
         hold_activation(&tx, project_id, activation).await.map_err(|e| conflict(e.to_string()))?;
+        crate::sent_events::drop_dated(&tx, project_id, keys).await.map_err(|e| internal("drop the dated events", e))?;
         let dropped =
             crate::store::postgres::drop_held_arrivals(&tx, project_id, keys).await.map_err(|e| internal("drop the held arrivals", e))?;
         tx.commit().await.map_err(|e| internal("drop the held arrivals", e.into()))?;
@@ -3692,7 +3726,8 @@ pub async fn deactivate(
 /// `ctx.triggers().deactivate(..)` both do. Picked from the activation rows
 /// ([`keys_to_take_down`]): a trigger already down is taken down again
 /// with these answers (its door becomes this one), and one with no row is
-/// nothing to take down. The runs going are left to finish on their own
+/// nothing to take down, though what it holds drops the dated events sent
+/// to it too (`crate::sent_events`). The runs going are left to finish on their own
 /// version under `running: wait`: a person's deactivate waits for them
 /// apart ([`deactivate`]); a program's never does, since a run waiting
 /// inside its own call on the runs of its trigger would wait on its
@@ -3709,7 +3744,17 @@ pub(crate) async fn deactivate_scope(
         .list(id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("activations: {e}")))?;
-    let keys = keys_to_take_down(&rows, scope)?;
+    let dated_failed = |e: anyhow::Error| crate::api::unavailable_or_internal("read or drop the dated events", e);
+    let no_row: Vec<weft_core::activation::ActivationKey> = crate::sent_events::keys_of(&state.pg_pool, id)
+        .await
+        .map_err(dated_failed)?
+        .into_iter()
+        .filter(|key| scope.admits(key) && !rows.iter().any(|a| &a.key == key))
+        .collect();
+    let keys = keys_to_take_down(&rows, scope, &no_row)?;
+    if take_down.held == weft_core::take_down::Held::Drop && !no_row.is_empty() {
+        crate::sent_events::drop_dated(&state.pg_pool, id, &no_row).await.map_err(dated_failed)?;
+    }
     match crate::take_down::take_down(state, id, &crate::take_down::TakeDownTarget::Activations(keys), take_down, crate::take_down::DownCause::Person, asker).await? {
         crate::take_down::TakenDown::Done(taken) => Ok(Some(taken)),
         crate::take_down::TakenDown::ProjectGone => Ok(None),
@@ -4927,7 +4972,7 @@ mod resolve_scope_tests {
     #[test]
     fn nothing_activated_takes_down_nothing() {
         for scope in [shared(), instance(), all()] {
-            assert!(keys_to_take_down(&[], &scope).expect("no-op").is_empty());
+            assert!(keys_to_take_down(&[], &scope, &[]).expect("no-op").is_empty());
         }
     }
 
@@ -4941,16 +4986,16 @@ mod resolve_scope_tests {
             keys.into_iter().map(|k| (k.trigger, k.owner.instance().map(|m| m.to_string()))).collect::<Vec<_>>()
         };
         assert_eq!(
-            triggers(keys_to_take_down(&rows, &shared()).unwrap()),
+            triggers(keys_to_take_down(&rows, &shared(), &[]).unwrap()),
             vec![("gone".to_string(), None), ("door".to_string(), None)]
         );
-        assert_eq!(triggers(keys_to_take_down(&rows, &instance()).unwrap()), vec![("door".to_string(), Some("alice".to_string()))]);
+        assert_eq!(triggers(keys_to_take_down(&rows, &instance(), &[]).unwrap()), vec![("door".to_string(), Some("alice".to_string()))]);
         assert_eq!(
-            triggers(keys_to_take_down(&rows, &all()).unwrap()),
+            triggers(keys_to_take_down(&rows, &all(), &[]).unwrap()),
             vec![("door".to_string(), Some("alice".to_string())), ("door".to_string(), Some("bob".to_string()))]
         );
         let named = ActivationScope { triggers: vec!["gone".into()], instances: InstanceTarget::Shared };
-        assert_eq!(triggers(keys_to_take_down(&rows, &named).unwrap()), vec![("gone".to_string(), None)]);
+        assert_eq!(triggers(keys_to_take_down(&rows, &named, &[]).unwrap()), vec![("gone".to_string(), None)]);
     }
 
     /// A named trigger with no row for any owner named is a mistake.
@@ -4958,7 +5003,9 @@ mod resolve_scope_tests {
     fn a_named_trigger_never_activated_is_refused() {
         let rows = [row("door", None)];
         let scope = ActivationScope { triggers: vec!["door".into()], instances: InstanceTarget::named(vec![alice()]) };
-        let (status, msg) = keys_to_take_down(&rows, &scope).expect_err("alice's door never activated");
+        let (status, msg) = keys_to_take_down(&rows, &scope, &[]).expect_err("alice's door never activated");
+        let known = [weft_core::activation::ActivationKey::new("door", weft_core::instance::Owner::from_instance(Some(alice())))];
+        assert!(keys_to_take_down(&rows, &scope, &known).unwrap().is_empty(), "it has something else to drop");
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(msg.contains("for instance 'alice'"), "{msg}");
     }
@@ -5852,6 +5899,28 @@ mod trigger_entries_tests {
         let never = trigger_entries(&program(), &weft_core::run_spec::trigger_cuts(&program()), &[], &Default::default(), &desired(&[]), None, 0);
         assert_eq!(never[0].shared.as_ref().map(|c| c.state), Some(TriggerState::Off));
         assert_eq!(never[0].depends_on, vec!["db".to_string()]);
+    }
+
+    /// Dated events are told of whether or not the copy they are for has an
+    /// activation: a shared trigger never on, an instance's copy whose row
+    /// went, and a trigger the program has no more.
+    #[test]
+    fn dated_events_show_on_a_copy_with_no_activation() {
+        let ada = InstanceId::new("ada").unwrap();
+        let lost = weft_core::projects::DatedDropped { count: 1, last_unix: 0, why: "w".into() };
+        let keys = [
+            ActivationKey::new("door", Owner::Shared),
+            ActivationKey::new("inbox", Owner::Instance(ada.clone())),
+            ActivationKey::new("old", Owner::Shared),
+        ];
+        let traffic = super::TriggerTraffic { dated_dropped: keys.into_iter().map(|key| (key, lost.clone())).collect(), ..Default::default() };
+        let entries = trigger_entries(&program(), &weft_core::run_spec::trigger_cuts(&program()), &[], &traffic, &desired(&[]), None, 0);
+        let told: Vec<(&str, Option<&InstanceId>, bool)> = entries
+            .iter()
+            .flat_map(|e| e.shared.iter().chain(&e.copies).map(move |c| (e.node.as_str(), c.instance.as_ref(), c.dated_dropped.is_some())))
+            .collect();
+        assert_eq!(told, [("door", None, true), ("inbox", Some(&ada), true), ("old", None, true)]);
+        assert!(entries[2].gone && !entries[2].per_instance);
     }
 
     /// A trigger the health check took down whose bring-back the routes'

@@ -1,7 +1,9 @@
 //! A project's trigger activations: turning them on and off, cancelling
 //! one being turned on, preparing their settings (bake), and bringing the
 //! ones on onto the registered build (resync), from the CLI, the editor
-//! and a program alike (`weft_core::program::triggers::TriggerCall`).
+//! and a program alike (`weft_core::program::triggers::TriggerCall`). And
+//! the events a program sends its own triggers (`crate::sent_events`),
+//! which only a program's run can: an event is one of its steps.
 //!
 //! A program may resync any project of its owner but its own: a resync
 //! waits for (or cancels) the runs on the old version, and the run asking
@@ -33,6 +35,9 @@ pub const NAMES: &[(&str, super::Reach)] = &[
     ("weft.triggers.bake", super::Reach::Everyone),
     ("weft.triggers.resync", super::Reach::Everyone),
     ("weft.triggers.resume_resync", super::Reach::Everyone),
+    ("weft.triggers.send", super::Reach::Everyone),
+    ("weft.triggers.send_at", super::Reach::Everyone),
+    ("weft.triggers.cancel_send", super::Reach::Everyone),
 ];
 
 /// Carry out one trigger call of `actor` on project `project`.
@@ -54,6 +59,28 @@ pub(crate) async fn program_call(
         TriggerCall::Bake { request } => answered(&bake(state, actor, project, request).await?),
         TriggerCall::Resync { request } => answered(&resync(state, actor, project, request).await?),
         TriggerCall::ResumeResync => answered(&resume_resync(state, actor, project).await?),
+        TriggerCall::Send { to, payload } => {
+            let (by, call) = sending_run(actor, project)?;
+            answered(&crate::sent_events::send(state, project, by, call, to, payload.as_ref()).await?)
+        }
+        TriggerCall::SendAt { to, at, key, payload } => {
+            let (by, call) = sending_run(actor, project)?;
+            answered(&crate::sent_events::send_at(state, project, by, call, to, *at, key, payload.as_ref()).await?)
+        }
+        TriggerCall::CancelSend { to, key } => {
+            let (by, call) = sending_run(actor, project)?;
+            answered(&crate::sent_events::cancel(state, project, by, call, to, key).await?)
+        }
+    }
+}
+
+/// The run that sends an event to a trigger of `project`, its own, and the
+/// call it sends it with.
+fn sending_run(actor: &Actor, project: uuid::Uuid) -> Result<(weft_core::RunId, uuid::Uuid), Refused> {
+    match actor {
+        Actor::Program { project: own, run, call, .. } if *own == project => Ok((*run, *call)),
+        Actor::Program { .. } => Err((StatusCode::FORBIDDEN, weft_core::program::triggers::OTHER_PROJECTS_TRIGGER.into())),
+        Actor::Operator { .. } => Err((StatusCode::FORBIDDEN, "only a program's own run sends an event to its triggers; `weft run --fire` starts one by hand".into())),
     }
 }
 
@@ -106,6 +133,16 @@ pub(crate) async fn begin_activate(
     Ok(ActivateStarted { task })
 }
 
+/// [`activate_checked`] as a person asks: the dated events of these
+/// triggers that were dropped before are no longer told, the ones of a
+/// trigger already on too.
+pub(crate) async fn activate_for_a_person(state: &DispatcherState, id: uuid::Uuid, request: ActivateRequest) -> Result<ActivateResponse, ActivateError> {
+    let (scope, asked) = (request.scope.clone(), crate::lease::now_unix());
+    let answer = activate_checked(state, id, request).await?;
+    crate::sent_events::seen(&state.pg_pool, id, &scope, asked).await;
+    Ok(answer)
+}
+
 /// Turn on the triggers `request` names that are off, as a person or a
 /// program asks ([`activate_with`]). A port the request names is checked
 /// before anything is activated, so a taken one refuses the activation and
@@ -152,11 +189,15 @@ pub(crate) async fn deactivate(
         .choice
         .resolve()
         .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+    let asked = crate::lease::now_unix();
     // Vanished between the gate and the deactivate (a concurrent rm):
     // same "no project I may see" answer, marker included.
     let Some(taken) = deactivate_scope(state, id, &request.scope, &take_down, actor.take_down_asker(id)).await? else {
         return Err(StatusError::NotMyProject);
     };
+    if matches!(actor, Actor::Operator { .. }) {
+        crate::sent_events::seen(&state.pg_pool, id, &request.scope, asked).await;
+    }
     // The asking run is left alone; it ends with the rest only when it
     // said `StopSelf::Include` and one of them fired it.
     let target = crate::take_down::TakeDownTarget::Activations(taken.keys.clone());
@@ -236,7 +277,7 @@ pub(crate) async fn cancel_activate(
         None
     };
     let rows = state.activations.list(id).await.map_err(|e| internal("activations", e))?;
-    let mut keys = keys_to_take_down(&rows, scope)?;
+    let mut keys = keys_to_take_down(&rows, scope, &[])?;
     // A resync takes down and brings back the triggers of every owner it
     // names as one, so one trigger or one instance cannot leave it. Read
     // after the rows: a
@@ -702,5 +743,17 @@ mod tests {
         assert!(why.contains("would wait on itself"), "{why}");
         assert!(refuse_own_resync(&program, other).is_ok());
         assert!(refuse_own_resync(&Actor::operator(TenantId::local()), own).is_ok());
+    }
+
+    /// A program sends events to its own triggers, never another
+    /// project's of the same owner.
+    #[test]
+    fn a_program_sends_events_to_its_own_triggers_only() {
+        let (own, other) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let (run, call) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let program = Actor::Program { tenant: TenantId::local(), project: own, run, call };
+        assert_eq!(sending_run(&program, own).unwrap(), (run, call));
+        assert!(sending_run(&program, other).unwrap_err().1.contains("its own triggers only"));
+        assert!(sending_run(&Actor::operator(TenantId::local()), own).is_err());
     }
 }

@@ -174,13 +174,20 @@ pub async fn forget_copies(pool: &Pool, project_id: uuid::Uuid, instance: Option
 /// project `project_id` that are still down with it: the lift has nothing
 /// to bring back for them (the program no longer has them).
 pub async fn forget_marks(pool: &Pool, project_id: uuid::Uuid, instance: Option<&InstanceId>, triggers: &[String]) -> anyhow::Result<()> {
-    pool.execute(
+    let mut conn = pool.get().await?;
+    let tx = conn.transaction().await?;
+    tx.execute(
         "UPDATE trigger_activation SET went_down_with = NULL \
          WHERE project_id = $1 AND trigger = ANY($2) AND instance_id IS NOT DISTINCT FROM $3 \
            AND went_down_with = 'maintenance' AND status = 'inactive'",
         &[&project_id, &triggers, &instance.map(InstanceId::as_str)],
     )
     .await?;
+    let owner = Owner::from_instance(instance.cloned());
+    let keys: Vec<ActivationKey> = triggers.iter().map(|trigger| ActivationKey::new(trigger.clone(), owner.clone())).collect();
+    crate::sent_events::look_again_in(&tx, project_id, Some(&keys)).await?;
+    tx.commit().await?;
+    weft_task_store::announce::committed(pool);
     Ok(())
 }
 

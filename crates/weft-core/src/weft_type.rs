@@ -1274,6 +1274,34 @@ impl WeftType {
         }
     }
 
+    /// This type with a written `| Null` taken off (`String | Null` is
+    /// `String`), and any other type as it is.
+    pub fn without_null(&self) -> WeftType {
+        match self {
+            WeftType::Union(types) => {
+                let null = WeftType::Primitive(WeftPrimitive::Null);
+                let kept: Vec<WeftType> = types.iter().filter(|t| **t != null).cloned().collect();
+                if kept.is_empty() { self.clone() } else { WeftType::union(kept) }
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// The part of this type that means something only inside the run
+    /// that holds it (a bus, a stream, an infra handle, a connection, a
+    /// secret), if it has one: a value holding one cannot be handed to
+    /// another run in an event. A stored file can: it is a reference.
+    pub fn bound_to_its_run(&self) -> Option<&WeftType> {
+        match self {
+            WeftType::Bus | WeftType::Generator(_) | WeftType::Infra | WeftType::Access(_) | WeftType::Secret(_) => Some(self),
+            WeftType::List(inner) | WeftType::Dict(inner) => inner.bound_to_its_run(),
+            WeftType::Union(types) => types.iter().find_map(WeftType::bound_to_its_run),
+            WeftType::Record { fields, .. } => fields.iter().find_map(|f| f.ty.bound_to_its_run()),
+            WeftType::Named { body, .. } => body.bound_to_its_run(),
+            WeftType::Primitive(_) | WeftType::JsonDict | WeftType::Json | WeftType::TypeVar(_) => None,
+        }
+    }
+
     /// The canonical zero value for this type: what an unwired,
     /// unseeded port of this type defaults to. Number -> 0, String ->
     /// "", Boolean -> false, List -> [], Dict/JsonDict -> {}. Types with
