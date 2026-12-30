@@ -139,6 +139,7 @@ mod tests {
             recipe_values: Default::default(),
             provider_account: None,
             expires_at_unix,
+            connected_by: None,
         }
     }
 

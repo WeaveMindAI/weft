@@ -168,7 +168,15 @@ It has never refused anything. Its namespace must exist before the
 first publish and creating it twice is refused, which the workflow
 handles.
 
-**Chrome and Firefox** go through `wxt submit` from
+**Chrome** goes through `scripts/publish-chrome.sh` (the store's API v2)
+with no stored password: Google trusts this repo's `main` through the
+`weft-release` provider of its `weft-chrome-publish` project, and lets it
+act as the `chrome-publish` service account, named in the Chrome
+dashboard under Publisher, Settings. A new permission in the manifest
+needs its reason filled in by hand in the dashboard's Privacy tab, or the
+submit is refused.
+
+**Firefox** goes through `wxt submit` from
 `extension-browser`. AMO refuses a duplicate version with a 409 naming
 the version, which is the case the self-heal was written for. Firefox
 also needs a sources zip (`zip:firefox` writes it) because AMO reviews

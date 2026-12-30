@@ -16,11 +16,11 @@ use std::time::Instant;
 
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, Duration, MissedTickBehavior};
 use tracing::{info, warn};
 
+use weft_core::outside::services::Outside;
 use weft_core::signal::Framing;
 
 use crate::kinds::event_source::{Backoff, Said};
@@ -53,6 +53,8 @@ pub struct PlanReply {
 pub struct StreamPlan {
     /// `host:port` to dial.
     pub address: String,
+    /// Whom the pipe is opened for.
+    pub outside: Outside,
     pub tls: bool,
     pub framing: Framing,
     pub script: Vec<PlanStep>,
@@ -254,22 +256,48 @@ pub fn unit_payload(unit: &[u8]) -> serde_json::Value {
     }
 }
 
-/// Dial the plan's address, wrapping in TLS when asked, through the
-/// shared pipe helper (system trust roots, ring provider).
+/// Dial the plan's address, over a connection weft may make for whom the
+/// plan names ([`weft_core::outside::services`]), wrapping in TLS when asked, through
+/// the shared pipe helper (system trust roots, ring provider).
 async fn dial(plan: &StreamPlan) -> anyhow::Result<Box<dyn Pipe>> {
+    let address = &plan.address;
+    let tcp = plan
+        .outside
+        .dial(address)
+        .await
+        .map_err(|e| anyhow::anyhow!("connecting to {address}: {e}"))?;
     if !plan.tls {
-        return Ok(Box::new(TcpStream::connect(&plan.address).await?));
+        return Ok(Box::new(tcp));
     }
-    Ok(Box::new(
-        weft_core::net::tls_connect(&plan.address)
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?,
-    ))
+    Ok(Box::new(weft_core::net::tls_over(tcp, address).await.map_err(|e| anyhow::anyhow!(e))?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipe is dialed at any address weft's services may call, and at
+    /// no other, under TLS or not.
+    #[tokio::test]
+    async fn a_pipe_opens_only_where_services_may_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plan = |address: String, tls: bool| StreamPlan {
+            address,
+            outside: weft_core::outside::services::for_owner().clone(),
+            tls,
+            framing: Framing::Delimiter { bytes: "\n".into() },
+            script: Vec::new(),
+            replies: Vec::new(),
+            heartbeat: None,
+            heartbeat_secs: 60,
+            fire: regex::bytes::Regex::new("x").unwrap(),
+        };
+        dial(&plan(listener.local_addr().unwrap().to_string(), false)).await.unwrap();
+        for tls in [false, true] {
+            let why = dial(&plan("169.254.0.1:993".into(), tls)).await.err().expect("refused").to_string();
+            assert!(why.contains("weft did not call '169.254.0.1:993'"), "{why}");
+        }
+    }
 
     #[test]
     fn unit_payloads_are_text_or_base64() {

@@ -28,6 +28,7 @@ use weft_core::access::events::{VerifyKind, VerifySide};
 use weft_core::access::verify::{
     bearer_token, needs_issuer_keys, secrets_from_values, verify_push, PushParts, VerifyError,
 };
+use weft_access_store::CallerValues;
 use weft_broker_client::protocol::{CallerVerified, CallerVerifyRequest};
 
 use crate::state::BrokerState;
@@ -108,11 +109,11 @@ pub struct VerifierKey {
 /// (`weft_broker_client::line::ACCESS_CHANNEL`). The process already holds
 /// the key that opens every stored connection, so keeping one open adds
 /// nothing a look at its memory would not already give.
-pub type HeldVerifiers = weft_task_wire::held_copy::HeldCopy<VerifierKey, std::collections::BTreeMap<String, String>>;
+pub type HeldVerifiers = weft_task_wire::held_copy::HeldCopy<VerifierKey, CallerValues>;
 
 /// Which verifiers a notice on `weft_access` drops (its payload is
 /// `weft_access_store`'s `access_notify`).
-pub fn verifiers_changed(payload: &str) -> weft_task_wire::held_copy::Changed<VerifierKey, std::collections::BTreeMap<String, String>> {
+pub fn verifiers_changed(payload: &str) -> weft_task_wire::held_copy::Changed<VerifierKey, CallerValues> {
     let payload = payload.to_string();
     weft_task_wire::held_copy::Changed::Matching(Box::new(move |key: &VerifierKey, _| names(&payload, key)))
 }
@@ -168,7 +169,7 @@ pub async fn verify_caller(
             )))
         }
     }
-    let values = verifiers
+    let held = verifiers
         .get_or_load(key, || async {
             weft_access_store::caller_values(pool, install, &req.tenant, weft_access_store::GrantUser::of(req.for_instance.as_ref()), access_id, &req.service)
                 .await
@@ -182,9 +183,10 @@ pub async fn verify_caller(
                 })
         })
         .await?;
-    let kind = req.verify.resolved(&values).map_err(CallerRefusal::Refused)?;
+    let CallerValues { values, connected_by } = &*held;
+    let kind = req.verify.resolved(values).map_err(CallerRefusal::Refused)?;
     let verified = |identity: Value| CallerVerified { identity, credential_headers: kind.credential_headers() };
-    let secrets = secrets_from_values(&values);
+    let secrets = secrets_from_values(values);
     let body = base64::engine::general_purpose::STANDARD
         .decode(&req.body_b64)
         .map_err(|e| CallerRefusal::Malformed(format!("body_b64: {e}")))?;
@@ -207,7 +209,7 @@ pub async fn verify_caller(
     let mut validation = weft_jwt::Validation::new(weft_jwt::Algorithm::RS256);
     validation.set_issuer(&issuers.iter().map(|t| t.0.as_str()).collect::<Vec<_>>());
     validation.set_audience(&[audience]);
-    let claims: Value = crate::events::decode_jwt(token, &validation, &jwks_url.0).await?;
+    let claims: Value = crate::events::decode_jwt(token, &validation, &jwks_url.0, connected_by.as_ref()).await?;
     Ok(verified(claims))
 }
 

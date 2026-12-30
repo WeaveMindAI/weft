@@ -26,6 +26,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::outside::HostEntry;
+
 /// What a provider accepts as its OAuth callback address
 /// ([`AccessSpec::callback`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1996,6 +1998,24 @@ impl Template {
         })
     }
 
+    /// The host and port this address names in its own text, `None` when
+    /// a value has a part in them: a placeholder before the text has
+    /// closed the host, or none written at all. Read off a URL, or off a
+    /// bare `host:port`.
+    pub fn written_host(&self) -> Option<HostEntry> {
+        let mut text = String::new();
+        let mut whole = true;
+        for piece in self.pieces().ok()? {
+            let TemplatePiece::Literal(literal) = piece else {
+                whole = false;
+                break;
+            };
+            text.push_str(literal);
+        }
+        let closed = whole || text.split_once("://").is_some_and(|(_, rest)| rest.contains(['/', '?', '#']));
+        closed.then(|| HostEntry::of_address(&text)).flatten()
+    }
+
     /// The one interpolation loop: `place` turns a value into what is
     /// spliced in, given everything written before it.
     fn interpolate(
@@ -2045,6 +2065,17 @@ pub fn lookup_path<'v>(value: &'v Value, path: &str) -> Option<&'v Value> {
         };
     }
     Some(cur)
+}
+
+/// The host a call to `url` signed in by `auth` goes to, when the recipe
+/// itself writes it ([`Template::written_host`]): the one of the last
+/// step that sets the address, when one does.
+pub fn written_host_of(url: &Template, auth: &[AuthStep]) -> Option<HostEntry> {
+    let base = auth.iter().rev().find_map(|step| match step {
+        AuthStep::BaseUrl { value } => Some(value),
+        _ => None,
+    });
+    base.unwrap_or(url).written_host()
 }
 
 /// Every template a list of auth steps declares, in order. Free so
@@ -4806,6 +4837,52 @@ mod tests {
         one["acquisition"]["ways"].as_array_mut().unwrap().truncate(1);
         let one: AccessSpec = serde_json::from_value(one).unwrap();
         assert!(publishable_way(&one).unwrap_err().contains("renewed by weft"));
+    }
+
+    /// An address's host is the recipe's own only when no value can have
+    /// a part in it, however the value is spelled.
+    #[test]
+    fn a_host_is_the_recipes_when_no_value_reaches_it() {
+        let host = |text: &str| Template::new(text).written_host().map(|host| host.to_string());
+        for (text, named) in [
+            ("https://api.example.com/v1/me", "api.example.com:443"),
+            ("http://10.0.0.5:8080/{path}?q={q}", "10.0.0.5:8080"),
+            ("http://10.0.0.5?q={q}", "10.0.0.5:80"),
+            ("ws://[fd12::5]:9000/{room}", "[fd12::5]:9000"),
+            ("wss://GATEWAY.corp.example", "gateway.corp.example:443"),
+            ("mail.corp.example:993", "mail.corp.example:993"),
+        ] {
+            assert_eq!(host(text).as_deref(), Some(named), "{text}");
+        }
+        for text in [
+            "{base}/me",
+            "https://{shop}.example.com/me",
+            "https://api.example.com{x}/me",
+            "https://api.example.com:{port}/me",
+            "https://{user}@10.0.0.5/me",
+            "https:///{x}/me",
+            "http://{x}/http://10.0.0.5/",
+            "{scheme}://10.0.0.5/me",
+            "{host}:993",
+            "10.0.0.5:{port}",
+            "mail.corp.example",
+            "/me",
+            "https://api.example.com/{",
+        ] {
+            assert_eq!(host(text), None, "{text}");
+        }
+        // A value never moves a host the text closed.
+        let recipe = Template::new("http://10.0.0.5:8080/{v}");
+        for value in ["other.example", "@other.example", "//other.example", ":9", "a b", "%40"] {
+            let at = recipe.resolve_url(&BTreeMap::from([("v".to_string(), value.to_string())])).unwrap();
+            assert_eq!(HostEntry::of_url(&at.parse().unwrap()), recipe.written_host(), "{value}");
+        }
+
+        let url = Template::new("https://api.example.com/me");
+        let base = |value: &str| vec![AuthStep::BaseUrl { value: Template::new(value) }];
+        assert_eq!(written_host_of(&url, &base("{base}")), None);
+        assert_eq!(written_host_of(&url, &base("https://10.0.0.5/v2")).unwrap().to_string(), "10.0.0.5:443");
+        assert_eq!(written_host_of(&url, &[]), url.written_host());
     }
 
     /// A paste fills one way, so only the groups among that way's fields

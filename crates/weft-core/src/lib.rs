@@ -65,6 +65,7 @@ pub mod net;
 pub mod node;
 #[cfg(feature = "runtime")]
 pub mod node_test;
+pub mod outside;
 pub mod primitive;
 pub mod program;
 pub mod project;

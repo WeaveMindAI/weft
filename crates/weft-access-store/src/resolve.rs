@@ -10,7 +10,7 @@ use weft_task_store::db::{self, Client, FromRow, JsonText, Pool, Row};
 
 use sha2::Digest;
 
-use weft_core::access::client::{authed_client, base_client, resolve_steps, RefusalKind};
+use weft_core::access::client::{resolve_steps, AppliedStep, send_error, RefusalKind};
 use weft_core::access::events::EventsSpec;
 use weft_core::access::spec::{
     lookup_path, AccessSpec, Acquisition, AnswerReader, AppRegistration, Door, OAuthGrant, Template,
@@ -19,6 +19,8 @@ use weft_core::access::spec::{
 use weft_core::install::InstallKind;
 use weft_core::net::EmptyBody;
 use weft_core::node::Lookup;
+use weft_core::instance::InstanceId;
+use weft_core::outside::services::{on_behalf_of, Outside};
 
 use crate::flows::{
     apply_captures, life_columns, read_token, renewed_life, run_token_call, store_token, token_params,
@@ -63,6 +65,24 @@ pub struct ResolvedAccess {
     /// The way to sign in a pasted connection was made with
     /// (`access_grant.way`); `None` for one signed in any other way.
     pub way: Option<String>,
+}
+
+impl ResolvedAccess {
+    /// What weft's own calls through this connection go out with.
+    pub fn outside(&self) -> &'static Outside {
+        on_behalf_of(connected_by(self.published_by.as_deref(), &self.owner))
+    }
+}
+
+/// The instance that connected a connection, which weft's own calls
+/// through it are made for. `None` when they are made for the install's
+/// owner: the connection is theirs, or their project's infra published
+/// it, whoever it was published for.
+fn connected_by<'a>(published_by: Option<&str>, owner: &'a weft_core::CredentialOwner) -> Option<&'a InstanceId> {
+    match owner {
+        weft_core::CredentialOwner::Instance(instance) if published_by.is_none() => Some(instance),
+        _ => None,
+    }
 }
 
 /// The permission drift backstop, pure: a VERIFIED connection short of
@@ -558,7 +578,8 @@ async fn renew(
     claim: chrono::DateTime<chrono::Utc>,
     claim_lapses: std::time::Instant,
 ) -> anyhow::Result<Option<WalledGrant>> {
-    let renewal = refresh(&grant.spec, grant.way.as_deref(), grant.registration.clone(), &mut grant.values, due.lifetime);
+    let outside = on_behalf_of(connected_by(grant.published_by.as_deref(), &grant.owner));
+    let renewal = refresh(outside, &grant.spec, grant.way.as_deref(), grant.registration.clone(), &mut grant.values, due.lifetime);
     let life = tokio::time::timeout(RENEWAL_WAIT, renewal)
         .await
         .unwrap_or_else(|_| {
@@ -832,6 +853,7 @@ pub async fn resolve_event_source(
     let events = grant.spec.events.clone();
     let provider_account = grant.provider_account.clone();
     let access = worker_handoff(grant, service, required_values)?;
+    let connected_by = connected_by(access.published_by.as_deref(), &access.owner).cloned();
     Ok(ResolvedEventSource {
         values: access.values,
         auth: access.auth,
@@ -839,7 +861,18 @@ pub async fn resolve_event_source(
         recipe_values,
         provider_account,
         expires_at_unix: access.fresh_until.map(|at| at.timestamp()),
+        connected_by,
     })
+}
+
+/// What a check of a route's caller reads off the connection its route is
+/// gated by ([`caller_values`]).
+pub struct CallerValues {
+    pub values: BTreeMap<String, String>,
+    /// The instance that connected it, as
+    /// [`ResolvedEventSource::connected_by`]: whom an address the values
+    /// name is called for.
+    pub connected_by: Option<InstanceId>,
 }
 
 /// The stored values of connection `access_id` (of `service`) a check
@@ -854,10 +887,13 @@ pub async fn caller_values(
     user: GrantUser<'_>,
     access_id: uuid::Uuid,
     service: &str,
-) -> anyhow::Result<BTreeMap<String, String>> {
+) -> anyhow::Result<CallerValues> {
     let grant =
         read_walled_grant(pool, install, tenant, user, access_id, service, &[], Freshness::Stored).await?;
-    Ok(grant.spec.handoff_values(&grant.values))
+    Ok(CallerValues {
+        values: grant.spec.handoff_values(&grant.values),
+        connected_by: connected_by(grant.published_by.as_deref(), &grant.owner).cloned(),
+    })
 }
 
 /// A stable content hash of an events-recipe map: sha256 hex of its
@@ -1027,6 +1063,7 @@ pub fn recipe_value_names(
 /// when the provider refuses: a revoked grant is never silently
 /// recoverable.
 async fn refresh(
+    outside: &Outside,
     spec: &AccessSpec,
     way: Option<&str>,
     registration: Option<AppRegistration>,
@@ -1049,7 +1086,7 @@ async fn refresh(
         // call, over what the paste stored (`{refresh_token}`): the same
         // reader and the same write-back as a consent's declared renewal.
         Acquisition::Static { .. } => match way.and_then(|id| spec.way(id)).and_then(|way| way.renewal.as_deref()) {
-            Some(renewal) => run_token_call(&spec.service, &renewal.call, &BTreeMap::new(), values, AnswerOf::Renewal)
+            Some(renewal) => run_token_call(outside, &spec.service, &renewal.call, &BTreeMap::new(), values, AnswerOf::Renewal)
                 .await
                 .map_err(refused)?,
             None => {
@@ -1061,7 +1098,7 @@ async fn refresh(
                 .into())
             }
         },
-        Acquisition::MintJwt { .. } => return mint_and_exchange(spec, values).await,
+        Acquisition::MintJwt { .. } => return mint_and_exchange(outside, spec, values).await,
         // A runtime-supplied credential is never refreshed here: the
         // resolve path answers before reaching refresh.
         Acquisition::Runtime {} => {
@@ -1080,11 +1117,11 @@ async fn refresh(
             // stored values plus the app's, store what its answer
             // gives, write its captures back.
             match (refresh_call, grant) {
-                (Some(call), _) => run_token_call(&spec.service, call, &reg, values, AnswerOf::Renewal)
+                (Some(call), _) => run_token_call(outside, &spec.service, call, &reg, values, AnswerOf::Renewal)
                     .await
                     .map_err(refused)?,
                 (None, OAuthGrant::ClientCredentials) => {
-                    client_credentials_token(spec, &reg, values, AnswerOf::Renewal).await.map_err(refused)?
+                    client_credentials_token(outside, spec, &reg, values, AnswerOf::Renewal).await.map_err(refused)?
                 }
                 (None, OAuthGrant::AuthorizationCode { .. }) => {
                     let Some(refresh_token) = values.get("refresh_token").cloned() else {
@@ -1100,7 +1137,7 @@ async fn refresh(
                         ("refresh_token".into(), refresh_token),
                     ];
                     let basic = token_params(spec, &reg, &mut params)?;
-                    let resp = token_request(token_url, &params, basic, answer).await.map_err(refused)?;
+                    let resp = token_request(outside, token_url, &params, basic, answer).await.map_err(refused)?;
                     let read = read_token(answer, &resp, "the token endpoint").map_err(refused)?;
                     let expiry = store_token(read, values, AnswerOf::Renewal);
                     apply_captures(captures, &resp, values, AnswerOf::Renewal)?;
@@ -1119,6 +1156,7 @@ async fn refresh(
 /// to judge: a connect refuses one it cannot know, a renewal reuses the
 /// connection's lifetime.
 pub(crate) async fn client_credentials_token(
+    outside: &Outside,
     spec: &AccessSpec,
     reg: &BTreeMap<String, String>,
     values: &mut BTreeMap<String, String>,
@@ -1130,7 +1168,7 @@ pub(crate) async fn client_credentials_token(
     let mut params: Vec<(String, String)> =
         vec![("grant_type".into(), "client_credentials".into())];
     let basic = token_params(spec, reg, &mut params)?;
-    let resp = token_request(token_url, &params, basic, answer).await?;
+    let resp = token_request(outside, token_url, &params, basic, answer).await?;
     let read = read_token(answer, &resp, "the token endpoint")?;
     let expiry = store_token(read, values, of);
     apply_captures(captures, &resp, values, of)?;
@@ -1141,6 +1179,7 @@ pub(crate) async fn client_credentials_token(
 /// the working token. Returns the token's expiry. Shared by connect
 /// (validate now) and refresh (re-mint lazily).
 pub(crate) async fn mint_and_exchange(
+    outside: &Outside,
     spec: &AccessSpec,
     values: &mut BTreeMap<String, String>,
 ) -> anyhow::Result<Option<TokenLife>> {
@@ -1179,7 +1218,8 @@ pub(crate) async fn mint_and_exchange(
         return Ok(Some(jwt_life));
     };
     let url = exchange.url.resolve_url(values).map_err(AccessError::Invalid)?;
-    let resp = base_client()
+    let resp = outside
+        .client()
         .post(&url)
         .bearer_auth(&jwt)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -1190,7 +1230,7 @@ pub(crate) async fn mint_and_exchange(
             // The template, never the resolved URL: a recipe may
             // interpolate a secret into it, and reqwest's error text
             // would echo the URL whole.
-            AccessError::Unreached(format!("token exchange at {} failed: {}", exchange.url.0, e.without_url()))
+            AccessError::Unreached(format!("token exchange at {} failed: {}", exchange.url.0, send_error(e)))
         })?;
     let status = resp.status();
     let body: Value = crate::read_json_answer(resp, &exchange.url.0).await?;
@@ -1315,8 +1355,12 @@ pub fn lookup_url(
 /// credential-free endpoint, called bare). The caller also fills the
 /// auth values when the credential is the runtime's. This side holds
 /// the token and makes the call; nothing credential-shaped goes back
-/// to the editor.
+/// to the editor. `outside` is whom the call is made for: whoever looks
+/// for a `public` source, the connection otherwise
+/// ([`ResolvedAccess::outside`]). The lookup is the program's, so a host
+/// it writes is its author's.
 pub async fn lookup(
+    outside: &Outside,
     resolved: Option<&ResolvedAccess>,
     spec: &Lookup,
     cursor: Option<&str>,
@@ -1326,7 +1370,10 @@ pub async fn lookup(
         Some(r) => resolve_steps(&r.auth, &r.values).map_err(AccessError::Invalid)?,
         None => Vec::new(),
     };
-    let client = authed_client(steps);
+    // A connection's own base address replaces the one the lookup writes.
+    let rebased = steps.iter().any(|step| matches!(step, AppliedStep::BaseUrl { .. }));
+    let written = if rebased { None } else { Template::new(spec.get.as_str()).written_host() };
+    let client = outside.also_at(written).signed_in(steps);
 
     let mut req = client.get(url);
     if let (Some(page), Some(cursor)) = (&spec.page, cursor) {
@@ -1338,7 +1385,7 @@ pub async fn lookup(
         .map_err(|e| {
             // The send error's own URL carries the applied auth (a query
             // token, a path-prefix token); `url` here is pre-auth and safe.
-            AccessError::Unreached(format!("lookup call to {url} failed: {}", weft_core::access::client::send_error(e)))
+            AccessError::Unreached(format!("lookup call to {url} failed: {}", send_error(e)))
         })?;
     let status = resp.status();
     let body: Value = crate::read_json_answer(resp, url).await?;
@@ -1554,6 +1601,19 @@ mod tests {
             "an unknown granted set never blocks"
         );
         assert_eq!(permission_shortfall(true, &granted, &[]), None);
+    }
+
+    /// weft calls through a connection for whoever's it is: the instance
+    /// that connected it, or the owner, whose project's infra published
+    /// it even when an instance holds it.
+    #[test]
+    fn a_connection_is_called_for_whoever_made_it() {
+        use weft_core::CredentialOwner::{Author, Instance, Platform};
+        let instance = Instance("user-42".parse().unwrap());
+        assert_eq!(connected_by(None, &instance).map(InstanceId::as_str), Some("user-42"));
+        for (published_by, owner) in [(Some("bridge"), &instance), (None, &Author), (None, &Platform)] {
+            assert_eq!(connected_by(published_by, owner), None, "{published_by:?} {owner:?}");
+        }
     }
 
     /// The own-account gate: an `Ours` credential is refused for an

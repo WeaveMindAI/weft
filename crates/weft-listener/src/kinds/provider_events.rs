@@ -45,6 +45,8 @@ use weft_broker_client::protocol::{
     SubscriptionDropRequest, SubscriptionEnsureRequest, SubscriptionEnsureResponse,
 };
 use weft_core::access::events::EventsSpec;
+use weft_core::instance::InstanceId;
+use weft_core::outside::services::on_behalf_of;
 use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::{EventScope, ProviderEvents, Signal};
 
@@ -826,13 +828,15 @@ fn spawn_shared_engine(
 /// recipe, their provider account) and finds the ones that no longer
 /// belong here: a connection gone or refused is given up on, alone; one
 /// that signs in with something else now is sent to join again. The
-/// address is then minted as the first subscriber still seated.
+/// address is then minted as the first subscriber still seated, one
+/// signing in through the owner's connection before one through an
+/// instance's: the socket is opened for whoever it is minted as.
 async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Result<CyclePlan, CycleFailed> {
     let mut connections: BTreeMap<String, Vec<Arc<Subscriber>>> = BTreeMap::new();
     for seat in subscribers.iter() {
         connections.entry(seat.resolves_as()).or_default().push(seat.value().clone());
     }
-    let mut mint_as = None;
+    let mut mint_as: Option<(Arc<Subscriber>, _, _, _, Option<InstanceId>)> = None;
     let mut for_now = None;
     for mut seated in connections.into_values() {
         // The same one asks each cycle, so a credential the service
@@ -871,7 +875,10 @@ async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Resu
                 continue;
             };
             let socket = topic.socket.as_ref().expect("a topic with a socket identity has a socket recipe");
-            mint_as.get_or_insert_with(|| (sub.clone(), socket.minted.clone(), values.clone(), resolved.fresh));
+            let connected_by = &resolved.source.connected_by;
+            if mint_as.as_ref().is_none_or(|(.., held_by)| held_by.is_some() && connected_by.is_none()) {
+                mint_as = Some((sub.clone(), socket.minted.clone(), values.clone(), resolved.fresh, connected_by.clone()));
+            }
             if let Some(mut seat) = subscribers.get_mut(sub.token()).filter(|seat| seat.registration() == sub.registration()) {
                 *seat = Arc::new(Subscriber {
                     recipe: Arc::new(topic.clone()),
@@ -881,16 +888,17 @@ async fn prepare_shared_cycle(identity: &str, subscribers: &Subscribers) -> Resu
             }
         }
     }
-    let Some((sub, minted, values, fresh)) = mint_as else {
+    let Some((sub, minted, values, fresh, connected_by)) = mint_as else {
         return Err(for_now.map_or(CycleFailed::NobodyLeft, CycleFailed::ForNow));
     };
-    let url = socket_engine::mint_signed_in(&minted, &values, fresh, &sub.ctx).await.map_err(|e| match e {
+    let outside = on_behalf_of(connected_by.as_ref()).clone();
+    let url = socket_engine::mint_signed_in(&outside, &minted, &values, fresh, &sub.ctx).await.map_err(|e| match e {
         PrepareError::Transient(e) => CycleFailed::ForNow(e),
         PrepareError::Fatal(e) => CycleFailed::Refused(e),
     })?;
     // The socket has one set of replies (its identity covers them), so a
     // frame is acknowledged once, whatever topics ride on it.
-    Ok(CyclePlan { url, handshake: None, heartbeat: None, heartbeat_secs: 30, replies: minted.replies })
+    Ok(CyclePlan { url, outside, handshake: None, heartbeat: None, heartbeat_secs: 30, replies: minted.replies })
 }
 
 /// Hand one frame to every subscription whose topic takes it

@@ -20,11 +20,13 @@ use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
+use crate::outside::services::{Outside, Refused};
 use crate::project::hash::sha256_hex;
 use super::hex_of;
 use super::spec::{AnswerReader, AuthStep, RefusalPaths, SignKind, Template};
 
-/// The shared hygiene base for every connection HTTP client:
+/// The shared hygiene base for every HTTP client a worker calls a
+/// service with (weft's own services use [`crate::outside::services`]):
 /// connection establishment bounded, NO total timeout (streams run
 /// long, and user-facing waits take no deadline). Redirects follow the
 /// library's STANDARD handling, nothing custom: the hop is followed
@@ -155,8 +157,10 @@ pub const CONNECT_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// non-success answer loudly with the provider's own words, and hand
 /// back the JSON body (Null when the provider answers empty, which
 /// several stop calls do). The one executor behind every recipe call
-/// (socket mints, subscribe/unsubscribe), wherever it runs.
+/// (socket mints, subscribe/unsubscribe), wherever it runs. `outside` is
+/// whom the call is made for.
 pub async fn run_connect_call<A: AnswerReader>(
+    outside: &Outside,
     call: &crate::access::spec::ConnectCall<A>,
     values: &BTreeMap<String, String>,
 ) -> Result<serde_json::Value, ConnectCallError> {
@@ -167,7 +171,7 @@ pub async fn run_connect_call<A: AnswerReader>(
     // travel to logs and the user.
     let shown = &call.url.0;
     let steps = resolve_steps(&call.auth, values).map_err(ConnectCallError::Unbuildable)?;
-    let client = authed_client(steps);
+    let client = outside.signed_in(steps);
     let mut req = match call.method {
         TestMethod::Get => client.get(&url),
         TestMethod::Post => client.post(&url),
@@ -215,8 +219,12 @@ pub async fn run_connect_call<A: AnswerReader>(
 /// A send failure's text with the URL stripped: reqwest prints the full
 /// URL (query and path included) in its errors, and by the time a send
 /// fails the auth steps have landed on the request, so that URL can
-/// carry a credential (a query token, a path-prefix token).
+/// carry a credential (a query token, a path-prefix token). An address
+/// weft did not call ([`Refused`]) is said as itself.
 pub fn send_error(e: reqwest_middleware::Error) -> String {
+    if let Some(refused) = Refused::in_error(&e) {
+        return refused.to_string();
+    }
     match e {
         reqwest_middleware::Error::Reqwest(e) => e.without_url().to_string(),
         e => e.to_string(),
@@ -1091,9 +1099,10 @@ pub fn apply_steps(
 }
 
 /// An HTTP client that applies `steps` (already resolved against the
-/// connection's values) to every request. What the store uses for test
-/// calls and lookups; the worker composes [`AuthMiddleware`] with its
-/// metering middleware instead.
+/// connection's values) to every request a worker makes outside a node's
+/// body. A node's own calls compose [`AuthMiddleware`] with metering
+/// instead, and weft's own services call through
+/// [`Outside::signed_in`](crate::outside::services::Outside::signed_in).
 pub fn authed_client(steps: Vec<AppliedStep>) -> reqwest_middleware::ClientWithMiddleware {
     reqwest_middleware::ClientBuilder::new(base_client().clone())
         .with(AuthMiddleware::new(steps))
@@ -1417,6 +1426,7 @@ pub mod oauth1a {
 mod tests {
     use super::*;
     use crate::access::spec::{AuthStep, SignKind, Template};
+    use crate::outside::services::for_owner;
     use chrono::TimeZone;
 
     fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -1446,7 +1456,7 @@ mod tests {
             "url": format!("http://127.0.0.1:{port}/exchange?client_secret={{client_secret}}"),
         }))
         .unwrap();
-        let err = run_connect_call(&call, &values(&[("client_secret", "s3cr3t-value")]))
+        let err = run_connect_call(for_owner(), &call, &values(&[("client_secret", "s3cr3t-value")]))
             .await
             .unwrap_err();
         assert!(matches!(err, ConnectCallError::Unreached(_)), "a provider not reached is not a refusal: {err:?}");
@@ -1482,7 +1492,7 @@ mod tests {
             // Slack's reader: a success flag at `ok`, its code at `error`.
             let call: crate::access::spec::ConnectCall =
                 serde_json::from_value(serde_json::json!({ "url": base, "okPath": "ok", "errorPath": "error" })).unwrap();
-            match run_connect_call(&call, &values(&[])).await {
+            match run_connect_call(for_owner(), &call, &values(&[])).await {
                 Err(ConnectCallError::Refused { kind, .. }) => assert_eq!(kind, expected, "{status} {body}"),
                 other => panic!("{status} {body}: expected a refusal, got {other:?}"),
             }
@@ -1497,12 +1507,12 @@ mod tests {
     async fn a_declared_call_refuses_only_where_its_reader_says() {
         let (base, _) = serve(|_| (200, r#"{"ok":false,"error":{"code":"ok"},"url":"wss://x"}"#.to_string())).await;
         let plain: crate::access::spec::ConnectCall = serde_json::from_value(serde_json::json!({ "url": base })).unwrap();
-        assert!(run_connect_call(&plain, &values(&[])).await.is_ok(), "nothing declared, nothing refused");
+        assert!(run_connect_call(for_owner(), &plain, &values(&[])).await.is_ok(), "nothing declared, nothing refused");
 
         let (base, _) = serve(|_| (200, r#"{"status":"failed","why":"ratelimited","error":"invalid_auth"}"#.to_string())).await;
         let declared: crate::access::spec::ConnectCall =
             serde_json::from_value(serde_json::json!({ "url": base, "errorPath": "why" })).unwrap();
-        match run_connect_call(&declared, &values(&[])).await {
+        match run_connect_call(for_owner(), &declared, &values(&[])).await {
             Err(ConnectCallError::Refused { kind, why }) => {
                 assert_eq!(kind, RefusalKind::Temporary, "classified by the code at `why`, not at `error`");
                 assert!(why.ends_with("refused: ratelimited"), "{why}");
@@ -1767,7 +1777,7 @@ mod tests {
             "url": format!("{base}/x/{{id}}?client_secret={{client_secret}}&grant_type=g"),
         }))
         .unwrap();
-        run_connect_call(&call, &values(&[("client_secret", "a&b=c"), ("id", "1/2")])).await.unwrap();
+        run_connect_call(for_owner(), &call, &values(&[("client_secret", "a&b=c"), ("id", "1/2")])).await.unwrap();
         let target = seen.lock().unwrap()[0].clone();
         assert!(target.starts_with("/x/1%2F2?"), "{target}");
         assert_eq!(query_param(&target, "client_secret").as_deref(), Some("a&b=c"));

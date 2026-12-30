@@ -707,6 +707,7 @@ impl SignalRegistration {
                 .map(|instance| weft_core::instance::InstanceScope { project_id: self.project_id, instance }),
             call,
             access: spec.access,
+            written_hosts: spec.written_hosts,
         }))
     }
 
@@ -1498,5 +1499,53 @@ mod log_entry_tests {
         let messages: Vec<&str> = read.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(messages, ["c 0", "a 0", "b 0", "a 1", "node failed: boom"]);
         assert_eq!(read[0].written_at_ms, LogEntry::end_of_second_ms(9));
+    }
+}
+
+#[cfg(test)]
+mod cancel_call_tests {
+    use super::SignalRegistration;
+
+    /// The last call of a cancelled wait goes to the listener with the
+    /// connection it signs in through and the hosts the author wrote, as
+    /// the wait's row kept them.
+    #[test]
+    fn a_waits_last_call_carries_what_its_row_kept() {
+        let mut spec = weft_core::primitive::SignalSpec::of_kind("poll_endpoint", serde_json::json!({}));
+        spec.access = Some(weft_core::primitive::AccessRef { id: "a1".into(), service: "jobs".into(), required_values: Vec::new() });
+        spec.on_cancel = Some(weft_core::signal::CancelCall::delete("http://10.0.0.5:8080/jobs/1".to_string()));
+        spec.written_hosts = vec![weft_core::outside::HostEntry::parse("10.0.0.5:8080").unwrap()];
+        let wait = SignalRegistration {
+            instance: Some("user-42".parse().unwrap()),
+            activation_trigger: None,
+            source_version: None,
+            setup_run_id: None,
+            program: None,
+            token: "wait".into(),
+            tenant_id: "tenant-a".into(),
+            project_id: uuid::Uuid::nil(),
+            run_id: None,
+            node_id: "jobs".into(),
+            is_resume: true,
+            spec_json: serde_json::to_string(&spec).unwrap(),
+            access_id: Some("a1".into()),
+            consumer_kind: None,
+            tags: Vec::new(),
+            port_snapshot: None,
+            consumer_payload: None,
+            surface_kind: "task_callback".into(),
+            mount_path: None,
+            mount_methods: Vec::new(),
+            auth_kind: "none".into(),
+            auth_config: None,
+            kind_state: serde_json::json!({}),
+            kind_state_seq: 0,
+            holds: false,
+            generation: 0,
+        };
+        let call = wait.cancel_call().unwrap().expect("the wait carries a last call");
+        assert_eq!(call.written_hosts, spec.written_hosts);
+        assert_eq!(call.access, spec.access);
+        assert_eq!(call.for_instance.map(|scope| scope.instance), wait.instance);
     }
 }

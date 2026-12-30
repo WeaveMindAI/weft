@@ -256,6 +256,9 @@ jobs:
       # Where a deploy finds its CLI: the install, then weft's release,
       # then a build, with a fake web standing in for both.
       - run: scripts/release-cli.test.sh
+      # What a release asks the Chrome Web Store and how it reads each
+      # answer, with a fake store.
+      - run: scripts/publish-chrome.test.sh
       # Which changes need no Rust check (the `changes` job above).
       - run: scripts/ci-rust-checks-needed.test.sh
       # When release.yml may take a pull request's checks as its own,

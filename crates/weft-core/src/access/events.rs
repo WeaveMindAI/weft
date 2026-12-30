@@ -1183,6 +1183,11 @@ pub struct ResolvedEventSource {
     /// for a credential that does not expire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_unix: Option<i64>,
+    /// The instance that connected it; `None` when the connection is the
+    /// owner's. Whoever calls through it calls for them
+    /// (`crate::outside::services::on_behalf_of`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_by: Option<crate::instance::InstanceId>,
 }
 
 impl EventsSpec {
