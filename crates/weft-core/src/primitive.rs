@@ -83,6 +83,13 @@ pub struct SignalSpec {
     /// node. Kind-independent like `onCancel`, and a run's wait only.
     #[serde(default, rename = "branchOf", skip_serializing_if = "Option::is_none")]
     pub branch_of: Option<crate::signal::first_of::BranchOf>,
+    /// The hosts its addresses name that the program's author wrote
+    /// ([`Self::note_written`]): an instance's connection signs in there
+    /// as the author's program does, on a private network too. Set by the
+    /// worker as an instance's signal is registered, never by a node; a
+    /// signal without them reaches what its connection's owner may.
+    #[serde(default, rename = "writtenHosts", skip_serializing_if = "Vec::is_empty")]
+    pub written_hosts: Vec<crate::outside::HostEntry>,
 }
 
 /// Preparing an entry captures it; waiting on a signal registers a live
@@ -129,7 +136,23 @@ impl SignalSpec {
             settings: crate::run_settings::RunSettings::default(),
             on_cancel: None,
             branch_of: None,
+            written_hosts: Vec::new(),
         }
+    }
+
+    /// Note which of the hosts this signal's addresses name are in
+    /// `written`, on each branch of a wait on the first of several.
+    #[cfg(feature = "runtime")]
+    pub fn note_written(&mut self, written: &crate::outside::written::Written) {
+        if let Ok(mut first) = crate::signal::FirstOf::read(self) {
+            first.branches.iter_mut().for_each(|branch| branch.note_written(written));
+            self.config = serde_json::to_value(&first).expect("a FirstOf always serializes");
+        }
+        let mut hosts = written.hosts_in(&self.config);
+        if let Some(call) = &self.on_cancel {
+            hosts.extend(written.hosts_in(&Value::String(call.url.clone())));
+        }
+        self.written_hosts = if self.access.is_some() { hosts.into_iter().collect() } else { Vec::new() };
     }
 }
 

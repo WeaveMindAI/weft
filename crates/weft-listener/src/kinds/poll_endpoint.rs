@@ -137,7 +137,7 @@ impl KindHandler for PollEndpointHandler {
         if woken.is_resume && poll.delta.is_some() {
             return Err(super::for_good(anyhow::anyhow!("a run waiting on a poll_endpoint cannot use delta mode")));
         }
-        poll_once(&poll, &spec.access, woken.stored, woken.is_resume, &ctx).await
+        poll_once(&poll, spec, woken.stored, woken.is_resume, &ctx).await
     }
 
     /// A poll's state rides from one wake to the next, and most polls
@@ -330,12 +330,13 @@ async fn store(ctx: &SpawnCtx, seq: i64, next: &PollState) -> Stored {
 /// indistinguishable from a quiet feed.
 async fn poll_once(
     poll: &PollEndpoint,
-    access: &Option<weft_core::primitive::AccessRef>,
+    spec: &SignalSpec,
     stored: RowState,
     is_resume: bool,
     ctx: &SpawnCtx,
 ) -> Result<Option<Woke>> {
     let RowState { state: kind_state, seq } = stored;
+    let access = &spec.access;
     let url = poll.url.as_str();
     let before = PollState::read(&kind_state).map_err(super::for_good)?;
     if before.resumed {
@@ -372,7 +373,7 @@ async fn poll_once(
         // so: the poll gives up until it is registered again. Any other
         // failure to resolve it is a failed poll, counted like the
         // endpoint's own.
-        let client = match crate::listener_access::client_for(access, ctx).await {
+        let client = match crate::listener_access::client_for(access, &spec.written_hosts, url, ctx).await {
             Ok((c, _)) => c,
             Err(e) if crate::listener_access::answered_for_good(&e) => return Err(super::for_good(e)),
             Err(e) => break 'poll failed("connection resolve failed", format!("{e:#}")),
@@ -553,7 +554,7 @@ async fn fetch(
             }
             return Err(("non-success poll", status.to_string()));
         }
-        Err(e) => return Err(("poll request failed", e.to_string())),
+        Err(e) => return Err(("poll request failed", weft_core::access::client::send_error(e))),
     };
     resp.text().await.map_err(|e| ("poll body read failed", e.to_string()))
 }

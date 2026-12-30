@@ -4,6 +4,61 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## 2026-12-30 (6abc38d3)
+
+**What you need to do:**
+
+**If your program has instances on a cloud install, and they connect accounts
+to a service on a private network, fill in `private_hosts` before you update.**
+It is a new list in `deploy/terraform/gcp/variables.tf`, of the hosts spelled
+the way your instances type them:
+
+```hcl
+default = ["idp.corp.example", "10.0.0.5:8443"]
+```
+
+weft now calls a private address with an instance's connection only when you
+wrote the address in your program or put its host in that list. If a host is
+missing, these stop for the instances that use it:
+
+- signing in there, and renewing a sign-in they already have
+- the events the service sends them
+- runs that were already waiting on it when you updated
+- triggers that listen to it. The ones at an address you wrote come back once
+  their project is built again, which `weft maintenance off` does
+
+A token server on a private network needs listing even when you wrote its
+address in the recipe. For the other addresses of yours that do, go and read
+[services on a private
+network](docs/src/running/cloud.md#services-on-a-private-network). Your own
+connections, and installs on your own machine, need nothing. If you are not
+sure what to list, ask us on [Discord](https://discord.com/invite/FGwNu6mDkU).
+
+If you update first, the refusal says "weft did not call '...'" and the
+install's log names the entry to add. Add it and run the install workflow
+again: nobody has to connect again for their triggers to work.
+
+**If a program of yours has instances and was built long ago, run `weft build`
+in its folder.** An instance now connects with the sign-in recipe of the program
+your install built. A program built before weft kept recipes has none, and
+connecting an account to it is refused with a message that says to build it
+again.
+
+**What breaks after this update:**
+
+**An instance connects only to the services your program asks it for.** Those
+are the connection fields you wrote `@instance_filled` on. Connecting to any
+other service is refused, naming the service.
+
+**weft never calls a link-local address or a cloud's metadata service** to
+connect an account or to watch for a trigger. That holds on every install,
+listed or not.
+
+**On a cloud install with a proxy set, the calls weft makes with an instance's
+connection go direct.** If `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set for
+weft's services, they still use it for your own connections, and the log says so
+when they start.
+
 ## 2026-12-29 (0.2.296)
 
 **What you need to do:**

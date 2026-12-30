@@ -1561,7 +1561,7 @@ pub async fn cancel_call(state: &crate::ListenerState, req: weft_core::signal::l
     // Nothing it fetched is kept (`UNREGISTERED`), so there is nothing to
     // forget after it: dropping what is kept under the token would only
     // drop a newer registration's.
-    send_cancel_call(&req.call, &req.access, &ctx).await
+    send_cancel_call(&req, &ctx).await
 }
 
 /// How long a last call may take before it counts as not having gone
@@ -1569,14 +1569,14 @@ pub async fn cancel_call(state: &crate::ListenerState, req: weft_core::signal::l
 const CANCEL_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn send_cancel_call(
-    call: &weft_core::signal::CancelCall,
-    access: &Option<weft_core::primitive::AccessRef>,
+    req: &weft_core::signal::listener_protocol::CancelCallRequest,
     ctx: &SpawnCtx,
 ) -> Result<()> {
     use anyhow::Context;
     use weft_core::signal::CancelMethod;
-    let (client, _) = crate::listener_access::client_for(access, ctx).await?;
+    let call = &req.call;
     let url = call.url.as_str();
+    let (client, _) = crate::listener_access::client_for(&req.access, &req.written_hosts, url, ctx).await?;
     let request = match call.method {
         CancelMethod::Post => client.post(url),
         CancelMethod::Put => client.put(url),
@@ -1873,6 +1873,7 @@ mod tests {
                 settings: Default::default(),
                 on_cancel: None,
                 branch_of: None,
+                written_hosts: Vec::new(),
             },
             node_id: "ask".into(),
             tenant_id: "t".into(),
@@ -2101,6 +2102,7 @@ mod tests {
                 settings: Default::default(),
                 on_cancel: None,
                 branch_of: None,
+                written_hosts: Vec::new(),
             },
             node_id: "n1".into(),
             tenant_id: "t1".into(),

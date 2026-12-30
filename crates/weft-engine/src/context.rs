@@ -1797,6 +1797,11 @@ pub struct RunnerHandle {
     /// Which copies of its infra the run's program declares: an `Infra`
     /// handle another node shared resolves only to one of these.
     declared_infra: Arc<weft_core::project::DeclaredInfra>,
+    /// The run's program, when the run is an instance's, and the addresses
+    /// of the infra this firing was handed: what tells the hosts the
+    /// author wrote on the signals it registers ([`Self::noted`]).
+    program: Option<Arc<weft_core::ProjectDefinition>>,
+    infra_reached: std::sync::Mutex<Vec<String>>,
     /// This firing's side of every bus it touches
     /// (`weft_core::bus::FiringBuses`): the buses its names leave when its
     /// body returns ([`Self::end_body`]), and where it stands on each,
@@ -2099,6 +2104,8 @@ impl RunnerHandle {
             per_instance: None,
             run_instance: None,
             declared_infra: Arc::new(weft_core::project::DeclaredInfra::default()),
+            program: None,
+            infra_reached: Default::default(),
             buses: Arc::new(weft_core::bus::FiringBuses::default().cancelled_by(cancellation.clone())),
             baked_outputs: Default::default(),
             baked_emitted: Default::default(),
@@ -2331,6 +2338,25 @@ impl RunnerHandle {
     pub fn with_declared_infra(mut self, declared_infra: Arc<weft_core::project::DeclaredInfra>) -> Self {
         self.declared_infra = declared_infra;
         self
+    }
+
+    /// The program an instance's run runs; none for the owner's, whose
+    /// signals reach what they reach without it.
+    pub fn with_program(mut self, program: Option<Arc<weft_core::ProjectDefinition>>) -> Self {
+        self.program = program;
+        self
+    }
+
+    /// `spec` with the hosts the author wrote noted on it: on this node,
+    /// or as the infra it was handed the address of.
+    fn noted(&self, mut spec: SignalSpec) -> SignalSpec {
+        let node = self.program.as_ref().and_then(|program| Some((program, program.nodes.iter().find(|node| node.id == self.node_id)?)));
+        if let Some((program, node)) = node {
+            let mut written = weft_core::outside::written::Written::of_node(program, node);
+            self.infra_reached.lock().expect("infra addresses poisoned").iter().for_each(|url| written.add_url(url));
+            spec.note_written(&written);
+        }
+        spec
     }
 
     pub fn with_baked_outputs(mut self, baked_outputs: std::collections::BTreeSet<String>) -> Self {
@@ -3153,6 +3179,7 @@ impl ContextHandle for RunnerHandle {
                 None => self.wait_numbered(n, recorded.token.clone()).await,
             };
         }
+        let spec = self.noted(spec);
         let reply = enqueue_register_signal_task(
             self.clients.tasks.as_ref(),
             self.run_id,
@@ -3544,6 +3571,7 @@ impl ContextHandle for RunnerHandle {
             ))
         })?;
         self.wait_until_routable_logging(&address.url, &infra.to_string()).await?;
+        self.infra_reached.lock().expect("infra addresses poisoned").push(address.url.clone());
         Ok(address)
     }
 
@@ -3630,6 +3658,7 @@ impl ContextHandle for RunnerHandle {
                 self.place
             )));
         }
+        let spec = self.noted(spec);
         let reply = enqueue_register_signal_task(
             self.clients.tasks.as_ref(),
             self.run_id,
@@ -4515,6 +4544,48 @@ mod runner_tests {
 
     fn fresh() -> RunnerHandle {
         handle_with(FiringResume::default())
+    }
+
+    /// A signal an instance's run registers carries the hosts the author
+    /// wrote on the node, and the infra the firing was handed, each branch
+    /// of a wait on two its own; never one an instance's value could have
+    /// set, and nothing where no connection signs in.
+    #[test]
+    fn an_instances_signal_says_which_hosts_the_author_wrote() {
+        let program: weft_core::ProjectDefinition = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::nil(), "edges": [], "groups": [],
+            "nodes": [{
+                "id": "node-x", "nodeType": "TestNode", "label": null, "config": {}, "position": { "x": 0.0, "y": 0.0 },
+                "inputs": [], "outputs": [],
+                "portLiterals": {
+                    "feed": "http://10.0.0.5:8080/feed",
+                    "theirs": weft_core::instance::instance_filled_literal(None),
+                }
+            }]
+        }))
+        .unwrap();
+        let handle = fresh().with_program(Some(Arc::new(program)));
+        handle.infra_reached.lock().unwrap().push("http://10.10.0.7:3000".into());
+        let poll = |url: &str| {
+            let mut spec = weft_core::signal::to_spec(weft_core::signal::PollEndpoint { url: url.into(), interval_secs: 60, ..Default::default() });
+            spec.access = Some(weft_core::primitive::AccessRef { id: "a1".into(), service: "feeds".into(), required_values: vec![] });
+            spec
+        };
+        let hosts = |spec: &SignalSpec| spec.written_hosts.iter().map(ToString::to_string).collect::<Vec<_>>();
+        for (url, noted) in [
+            ("http://10.0.0.5:8080/feed?since=1", vec!["10.0.0.5:8080"]),
+            ("http://10.10.0.7:3000/events", vec!["10.10.0.7:3000"]),
+            ("http://10.0.0.9:8080/feed", vec![]),
+        ] {
+            assert_eq!(hosts(&handle.noted(poll(url))), noted, "{url}");
+            assert!(hosts(&fresh().noted(poll(url))).is_empty(), "the owner's run notes none");
+        }
+        let plain = SignalSpec { access: None, ..poll("http://10.0.0.5:8080/feed") };
+        assert!(hosts(&handle.noted(plain)).is_empty());
+        let config = serde_json::json!({ "branches": [poll("http://10.0.0.5:8080/feed"), poll("http://10.0.0.9/feed")] });
+        let both = handle.noted(SignalSpec::of_kind(weft_core::signal::first_of::TAG, config));
+        let first = weft_core::signal::FirstOf::read(&both).unwrap();
+        assert_eq!(first.branches.iter().map(hosts).collect::<Vec<_>>(), [vec!["10.0.0.5:8080".to_string()], vec![]]);
     }
 
     /// A recorded wait #`n` on a timer, ended as `ended`.
