@@ -159,6 +159,13 @@ pub async fn run(ctx: Ctx) -> Result<()> {
         Some(weft_core::projects::ProjectAddress::Unavailable { why }) => println!("  address: unavailable: {why}"),
         None => {}
     }
+    for worker in &data.stuck_workers {
+        let [what, then @ ..] = worker.describe(|command| ctx.weft(command));
+        println!("  {what}");
+        for line in then {
+            println!("    {line}");
+        }
+    }
     // The transition axis: only worth a line while in flight.
     match data.transition {
         ProjectTransition::None => {}

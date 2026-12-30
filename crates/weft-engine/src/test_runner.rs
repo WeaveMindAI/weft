@@ -195,6 +195,8 @@ async fn run(catalog: &'static dyn NodeCatalog, services: Arc<PublishedServices>
         }
 
         Args::Serve { broker_url, tenant_id, project_id, port, run_cap_secs } => {
+            // Each live test names itself; this waits for weft's word.
+            weft_process::worker::name();
             let identity = match crate::worker::identity_from_env() {
                 Ok(i) => i,
                 Err(e) => {
@@ -470,10 +472,12 @@ async fn serve(
     let app = axum::Router::new()
         .route("/_weft/test", axum::routing::post(test))
         .route("/_weft/tests", axum::routing::get(tests))
-        .route("/_weft/healthz", axum::routing::get(|| async { StatusCode::OK }))
         .with_state(Served { catalog, services, live: std::sync::Arc::new(live), door })
         .layer(axum::middleware::map_response(crate::worker::mark_worker_answer));
     let listener = crate::listen::bind(port).await?;
+    // It drives no run of its own, and is no project's front.
+    let asked = crate::ask_port::Asked::new(Box::new(|| (0, false)), None);
+    let _asked = crate::ask_port::AskPort::open_from_env(&crate::context::io_runtime()?, asked).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }

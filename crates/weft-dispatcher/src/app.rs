@@ -163,6 +163,22 @@ pub const DISPATCHER_CHANNELS: &[&str] = &[
 /// the system's own connect limit, which is minutes.
 const PEER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How many idle connections a local install's dispatcher keeps to one
+/// peer (a worker, a role) between calls.
+const LOCAL_IDLE_CONNECTIONS_PER_PEER: usize = 16;
+
+/// The client the dispatcher calls its peers with, keeping at most
+/// `idle_per_peer` idle connections to each between calls (`None` for as
+/// many as the client keeps).
+fn peer_http(idle_per_peer: Option<usize>) -> reqwest::Client {
+    let http = weft_core::net::http_client().redirect(reqwest::redirect::Policy::none()).connect_timeout(PEER_CONNECT_TIMEOUT);
+    let http = match idle_per_peer {
+        Some(most) => http.pool_max_idle_per_host(most),
+        None => http,
+    };
+    weft_core::net::notice_dead_connections(http).build().expect("a reqwest client with only a redirect policy and timeouts builds")
+}
+
 /// What the dispatcher is built from: the install's config and what the
 /// runtime process shares among its roles.
 pub struct DispatcherSettings<'a> {
@@ -249,11 +265,16 @@ pub async fn build_state(settings: DispatcherSettings<'_>, defaults: Defaults) -
     // run's whole life, and a proxied call lasts as long as its caller
     // wants. Each short internal call bounds itself where it is made
     // (`RequestBuilder::timeout`).
-    let http = weft_core::net::notice_dead_connections(
-        weft_core::net::http_client().redirect(reqwest::redirect::Policy::none()).connect_timeout(PEER_CONNECT_TIMEOUT),
-    )
-    .build()
-    .expect("a reqwest client with only a redirect policy and timeouts builds");
+    // On a machine every peer is a process beside this one, and each idle
+    // connection kept to it is an open file on both sides: after a burst
+    // of calls to one worker only a few stay open for the next. Opening
+    // one again there costs nothing to speak of. A cloud's peers are
+    // reached over TLS, where a kept connection saves a handshake, so
+    // there every idle one is kept for as long as the client keeps any.
+    let http = peer_http(match &config.platform {
+        weft_platform_traits::config::PlatformConfig::Local(_) => Some(LOCAL_IDLE_CONNECTIONS_PER_PEER),
+        weft_platform_traits::config::PlatformConfig::Gcp(_) => None,
+    });
     let address = Arc::new(weft_task_store::install_address::InstallAddress::follow(
         pool.clone(),
         &signals,
@@ -526,5 +547,52 @@ mod tests {
         assert_eq!(super::whole_secs_up(Duration::from_millis(300)), 1);
         assert_eq!(super::whole_secs_up(Duration::from_secs(60)), 60);
         assert_eq!(super::whole_secs_up(Duration::from_millis(60_001)), 61);
+    }
+
+    /// After a burst of calls to one worker, a local dispatcher keeps only
+    /// a few connections to it open: each one kept is an open file here
+    /// and in the worker.
+    #[tokio::test]
+    async fn a_burst_of_calls_leaves_few_connections_open() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const BURST: usize = 40;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        // (connections open now, calls that arrived)
+        let (open, mut seen) = tokio::sync::watch::channel((0usize, 0usize));
+        let open = std::sync::Arc::new(open);
+        tokio::spawn({
+            let open = open.clone();
+            async move {
+                loop {
+                    let (mut conn, _) = listener.accept().await.unwrap();
+                    let open = open.clone();
+                    open.send_modify(|(open, _)| *open += 1);
+                    tokio::spawn(async move {
+                        let mut arrived = open.subscribe();
+                        let mut buf = [0u8; 1024];
+                        // One GET per read: answered once the whole burst
+                        // is in, so every call holds a connection of its own.
+                        while matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {
+                            open.send_modify(|(_, calls)| *calls += 1);
+                            arrived.wait_for(|(_, calls)| *calls >= BURST).await.unwrap();
+                            conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+                        }
+                        open.send_modify(|(open, _)| *open -= 1);
+                    });
+                }
+            }
+        });
+        let http = super::peer_http(Some(super::LOCAL_IDLE_CONNECTIONS_PER_PEER));
+        let calls: Vec<_> = (0..BURST).map(|_| tokio::spawn(http.get(&url).send())).collect();
+        for call in calls {
+            assert!(call.await.unwrap().unwrap().status().is_success());
+        }
+        let kept = tokio::time::timeout(Duration::from_secs(10), seen.wait_for(|(open, _)| *open <= super::LOCAL_IDLE_CONNECTIONS_PER_PEER))
+            .await
+            .expect("the connections past the bound are closed")
+            .unwrap()
+            .0;
+        assert!(kept > 0, "some stay open for the next call");
     }
 }

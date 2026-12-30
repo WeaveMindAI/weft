@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 
+use weft_core::outside::services::{set_rules, Rules};
 use weft_core::signal::{to_spec, Predicate, PredicateOp, ProviderEvents};
 use weft_core::Access;
 use weft_listener::kinds::bring_up;
@@ -127,6 +128,9 @@ struct FakeBroker {
     /// The signal rows the broker answers with (`/v1/signal/get_held`):
     /// what a signal no longer running here is read from.
     rows: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    /// The connections (by id) an instance connected; the owner connected
+    /// every other.
+    instances: Arc<Mutex<Vec<String>>>,
 }
 
 async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool) -> (String, FakeBroker) {
@@ -148,6 +152,8 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
     let (park_down_srv, park_full_srv, park_asked_srv) = (park_down.clone(), park_full.clone(), park_asked.clone());
     let rows: Arc<Mutex<std::collections::HashMap<String, Value>>> = Arc::default();
     let rows_srv = rows.clone();
+    let instances: Arc<Mutex<Vec<String>>> = Arc::default();
+    let instances_srv = instances.clone();
     let state = S { gateway_url, mint_auth_seen: mint_auth_seen.clone(), mint_open: open_rx };
     // The mint URL must be known before the recipe is written, and
     // the recipe is answered by this same server: bind first, then
@@ -194,6 +200,7 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
             "/v1/access/listener-resolve",
             post(move |State(_s): State<S>, axum::Json(req): axum::Json<Value>| async move {
                 assert_eq!(req["service"], "fakechat");
+                let of_instance = instances_srv.lock().unwrap().iter().any(|id| req["access_id"] == json!(id));
                 let connect = json!({
                     "url": mint_url,
                     "method": "POST",
@@ -212,6 +219,7 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
                     // account-scoped subscriber is matched against on
                     // a multi-account socket.
                     "provider_account": "T1",
+                    "connected_by": of_instance.then_some("user-42"),
                     // Two topics minting their socket with the same
                     // call, so they ride one socket, each saying which
                     // frames are its own.
@@ -259,7 +267,7 @@ async fn spawn_broker(gateway_url: String, multi_account: bool, mint_open: bool)
         )
         .with_state(state);
     tokio::spawn(async move { axum::serve(listener, weft_broker_client::line::server::with_line(app)).await.unwrap() });
-    (base, FakeBroker { mint_auth_seen, mint_open: open_tx, parked, park_down, park_full, park_asked, rows })
+    (base, FakeBroker { mint_auth_seen, mint_open: open_tx, parked, park_down, park_full, park_asked, rows, instances })
 }
 
 async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
@@ -621,6 +629,36 @@ async fn run_shared_credential_scenario() {
     acks.sort();
     let expected: Vec<String> = (1..=4).map(|n| format!(r#"{{"envelope_id":"env-{n}"}}"#)).collect();
     assert_eq!(acks, expected, "each frame acknowledged once");
+}
+
+/// On a cloud install, the socket connections of one app share is opened
+/// for the owner while one of them is the owner's: a private address
+/// nobody listed is not called for an instance's alone, and once the
+/// owner's joins, both hear it.
+#[tokio::test]
+async fn a_shared_socket_is_opened_for_the_owner_when_one_of_its_connections_is_theirs() {
+    set_rules(Rules::Cloud { private_hosts: Vec::new() });
+    let run_id = uuid::Uuid::new_v4().simple().to_string();
+    let gateway = spawn_gateway().await;
+    let (broker_base, broker) = spawn_broker(gateway.url.clone(), false, true).await;
+    let rig = rig(&run_id, broker_base);
+    let instances_id = uuid::Uuid::new_v4().to_string();
+    broker.instances.lock().unwrap().push(instances_id.clone());
+    let instances = Access::new(instances_id, "fakechat", None);
+    let owners = Access::new(uuid::Uuid::new_v4().to_string(), "fakechat", None);
+
+    let instances_token = format!("sig-instance-{run_id}");
+    register_subscription(&rig, &instances_token, to_spec(ProviderEvents::new(&instances, "messages", Vec::new()))).await;
+    let says = || rig.state.registry.get(&instances_token).map(|sig| sig.serving.lock().status.clone()).unwrap_or_default();
+    wait_until(|| says().contains("Ask whoever runs this site"), "the instance's subscription to say why").await;
+    assert!(broker.mint_auth_seen.lock().unwrap().is_empty(), "its address was never asked for");
+
+    let owners_token = format!("sig-owner-{run_id}");
+    register_subscription(&rig, &owners_token, to_spec(ProviderEvents::new(&owners, "messages", Vec::new()))).await;
+    let event = json!({ "payload": { "event": { "type": "message", "channel": "C1", "text": "hello" } } });
+    gateway.downlink.send(event.to_string()).await.unwrap();
+    wait_until(|| rig.doors.fired.lock().unwrap().len() >= 2, "both subscriptions to hear it").await;
+    assert_eq!(gateway.opened.load(std::sync::atomic::Ordering::SeqCst), 1, "over one socket");
 }
 
 // One subscription whose worker does not answer holds up its own events

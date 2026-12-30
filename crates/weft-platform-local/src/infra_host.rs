@@ -249,7 +249,7 @@ impl LocalInfraHost {
         if u.unit.machine.gpu.is_some() && self.cfg.gpu == GpuAccess::None {
             return Err(format!(
                 "unit '{}' of '{}' asks for a GPU, and this machine's Docker has none (no NVIDIA runtime); \
-                 install the NVIDIA container toolkit and restart weft (`weft daemon start`; weft \
+                 install the NVIDIA container toolkit and restart weft (`weft daemon restart`; weft \
                  looks for the runtime when it starts), or remove the unit's machine.gpu",
                 u.unit.name, node.node.node
             ));

@@ -68,7 +68,7 @@ impl LocalAlarm {
     }
 
     /// Deliver wakes for as long as the process lives.
-    pub async fn run(&self, deliver: Arc<dyn Deliver>) -> anyhow::Result<()> {
+    pub async fn run(&self, deliver: Arc<dyn Deliver>) -> anyhow::Result<std::convert::Infallible> {
         loop {
             let delivered = self.deliver_due(&deliver).await?;
             if delivered as i64 >= BATCH {

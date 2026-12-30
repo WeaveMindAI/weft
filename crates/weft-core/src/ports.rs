@@ -6,9 +6,9 @@
 //! fresh machine almost never has one of them taken. The default install
 //! starts on them; setting `WEFT_PUBLIC_PORT`, `WEFT_OUTSIDE_PORT`,
 //! `WEFT_INTERNAL_PORT`, `WEFT_POSTGRES_PORT` or `WEFT_TUNNEL_METRICS_PORT`
-//! on a `weft daemon start`
-//! moves that port, and every install keeps the ports it runs on in its
-//! `ports.json` ([`InstallPorts`]), which is where the CLI looks for it.
+//! on a `./setup.sh` moves that port, and every install keeps the ports it
+//! runs on in its `ports.json` ([`InstallPorts`]), which is where the CLI
+//! looks for it.
 //! `WEFT_SEAWEED_PORT` moves the object store, which all installs share.
 //!
 //! SYNC: these numbers <-> extension-browser/src/entrypoints/popup/App.svelte (the bare-token
@@ -56,7 +56,7 @@ pub const PROJECTS: (u16, u16) = (14200, 14399);
 pub const LOCAL_PUBLIC_URL: &str = "http://127.0.0.1:14111";
 
 /// The host ports one install listens on, saved in its `ports.json` by
-/// `weft daemon start` and read back ([`SavedPorts`]) by every command
+/// `./setup.sh` and read back ([`SavedPorts`]) by every command
 /// that talks to it.
 /// Saved for every install, the default one included, so a port moved
 /// once stays moved: the address is the file's, never whatever the
@@ -74,7 +74,7 @@ pub struct InstallPorts {
 
 /// A `ports.json` as it is on disk, read and never written back: a file
 /// an older weft wrote, before the quick tunnel had a metrics port, has
-/// none until the next `weft daemon start` gives it one
+/// none until the next `./setup.sh` gives it one
 /// ([`SavedPorts::to_start_on`]). Every other reader needs only
 /// [`SavedPorts::public`], so none of them ever writes the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -100,10 +100,10 @@ impl SavedPorts {
         }
     }
 
-    /// The ports a start of `install` runs on: the file's, with a metrics
+    /// The ports a setup of `install` runs it on: the file's, with a metrics
     /// port given to a file that has none (the block's for the default
     /// install, a free one, [`PortsTurn::free_ports`], for a named one).
-    /// Only `weft daemon start` calls this, holding `turn`, and it saves
+    /// Only `weft daemon reconcile` calls this, holding `turn`, and it saves
     /// what it runs on before letting go, so the port picked here is the
     /// one its tunnel gets and every later read finds.
     #[cfg(feature = "runtime")]
@@ -234,7 +234,7 @@ fn public_url_on(port: u16) -> String {
 /// so one free when it is picked stays free.
 pub const NAMED: std::ops::RangeInclusive<u16> = 15000..=32767;
 
-/// The turn to hand out ports on this machine: one `weft daemon start` at
+/// The turn to hand out ports on this machine: one `./setup.sh` at
 /// a time picks ports and saves them in its install's `ports.json` while
 /// it holds it, so two installs set up at once (test cells, two branches)
 /// can never both pick a port the other has not saved yet. A lock on a
@@ -258,7 +258,7 @@ impl PortsTurn {
     /// Wait for the turn among the installs under `root`.
     fn take_in(root: &std::path::Path) -> Result<Self, String> {
         let path = root.join("ports.lock");
-        let lock = crate::file_lock::hold(&path, || eprintln!("another weft daemon start is picking its ports; waiting for it"))
+        let lock = crate::file_lock::hold(&path, || eprintln!("another weft setup is picking its ports; waiting for it"))
             .map_err(|e| format!("lock {}: {e}", path.display()))?;
         Ok(Self { root: root.to_path_buf(), _lock: lock })
     }
@@ -385,7 +385,7 @@ fn local_public_url_in(install: &crate::infra::Install, dir: &std::path::Path) -
         (Some(saved), _) => Ok(public_url_on(saved.public)),
         (None, None) => Ok(LOCAL_PUBLIC_URL.to_string()),
         (None, Some(name)) => Err(format!(
-            "install '{name}' has no ports yet ({} does not exist); start it with `weft daemon start`",
+            "install '{name}' has no ports yet ({} does not exist); set it up with `./setup.sh`",
             InstallPorts::path(dir).display()
         )),
     }
@@ -410,7 +410,7 @@ mod tests {
         let turn = PortsTurn::take_in(root.path()).unwrap();
         assert_eq!(local_public_url_in(&default, &dir).unwrap(), LOCAL_PUBLIC_URL);
         let named = Install::named("cell1").unwrap();
-        assert!(local_public_url_in(&named, &dir).unwrap_err().contains("weft daemon start"));
+        assert!(local_public_url_in(&named, &dir).unwrap_err().contains("./setup.sh"));
         let moved = InstallPorts { public: 15000, ..InstallPorts::DEFAULT };
         moved.save(&dir).unwrap();
         let saved = SavedPorts::read(&dir).unwrap().unwrap();

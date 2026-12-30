@@ -312,7 +312,10 @@ impl Failed {
                 "the error says whether it tries again by itself; after that, every pass of the supervisor tries again, and \
                  `weft infra look` in any project starts one"
             }
-            Failed::Reaps => "they are tried again at the expiry loop's next pass, a wipe of their files, or the tenant's next upload",
+            Failed::Reaps => {
+                "`weft files retry-removals` tries them again now; weft tries them again by itself only when something needs it: \
+                 a delete or a wipe of those files, the next expired file it removes, or an upload refused for lack of space"
+            }
             Failed::News => "it is told again when news is next written, or when a weft process starts",
         }
     }

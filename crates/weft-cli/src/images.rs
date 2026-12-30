@@ -1270,7 +1270,7 @@ mod tests {
     }
 
     /// The real runtime Dockerfile names a release whose glibc is known,
-    /// so `weft daemon start` can always decide.
+    /// so a setup can always decide.
     #[test]
     fn this_checkouts_runtime_image_release_is_known() {
         let root = weft_compiler::build::resolve_weft_root().unwrap();

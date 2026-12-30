@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use weft_core::signal::{to_spec, Framing, SocketFrame, StreamListen};
+use weft_core::outside::services::{set_rules, Rules};
+use weft_core::outside::HostEntry;
+use weft_core::primitive::AccessRef;
+use weft_core::signal::{to_spec, Framing, SocketFrame, SocketListen, SseSubscribe, StreamListen};
 use weft_core::Access;
 use weft_listener::kinds::bring_up;
 use weft_listener::ListenerState;
@@ -147,20 +150,27 @@ async fn spawn_broker() -> String {
 
 /// [`spawn_broker`], answering `values` as what the connection stores.
 async fn spawn_broker_with(values: Value) -> String {
+    spawn_broker_for(values, json!([]), None).await
+}
+
+/// [`spawn_broker_with`], signing in by `auth` and naming the instance that connected the
+/// connection, when one did.
+async fn spawn_broker_for(values: Value, auth: Value, connected_by: Option<&'static str>) -> String {
     use axum::routing::post;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new().route(
         "/v1/access/listener-resolve",
         post(move |axum::Json(req): axum::Json<Value>| {
-            let values = values.clone();
+            let (values, auth) = (values.clone(), auth.clone());
             async move {
                 assert_eq!(req["service"], "email");
                 axum::Json(json!({
                     "values": values,
-                    "auth": [],
+                    "auth": auth,
                     "events": {},
-                    "recipe_values": {}
+                    "recipe_values": {},
+                    "connected_by": connected_by
                 }))
             }
         }),
@@ -522,6 +532,84 @@ async fn the_mail_triggers_imap_dialogue_signs_in_opens_the_inbox_and_fires_on_a
     assert_eq!(fires.len(), 1, "only the arrival fired");
     assert_eq!(fires[0].payload, Value::String("* 7 EXISTS".into()));
     assert_eq!(fires[0].token, Value::String(token.clone()));
+}
+
+/// On a cloud install, a held connection is opened for whoever connected
+/// the connection it signs in through: a private address nobody listed is
+/// called for the owner, and for an instance only when the program's
+/// author wrote it. One the instance's own values reach gets no
+/// connection at all, and the signal says whom to ask. The same for a
+/// pipe, a WebSocket (its address written or minted) and an event stream.
+#[tokio::test]
+async fn a_held_signal_reaches_what_whoever_connected_it_may_reach() {
+    set_rules(Rules::Cloud { private_hosts: Vec::new() });
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = service.local_addr().unwrap().to_string();
+    let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = called.clone();
+    tokio::spawn(async move {
+        while service.accept().await.is_ok() {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let mut pipe = StreamListen::new(&address, Framing::Delimiter { bytes: "\r\n".into() }, "x");
+    pipe.tls = false;
+    let socket: SocketListen = serde_json::from_value(json!({ "url": format!("ws://{address}/feed") })).unwrap();
+    let events = SseSubscribe { url: format!("http://{address}/feed"), event_name: String::new(), filters: Vec::new() };
+    let minted = |at: &str| -> SocketListen {
+        serde_json::from_value(json!({
+            "connect": { "url": format!("{at}/open"), "captures": [{ "name": "url", "path": "url" }] }
+        }))
+        .unwrap()
+    };
+    let specs = [to_spec(pipe.clone()), to_spec(socket), to_spec(minted(&format!("http://{address}"))), to_spec(events)];
+    pipe.address = "{host}".into();
+    let typed = [
+        to_spec(pipe),
+        to_spec(minted("{base}")),
+        to_spec(minted("http://{user}@{host}")),
+        to_spec(SseSubscribe { url: "https://feed.example/feed".into(), event_name: String::new(), filters: Vec::new() }),
+    ];
+    let host = HostEntry::parse(&address).unwrap();
+    let values = json!({ "host": address, "base": format!("http://{address}"), "user": "u" });
+    let sets_the_base = json!([{ "kind": "base_url", "value": "{base}" }]);
+
+    for (connected_by, written, auth, specs, opens) in [
+        (Some("user-42"), false, json!([]), specs.to_vec(), false),
+        (Some("user-42"), true, json!([]), specs.to_vec(), true),
+        (Some("user-42"), true, sets_the_base, typed.to_vec(), false),
+        (None, false, json!([]), specs.to_vec(), true),
+    ] {
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
+        let state = listener_state(&run_id, spawn_broker_for(values.clone(), auth, connected_by).await, Arc::new(FakeDoors::default()));
+        for (at, mut spec) in specs.into_iter().enumerate() {
+            let kind = format!("{} {at}", spec.kind);
+            if written {
+                spec.written_hosts = vec![host.clone()];
+            }
+            spec.access = Some(AccessRef { id: uuid::Uuid::new_v4().to_string(), service: "email".into(), required_values: vec![] });
+            let token = format!("sig-{at}-{run_id}");
+            let before = called.load(std::sync::atomic::Ordering::SeqCst);
+            let row = json!({
+                "token": token, "tenant_id": "tenant-a", "for_instance": null, "node_id": "node-1",
+                "spec_json": serde_json::to_string(&spec).unwrap(), "is_resume": false, "run_id": null,
+                "surface_kind": "internal", "mount_path": null, "mount_methods": [], "auth_kind": "none",
+                "auth_config": null, "kind_state": {}, "kind_state_seq": 1, "holds": true, "serving": null
+            });
+            bring_up(&state, serde_json::from_value(row).unwrap(), weft_core::signal::listener_protocol::StartMode::Restore)
+                .await
+                .expect("registration succeeds");
+            let calls = || called.load(std::sync::atomic::Ordering::SeqCst) - before;
+            if opens {
+                wait_until(|| calls() > 0, &format!("the {kind} to be opened")).await;
+            } else {
+                let says = || state.registry.get(&token).map(|sig| sig.serving.lock().status.clone()).unwrap_or_default();
+                wait_until(|| says().contains("Ask whoever runs this site"), &format!("the instance's {kind} to say why")).await;
+                assert_eq!(calls(), 0, "{kind}");
+            }
+            state.registry.remove(&token, weft_listener::registry::Registrations::All);
+        }
+    }
 }
 
 /// A broker whose answer about the connection is that only a reconnect

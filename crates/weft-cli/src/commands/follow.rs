@@ -216,7 +216,7 @@ fn format_event(value: &Value) -> String {
     match kind {
         "run_started" => format!(
             "→ started run={} entry={}",
-            short(value.get("runId")),
+            short_run(value.get("runId")),
             value.get("entryNode").and_then(|v| v.as_str()).unwrap_or("?")
         ),
         "node_suspended" => {
@@ -226,17 +226,17 @@ fn format_event(value: &Value) -> String {
                 None => format!("… paused at {node} (with its run)"),
             }
         }
-        "run_completed" => format!("✓ completed run={}", short(value.get("runId"))),
+        "run_completed" => format!("✓ completed run={}", short_run(value.get("runId"))),
         "run_failed" => format!(
             "✗ failed run={}: {}",
-            short(value.get("runId")),
+            short_run(value.get("runId")),
             value.get("error").and_then(|v| v.as_str()).unwrap_or("?")
         ),
         // The reason says who stopped it: a person, or a sibling run's
         // `ctx.stop_tagged` naming the run and the tag.
         "run_cancelled" => format!(
             "■ cancelled run={}: {}",
-            short(value.get("runId")),
+            short_run(value.get("runId")),
             value.get("reason").and_then(|v| v.as_str()).unwrap_or("?")
         ),
         "cost_reported" => {
@@ -252,6 +252,11 @@ fn format_event(value: &Value) -> String {
         // node's output is a summary rather than a raw JSON row.
         _ => format!("  {}", crate::commands::runs::event_line(value, false)),
     }
+}
+
+/// A run's short form (`weft_core::run_id`), from an event's `runId`.
+fn short_run(v: Option<&serde_json::Value>) -> String {
+    v.and_then(|v| v.as_str()).map_or_else(|| "?".into(), |id| weft_core::run_id::short_of(id).to_string())
 }
 
 fn short(v: Option<&serde_json::Value>) -> String {

@@ -42,23 +42,30 @@ pub async fn fetch_tree_raw(client: &DispatcherClient, project_id: &str) -> Resu
     Ok((tree, value))
 }
 
-/// The first characters of a version id or a run, for a line.
+/// The first characters of a version id, for a line. A run's short form
+/// is `weft_core::run_id::short`.
 pub fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
 
-/// The run `ref` names: a whole run, or the start of one among the
-/// tree's runs.
+/// The run `ref` names among the tree's runs: a whole id, the short form
+/// weft prints, or any start of one (`weft_core::run_id::RunRef`).
 pub fn resolve_run<'a>(tree: &'a VersionTree, reference: &str) -> Result<&'a VersionRun> {
-    let matches: Vec<&VersionRun> = tree.runs.iter().filter(|r| r.run_id.to_string().starts_with(reference)).collect();
+    let range = weft_core::run_id::RunRef::parse(reference)?;
+    let mut matches: Vec<&VersionRun> = tree.runs.iter().filter(|r| range.names(r.run_id)).collect();
     match matches.as_slice() {
         [one] => Ok(one),
         [] => bail!("no run starts with {reference} in this project's tree; `weft tree` lists them"),
-        many => bail!(
-            "{reference} names {} runs ({}); give more characters",
-            many.len(),
-            some_ids(many.iter().map(|r| r.run_id.to_string()))
-        ),
+        _ => {
+            // Whole ids, newest first: a shortened one could not be used.
+            matches.sort_by_key(|r| std::cmp::Reverse((r.started_at, r.run_id)));
+            let list = matches.iter().take(AMBIGUOUS_SHOWN).map(|r| format!("  {}  started {}", r.run_id, super::utc_time(r.started_at))).collect::<Vec<_>>();
+            let more = match matches.len() - list.len() {
+                0 => String::new(),
+                more => format!("\n  and {more} older"),
+            };
+            bail!("{reference} names {} runs; give more of the id, or a whole one:\n{}{more}", matches.len(), list.join("\n"))
+        }
     }
 }
 
@@ -68,8 +75,8 @@ pub fn resolve_run<'a>(tree: &'a VersionTree, reference: &str) -> Result<&'a Ver
 const AMBIGUOUS_SHOWN: usize = 5;
 
 /// The first few ids, shortened, with an ellipsis when there are more.
-/// One definition, because all three resolvers below report the same
-/// way and a list that is short in one of them is short in all.
+/// One definition, because both version resolvers below report the same
+/// way and a list that is short in one of them is short in both.
 fn some_ids<S: AsRef<str>>(ids: impl Iterator<Item = S>) -> String {
     let mut shown: Vec<S> = Vec::new();
     let mut total = 0usize;

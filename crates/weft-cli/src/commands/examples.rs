@@ -1,7 +1,7 @@
 //! `weft examples`: every spec in `examples/`, which are runnable specs
 //! and which are frozen, with their latest run.
 
-use super::versions::{fetch_tree, list_specs, short};
+use super::versions::{fetch_tree, list_specs};
 use super::Ctx;
 
 pub async fn run(ctx: Ctx) -> anyhow::Result<()> {
@@ -20,7 +20,7 @@ pub async fn run(ctx: Ctx) -> anyhow::Result<()> {
     for spec in &specs {
         let last = tree.runs.iter().rev().find(|r| r.example.as_deref() == Some(spec.name.as_str()));
         let kind = if spec.is_frozen() { "frozen" } else { "spec" };
-        let latest = last.map(|r| format!("{} (run {})", r.listing.as_ref().map_or("unknown", |l| l.status.as_str()), short(&r.run_id.to_string())));
+        let latest = last.map(|r| format!("{} (run {})", r.listing.as_ref().map_or("unknown", |l| l.status.as_str()), weft_core::run_id::short(r.run_id)));
         rows.push(serde_json::json!({
             "name": spec.name,
             "frozen": spec.is_frozen(),

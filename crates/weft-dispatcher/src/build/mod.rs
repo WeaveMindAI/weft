@@ -425,7 +425,7 @@ impl VersionBuilder {
     /// is built again, never run with its gaps unknown (registration reads
     /// that record, `ledger::left_out`). The one exception is the standard
     /// worker, which the install made ready as it was set up (`weft
-    /// build-images` on a cloud, `weft daemon start` on a machine), each of
+    /// build-images` on a cloud, `./setup.sh` on a machine), each of
     /// which refuses one that left a package out: found with no build on
     /// the ledger, it is recorded as built (`ledger::note_shared`), so the
     /// first stock project after an update runs on it instead of building

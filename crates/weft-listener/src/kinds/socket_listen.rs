@@ -16,7 +16,10 @@ use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
-use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, SignalSurface};
+use weft_core::access::spec::written_host_of;
+use weft_core::outside::services::{for_owner, Outside};
+use weft_core::outside::HostEntry;
+use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::socket_listen::interpolate_frame;
 use weft_core::signal::{Signal, SocketFrame, SocketListen};
 
@@ -54,15 +57,15 @@ impl KindHandler for SocketListenHandler {
     ) -> Result<Option<JoinHandle<()>>> {
         let cfg: SocketListen = serde_json::from_value(spec.config.clone())
             .map_err(|e| anyhow::anyhow!("malformed socket_listen spec: {e}"))?;
-        let access = spec.access.clone();
+        let spec = spec.clone();
         let fire = ctx.fire.clone();
         let prepare_ctx = ctx.clone();
         let prepare = Box::new(move || {
             let cfg = cfg.clone();
-            let access = access.clone();
+            let spec = spec.clone();
             let ctx = prepare_ctx.clone();
             async move {
-                let plan = prepare_cycle(&cfg, &access, &ctx).await;
+                let plan = prepare_cycle(&cfg, &spec, &ctx).await;
                 if let Err(PrepareError::Fatal(e)) = &plan {
                     ctx.fire.give_up(&format!("{e:#}")).await;
                 }
@@ -117,29 +120,37 @@ impl KindHandler for SocketListenHandler {
 /// text frames so a handshake can carry a fresh credential.
 async fn prepare_cycle(
     cfg: &SocketListen,
-    access: &Option<AccessRef>,
+    spec: &SignalSpec,
     ctx: &SpawnCtx,
 ) -> Result<CyclePlan, PrepareError> {
-    let (values, fresh): (BTreeMap<String, String>, bool) = match access {
-        None => (BTreeMap::new(), false),
+    let (values, fresh, outside): (BTreeMap<String, String>, bool, Outside) = match &spec.access {
+        None => (BTreeMap::new(), false, for_owner().clone()),
         Some(access) => {
             let resolved = crate::listener_access::resolve(access, ctx)
                 .await
                 .map_err(PrepareError::of_resolve)?;
+            // An address the mint answers with is judged as whoever
+            // connected it, unless it stays on the host that minted it.
+            let named = match &cfg.minted.connect {
+                Some(call) => written_host_of(&call.url, &call.auth),
+                None => HostEntry::of_address(&cfg.url),
+            };
+            let outside = crate::listener_access::outside_of(&resolved.source, &spec.written_hosts, named);
             let mut v = resolved.source.values;
             v.extend(resolved.source.recipe_values);
-            (v, resolved.fresh)
+            (v, resolved.fresh, outside)
         }
     };
 
-    let url = match (&cfg.minted.connect, access) {
+    let url = match (&cfg.minted.connect, &spec.access) {
         (None, _) => cfg.url.clone(),
-        (Some(_), Some(_)) => socket_engine::mint_signed_in(&cfg.minted, &values, fresh, ctx).await?,
-        (Some(_), None) => socket_engine::mint_socket_url(&cfg.minted, &values).await?,
+        (Some(_), Some(_)) => socket_engine::mint_signed_in(&outside, &cfg.minted, &values, fresh, ctx).await?,
+        (Some(_), None) => socket_engine::mint_socket_url(&outside, &cfg.minted, &values).await?,
     };
 
     Ok(CyclePlan {
         url,
+        outside,
         handshake: prepare_frame(cfg.handshake.as_ref(), &values)?,
         heartbeat: prepare_frame(cfg.heartbeat.as_ref(), &values)?,
         heartbeat_secs: cfg.heartbeat_secs,

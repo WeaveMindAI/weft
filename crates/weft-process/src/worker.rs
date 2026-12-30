@@ -61,6 +61,20 @@ pub const INVALID_TOKENS_ENV: &str = "WEFT_INVALID_TOKENS_PER_MINUTE";
 pub const PORT_ENV: &str = "PORT";
 /// The address a worker listens on, when it is not every address.
 pub const LISTEN_ENV: &str = "WEFT_LISTEN";
+/// The project's own address (`<ip>:<port>`), which a local project's
+/// front listens on besides its own port, for the project's callers.
+pub const FRONT_LISTEN_ENV: &str = "WEFT_FRONT_LISTEN";
+/// The address (`<ip>:<port>`) weft asks a local worker on
+/// (`weft_engine::ask_port`), apart from the port its calls go to, and the
+/// key what they say there is signed with ([`crate::ask`]).
+pub const ASK_LISTEN_ENV: &str = "WEFT_ASK_LISTEN";
+pub const ASK_KEY_ENV: &str = "WEFT_ASK_KEY";
+/// The name a local worker's lease is under, which weft made before it
+/// started the worker. One started without it makes its own ([`name`]).
+pub const NAME_ENV: &str = "WEFT_WORKER_NAME";
+/// Set on a local worker, which starts nothing until weft wrote it down
+/// ([`name`]).
+pub const WAIT_FOR_WORD_ENV: &str = "WEFT_WAIT_FOR_WORD";
 /// The folder a worker keeps its scratch files in.
 pub const SCRATCH_DIR_ENV: &str = "WEFT_SCRATCH_DIR";
 /// The longest a run may hold its starting request, in seconds.
@@ -118,9 +132,48 @@ pub fn invalid_tokens_env(bound: Option<u32>) -> String {
     bound.map_or_else(|| "none".to_string(), |n| n.to_string())
 }
 
+/// How long a worker's nodes hold every one of its threads before it is
+/// stuck: weft says so, and the callers it took and never served are let go
+/// of once it gave the project's port up. In real time whatever the
+/// install's clock factor: how long a computation takes does not scale.
+pub const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The word a local worker waits for, on its standard input.
+pub const WORD: &[u8] = b"go\n";
+
+/// This worker's name, the first thing its program asks for: the one weft
+/// gave it ([`NAME_ENV`]), else one made here.
+///
+/// On a local install ([`WAIT_FOR_WORD_ENV`]) it first waits for weft's
+/// word that it wrote this process down. A weft that died before that
+/// closes the pipe the word comes on, and the process ends here: nobody
+/// would know of it, so nothing would ever stop it.
+pub fn name() -> String {
+    if std::env::var_os(WAIT_FOR_WORD_ENV).is_some() && !word_came(std::io::stdin().lock()) {
+        eprintln!("weft worker: the weft that started this worker went away before it wrote it down, so it ends here");
+        std::process::exit(1);
+    }
+    std::env::var(NAME_ENV).unwrap_or_else(|_| crate::identity::mint_replica_id("worker"))
+}
+
+/// Whether the [`WORD`] came before the pipe closed.
+fn word_came(mut from: impl std::io::Read) -> bool {
+    let mut word = [0; WORD.len()];
+    from.read_exact(&mut word).is_ok() && word == WORD
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker goes on only once weft said so: a pipe closed before, by a
+    /// weft that died, ends it.
+    #[test]
+    fn a_worker_goes_on_only_once_weft_wrote_it_down() {
+        assert!(word_came(WORD));
+        assert!(!word_came(&b""[..]));
+        assert!(!word_came(&WORD[..1]));
+    }
 
     #[test]
     fn a_workers_environment_names_every_variable_once_in_order() {

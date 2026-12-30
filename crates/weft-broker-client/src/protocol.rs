@@ -3906,6 +3906,7 @@ mod supervisor_protocol_tests {
                 .collect(),
             provider_account: Some("T1".into()),
             expires_at_unix: None,
+            connected_by: Some("alice".parse().unwrap()),
         };
         let v = serde_json::to_value(&src).unwrap();
         assert_eq!(v["values"], json!({ "token": "xoxb-1" }));
@@ -3916,10 +3917,12 @@ mod supervisor_protocol_tests {
         assert_eq!(v["recipe_values"], json!({ "appToken": "xapp-1" }));
         assert_eq!(v["provider_account"], "T1");
         assert_eq!(v["events"]["messages"]["account"]["value"], "team");
+        assert_eq!(v["connected_by"], "alice");
         let back: ResolvedEventSource = serde_json::from_value(v).unwrap();
         assert_eq!(back.values["token"], "xoxb-1");
         assert!(back.events.contains_key("messages"));
         assert_eq!(back.provider_account.as_deref(), Some("T1"));
+        assert_eq!(back.connected_by, src.connected_by);
     }
 
     #[test]

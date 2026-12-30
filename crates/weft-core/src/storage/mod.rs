@@ -1291,6 +1291,22 @@ pub struct TenantScopeRequest {
     pub tenant: String,
 }
 
+/// `POST /storage/removals/retry` (`weft files retry-removals`) and the
+/// broker's `POST /v1/storage/admin/retry-removals`: what one try of the
+/// removals the bucket had refused did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalsRetried {
+    /// Removed now.
+    pub removed: u64,
+    /// Not removed by this try: refused again (still stored, still
+    /// counted against the quota), or in another call's hands.
+    pub left: u64,
+    /// The first refusal, as `<key>: <why>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 /// `POST /v1/storage/admin/tenant-usage` response: one tenant's footprint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantUsage {
@@ -2488,6 +2504,12 @@ mod tests {
         assert_eq!(v, json!({"url": "https://b/x", "filename": "a.pdf", "sizeBytes": 9, "version": 1, "public": false}));
         let back: PresignResult = serde_json::from_value(v).unwrap();
         assert_eq!((back.size_bytes, back.version, back.public), (9, 1, false));
+
+        let retried = RemovalsRetried { removed: 2, left: 1, refused: Some("t1/x: denied".into()) };
+        let v = serde_json::to_value(&retried).unwrap();
+        assert_eq!(v, json!({"removed": 2, "left": 1, "refused": "t1/x: denied"}));
+        assert_eq!(serde_json::from_value::<RemovalsRetried>(v).unwrap(), retried);
+        assert_eq!(serde_json::to_value(RemovalsRetried { removed: 0, left: 0, refused: None }).unwrap(), json!({"removed": 0, "left": 0}));
 
         let u = TenantUsage { stored_bytes: 42, file_count: 3 };
         let v = serde_json::to_value(&u).unwrap();

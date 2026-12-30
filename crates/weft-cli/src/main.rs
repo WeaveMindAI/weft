@@ -342,8 +342,12 @@ enum Cmd {
         /// stand-ins resolve against the program): nothing is built or
         /// run. Exits 0 when it could, 1 with the refusal when not; with
         /// `--json`, prints `{"ok": true}` or `{"ok": false, "refusal":
-        /// "..."}` and exits 0 either way.
-        #[arg(long, conflicts_with_all = ["save", "detach", "seed"])]
+        /// "..."}` and exits 0 either way. With `--seed`, it checks the
+        /// seeded run: inputs the seed may feed are not held against it,
+        /// the seed's bounds must resolve, and a seed named by id must be
+        /// a run of this project that finished or is waiting. Which
+        /// results the seed still holds is decided when the run starts.
+        #[arg(long, conflicts_with_all = ["save", "detach"])]
         check: bool,
         /// Clear a saved setting before applying explicit flags: from,
         /// emit, target, before, group, feed, fire, instance, keeping
@@ -1057,7 +1061,7 @@ enum Cmd {
         /// images and worker programs no install on this machine uses,
         /// and what an older weft left that none uses (builder bases,
         /// node-test images, standard worker images, worker image compile
-        /// caches); each install records its own at `weft daemon start`,
+        /// caches); each install records its own at `./setup.sh`,
         /// and while one has not, that kind is kept whole.
         #[arg(long, default_value_t = false)]
         images: bool,
@@ -1618,16 +1622,33 @@ enum FilesAction {
     },
     /// Stored bytes + file count of the tenant's runtime storage.
     Usage,
+    /// Try again, once, to remove the stored files the bucket refused to
+    /// remove (the ones `weft status` lists under "could not remove
+    /// stored files from the bucket").
+    RetryRemovals,
 }
 
 #[derive(Debug, Subcommand)]
 enum DaemonAction {
-    /// Bring the local install up: its database, its object store, the
-    /// images it runs, and weft's runtime under the machine's service
-    /// manager. Idempotent, so it is both the first boot and the
-    /// refresh; `restart` is an alias for the same reconcile.
-    #[command(visible_alias = "restart")]
-    Start {
+    /// Start weft's runtime when it is not running, exactly as the last
+    /// `./setup.sh` left it. Safe to run at any time: it changes nothing
+    /// (no build, no setting, no key, no version), reads no `.env`, and
+    /// leaves a runtime that already answers alone, its workers with it.
+    /// It also clears a service that gave up after failing to start too
+    /// many times. To install a new weft or apply a setting (a port, the
+    /// public address, `--rebuild`), run `./setup.sh`.
+    Start,
+    /// Stop weft's runtime and start it again as the last `./setup.sh`
+    /// left it, changing nothing else. Workers finish what they run and
+    /// are replaced.
+    Restart,
+    /// What `./setup.sh` runs as its last step: bring the install to what
+    /// this weft and the shell's settings say (its database, its object
+    /// store, the images it runs, its key, its ports, its public address)
+    /// and restart the runtime on it. Not a command to type: `./setup.sh`
+    /// is the one way to do this.
+    #[command(hide = true)]
+    Reconcile {
         /// Rebuild the runtime image and recompile the standard worker
         /// program even when present. For when either is corrupt or
         /// hand-modified.
@@ -1651,7 +1672,7 @@ enum DaemonAction {
     /// its database, its bucket, its binaries. A named install lives beside the default one with ports
     /// and files of its own: a branch checkout's (run this from that
     /// checkout), or one `WEFT_INSTALL=<name>` names, like a test cell
-    /// (`WEFT_INSTALL=<name> weft daemon start` brings one up; add
+    /// (`WEFT_INSTALL=<name> ./setup.sh` sets one up; add
     /// `WEFT_TIME_SCALE` to run its own timers faster). Refused for the
     /// default install, which `./setup.sh --uninstall` removes.
     Remove,
@@ -2028,7 +2049,9 @@ fn public_url_choice(on: bool, off: bool) -> Option<bool> {
 impl From<DaemonAction> for commands::daemon::DaemonAction {
     fn from(value: DaemonAction) -> Self {
         match value {
-            DaemonAction::Start { rebuild, public_url, no_public_url } => commands::daemon::DaemonAction::Start {
+            DaemonAction::Start => commands::daemon::DaemonAction::Start,
+            DaemonAction::Restart => commands::daemon::DaemonAction::Restart,
+            DaemonAction::Reconcile { rebuild, public_url, no_public_url } => commands::daemon::DaemonAction::Reconcile {
                 rebuild,
                 public_url: public_url_choice(public_url, no_public_url),
             },
@@ -2165,7 +2188,7 @@ fn prelude() -> anyhow::Result<Result<weft_core::infra::Wanted, String>> {
         }
         Ok((wanted, bin)) => {
             let mine = weft_core::infra::Install::of_current_exe();
-            match startup::front_door(mine.as_ref(), &wanted, &bin, invoked_as_daemon_which()) {
+            match startup::front_door(mine.as_ref(), &wanted, &bin, invoked_as(|action| matches!(action, DaemonAction::Which))) {
                 startup::Door::Here => {}
                 startup::Door::Exec(path) => return Err(startup::exec(&path)),
                 startup::Door::Refuse(why) => anyhow::bail!("{why}"),
@@ -2184,8 +2207,12 @@ fn prelude() -> anyhow::Result<Result<weft_core::infra::Wanted, String>> {
     // Local overrides (the sealing key, ports, paths) come from the
     // nearest `.env.local` and `.env` up from the invoking directory
     // (`startup::env_files`). Real env vars win over the files; no file is
-    // normal; a malformed file fails loud.
-    startup::load_env_files(&startup::env_files(&cwd))?;
+    // normal; a malformed file fails loud. `weft daemon start` and
+    // `restart` read none: they start what the last setup wrote, whatever
+    // folder they are typed in.
+    if !invoked_as(|action| matches!(action, DaemonAction::Start | DaemonAction::Restart)) {
+        startup::load_env_files(&startup::env_files(&cwd))?;
+    }
 
     // Logs go to stderr so stdout stays a clean channel for
     // machine-readable output (notably `--json`). The extension
@@ -2198,18 +2225,16 @@ fn prelude() -> anyhow::Result<Result<weft_core::infra::Wanted, String>> {
     Ok(wanted)
 }
 
-/// Whether this process was asked `weft daemon which`, which the front
-/// door lets any binary answer. Asked of clap itself, on the same
+/// Whether this process was asked a `weft daemon` verb `is` says yes to
+/// (`which`, which the front door lets any binary answer; `start` and
+/// `restart`, which read no `.env`). Asked of clap itself, on the same
 /// arguments the real parse reads after it, so every spelling it accepts
 /// (the `d` alias, a global flag before the verb) is recognised the same
 /// way; a hand-rolled look at `argv` would drift from the grammar. Any
 /// parse failure is "no": the command is then whatever the real parse
 /// makes of it, after the front door.
-fn invoked_as_daemon_which() -> bool {
-    matches!(
-        Cli::try_parse_from(std::env::args_os()),
-        Ok(Cli { command: Cmd::Daemon { action: DaemonAction::Which }, .. })
-    )
+fn invoked_as(is: impl Fn(&DaemonAction) -> bool) -> bool {
+    matches!(Cli::try_parse_from(std::env::args_os()), Ok(Cli { command: Cmd::Daemon { action }, .. }) if is(&action))
 }
 
 /// Run the command and answer the exit code it ends with: 0 for every
@@ -2386,6 +2411,7 @@ async fn run(cli: Cli, wanted: Result<weft_core::infra::Wanted, String>) -> anyh
             }
             FilesAction::Rm { target, yes } => commands::files::rm(ctx, target, yes).await,
             FilesAction::Usage => commands::files::usage(ctx).await,
+            FilesAction::RetryRemovals => commands::files::retry_removals(ctx).await,
         },
         Cmd::Clean {
             run_id, keep_days, all, images, build_plane, build_cache, keep_workers, project, instance, status, node, tag, cancel_running, yes,
@@ -2406,6 +2432,45 @@ async fn run(cli: Cli, wanted: Result<weft_core::infra::Wanted, String>) -> anyh
 #[cfg(test)]
 mod command_contract_tests {
     use super::*;
+
+    /// `weft run --check` takes the flags that shape the run it checks,
+    /// `--seed` and its bounds included; what writes or follows a run
+    /// stays refused beside it.
+    #[test]
+    fn a_run_check_takes_a_seed() {
+        use clap::Parser;
+        for ok in [vec!["weft", "run", "--check", "--seed"], vec!["weft", "run", "--check", "--seed=0195a3b2", "--seed-until", "a", "--target", "b"]] {
+            let parsed = Cli::try_parse_from(&ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+            assert!(matches!(parsed.command, Cmd::Run { check: true, seed: Some(_), .. }), "{ok:?}");
+        }
+        for refused in [vec!["weft", "run", "--check", "--save", "x"], vec!["weft", "run", "--check", "--detach"]] {
+            assert!(Cli::try_parse_from(&refused).is_err(), "{refused:?}");
+        }
+    }
+
+    /// `weft daemon start` and `restart` take nothing that changes an
+    /// install: what does is the setup's own verb.
+    #[test]
+    fn a_daemon_start_takes_no_flag_that_changes_the_install() {
+        use clap::Parser;
+        let action = |args: &[&str]| match Cli::try_parse_from(args) {
+            Ok(Cli { command: Cmd::Daemon { action }, .. }) => Ok(action),
+            Ok(_) => panic!("{args:?} is no daemon command"),
+            Err(e) => Err(e.to_string()),
+        };
+        assert!(matches!(action(&["weft", "daemon", "start"]), Ok(DaemonAction::Start)));
+        assert!(matches!(action(&["weft", "d", "restart"]), Ok(DaemonAction::Restart)));
+        for flag in ["--rebuild", "--public-url", "--no-public-url"] {
+            assert!(action(&["weft", "daemon", "start", flag]).is_err(), "start {flag}");
+            assert!(action(&["weft", "daemon", "restart", flag]).is_err(), "restart {flag}");
+        }
+        assert!(matches!(
+            action(&["weft", "daemon", "reconcile", "--rebuild", "--public-url"]),
+            Ok(DaemonAction::Reconcile { rebuild: true, public_url: true, no_public_url: false })
+        ));
+        let help = <Cli as clap::CommandFactory>::command().find_subcommand("daemon").unwrap().clone().render_long_help().to_string();
+        assert!(help.contains("restart") && !help.contains("reconcile"), "the setup's verb is not offered: {help}");
+    }
 
     /// Every command's flags hold together (no two named alike), so a verb
     /// that takes `--all` beside its own flags parses.

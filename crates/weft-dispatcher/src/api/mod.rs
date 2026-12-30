@@ -277,6 +277,7 @@ fn core_routes(state: DispatcherState) -> Router<DispatcherState> {
         // the activation version, per-run bookkeeping, and prune.
         .route("/projects/{id}/versions", post(versions::checkpoint))
         .route("/projects/{id}/versions/runs", post(versions::run))
+        .route("/projects/{id}/seed/{reference}", get(versions::seed))
         .route("/projects/{id}/versions/runs/{run_id}", axum::routing::put(versions::update_run))
         .route("/projects/{id}/versions/tree", get(versions::tree))
         .route("/projects/{id}/versions/running", get(versions::running))
@@ -389,6 +390,7 @@ fn core_routes(state: DispatcherState) -> Router<DispatcherState> {
         .route("/storage/files/meta/{*key}", get(storage::file_meta))
         .route("/storage/files/download", post(storage::download))
         .route("/storage/usage", get(storage::usage))
+        .route("/storage/removals/retry", post(storage::retry_removals))
         // Asset publication (the pre-build sync): the same multipart contract
         // the worker uses, proxied to the broker's admin upload surface; part
         // URLs are caller-facing so bytes go straight to the bucket.

@@ -329,12 +329,11 @@ pub trait RunStore: Send + Sync {
         run_ids: &[RunId],
     ) -> anyhow::Result<std::collections::HashMap<RunId, RunSummary>>;
 
-    /// Every run of `tenant`'s that starts with `prefix`
-    /// (the first characters of a uuid, as a person types them). At most
-    /// two come back: the caller only needs to know whether the prefix
-    /// names one run, none, or several. Node-test runs never
-    /// match, the way they never list.
-    async fn run_ids_with_prefix(&self, tenant: &str, prefix: &str) -> anyhow::Result<Vec<RunId>>;
+    /// The runs of `tenant`'s that `reference` may mean: how many there
+    /// are (counted up to [`RUNS_NAMED_COUNTED`], [`RunsNamed::total`]),
+    /// and the `shown` newest with when each started (unix seconds).
+    /// Node-test runs never match, the way they never list.
+    async fn runs_named(&self, tenant: &str, reference: &weft_core::run_id::RunRef, shown: usize) -> anyhow::Result<RunsNamed>;
 
     /// Every run of `project_id` going right now (queued for a worker, or
     /// being driven), each with its phase (a run, or the setup an `infra
@@ -712,6 +711,7 @@ impl SignalRegistration {
                 .map(|instance| weft_core::instance::InstanceScope { project_id: self.project_id, instance }),
             call,
             access: spec.access,
+            written_hosts: spec.written_hosts,
         }))
     }
 
@@ -1361,6 +1361,21 @@ mod bake_tests {
     }
 }
 
+/// How many runs [`RunStore::runs_named`] counts under one reference
+/// before it stops: a short reference covers weeks of runs, and nobody
+/// reads past "more than a thousand".
+pub const RUNS_NAMED_COUNTED: u64 = 1000;
+
+/// What [`RunStore::runs_named`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsNamed {
+    /// The runs the reference may mean, counted up to one past
+    /// [`RUNS_NAMED_COUNTED`]: that one more says there are more.
+    pub total: u64,
+    /// The newest of them, each with its start (unix seconds).
+    pub newest: Vec<(RunId, u64)>,
+}
+
 #[cfg(test)]
 mod log_entry_tests {
     use super::LogEntry;
@@ -1488,5 +1503,54 @@ mod log_entry_tests {
         let messages: Vec<&str> = read.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(messages, ["c 0", "a 0", "b 0", "a 1", "node failed: boom"]);
         assert_eq!(read[0].written_at_ms, LogEntry::end_of_second_ms(9));
+    }
+}
+
+#[cfg(test)]
+mod cancel_call_tests {
+    use super::SignalRegistration;
+
+    /// The last call of a cancelled wait goes to the listener with the
+    /// connection it signs in through and the hosts the author wrote, as
+    /// the wait's row kept them.
+    #[test]
+    fn a_waits_last_call_carries_what_its_row_kept() {
+        let mut spec = weft_core::primitive::SignalSpec::of_kind("poll_endpoint", serde_json::json!({}));
+        spec.access = Some(weft_core::primitive::AccessRef { id: "a1".into(), service: "jobs".into(), required_values: Vec::new() });
+        spec.on_cancel = Some(weft_core::signal::CancelCall::delete("http://10.0.0.5:8080/jobs/1".to_string()));
+        spec.written_hosts = vec![weft_core::outside::HostEntry::parse("10.0.0.5:8080").unwrap()];
+        let wait = SignalRegistration {
+            instance: Some("user-42".parse().unwrap()),
+            activation_trigger: None,
+            source_version: None,
+            setup_run_id: None,
+            program: None,
+            token: "wait".into(),
+            tenant_id: "tenant-a".into(),
+            project_id: uuid::Uuid::nil(),
+            run_id: None,
+            node_id: "jobs".into(),
+            is_resume: true,
+            spec_json: serde_json::to_string(&spec).unwrap(),
+            access_id: Some("a1".into()),
+            consumer_kind: None,
+            tags: Vec::new(),
+            port_snapshot: None,
+            consumer_payload: None,
+            surface_kind: "task_callback".into(),
+            mount_path: None,
+            mount_methods: Vec::new(),
+            auth_kind: "none".into(),
+            auth_config: None,
+            kind_state: serde_json::json!({}),
+            kind_state_seq: 0,
+            holds: false,
+            wakes_for_room: false,
+            generation: 0,
+        };
+        let call = wait.cancel_call().unwrap().expect("the wait carries a last call");
+        assert_eq!(call.written_hosts, spec.written_hosts);
+        assert_eq!(call.access, spec.access);
+        assert_eq!(call.for_instance.map(|scope| scope.instance), wait.instance);
     }
 }

@@ -129,7 +129,7 @@ pub async fn run(ctx: Ctx, target: Option<String>, limit: Option<u32>) -> anyhow
         let node = entry.node.as_ref().map(|n| format!(" {n}{}:", frames_suffix(&entry.frames))).unwrap_or_default();
         let inherited = entry
             .inherited_from
-            .map(|run_id| format!(" [inherited from {}]", super::versions::short(&run_id.to_string())))
+            .map(|run_id| format!(" [inherited from {}]", weft_core::run_id::short(run_id)))
             .unwrap_or_default();
         println!("[{}] {level:>5}{node}{inherited} {msg}", utc_time(entry.at_unix));
     }

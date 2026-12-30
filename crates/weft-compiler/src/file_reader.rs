@@ -104,6 +104,14 @@ pub trait FileReader {
     /// not text, succeeds, and only a read of it fails.
     fn place(&self, root: &Path, base: &Path, relative: &Path) -> Result<PlacedFile, String> {
         let root = self.identity(root)?;
+        let spelled = self.spelled(&root, base, relative)?;
+        self.place_spelled(&root, &spelled, relative)
+    }
+
+    /// The path `relative` spells from `base`, `root` being the project
+    /// root's identity: [`Self::place`]'s check of the spelling, before
+    /// the file is touched.
+    fn spelled(&self, root: &Path, base: &Path, relative: &Path) -> Result<PathBuf, String> {
         let spelled = match catalog_path(relative) {
             Some(path) => root.join(path.map_err(|why| format!("path {relative:?} {why}"))?),
             None => {
@@ -115,10 +123,41 @@ pub trait FileReader {
                 normalize_lexical(&base.join(relative)).ok_or_else(|| escapes_root(relative))?
             }
         };
-        path_from_root(&root, &spelled).ok_or_else(|| escapes_root(relative))?;
-        self.place_in(&root, &spelled)
+        path_from_root(root, &spelled).ok_or_else(|| escapes_root(relative))?;
+        Ok(spelled)
+    }
+
+    /// Where `spelled` ([`Self::spelled`]) lands: [`Self::place`]'s check
+    /// of the file itself.
+    fn place_spelled(&self, root: &Path, spelled: &Path, relative: &Path) -> Result<PlacedFile, String> {
+        self.place_in(root, spelled)
             .map_err(|why| format!("path {relative:?} {why}"))?
             .ok_or_else(|| escapes_root(relative))
+    }
+
+    /// Refuse a file a program names through a link inside the project:
+    /// this disk follows the link, and no version holds it, so the build,
+    /// which reads a version's files, would not find the file. Refused
+    /// the way the version refuses the link.
+    fn refuse_links(&self, root: &Path, spelled: &Path, relative: &Path) -> Result<(), String> {
+        let from_root = path_from_root(root, spelled).ok_or_else(|| escapes_root(relative))?;
+        let mut at = PathBuf::new();
+        for part in from_root.components() {
+            at.push(part);
+            if self.is_link(&root.join(&at)) {
+                return Err(format!(
+                    "path {relative:?} goes through a symlink: {}",
+                    weft_core::project::coverage::symlink_refusal(&slashed(&at))
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `path` itself is a symlink. A backing with no links says
+    /// no.
+    fn is_link(&self, _path: &Path) -> bool {
+        false
     }
 
     /// The file at `path` placed in the project whose root's identity
@@ -130,9 +169,14 @@ pub trait FileReader {
         Ok(path_from_root(root, &identity).map(|from_root| PlacedFile { identity, from_root }))
     }
 
-    /// Place the file `relative` names ([`Self::place`]), then read it.
+    /// Place the file `relative` names ([`Self::place`]), then read it:
+    /// what every file a program names goes through, so one named through
+    /// a link is refused here ([`Self::refuse_links`]).
     fn resolve_and_read(&self, root: &Path, base: &Path, relative: &Path) -> Result<ResolvedFile, String> {
-        let file = self.place(root, base, relative)?;
+        let root = self.identity(root)?;
+        let spelled = self.spelled(&root, base, relative)?;
+        let file = self.place_spelled(&root, &spelled, relative)?;
+        self.refuse_links(&root, &spelled, relative)?;
         let content = self.read(&file.identity).map_err(|why| format!("path {relative:?} {why}"))?;
         Ok(ResolvedFile { file, content })
     }
@@ -185,7 +229,8 @@ pub const CATALOG_ESCAPE: &str =
     "escapes the project's nodes/ folder: a `__catalog/` path is read from nodes/ and has to stay inside it";
 
 /// The on-disk backing. A file is placed where its canonical path says
-/// (symlinks followed) and read from there.
+/// and read from there; a program that names it through a link inside the
+/// project is refused ([`FileReader::resolve_and_read`]).
 ///
 /// The project tree is TRUSTED: this runs at build time on the user's own
 /// project, and referenced files are part of that project. The containment
@@ -209,6 +254,10 @@ impl FileReader for DiskFileReader {
     fn identity(&self, path: &Path) -> Result<PathBuf, String> {
         path.canonicalize()
             .map_err(|e| format!("project root {path:?} is unreadable: {e}"))
+    }
+
+    fn is_link(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
     }
 }
 
@@ -316,6 +365,10 @@ impl FileReader for TreeFileReader<'_> {
 
     fn identity(&self, path: &Path) -> Result<PathBuf, String> {
         self.tree.canonicalize(path).map_err(|e| format!("project root {path:?} is unreadable: {e}"))
+    }
+
+    fn is_link(&self, path: &Path) -> bool {
+        self.tree.is_link(path)
     }
 }
 

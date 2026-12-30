@@ -110,7 +110,7 @@ impl Platform {
         use weft_platform_local::processes::Processes as _;
         let running = self.workers_of(project_id).await?;
         for entry in &running {
-            weft_platform_local::MachineProcesses.signal(entry.pid, signal)?;
+            weft_platform_local::MachineProcesses.signal(entry.pid.expect("a process that runs has a pid"), signal)?;
         }
         Ok(running.into_iter().map(|e| e.name).collect())
     }

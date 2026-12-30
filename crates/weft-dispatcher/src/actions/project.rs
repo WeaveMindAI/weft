@@ -349,6 +349,7 @@ pub(crate) async fn status(
             })
             .collect(),
         address: project_address(state, id).await,
+        stuck_workers: state.runner.stuck_workers(id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("stuck workers: {e:#}")))?,
         orphaned_infra,
         infra_rollup,
         infra_busy: snapshot.infra_busy,

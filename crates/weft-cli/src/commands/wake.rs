@@ -15,6 +15,6 @@ pub async fn run(ctx: Ctx, run_id: String, node: String, iteration: Option<Strin
     if ctx.json_out(&serde_json::json!({ "runId": run_id, "node": node, "iteration": iteration }))? {
         return Ok(());
     }
-    println!("woke {node} in {}", super::versions::short(&run_id));
+    println!("woke {node} in {}", weft_core::run_id::short_of(&run_id));
     Ok(())
 }

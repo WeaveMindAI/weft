@@ -1983,9 +1983,10 @@ fi
 
 # ---- daemon refresh / start ------------------------------------------
 #
-# One verb whether weft is running or not: `weft daemon start` brings the
-# local install up (or refreshes it) and restarts weft's runtime on the
-# binary this run just installed.
+# One verb whether weft is running or not: `weft daemon reconcile` (this
+# script is its one caller; `weft daemon start` only starts what it wrote)
+# brings the local install up (or refreshes it) and restarts weft's runtime
+# on the binary this run just installed.
 
 if [[ $refresh_daemon -eq 1 ]]; then
   section "Daemon"
@@ -2029,7 +2030,7 @@ if [[ $refresh_daemon -eq 1 ]]; then
       sealing_key_new=1
     fi
     spin "starting weft (pulls or builds its images the first time)" \
-      with_build_slot "${install_env_cmd[@]}" daemon start ${rebuild_flag} ${public_url_flag} \
+      with_build_slot "${install_env_cmd[@]}" daemon reconcile ${rebuild_flag} ${public_url_flag} \
       || { rc=$?; sealing_key_note; exit "${rc}"; }
     record_checkout_install
 
@@ -2059,7 +2060,7 @@ if [[ $refresh_daemon -eq 1 ]]; then
     # a project the user has not resynced yet KEEPS its old-engine
     # worker (it is still its running pointer) and the reclaim catches
     # it on a later install once the resync moves the pointer.
-    # No health re-probe before it: `weft daemon start` returning 0
+    # No health re-probe before it: `weft daemon reconcile` returning 0
     # already implies the runtime answered (the CLI waits for it as
     # the start's last step), and a failed start exits this
     # script under set -e. The clean itself fails loudly if the daemon

@@ -2844,7 +2844,7 @@ pub async fn assert_shape_check_restamps(pool: &Pool, groups: &[&SchemaGroup]) {
 /// have been working against, which is the database of the install this
 /// command acts on from where it runs (`WEFT_INSTALL` when set, else the
 /// install of the weft checkout it runs in, `weft_core::infra::Install::wanted`).
-/// Its address is the `WEFT_DATABASE_URL` line `weft daemon start` writes
+/// Its address is the `WEFT_DATABASE_URL` line `./setup.sh` writes
 /// into the install's `secrets.env`, the address its runtime reaches it
 /// at. Returns a description of the install for messages, and the address.
 fn live_database_url() -> anyhow::Result<(String, String)> {

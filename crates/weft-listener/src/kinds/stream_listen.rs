@@ -23,7 +23,9 @@ use base64::Engine as _;
 use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::task::JoinHandle;
-use weft_core::primitive::{AccessRef, SignalAuth, SignalRouting, SignalSpec, SignalSurface};
+use weft_core::access::spec::Template;
+use weft_core::outside::services::{for_owner, Outside};
+use weft_core::primitive::{SignalAuth, SignalRouting, SignalSpec, SignalSurface};
 use weft_core::signal::stream_listen::{PLACE_AFTER, PLACE_FROM};
 use weft_core::signal::{Signal, SocketFrame, StreamListen};
 
@@ -91,7 +93,7 @@ impl KindHandler for StreamListenHandler {
             .place
             .is_some()
             .then(|| Box::new(Keeper { fire: ctx.fire.clone(), seq: stored.seq, kept: None }) as Box<dyn stream_engine::Place>);
-        let access = spec.access.clone();
+        let spec = spec.clone();
         let fire = ctx.fire.clone();
         let prepare_ctx = ctx.clone();
         // Whether the credentials of the plan last prepared can differ
@@ -117,11 +119,11 @@ impl KindHandler for StreamListenHandler {
         });
         let prepare = Box::new(move || {
             let cfg = cfg.clone();
-            let access = access.clone();
+            let spec = spec.clone();
             let ctx = prepare_ctx.clone();
             let prepared = prepared.clone();
             async move {
-                let plan = prepare_cycle(&cfg, &access, &ctx, &prepared).await;
+                let plan = prepare_cycle(&cfg, &spec, &ctx, &prepared).await;
                 if let Err(PrepareError::Fatal(e)) = &plan {
                     ctx.fire.give_up(&format!("{e:#}")).await;
                 }
@@ -171,21 +173,26 @@ impl KindHandler for StreamListenHandler {
 /// already vouched for them; a spec reaching here broken would spin).
 async fn prepare_cycle(
     cfg: &StreamListen,
-    access: &Option<AccessRef>,
+    spec: &SignalSpec,
     ctx: &SpawnCtx,
     kept_ones: &std::sync::atomic::AtomicBool,
 ) -> Result<StreamPlan, PrepareError> {
     kept_ones.store(false, std::sync::atomic::Ordering::SeqCst);
-    let values: BTreeMap<String, String> = match access {
-        None => BTreeMap::new(),
+    let (values, outside): (BTreeMap<String, String>, Outside) = match &spec.access {
+        None => (BTreeMap::new(), for_owner().clone()),
         Some(access) => {
             let resolved = crate::listener_access::resolve(access, ctx)
                 .await
                 .map_err(PrepareError::of_resolve)?;
             kept_ones.store(!resolved.fresh, std::sync::atomic::Ordering::SeqCst);
+            let outside = crate::listener_access::outside_of(
+                &resolved.source,
+                &spec.written_hosts,
+                Template::new(cfg.address.as_str()).written_host(),
+            );
             let mut v = resolved.source.values;
             v.extend(resolved.source.recipe_values);
-            v
+            (v, outside)
         }
     };
 
@@ -250,6 +257,7 @@ async fn prepare_cycle(
 
     Ok(StreamPlan {
         address,
+        outside,
         tls: cfg.tls,
         framing: cfg.framing.clone(),
         script,

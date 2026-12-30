@@ -233,12 +233,11 @@ fi
 
 # ---------- Live prerequisites ----------
 if [ "$LIVE" = 1 ]; then
-  # Live tests run on the install's workers; bring it up if it does not
-  # answer.
-  # A start may compile the runtime's image, so it takes the build slot.
+  # Live tests run on the install's workers; if it does not answer, it is
+  # started as the last ./setup.sh left it. A start compiles nothing.
   if ! weft daemon status 2>/dev/null | grep -q '^weft: running'; then
     echo "weft is not running; running weft daemon start first"
-    with_build_slot weft daemon start || exit 1
+    weft daemon start || exit 1
   fi
   # The dispatcher only runs node tests for a registered project; a
   # first `weft run` registers it (and proves the build pipeline).

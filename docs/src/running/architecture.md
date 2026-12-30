@@ -142,10 +142,44 @@ the run starts.
 If a route's trigger is down, however it was taken down, or still being set
 up, the worker answers `503` with a `Retry-After` at once, so a client that retries
 gets through once the trigger is on. When a new version of the program takes
-over, on your machine its worker takes the project's port only once the old
-worker has nothing left running: the old one is then told to stop, killed 10
-seconds later if it has not, and the new one starts. A caller arriving in
-that moment is refused, as with any server restarting.
+over, on your machine weft starts the new version's worker first. Once that
+worker is up, the old one gives the project's port up and the new one takes
+it straight away, so a caller is refused only for the instant between the
+two. The old worker keeps the runs it has and the calls it was already
+answering, and stops once it has nothing left to do.
+
+If the new version's worker cannot start, or cannot take the port, the port
+stays with (or goes back to) the old worker, the project keeps answering on
+the version before, and `weft status` says why. The port changes hands even
+while your nodes keep every thread of the old worker busy. A caller that had
+connected to the old worker by then is still answered there once a thread is
+free. After a minute with none free, its connection is closed, and it has to
+call again.
+
+If the old worker gives weft no answer at all, weft goes on asking it. As soon
+as it answers, or is killed because it hangs, the new worker takes the port.
+
+On your machine, weft tells a worker that hangs from one that is only busy by
+asking it. Each worker answers weft on a port of its own, from a thread your nodes
+never run on, so it answers even while a node has every other thread
+busy, and it goes on answering after it was told to stop, until its last run
+has ended. weft asks every 30 seconds. When a worker gives no answer, weft asks
+it again every 5 seconds, and kills it after six questions in a row with no
+answer, so a worker that hangs is gone after about a minute at most. Its
+durable runs carry on in another worker and its fast runs end. If the project's own worker was the one that hung, another
+takes its place at the same address. If a worker does answer, weft never kills
+it for being slow, however long its runs last.
+
+If your nodes hold every thread of a worker for a minute or more, by computing
+without a pause or in a loop that never ends, the worker is stuck: it still
+answers weft, and none of its runs move. weft cannot tell a long computation
+from an endless loop, so it leaves the worker alone, and `weft status` shows it
+with its process id and for how long. If it is computing, it goes on by itself
+once that is done. If it never ends, fix the node and run `weft resync`: the
+new version takes the project's calls at once. If you want the stuck worker
+gone, `weft stop <run>` each of its runs you do not want carried on, then
+`kill -9 <pid>` with the id `weft status` gave you. Its other durable runs carry
+on in another worker, and its fast ones end.
 
 If a route still belongs to another version of the program than the one at
 the project's address (a new version is taking over), the call gets the same
@@ -348,10 +382,16 @@ daemon logs`), `every compile lane of this machine is busy; a build waits
 for one`, and a live test on your terminal, `every compile lane of this
 machine is busy with other builds; waiting for one (WEFT_COMPILE_LANES sets
 how many)`. If you want more builds at once and have the disk, set
-`WEFT_COMPILE_LANES` in every shell you run `./setup.sh` or `weft daemon
-start` from, since each start hands the install whatever that shell has,
-and in the shells you run `weft test-node` from, since the CLI compiles test
-servers itself.
+`WEFT_COMPILE_LANES` in every shell you run `./setup.sh` from, since each
+setup hands the install whatever that shell has, and in the shells you run
+`weft test-node` from, since the CLI compiles test servers itself.
+
+A build uses every core, at a lower priority than everything else on the
+machine (and, on Linux and macOS, behind everything else for the disk), so
+the runtime, your running programs and your editor stay responsive while it
+compiles. If you want builds to compete at normal priority, on a machine
+that does nothing but build say, set `WEFT_BUILD_PRIORITY=normal` the same
+way as `WEFT_COMPILE_LANES`.
 
 If you want to spend less disk, `WEFT_COMPILE_LANES=1` keeps one lane and
 the seed. Builds then take turns: when several agents ask for builds at
@@ -406,7 +446,7 @@ it from this same `weft.toml`.
 A worker gets none of the runtime's environment except `PATH` and `HOME`,
 so a variable you exported in your shell (an API key, say) never reaches
 your nodes. That `PATH` is the one your shell had when you last ran
-`./setup.sh` (or `weft daemon start`). If you install a program into a
+`./setup.sh`. If you install a program into a
 folder that was not on it then, run `./setup.sh` again for the workers to
 find it.
 
@@ -986,12 +1026,18 @@ and reach another copy.
 
 If you restart the daemon on your own machine, the new daemon sends the same
 `SIGTERM` to every worker the old one left running and forgets each once it
-has exited, so their runs go the same way. When the new daemon sets up a
-project's own address again, it kills that project's old workers 10 seconds
-after sending them `SIGTERM`, so the new worker can open its port.
-If you would rather not wait for an old worker to exit, `kill -9 <pid>`
-stops it now, and the runs still on it end as if it had died; the daemon's
-log (`~/.local/share/weft/runtime.log`) names each such worker with its pid.
+has exited, so their runs go the same way, with one difference: there is no
+time limit here, so a run that cannot pause is finished where it is. Only a
+worker that [hangs](#where-a-call-goes) is killed.
+When the new daemon sets up a project's own address again, the old worker
+hands the project's port to the new one first, the same way a new version
+takes over. A worker started by weft 0.2.296 or older cannot hand its port
+over: it is told to stop and killed 10 seconds later, which ends a run on it
+that cannot pause. If you update [with `weft maintenance on`
+first](cli.md#updating-weft), no run is left on it by then. If you would rather not wait for an old worker to exit,
+`kill -9 <pid>` stops it now, and the runs still on it end as if it had
+died; the daemon's log (`~/.local/share/weft/runtime.log`) names each such
+worker with its pid.
 
 If a worker cannot get a batch of records written, the runs in that batch end
 failed, except a durable run whose batch got no answer at all, which is handed

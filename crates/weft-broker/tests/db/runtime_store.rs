@@ -1957,7 +1957,9 @@ async fn one_failing_row_does_not_block_the_others(pool: Pool) {
         .unwrap();
     let parsed = weft_core::storage::key::parse_key(&stuck.key).unwrap();
     clock.advance(Duration::from_secs(11));
-    bucket.fail_next_deletes(&format!("runtime/{}", stuck.key), 3);
+    // The pass's three tries, and the one more it makes of every marked
+    // row once another file went.
+    bucket.fail_next_deletes(&format!("runtime/{}", stuck.key), 4);
     let step = s.expire().await.unwrap();
     assert_eq!(
         step,
@@ -2736,6 +2738,8 @@ type CopyPause = (CopyHold, tokio::sync::oneshot::Sender<()>, tokio::sync::onesh
 struct HeldCopyBucket {
     inner: Arc<FakeObjectStore>,
     hold: parking_lot::Mutex<Vec<CopyPause>>,
+    /// The next deletes, each paused the same way, in order.
+    hold_deletes: parking_lot::Mutex<std::collections::VecDeque<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
 }
 
 impl HeldCopyBucket {
@@ -2745,6 +2749,15 @@ impl HeldCopyBucket {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         self.hold.lock().push((at, entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    /// Pause one more of the next deletes: answers (it reached the pause,
+    /// let it go).
+    fn hold_next_delete(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.hold_deletes.lock().push_back((entered_tx, release_rx));
         (entered_rx, release_tx)
     }
 
@@ -2785,6 +2798,11 @@ impl ObjectStore for HeldCopyBucket {
         self.inner.size(key).await
     }
     async fn delete(&self, key: &str) -> anyhow::Result<()> {
+        let pause = self.hold_deletes.lock().pop_front();
+        if let Some((entered, release)) = pause {
+            entered.send(()).unwrap();
+            release.await.unwrap();
+        }
         self.inner.delete(key).await
     }
     async fn list(&self, prefix: &str) -> anyhow::Result<Vec<weft_platform_traits::ObjectEntry>> {
@@ -2835,7 +2853,7 @@ impl ObjectStore for HeldCopyBucket {
 /// [`store`] over a bucket whose copies a test can pause.
 async fn store_with_held_copies(pool: &Pool) -> (Arc<RuntimeStore>, Arc<HeldCopyBucket>, Arc<FakeObjectStore>, Arc<FakeClock>) {
     let (_, inner, clock) = store(pool).await;
-    let bucket = Arc::new(HeldCopyBucket { inner: inner.clone(), hold: Default::default() });
+    let bucket = Arc::new(HeldCopyBucket { inner: inner.clone(), hold: Default::default(), hold_deletes: Default::default() });
     (Arc::new(RuntimeStore::new(pool.clone(), bucket.clone(), clock.clone())), bucket, inner, clock)
 }
 
@@ -3202,6 +3220,115 @@ async fn a_marked_reap_that_keeps_failing_books_no_look(pool: Pool) {
     }
     assert_eq!(status_of(&pool, &f.key).await.as_deref(), Some("reaping"));
     assert_eq!(s.tenant_usage("t1").await.unwrap(), (1, 3), "still charged while it waits");
+}
+
+/// An expiry pass that removed a file tries the marked reaps once: the
+/// bucket just took a removal. A pass that removed nothing tries none, so
+/// a marked row alone never costs a pass anything.
+#[weft_db_macros::test]
+async fn an_expiry_pass_that_removed_a_file_retries_the_marked_reaps(pool: Pool) {
+    let (s, bucket, clock) = store(&pool).await;
+    let w = worker("t1", "p1", Some("c1"));
+    let marked = put_via(&s, &bucket, &w, &StorageScope::Project, "b", "marked", None, &big(), body(b"xyz")).await.unwrap();
+    bucket.fail_next_deletes(&object_key(&marked.key), 1);
+    assert!(s.delete(&weft_core::storage::key::parse_key(&marked.key).unwrap()).await.is_err(), "the bucket refused");
+    // Nothing expired: the marked row is left alone, though the bucket
+    // would take its removal now.
+    s.expire().await.unwrap();
+    assert_eq!(status_of(&pool, &marked.key).await.as_deref(), Some("reaping"), "a pass with nothing to remove tries no marked row");
+    // A file expires and goes: the marked row goes in the same pass, and
+    // its failure leaves `weft status`.
+    let expiring = put_via(&s, &bucket, &w, &StorageScope::Run, "b", "expiring", Some(KeepTtl::Secs { secs: 10 }), &big(), body(b"z")).await.unwrap();
+    clock.advance(Duration::from_secs(11));
+    s.expire().await.unwrap();
+    assert_eq!((status_of(&pool, &expiring.key).await, status_of(&pool, &marked.key).await), (None, None));
+    assert!(!bucket.keys().contains(&object_key(&marked.key)));
+    let shown: Option<String> = pool.scalar_opt("SELECT error FROM unanswered_call WHERE callee = 'reaps:'", &[]).await.unwrap();
+    assert_eq!(shown, None, "nothing is left to show");
+}
+
+/// `weft files retry-removals`: every marked reap of the tenant is tried
+/// once, past one the bucket still refuses, and the answer counts what
+/// went and what is left, naming the first refusal. Another tenant's are
+/// not touched.
+#[weft_db_macros::test]
+async fn retrying_removals_tries_every_marked_reap_of_the_tenant_once(pool: Pool) {
+    let (s, bucket, _clock) = store(&pool).await;
+    let w = worker("t1", "p1", Some("c1"));
+    let other = worker("t2", "p2", Some("c2"));
+    let a = put_via(&s, &bucket, &w, &StorageScope::Project, "b", "a", None, &big(), body(b"xyz")).await.unwrap();
+    let b = put_via(&s, &bucket, &w, &StorageScope::Project, "b", "b", None, &big(), body(b"xyz")).await.unwrap();
+    let theirs = put_via(&s, &bucket, &other, &StorageScope::Project, "b", "c", None, &big(), body(b"xyz")).await.unwrap();
+    let (first, second) = if a.key < b.key { (a, b) } else { (b, a) };
+    // The first refuses its delete and the retry; the others only their delete.
+    bucket.fail_next_deletes(&object_key(&first.key), 2);
+    bucket.fail_next_deletes(&object_key(&second.key), 1);
+    bucket.fail_next_deletes(&object_key(&theirs.key), 1);
+    for f in [&first, &second, &theirs] {
+        assert!(s.delete(&weft_core::storage::key::parse_key(&f.key).unwrap()).await.is_err(), "the bucket refused");
+    }
+    let retried = s.retry_marked_removals("t1").await.unwrap();
+    assert_eq!((retried.removed, retried.left), (1, 1));
+    let refused = retried.refused.expect("the refusal is named");
+    assert!(refused.starts_with(&first.key) && refused.contains("injected delete failure"), "{refused}");
+    assert_eq!(status_of(&pool, &second.key).await, None, "tried past the refusal");
+    assert_eq!(status_of(&pool, &first.key).await.as_deref(), Some("reaping"), "left marked");
+    assert_eq!(status_of(&pool, &theirs.key).await.as_deref(), Some("reaping"), "another tenant's is not this call's");
+    // The bucket takes removals again: the next try leaves nothing.
+    let again = s.retry_marked_removals("t1").await.unwrap();
+    assert_eq!((again.removed, again.left, again.refused), (1, 0, None));
+    assert_eq!(s.retry_marked_removals("t1").await.unwrap(), weft_broker::runtime_store::MarkedRetry::default());
+}
+
+/// Whoever tries a marked reap holds a claim it may die holding, so the
+/// try itself rings the expiry loop for the claim's lapse: a begin short
+/// of space as much as `weft files retry-removals`.
+#[weft_db_macros::test]
+async fn a_try_of_a_marked_reap_rings_the_expiry_loop(pool: Pool) {
+    let (s, bucket, clock) = store(&pool).await;
+    let w = worker("t1", "p1", Some("c1"));
+    let tight = budget(Entitlement::from_disk_bytes(5));
+    let f = put_via(&s, &bucket, &w, &StorageScope::Project, "b", "f", None, &tight, body(b"xyz")).await.unwrap();
+    // The delete fails, and so does the begin's retry of it.
+    bucket.fail_next_deletes(&object_key(&f.key), 2);
+    assert!(s.delete(&weft_core::storage::key::parse_key(&f.key).unwrap()).await.is_err(), "the bucket refused");
+    // What the delete rang for is behind by now.
+    clock.advance(Duration::from_secs(CLAIM_LEASE_SECS as u64 + 1));
+    let mut heard = Session::connect(pool.config()).await.unwrap();
+    heard.listen([weft_broker::runtime_store::FILE_EXPIRY_CHANNEL]).await.unwrap();
+    let refused = begin_via(&s, &w, &StorageScope::Project, "b", "g", None, &tight, Some(3)).await;
+    assert!(matches!(refused, Err(RuntimeStoreError::QuotaExceeded(_))), "{refused:?}");
+    tokio::time::timeout(Duration::from_secs(10), heard.notified()).await.expect("rung").unwrap();
+}
+
+/// Each marked reap is claimed when its own turn comes. In a try a slow
+/// bucket stretches past a claim's lease, a later row's claim is new:
+/// one stamped with the try's start would be born lapsed, and the expiry
+/// loop would reap the row while this call does.
+#[weft_db_macros::test]
+async fn a_marked_reap_is_claimed_at_its_own_turn(pool: Pool) {
+    let (s, held, bucket, clock) = store_with_held_copies(&pool).await;
+    let w = worker("t1", "p1", Some("c1"));
+    for name in ["a", "b"] {
+        let f = put_via(&s, &bucket, &w, &StorageScope::Project, "b", name, None, &big(), body(b"xyz")).await.unwrap();
+        bucket.fail_next_deletes(&object_key(&f.key), 1);
+        assert!(s.delete(&weft_core::storage::key::parse_key(&f.key).unwrap()).await.is_err(), "the bucket refused");
+    }
+    let (first_entered, first_release) = held.hold_next_delete();
+    let (second_entered, second_release) = held.hold_next_delete();
+    let retry = tokio::spawn({
+        let s = s.clone();
+        async move { s.retry_marked_removals("t1").await }
+    });
+    first_entered.await.unwrap();
+    // The bucket takes longer than a claim's lease over the first.
+    clock.advance(Duration::from_secs(CLAIM_LEASE_SECS as u64 + 60));
+    first_release.send(()).unwrap();
+    second_entered.await.unwrap();
+    let claimed: i64 = pool.scalar("SELECT progressed_at_unix FROM runtime_file WHERE status = 'reaping'", &[]).await.unwrap();
+    assert_eq!(claimed, clock.now_unix(), "claimed when its turn came");
+    second_release.send(()).unwrap();
+    assert_eq!(retry.await.unwrap().unwrap().removed, 2);
 }
 
 /// A begin refused for space first retries its tenant's marked reaps,

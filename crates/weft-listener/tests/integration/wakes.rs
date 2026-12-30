@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use weft_core::outside::services::{set_rules, Rules};
 use weft_core::signal::{to_spec, Timer, TimerSpec};
 use weft_listener::kinds::{prepare_signal, wake, SignalIdentity, WakeBody};
 use weft_listener::{ListenerConfig, ListenerState};
@@ -47,13 +48,15 @@ type Landing = Arc<Mutex<Option<Value>>>;
 /// How many of the next `get_held` reads answer 500 (the broker
 /// hiccuping), how many `get_held` reads were made, and how many of the
 /// next `write_kind_state` writes answer 500, and the status every
-/// connection resolve answers with (no connection is ever found by it).
+/// connection resolve answers with while `connection` is not set to what
+/// it finds.
 #[derive(Default)]
 struct GetHeld {
     failing: std::sync::atomic::AtomicUsize,
     reads: std::sync::atomic::AtomicUsize,
     failing_writes: std::sync::atomic::AtomicUsize,
     resolve_status: std::sync::atomic::AtomicU16,
+    connection: Mutex<Option<Value>>,
 }
 
 /// The events put in their trigger's queue (`/v1/door/park_fire`), and,
@@ -112,14 +115,18 @@ async fn spawn_broker(rows: Rows, landing: Landing, get_held: Arc<GetHeld>, queu
     let let_go_book = book.clone();
     let resolving = get_held.clone();
     let app = axum::Router::new()
-        // A connection resolve, refused with the status the test set.
+        // A connection resolve: what the test set, or refused with the
+        // status it set.
         .route(
             "/v1/access/listener-resolve",
             post(move |axum::Json(_): axum::Json<Value>| {
                 let resolving = resolving.clone();
                 async move {
+                    if let Some(found) = resolving.connection.lock().unwrap().clone() {
+                        return Ok(axum::Json(found));
+                    }
                     let status = axum::http::StatusCode::from_u16(resolving.resolve_status.load(Ordering::SeqCst)).unwrap();
-                    (status, "the connection cannot be resolved")
+                    Err((status, "the connection cannot be resolved"))
                 }
             }),
         )
@@ -1244,7 +1251,7 @@ async fn spawn_cancel_target(status: u16) -> (String, Arc<Mutex<Vec<(String, Str
 }
 
 fn cancel_request(call: weft_core::signal::CancelCall) -> weft_core::signal::listener_protocol::CancelCallRequest {
-    weft_core::signal::listener_protocol::CancelCallRequest { token: "wait".into(), tenant_id: "tenant-a".into(), for_instance: None, call, access: None }
+    weft_core::signal::listener_protocol::CancelCallRequest { token: "wait".into(), tenant_id: "tenant-a".into(), for_instance: None, call, access: None, written_hosts: Vec::new() }
 }
 
 /// The last call goes once, with its verb and body, to the address it
@@ -1445,6 +1452,41 @@ async fn a_poll_whose_connection_is_gone_gives_up_once_and_one_unreachable_polls
     assert!(why.contains("cannot be resolved"), "{why}");
     assert_eq!(rig.rows.lock().unwrap()["poll"]["held_failed"], json!(why), "the row says why");
     assert_eq!(rig.alarm.wakes_for("signal:poll").len(), 2, "nothing polls after it");
+}
+
+/// On a cloud install, a poll calls for whoever connected the connection
+/// it signs in through: a private address nobody listed answers the
+/// owner's, and an instance's only when the program's author wrote it and
+/// the connection does not set another.
+#[tokio::test]
+async fn a_poll_reaches_what_whoever_connected_it_may_reach() {
+    set_rules(Rules::Cloud { private_hosts: Vec::new() });
+    let theirs = json!("user-42");
+    for (connected_by, wrote_it, rebased, polls) in
+        [(theirs.clone(), false, false, 0), (theirs.clone(), true, false, 1), (theirs, true, true, 0), (Value::Null, false, false, 1)]
+    {
+        let rig = rig(false).await;
+        let (url, hits) = spawn_status(vec![(200, json!({ "status": "RUNNING" }))]).await;
+        *rig.get_held.connection.lock().unwrap() =
+            Some(json!({
+                "values": { "base": url }, "events": {}, "recipe_values": {}, "connected_by": connected_by,
+                "auth": if rebased { json!([{ "kind": "base_url", "value": "{base}" }]) } else { json!([]) }
+            }));
+        // Braces in a poll's query are its own text.
+        let url = format!(r#"{url}?filter={{"state":"open"}}"#);
+        let host = weft_core::outside::HostEntry::of_address(&url).unwrap();
+        let mut spec = to_spec(weft_core::signal::PollEndpoint { url, interval_secs: 60, ..Default::default() });
+        spec.access = Some(weft_core::primitive::AccessRef { id: uuid::Uuid::nil().to_string(), service: "feeds".into(), required_values: vec![] });
+        if wrote_it {
+            spec.written_hosts = vec![host];
+        }
+        let case = format!("connected by {connected_by}, written {wrote_it}, rebased {rebased}");
+        register(&rig, "poll", &spec, now_ms()).await.unwrap();
+        assert_eq!(wake(&rig.state, last_wake(&rig, "poll")).await.unwrap(), None);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), polls, "{case}");
+        assert_eq!(shown(&rig.state, "poll").await.contains("Ask whoever runs this site"), polls == 0, "{case}");
+        assert_eq!(rig.alarm.wakes_for("signal:poll").len(), 2, "it polls again either way");
+    }
 }
 
 // ---------- Held connections: one bring-up path ----------
@@ -1783,6 +1825,7 @@ fn recording_spec(test: &str, n: u32) -> weft_core::primitive::SignalSpec {
         settings: Default::default(),
         on_cancel: None,
         branch_of: None,
+        written_hosts: Vec::new(),
     }
 }
 
