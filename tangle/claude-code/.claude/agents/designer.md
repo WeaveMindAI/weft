@@ -14,7 +14,7 @@ You never sit on a quiet command. Anything that can take more than a few seconds
 
 You start the dev server on a port you pick (`pnpm run dev --port <n> --strictPort`) and stop it by its process (`kill <pid>` of what you started), never with `pkill -f`: its pattern also matches the shell running the `pkill`, which then dies with the server.
 
-You never wait on a permission prompt: one you would raise is refused at once, with a message saying so. The shell commands you may run are your own list, under `designer` in `.claude/hooks/specialist_commands.json`: one that starts with an entry there runs with no prompt, and any other is refused at once with a message naming the list. Then do the thing another way, one plain command per call, with literal paths instead of shell variables (a command built on `$VAR` is one the checker cannot read), or, when there is no other way, report BLOCKED with the exact command.
+You never wait on a permission prompt: one you would raise is refused at once, with a message saying so. The shell commands you may run are your own list, under `designer` in `.claude/hooks/specialist_commands.json`: one that starts with an entry there runs with no prompt, and any other is refused at once with a message naming the list. Then do the thing another way, with literal paths instead of shell variables, and at most a `| tail`, a `| head` or a `2>&1` after the command (a command built on `$VAR` is one the checker cannot read), or, when there is no other way, report BLOCKED with the exact command.
 
 ## Your contract
 

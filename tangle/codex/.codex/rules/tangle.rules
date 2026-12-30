@@ -28,6 +28,8 @@
 # is not on that list (`weft infra cancel`,
 # `weft workers`) is not here either: it asks, a specialist reports it
 # BLOCKED, and Tangle runs it where the approval reaches the user.
+#
+# SYNC: the commands allowed here <-> tangle/codex/.codex/hooks/specialist_commands.py (leaves_sandbox)
 
 # `weft test-node --tier live` calls the real service and spends the user's
 # money. A rule only sees how a command starts, so this catches the flag
@@ -56,7 +58,7 @@ prefix_rule(
         "weft describe-nodes --node Text --compact",
         "weft events 0b1c --node lookup --full",
     ],
-    not_match = ["weft daemon start"],
+    not_match = ["weft daemon stop"],
 )
 
 # The loop: building, running, versions, examples, stopping.
@@ -228,18 +230,18 @@ prefix_rule(
     not_match = ["kill -9 -1"],
 )
 
-# The daemon: reading it is fine, its lifecycle is not Tangle's.
+# The daemon: reading it and starting it are fine, taking it down is not Tangle's.
 prefix_rule(
-    pattern = ["weft", "daemon", ["status", "logs"]],
+    pattern = ["weft", "daemon", ["status", "logs", "start"]],
     decision = "allow",
-    justification = "reading the daemon's state and logs",
-    match = ["weft daemon status", "weft daemon logs --tail 200"],
+    justification = "reading the daemon's state and logs, and starting it as the last install left it",
+    match = ["weft daemon status", "weft daemon logs --tail 200", "weft daemon start"],
 )
 prefix_rule(
-    pattern = ["weft", "daemon", ["start", "stop", "restart"]],
+    pattern = ["weft", "daemon", ["stop", "restart"]],
     decision = "forbidden",
-    justification = "weft daemon start, stop and restart re-run the weft install; say the symptom to the user instead",
-    match = ["weft daemon start", "weft daemon restart", "weft daemon stop"],
+    justification = "weft daemon stop and restart cut off every project on this machine; say the symptom to the user instead",
+    match = ["weft daemon restart", "weft daemon stop"],
 )
 
 # `cd` has no rule. With one, `cd /tmp/x && python3 .codex/scripts/stop_server.py`

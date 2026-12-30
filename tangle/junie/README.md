@@ -42,7 +42,7 @@ the CLI parses it and nothing reads it afterwards, so this copy sets none. And
 the `PermissionRequest` hook is ignored in a project's own config and cannot
 tell a subagent's request from the main session's. So the template ships
 `.junie/tangle-allowlist.json`, the rules the specialists need (every `weft`
-verb Tangle runs, never `weft daemon start`, `stop` or `restart`, plus `pnpm`, `node --env-file=.env build`,
+verb Tangle runs, never `weft daemon stop` or `restart`, plus `pnpm`, `node --env-file=.env build`,
 `kill` and `cd`), and Tangle offers once to add them to the user's allowlist.
 Either way, each specialist file says it never waits on a prompt: it does the
 thing another way or reports BLOCKED with the command.

@@ -7,21 +7,25 @@
 // calls `refusal` before every shell command a specialist runs.
 //
 // The shapes refused for every specialist, whatever its list says:
-//   - a command written over several lines, and any shell syntax the line is
-//     not read for (`shellSyntaxRefusal` below): outside quotes, a `$` in any
-//     use (`$NAME`, `$(...)`, `${...}`, `$'...'`, `$1`), a backtick, `<(...)`
-//     and `>(...)`, an input redirection other than a plain `<`, a `{`, `}`,
-//     `(`, `)`, `[` or `#`, and a word starting with `=` (zsh reads those too);
-//     inside double quotes, a `$` or a backtick;
-//   - an output redirection (`>`, `>>`, `2>&1`): a command's output is read
-//     whole, never sent somewhere else;
-//   - an input redirection from outside the project (`< /etc/x`, `< ../x`);
+//   - any shell syntax the line is not read for (`shellSyntaxRefusal` below):
+//     outside quotes, a `$` in any use (`$NAME`, `$(...)`, `${...}`, `$'...'`,
+//     `$1`), a backtick, `<(...)` and `>(...)`, an input redirection other than
+//     a plain `<`, a `{`, `}`, `(`, `)`, `[` or `#`, a `\` at the end of a
+//     line, and a word starting with `=` (zsh reads those too); inside double
+//     quotes, a `$` or a backtick; inside any quotes, a new line;
+//   - an output redirection, except `2>&1` (it writes nowhere) and `> <file>`
+//     or `>> <file>` under a folder of the project's `.scratch/`;
+//   - an input redirection from outside the project (`< /etc/x`, `< ../x`) or
+//     from a file that holds secrets (`SECRET_FILES`);
+//   - a `weft` command piped into something and followed by `&&` or `||`: a
+//     pipe's result is its last command's, so what follows would run on a weft
+//     command that failed;
 //   - `--on` or `--dispatcher` on a weft command, unless the agent's entry has
 //     `"names_targets": true` (only the deployer acts on a cloud install);
-//   - a `cd` out of the project, or one not written as `cd ./<folder> && ...`
-//     (the `./` makes the shell skip CDPATH; the parts after it are checked
-//     from that folder), or one whose folder holds a `..` or goes through a
-//     link.
+//   - a `cd` out of the project, or one not written `cd ./<folder> && ...` or
+//     `cd <full path inside the project> && ...` (both make the shell skip
+//     CDPATH; the parts after it are checked from that folder), or one whose
+//     folder holds a `..` or goes through a link inside the project.
 //
 // An entry may be an object instead of a string:
 //   {"prefix": "weft test-node", "refuse": [["--tier", "live"], ["--yes"]]}
@@ -43,21 +47,25 @@
 // lands outside the transaction (ending another session, reading a server
 // file, `dblink`, an advisory lock, `set_config`) is refused by its name in
 // the statement (`PSQL_OUTSIDE_EFFECTS`), which cannot see one called from
-// inside another function or a view. A leading `timeout <duration>` is
+// inside another function or a view. `ls`, `cat`, `head`, `tail` and `wc` read
+// paths inside the project, never a file that holds secrets, and `tail` never
+// follows one (`-f` does not end). After a pipe they, `sort` and `uniq` read
+// the pipe and name no file (`READERS`). `mkdir -p` makes folders under
+// `.scratch/`. A leading `timeout <duration>` is
 // stripped first.
 //
-// The line is split with a tokenizer that follows Python's
-// `shlex.shlex(posix=True, punctuation_chars=True)` with `whitespace_split`,
-// the one tangle/claude-code's hook uses, so both read a line the same way
-// (operators inside quotes do not split it).
+// The call is cut at its operators and new lines first (`splitOperators`;
+// those inside quotes are text), then each piece is read into words by a
+// tokenizer that follows Python's `shlex.shlex(posix=True,
+// punctuation_chars=True)` with `whitespace_split`.
 //
 // `approved` holds the call ids of the shell commands this decision let
 // through, so `.kilo/plugin/refuse-specialist-prompts.ts` can answer the
 // permission prompt Kilo raises for one of them with "once" and refuse every
 // other prompt a specialist raises.
 
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { dirname, join, matchesGlob, resolve, sep } from "node:path"
+import { lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs"
+import { basename, dirname, join, relative, sep } from "node:path"
 
 export type Item = string | { prefix: string; refuse?: string[][]; args?: "pids"; check?: string; writes_under?: string }
 type CheckedItem = Exclude<Item, string>
@@ -68,12 +76,29 @@ export const LISTS = join(dirname(import.meta.dirname), "specialist_commands.jso
 
 export const approved = new Set<string>()
 
-const SEPARATORS = new Set(["&&", "||", ";", "|", "&", "|&"])
+const PIPES = ["|", "|&"]
+const SEPARATORS = new Set(["&&", "||", ";", "&", "\n", ...PIPES])
+const OPERATOR_CHARACTERS = "|&;<>"
 const TARGET_FLAGS = ["--on", "--dispatcher"]
 const TIMEOUT_DURATION = /^\d+(\.\d+)?[smhd]?$/
-const DIGITS = /^\d+$/
+const PID = /^([2-9]|[1-9][0-9]{1,9})$/
 
-export const loadLists = (path: string = LISTS): Lists => JSON.parse(readFileSync(path, "utf8"))
+export const loadLists = (path: string = LISTS): Lists => checkedLists(JSON.parse(readFileSync(path, "utf8")))
+
+// The lists in `value`. Throws on any other shape: an empty prefix, say, would
+// match every command.
+function checkedLists(value: unknown): Lists {
+  const isObject = (thing: any): boolean => typeof thing === "object" && thing !== null && !Array.isArray(thing)
+  if (!isObject(value)) throw new Error("it is not an object of lists")
+  for (const [agent, entry] of Object.entries(value as Record<string, any>)) {
+    if (!isObject(entry) || !Array.isArray(entry.commands)) throw new Error(`\`${agent}\` holds no list of commands`)
+    for (const item of entry.commands) {
+      const prefix = isObject(item) ? item.prefix : item
+      if (typeof prefix !== "string" || !prefix.trim()) throw new Error(`\`${agent}\` holds a command with no prefix`)
+    }
+  }
+  return value as Lists
+}
 
 const WHITESPACE = " \t\r\n"
 const PUNCTUATION = "();<>|&"
@@ -193,48 +218,214 @@ export function tokenize(line: string): string[] {
 
 export const prefixOf = (item: Item) => (typeof item === "string" ? item : item.prefix)
 
+// One simple command of a call, as the shell runs it.
+type Part = {
+  words: string[]
+  // Each redirection with its file; `2>&1` has none.
+  redirects: { operator: string; path: string | null }[]
+  // What follows it: one of SEPARATORS, or null for the last.
+  separator: string | null
+  // Whether a pipe comes into it.
+  piped: boolean
+}
+
+// A part's words with no leading `timeout <duration>`.
+const commandOf = ({ words }: Part): string[] =>
+  words[0] === "timeout" && words.length > 2 && TIMEOUT_DURATION.test(words[1]) ? words.slice(2) : words
+
+// A check reads no more than this and stops itself, so a command never holds
+// up the session. `checkTime` is called wherever the work grows with the
+// command or with the project's files.
+const LONGEST_COMMAND = 20_000
+const MOST_PARTS = 50
+const CHECK_MS = 500
+class TooSlow extends Error {}
+let deadline = Infinity
+const checkTime = (): void => {
+  if (performance.now() > deadline) throw new TooSlow()
+}
+
 /** Why `command` is refused for this entry, or null when it is allowed. */
 export function refusal(command: string, entry: Entry, cwd: string, project: string): string | null {
-  if (command.includes("\n") || command.includes("\r")) {
-    return "a command on several lines is never run: one command per call"
+  if (command.length > LONGEST_COMMAND) {
+    return `the command is over ${LONGEST_COMMAND} characters: put a long text in a file and name the file, or make several calls`
   }
+  deadline = performance.now() + CHECK_MS
+  try {
+    return lineRefusal(command, entry, cwd, project)
+  } catch (error) {
+    if (!(error instanceof TooSlow)) throw error
+    return "checking the command took too long: make several calls, or name the files in place of a wildcard (a single plain command: send it again)"
+  } finally {
+    deadline = Infinity
+  }
+}
+
+function lineRefusal(command: string, entry: Entry, cwd: string, project: string): string | null {
   const syntax = shellSyntaxRefusal(command)
   if (syntax !== null) return syntax
-  let tokens: string[]
-  try {
-    tokens = tokenize(command)
-  } catch (error) {
-    return `the command could not be read (${(error as Error).message})`
-  }
-  // Each part with the separator that follows it (null for the last).
-  const parts: [string[], string | null][] = []
-  let current: string[] = []
-  for (const token of tokens) {
-    if (SEPARATORS.has(token)) {
-      parts.push([current, token])
-      current = []
-    } else {
-      current.push(token)
-    }
-  }
-  parts.push([current, null])
+  const parts = readParts(command)
+  if (typeof parts === "string") return parts
+  if (parts.length > MOST_PARTS) return `the call holds over ${MOST_PARTS} commands: make several calls`
+  const hidden = hiddenFailureRefusal(parts)
+  if (hidden !== null) return hidden
 
-  for (const [part, separator] of parts) {
-    if (part.length === 0) return "the command has an empty part"
-    const reason = partRefusal(part, entry, cwd, project)
-    if (reason !== null) return reason
-    // An accepted `cd` moves where the parts after it run, so they are read
-    // from there; only `&&` makes sure they run after it, in that folder.
-    if (part[0] === "cd") {
-      if (separator !== "&&" && separator !== null) return "a `cd` is followed only by `&&`: write `cd ./<folder> && <command>`"
-      cwd = realpath(resolve(cwd, part[1]))
+  // The folders a part may run in. After an accepted `cd` and its `&&`, that
+  // folder alone; once anything else joins the parts, the `cd` may have run or
+  // not, so every folder the call has been in.
+  let here = [cwd]
+  let visited = [cwd]
+  let before: string | null = null
+  for (const part of parts) {
+    for (const folder of here) {
+      checkTime()
+      const reason = partRefusal(part, entry, folder, project)
+      if (reason !== null) return reason
     }
+    if (part.words[0] === "cd") {
+      if (before === "||") {
+        return "a `cd` after `||` is skipped when the command before it works, and what follows runs in the old folder: start the line with the `cd`"
+      }
+      if (part.piped || (part.separator !== "&&" && part.separator !== null)) {
+        return "a `cd` is followed only by `&&` and never sits in a pipe: write `cd ./<folder> && <command>` on one line"
+      }
+      // Each folder once, or they double at every `cd`.
+      here = [...new Set(here.map((folder) => realpath(from(folder, part.words[1]))))]
+      visited = [...new Set([...visited, ...here])]
+    } else if (part.separator !== "&&" && !PIPES.includes(part.separator ?? "")) {
+      here = visited
+    }
+    before = part.separator
   }
   return null
 }
 
-// Why `command` holds shell syntax the tokenizer does not read the way bash
-// does, or null. The tokenizer knows words, quotes, the separators and the
+// The simple commands of a call that `shellSyntaxRefusal` let through, or why
+// it is refused.
+function readParts(command: string): Part[] | string {
+  const newPart = (piped: boolean): Part => ({ words: [], redirects: [], separator: null, piped })
+  const parts: Part[] = []
+  let part = newPart(false)
+  let waiting: string | null = null
+  for (const { text, operator } of splitOperators(command)) {
+    let words: string[]
+    try {
+      words = tokenize(text)
+    } catch (error) {
+      return `the command could not be read (${(error as Error).message})`
+    }
+    // The text after a redirection starts with its target.
+    if (waiting === "2>&1") {
+      if (!/^1([ \t]|$)/.test(text)) return `of the redirections to a stream only \`2>&1\` is run, written just so. ${OUTPUT_USAGE}`
+      words = words.slice(1)
+      part.redirects.push({ operator: waiting, path: null })
+    } else if (waiting !== null) {
+      if (waiting !== "<" && text.startsWith("!")) {
+        return `\`${waiting}!\` writes over a file in zsh, and to a file named \`!\` in bash: write \`${waiting} <file>\``
+      }
+      if (!words.length) return `\`${waiting}\` names no file`
+      part.redirects.push({ operator: waiting, path: words[0] })
+      words = words.slice(1)
+    }
+    waiting = null
+    part.words.push(...words)
+
+    if (["<", ">", ">>"].includes(operator)) {
+      const stream = /(?:^|[ \t])([0-9]+)$/.exec(text)
+      if (stream) {
+        return (
+          `\`${stream[1]}${operator}\` is never run: a command's errors already come back with its output, ` +
+          "and `<command> > .scratch/<name>/<file> 2>&1` keeps both"
+        )
+      }
+      // zsh reads `<1-9>` as a pattern.
+      if (operator !== "<" && /[^ \t]$/.test(text)) {
+        return `\`${operator}\` right after a word may belong to it: put a space before the \`${operator}\`. ${OUTPUT_USAGE}`
+      }
+      waiting = operator
+    } else if (operator === ">&") {
+      if (!/(^|[ \t])2$/.test(text) || words.at(-1) !== "2") {
+        return `of the redirections to a stream only \`2>&1\` is run, written just so. ${OUTPUT_USAGE}`
+      }
+      part.words.pop()
+      waiting = "2>&1"
+    } else if (operator === "" || SEPARATORS.has(operator)) {
+      const before = parts.at(-1)?.separator ?? null
+      if (part.words.length || part.redirects.length) {
+        part.separator = operator || null
+        parts.push(part)
+      } else if (![null, ";", "\n"].includes(before) || !["", "\n"].includes(operator)) {
+        return (
+          "the command has an empty part, before or after a `&&`, `||`, `|`, `;` or `&`: join two commands on one line, " +
+          "and start one in the background with your tool's own setting rather than a trailing `&`"
+        )
+      }
+      part = newPart(PIPES.includes(operator))
+    } else if (operator.startsWith("&>")) {
+      return `\`${operator}\` is never run. ${OUTPUT_USAGE}`
+    } else {
+      return `\`${operator}\` is not an operator this check reads: put it in quotes if it is text, or write each operator apart`
+    }
+  }
+  const last = parts.at(-1)
+  if (!last) return "the command is empty"
+  if (last.separator === ";" || last.separator === "\n") last.separator = null
+  return parts
+}
+
+// The call cut at every run of operator characters and every new line outside
+// quotes: each piece of text with what follows it (`""` at the end).
+function splitOperators(command: string): { text: string; operator: string }[] {
+  const pieces: { text: string; operator: string }[] = []
+  let text = ""
+  let quote: string | null = null
+  for (let i = 0; i < command.length; ) {
+    const c = command[i]
+    if (c === "\\" && quote !== "'") {
+      text += command.slice(i, i + 2)
+      i += 2
+      continue
+    }
+    if (quote === null && (c === "\n" || OPERATOR_CHARACTERS.includes(c))) {
+      let end = i + 1
+      while (c !== "\n" && end < command.length && OPERATOR_CHARACTERS.includes(command[end])) end++
+      pieces.push({ text, operator: command.slice(i, end) })
+      text = ""
+      i = end
+      continue
+    }
+    if (c === quote) quote = null
+    else if (quote === null && (c === "'" || c === '"')) quote = c
+    text += c
+    i++
+  }
+  pieces.push({ text, operator: "" })
+  return pieces
+}
+
+// Why a call whose `&&` or `||` would read a filter's result as weft's is
+// refused, or null.
+function hiddenFailureRefusal(parts: Part[]): string | null {
+  let piped: string | null = null
+  for (const part of parts) {
+    if (PIPES.includes(part.separator ?? "")) {
+      const words = commandOf(part)
+      if (words[0] === "weft") piped = words.slice(0, 2).join(" ")
+      continue
+    }
+    if (piped !== null && (part.separator === "&&" || part.separator === "||")) {
+      return (
+        `after a pipe, \`${part.separator}\` looks at the result of the pipe's last command, so a \`${piped}\` that failed goes unseen: ` +
+        `write \`${piped} ... ${part.separator} <next command>\` with no pipe, or run the piped command in a call of its own`
+      )
+    }
+    piped = null
+  }
+  return null
+}
+
+// Why `command` holds shell syntax `readParts` does not read the way bash
+// does, or null. `readParts` knows words, quotes, the separators and the
 // redirections, and nothing else, so anything else bash would act on is
 // refused here, before a word is read. The walk follows bash's quoting:
 // inside '...' everything is literal up to the next `'`; inside "..." a
@@ -252,6 +443,11 @@ export function shellSyntaxRefusal(command: string): string | null {
   for (let i = 0; i < command.length; i++) {
     const c = command[i]
     const after = i + 1 < command.length ? command[i + 1] : ""
+    if (c === "\0") return "a null character is never in a command"
+    if (c === "\r") return "a carriage return is never in a command: end each line with a plain new line"
+    if (c === "\n" && quote !== null) {
+      return "a new line inside quotes is never run: close the quotes on the line they open on (put a long text in a file and name the file)"
+    }
     if (quote === "'") {
       if (c === "'") quote = null
     } else if (quote === '"') {
@@ -268,12 +464,13 @@ export function shellSyntaxRefusal(command: string): string | null {
     } else if (c === "=" && wordStart) {
       return "a word starting with `=` outside quotes is a path to a program in zsh: put it in quotes"
     } else if (c === "\\") {
+      if (after === "\n") return "a `\\` that carries a command over to the next line is never run: write the command on one line"
       i++
     } else if (c === "'" || c === '"') {
       quote = c
     } else if (c === "[") {
       return "`[` outside quotes is a pattern each shell reads its own way: put the pattern in quotes, or write the path out"
-    } else if ("`{}#".includes(c) || (c === "$" && !["", " ", "\t"].includes(after))) {
+    } else if ("`{}#".includes(c) || (c === "$" && !["", " ", "\t", "\n"].includes(after))) {
       return shellSyntaxMessage(c, after)
     } else if ((c === "<" || c === ">") && after === "(") {
       return `\`${c}(...)\` runs a command to make a file: write the file's name out`
@@ -282,7 +479,7 @@ export function shellSyntaxRefusal(command: string): string | null {
     } else if (c === "(" || c === ")") {
       return `\`${c}\` outside quotes is shell syntax (a subshell, or in zsh a glob qualifier or \`=(...)\`, which run code): put it in quotes`
     }
-    wordStart = quote === null && [" ", "\t", ";", "|", "&", "<", ">"].includes(c)
+    wordStart = quote === null && [" ", "\t", "\n", ";", "|", "&", "<", ">"].includes(c)
   }
   return null
 }
@@ -299,32 +496,17 @@ function shellSyntaxMessage(c: string, after: string): string {
   return `\`${c}\` outside quotes is shell syntax (brace expansion or a group): write each word out, or put it in quotes`
 }
 
-function partRefusal(input: string[], entry: Entry, cwd: string, project: string): string | null {
-  let words = input
-  if (words[0] === "timeout" && words.length > 2 && TIMEOUT_DURATION.test(words[1])) words = words.slice(2)
-  const cleaned: string[] = []
-  let i = 0
-  while (i < words.length) {
-    const word = words[i]
-    if (
-      word.startsWith(">") ||
-      word === ">&" ||
-      word === "&>" ||
-      (DIGITS.test(word) && i + 1 < words.length && words[i + 1].startsWith(">"))
-    ) {
-      return "an output redirection is never run: read the output whole"
+function partRefusal(part: Part, entry: Entry, cwd: string, project: string): string | null {
+  for (const { operator, path } of part.redirects) {
+    if (path === null) continue
+    if (operator === "<") {
+      const reason = readRefusal(path, cwd, project)
+      if (reason !== null) return `an input redirection reads only a file inside the project: ${reason}`
+    } else if (!inScratch(path, cwd, project)) {
+      return `\`${operator} ${path}\` is never run. ${OUTPUT_USAGE}`
     }
-    if (word === "<") {
-      if (i + 1 >= words.length || !inside(words[i + 1], cwd, project)) {
-        return "an input redirection must read a file inside the project"
-      }
-      i += 2
-      continue
-    }
-    cleaned.push(word)
-    i += 1
   }
-  words = cleaned
+  const words = commandOf(part)
   if (!words.length) return "the command is empty"
 
   if (words[0] === "weft" && !entry.names_targets) {
@@ -339,25 +521,56 @@ function partRefusal(input: string[], entry: Entry, cwd: string, project: string
     const prefix = tokenize(prefixOf(item))
     if (!startsWith(words, prefix)) continue
     const rest = words.slice(prefix.length)
-    if (prefix.length === 1 && prefix[0] === "cd") {
-      const folder = rest[0]
-      if (input.length === 2 && rest.length === 1 && folder.startsWith("./") && !GLOB.test(folder) && !folder.split("/").includes("..") && !throughLink(folder, cwd) && isFolder(resolve(cwd, folder)) && inside(folder, cwd, project)) {
-        return null
-      }
-      return "`cd` goes only to a folder inside the project, written out with no `..` and no link on the way: `cd ./<folder>`"
-    }
+    if (prefix.length === 1 && prefix[0] === "cd") return cdRefusal(part, cwd, project)
     if (typeof item !== "string") {
-      if (item.args === "pids" && !(rest.length && rest.every((word) => DIGITS.test(word) && Number(word) > 1))) {
+      if (item.args === "pids" && !(rest.length && rest.every((word) => PID.test(word)))) {
         return `\`${prefixOf(item)}\` takes only process ids`
       }
       for (const banned of item.refuse ?? []) {
         if (contains(rest, banned)) return `\`${banned.join(" ")}\` is refused for \`${prefixOf(item)}\``
       }
-      return checkRefusal(item, rest, cwd, project)
+      return checkRefusal(item, rest, part, cwd, project)
     }
     return null
   }
-  return `\`${words.slice(0, 3).join(" ")}\` is not on your list`
+  return `\`${words.slice(0, 3).join(" ")}\` is not on your list${instead(words, entry, cwd)}`
+}
+
+// What to type in place of a command on no list, where there is something.
+function instead(words: string[], entry: Entry, cwd: string): string {
+  if (words[0] === "pwd") return ` (you are in \`${cwd}\`)`
+  if (words[0] === "pnpm" && SITE_SCRIPTS.includes(words[1])) return ` (a script of the site runs as \`pnpm run ${words[1]}\`)`
+  const hint = INSTEAD.get(words[0])
+  return hint && (entry.commands ?? []).some((item) => prefixOf(item).startsWith(hint[0])) ? ` (${hint[1]})` : ""
+}
+
+// Why a `cd` is refused: it goes to a folder inside the project, written from
+// `./` or in full.
+function cdRefusal(part: Part, cwd: string, project: string): string | null {
+  let folder = part.words[0] === "cd" && part.words.length === 2 && !part.redirects.length ? part.words[1] : ""
+  // A full path is read from the project folder on, whose own path may hold a link.
+  let start = cwd
+  for (const root of [project.replace(/\/+$/, ""), realpath(project)]) {
+    if (folder === root || folder.startsWith(root + "/")) {
+      start = root
+      folder = "./" + folder.slice(root.length).replace(/^\/+/, "")
+      break
+    }
+  }
+  if (
+    folder.startsWith("./") &&
+    !GLOB.test(folder) &&
+    !folder.split("/").includes("..") &&
+    !throughLink(folder, start) &&
+    isFolder(from(start, folder)) &&
+    inside(folder, start, project)
+  ) {
+    return null
+  }
+  return (
+    "`cd` goes only to a folder that exists inside the project, written out with no `..` and no link on the way: " +
+    `\`cd ./<folder> && <command>\`, or the full path (\`cd ${project}/<folder> && <command>\`)`
+  )
 }
 
 function startsWith(words: string[], prefix: string[]): boolean {
@@ -446,13 +659,190 @@ const PSQL_OUTSIDE_EFFECT = new RegExp(`\\b(${PSQL_OUTSIDE_EFFECTS.join("|")})\\
 const PSQL_HIDDEN_PARAMETERS = /(?:^|[?&\s])(service|servicefile|options)\s*=/
 const PSQL_USAGE = '`psql` runs only as `psql <connection> -c "BEGIN TRANSACTION READ ONLY" -c "<one SELECT, SHOW or EXPLAIN>"`'
 
+const OUTPUT_USAGE =
+  "A command's output comes back to you as it is, errors included. To keep it, " +
+  "write it under a folder of `.scratch/` in the project: `<command> > .scratch/<name>/<file>`"
+const LISTING_USAGE =
+  "`rg --files <folder>` lists every file under a folder, `rg --files -g '*.rs'` the ones of one name, and `ls -a` shows the hidden ones"
+const SITE_SCRIPTS = ["lint", "preview", "format", "start"]
+// What to type in place of a command, given only to an agent whose list has
+// the command named first.
+const INSTEAD = new Map<string, [string, string]>([
+  ["find", ["rg", LISTING_USAGE]],
+  ["jq", ["grep", "narrow the command with its own flags, or pipe it into `grep`"]],
+  ["awk", ["grep", "a pipe may go through `grep`, `sort`, `uniq`, `head`, `tail`, `wc` and `cat`"]],
+  ["tee", ["cat", "`<command> > .scratch/<name>/<file>` keeps the output, and `cat <file>` prints it"]],
+  ["echo", ["cat", "text for a file goes in with your file tool, and text for the reader in your report"]],
+  ["sed", ["head", "`head -n 40 <file> | tail -n 20` prints lines 21 to 40"]],
+  ["less", ["cat", "`cat <file>` prints a file"]],
+  ["more", ["cat", "`cat <file>` prints a file"]],
+  ["npm", ["pnpm", "the site is built with `pnpm`"]],
+  ["npx", ["pnpm", "the site is built with `pnpm`"]],
+  ["ps", ["pnpm", "the `background_process` tool lists the server you started, and its `stop` ends it"]],
+  ["lsof", ["pnpm", "the `background_process` tool lists the server you started, and its `stop` ends it"]],
+  ["kill", ["pnpm", "the `background_process` tool lists the server you started, and its `stop` ends it"]],
+  ["pkill", ["pnpm", "the `background_process` tool lists the server you started, and its `stop` ends it"]],
+  ["killall", ["pnpm", "the `background_process` tool lists the server you started, and its `stop` ends it"]],
+])
+// Files that hold keys and passwords, by name, wherever they are in the project
+// (`.env.example` and the like hold only the names).
+const SECRET_FILES = /^(\.env(?!.*\.(example|sample|template)$).*|secrets\.env|access-apps\.json)$/i
+const COUNT = /^[+-]?[0-9]+[bkKmMG]?$/
+const NUMBER = /^[0-9]+$/
+const SORT_KEY = /^[0-9]+(\.[0-9]+)?[bdfgiMhnRrV]*(,[0-9]+(\.[0-9]+)?[bdfgiMhnRrV]*)?$/
+const ONE_CHARACTER = /^.$/
+// The tools that print what they are given: the options each may take, alone
+// (`flags`, `long`) or with a value of a set shape (`values`, `longValues`).
+// Any other is refused: `sort -o` and `uniq in out` write a file,
+// `sort --compress-program` runs a program, `--files0-from` reads a list of
+// files, `ls -L` follows links out of the project, `tail -f` never ends.
+// A tool with `files` reads files too; the others read only a pipe.
+type Reader = { files: boolean; flags: string; long: string[]; values?: Record<string, RegExp>; longValues?: Record<string, RegExp> }
+const HEAD_OR_TAIL: Reader = {
+  files: true,
+  flags: "qv",
+  long: ["quiet", "silent", "verbose"],
+  values: { n: COUNT, c: COUNT },
+  longValues: { lines: COUNT, bytes: COUNT },
+}
+const READERS = new Map<string, Reader>([
+  ["ls", { files: true, flags: "1aABcCdFgGhiklmnopqrRsStuUxX", long: ["all", "almost-all", "human-readable", "recursive", "reverse", "directory", "size", "color"], longValues: { color: /^(never|auto|always)$/ } }],
+  ["cat", { files: true, flags: "AbeEnstTuv", long: ["number", "number-nonblank", "show-all", "squeeze-blank"] }],
+  ["head", HEAD_OR_TAIL],
+  ["tail", HEAD_OR_TAIL],
+  ["wc", { files: true, flags: "clLmw", long: ["bytes", "chars", "lines", "words", "max-line-length"] }],
+  [
+    "sort",
+    {
+      files: false,
+      flags: "bdfghiMnrsuV",
+      long: ["reverse", "unique", "numeric-sort", "general-numeric-sort", "human-numeric-sort", "version-sort", "ignore-case", "stable"],
+      values: { k: SORT_KEY, t: ONE_CHARACTER },
+      longValues: { key: SORT_KEY, "field-separator": ONE_CHARACTER },
+    },
+  ],
+  [
+    "uniq",
+    {
+      files: false,
+      flags: "cdDiu",
+      long: ["count", "repeated", "unique", "ignore-case"],
+      values: { f: NUMBER, s: NUMBER, w: NUMBER },
+      longValues: { "skip-fields": NUMBER, "skip-chars": NUMBER, "check-chars": NUMBER },
+    },
+  ],
+])
+
 type Check = (item: CheckedItem, rest: string[], cwd: string, project: string) => string | null
 
-function checkRefusal(item: CheckedItem, rest: string[], cwd: string, project: string): string | null {
+function checkRefusal(item: CheckedItem, rest: string[], part: Part, cwd: string, project: string): string | null {
   if (item.check === undefined) return null
+  const reader = READERS.get(item.check)
+  if (reader) return readerRefusal(item.check, reader, rest, part, cwd, project)
   const checker = CHECKS[item.check]
   if (!checker) return `the list names a check \`${item.check}\` this plugin does not know`
   return checker(item, rest, cwd, project)
+}
+
+// The tools of READERS: known options only, and either a pipe or files inside
+// the project.
+function readerRefusal(tool: string, known: Reader, rest: string[], part: Part, cwd: string, project: string): string | null {
+  const files: string[] = []
+  for (let i = 0; i < rest.length; i++) {
+    const word = rest[i]
+    if (word === "--") {
+      files.push(...rest.slice(i + 1))
+      break
+    }
+    if (word.startsWith("--")) {
+      const eq = word.indexOf("=")
+      const name = eq < 0 ? word.slice(2) : word.slice(2, eq)
+      if (eq < 0 && known.long.includes(name)) continue
+      const shape = Object.entries(known.longValues ?? {}).find(([option]) => option === name)?.[1]
+      const value = eq < 0 ? (rest[++i] ?? "") : word.slice(eq + 1)
+      if (!shape?.test(value)) return optionRefusal(tool, word)
+    } else if ((tool === "head" || tool === "tail") && /^-[0-9]+$/.test(word)) {
+      continue
+    } else if (word.startsWith("-")) {
+      const values = known.values ?? {}
+      const letters = shortLetters(word, Object.keys(values).join(""))
+      const last = letters.slice(-1)
+      const shape = Object.entries(values).find(([option]) => option === last)?.[1]
+      const plain = shape ? letters.slice(0, -1) : letters
+      if (word === "-" || [...plain].some((letter) => !known.flags.includes(letter))) return optionRefusal(tool, word)
+      if (shape) {
+        const value = word.slice(1 + letters.length) || (rest[++i] ?? "")
+        if (!shape.test(value)) return optionRefusal(tool, word)
+      }
+    } else {
+      files.push(word)
+    }
+  }
+  if (part.piped && files.length) {
+    return `after a pipe \`${tool}\` reads the pipe and names no file, so not \`${files[0]}\` (a \`|\` that is part of a pattern goes in quotes)`
+  }
+  if (files.length && !known.files) return `\`${tool}\` reads only a pipe: write \`cat ${files[0]} | ${tool}\``
+  if (tool === "ls") {
+    for (const word of files.length ? files : ["."]) {
+      const reason = outside(word, cwd, project)
+      if (reason !== null) return `\`${word}\` ${reason}`
+    }
+    return null
+  }
+  if (!files.length && !part.piped && !part.redirects.some(({ operator }) => operator === "<")) {
+    return `\`${tool}\` has nothing to read here: pipe a command into it${known.files ? ", or name a file" : ""}`
+  }
+  for (const word of files) {
+    const reason = readRefusal(word, cwd, project)
+    if (reason !== null) return reason
+  }
+  return null
+}
+
+function optionRefusal(tool: string, word: string): string {
+  if (tool === "tail" && word.toLowerCase().includes("f")) {
+    return `\`tail ${word}\` never ends: print the last lines with \`tail -n 50 <file>\`, and run it again later to see what was added`
+  }
+  return `\`${tool} ${word}\` is not an option you may use here`
+}
+
+// Why printing `path` is refused: it must be inside the project and hold no
+// secret.
+function readRefusal(path: string, cwd: string, project: string): string | null {
+  const reason = outside(path, cwd, project)
+  if (reason !== null) return `\`${path}\` ${reason}`
+  const root = realpath(project)
+  for (const match of shellPaths(path, cwd)) {
+    const name = path.startsWith("/") ? match : match.slice(cwd.length + 1)
+    // A file a glob matches is read as an option when its name starts with `-`.
+    if (/^[^./]/.test(path) && name.startsWith("-")) {
+      return `\`${path}\` matches \`${name}\`, which the command would read as an option: write \`./${path}\``
+    }
+    if ([basename(match), ...relative(root, realpath(match)).split(sep)].some((piece) => SECRET_FILES.test(piece))) {
+      return `\`${name}\` holds secrets and is never printed: to check that a name is set in it, run \`grep -c '^NAME=' ${name}\``
+    }
+  }
+  return null
+}
+
+// mkdir: folders under the project's `.scratch/`, to put output in.
+const mkdirRefusal: Check = (_item, rest, cwd, project) => {
+  // `new/../.scratch/x` makes `new` on its way.
+  if (rest.some((word) => word.split("/").includes(".."))) {
+    return "`mkdir -p` makes every folder on its way, so a path with a `..` is never run: write `mkdir -p .scratch/<name>`"
+  }
+  const [flag, ...folders] = rest
+  if (flag === "-p" && folders.length && folders.every((word) => !word.startsWith("-") && inScratch(word, cwd, project, true))) return null
+  return "`mkdir` runs only as `mkdir -p .scratch/<name>`, under the project's `.scratch/`"
+}
+
+// Whether `path`, written to from `cwd`, is a file in a folder of the
+// project's `.scratch/` (or, with `folder`, such a folder), links resolved.
+function inScratch(path: string, cwd: string, project: string, folder = false): boolean {
+  if (path.startsWith("~") || GLOB.test(path)) return false
+  const scratch = join(realpath(project), ".scratch") + sep
+  const target = realpath(from(cwd, path))
+  return target.startsWith(scratch) && (folder || target.slice(scratch.length).includes(sep))
 }
 
 // grep: no option that follows a link out of the project, and every word
@@ -489,7 +879,8 @@ const rgRefusal: Check = (_item, rest, cwd, project) => {
 // Why a search's words reach outside the project, or null.
 function pathsRefusal(rest: string[], cwd: string, project: string): string | null {
   for (const word of rest) {
-    if (readsOutside(word, cwd, project)) return `\`${word}\` reaches outside the project: search inside it`
+    const reason = readsOutside(word, cwd, project)
+    if (reason !== null) return `\`${word}\` ${reason}`
   }
   return null
 }
@@ -573,7 +964,7 @@ const ffmpegRefusal: Check = (item, rest, cwd, project) => {
       continue
     }
     if (!(word === "-" && pendingFormat === "null")) {
-      const target = realpath(resolve(cwd, word))
+      const target = realpath(from(cwd, word))
       if (/[:|]/.test(word) || GLOB.test(word) || !target.startsWith(under + sep)) {
         return `\`ffmpeg\` writes only under \`${folder}/\` in the project, and \`${word}\` is not there`
       }
@@ -734,8 +1125,8 @@ function splitFiltergraph(graph: string): string[] {
   return pieces
 }
 
-// Whether `word`, read as a path by the tool or the shell, could name
-// something outside the project. A search pattern is a word like any other,
+// Why `word`, read as a path by the tool or the shell, could name something
+// outside the project, or null. A search pattern is a word like any other,
 // so only a word that looks like a path is held to the project: one starting
 // with `~`; an absolute one or one with a `..` step that the shell would
 // expand (`/etc/*`); or one that names something on disk outside the project
@@ -744,7 +1135,7 @@ function splitFiltergraph(graph: string): string[] {
 // and so is every possible value glued to a cluster of short options:
 // `-rf/etc/x` reads as `f/etc/x` and as `/etc/x`, since any letter but the
 // first may be the one that takes it.
-function readsOutside(word: string, cwd: string, project: string): boolean {
+function readsOutside(word: string, cwd: string, project: string): string | null {
   let candidates: string[]
   if (word.startsWith("--")) {
     const eq = word.indexOf("=")
@@ -756,11 +1147,14 @@ function readsOutside(word: string, cwd: string, project: string): boolean {
     candidates = [word]
   }
   for (const candidate of candidates) {
+    checkTime()
     if (!candidate) continue
-    if (candidate.startsWith("~")) return true
-    if ((GLOB.test(candidate) || lexists(resolve(cwd, candidate))) && !inside(candidate, cwd, project)) return true
+    if (candidate.startsWith("~") || GLOB.test(candidate) || lexists(from(cwd, candidate))) {
+      const reason = outside(candidate, cwd, project)
+      if (reason !== null) return reason
+    }
   }
-  return false
+  return null
 }
 
 // Whether any piece of `folder`, walked from `cwd` (or from `/`), is a link.
@@ -805,21 +1199,41 @@ const CHECKS: Record<string, Check> = {
   rg: rgRefusal,
   ffprobe: ffprobeRefusal,
   ffmpeg: ffmpegRefusal,
+  mkdir: mkdirRefusal,
   psql: psqlRefusal,
 }
 
-/** A path with every link resolved, like Python's os.path.realpath: the part that exists is resolved, the rest appended. */
+// `path` as the shell reads it from `cwd`, its `..` kept: `link/..` is the
+// folder above what the link leads to, so a `..` is never taken off as text.
+const from = (cwd: string, path: string): string => (path.startsWith("/") ? path : `${cwd}/${path}`)
+
+// A full path with every link resolved, piece by piece as the system walks it
+// (Python's os.path.realpath): a part that does not exist is kept as written.
+// Links that go round in a circle lead to `/`, which is inside no project.
 function realpath(path: string): string {
-  const absolute = resolve(path)
-  let head = absolute
-  const tail: string[] = []
-  while (!existsSync(head)) {
-    const parent = dirname(head)
-    if (parent === head) return absolute
-    tail.unshift(head.slice(parent.length).replace(/^[\\/]/, ""))
-    head = parent
+  let left = path.split("/")
+  let real = ""
+  let links = 0
+  while (left.length) {
+    checkTime()
+    const piece = left.shift()
+    if (!piece || piece === ".") continue
+    if (piece === "..") {
+      real = real.slice(0, Math.max(0, real.lastIndexOf("/")))
+      continue
+    }
+    let target: string
+    try {
+      target = readlinkSync(`${real}/${piece}`)
+    } catch {
+      real += `/${piece}`
+      continue
+    }
+    if (++links > 40) return "/"
+    if (target.startsWith("/")) real = ""
+    left = [...target.split("/"), ...left]
   }
-  return tail.length ? join(realpathSync(head), ...tail) : realpathSync(head)
+  return real || "/"
 }
 
 // Whether a piece of `path` starts with `.` and holds a glob character: bash
@@ -834,40 +1248,92 @@ function dotGlob(path: string): boolean {
 // walk into a linked folder), and a hidden entry is matched only by a piece
 // starting with `.`.
 function expandGlob(pattern: string, cwd: string): string[] {
-  let found = [pattern.startsWith("/") ? "/" : cwd]
+  let found = [pattern.startsWith("/") ? "" : cwd]
   for (const piece of pattern.split("/")) {
     if (!piece) continue
     if (!GLOB.test(piece)) {
-      found = found.map((folder) => join(folder, piece))
+      found = found.map((folder) => `${folder}/${piece}`)
       continue
     }
+    const matches = wildcard(piece)
     found = found.flatMap((folder) => {
+      checkTime()
       let names: string[]
       try {
-        names = readdirSync(folder)
+        names = readdirSync(folder || "/")
       } catch {
         return []
       }
-      return names.filter((name) => (piece.startsWith(".") || !name.startsWith(".")) && matchesGlob(name, piece)).map((name) => join(folder, name))
+      return names.filter((name) => (piece.startsWith(".") || !name.startsWith(".")) && matches(name)).map((name) => `${folder}/${name}`)
     })
   }
-  return found.filter(lexists)
+  return found.filter((path) => {
+    checkTime()
+    return lexists(path)
+  })
 }
 
-// Whether `path`, read from `cwd`, lands inside the project folder. A path
-// holding `*`, `?` or `[` is read the way the shell expands it: every file it
-// matches, each with its links resolved, must be inside (so `lin*/passwd`
-// through a link to /etc is not), and one that matches nothing is the text
-// the shell passes on as it is. `**` is never inside: zsh follows links
-// through it in a way this check does not mirror.
-export function inside(path: string, cwd: string, project: string): boolean {
-  if (path.startsWith("~") || path.includes("**") || dotGlob(path)) return false
-  const root = realpath(project)
+// Whether a name matches a piece holding `*` and `?`, the only wildcards that
+// reach here. It goes back to the last `*` alone, so a piece with many never
+// takes long, as the regular expression of `matchesGlob` can.
+function wildcard(piece: string): (name: string) => boolean {
+  const want = [...piece]
+  return (name) => {
+    checkTime()
+    const has = [...name]
+    let i = 0
+    let star = -1
+    let after = 0
+    for (let k = 0; k < has.length; ) {
+      if (want[i] === "*") {
+        star = i++
+        after = k
+      } else if (i < want.length && (want[i] === "?" || want[i] === has[k])) {
+        i++
+        k++
+      } else if (star >= 0) {
+        i = star + 1
+        k = ++after
+      } else {
+        return false
+      }
+    }
+    while (want[i] === "*") i++
+    return i === want.length
+  }
+}
+
+// What the shell passes on for `path`, as full paths: the files a glob
+// matches, or the text as it is when there are none.
+function shellPaths(path: string, cwd: string): string[] {
   const matches = GLOB.test(path) ? expandGlob(path, cwd) : []
-  return (matches.length ? matches : [path]).every((match) => {
-    const target = realpath(resolve(cwd, match))
-    return target === root || target.startsWith(root + sep)
-  })
+  return matches.length ? matches : [from(cwd, path)]
+}
+
+// Whether `path`, read from `cwd`, lands inside the project folder.
+export const inside = (path: string, cwd: string, project: string): boolean => outside(path, cwd, project) === null
+
+// Why `path`, read from `cwd`, is not surely inside the project folder, or
+// null. A path holding `*`, `?` or `[` is read the way the shell expands it:
+// every file it matches, each with its links resolved, must be inside (so
+// `lin*/passwd` through a link to /etc is not), and one that matches nothing
+// is the text the shell passes on as it is. `**` is never inside: zsh follows
+// links through it in a way this check does not mirror.
+function outside(path: string, cwd: string, project: string): string | null {
+  if (path.startsWith("~")) return "is in a home folder, outside the project"
+  if (path.includes("**")) return `holds \`**\`, which each shell reads its own way: ${LISTING_USAGE}`
+  if (dotGlob(path)) {
+    return `puts a wildcard in a name that starts with \`.\`, which some shells match to the folder above: ${LISTING_USAGE} (in a search pattern, drop the leading \`.*\`)`
+  }
+  if (path.split("/").filter((piece) => GLOB.test(piece)).length > 3) return `looks through too many folders: ${LISTING_USAGE}`
+  const root = realpath(project)
+  for (const match of shellPaths(path, cwd)) {
+    const target = realpath(match)
+    if (target === root || target.startsWith(root + sep)) continue
+    const name = path.startsWith("/") ? match : match.slice(cwd.length + 1)
+    return name === path ? "is outside the project" : `matches \`${name}\`, which leads outside the project`
+  }
+  return null
 }
 
 /** The message a refused command comes back with. */

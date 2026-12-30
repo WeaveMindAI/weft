@@ -24,6 +24,7 @@
       "weft ps*": "allow",
       "weft follow*": "allow",
       "weft daemon status": "allow",
+      "weft daemon start": "allow",
       "weft daemon logs*": "allow",
       "weft catalog update": "allow",
       "weft activate*": "allow",

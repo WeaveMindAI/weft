@@ -6,7 +6,7 @@ import { join } from "node:path"
 import test from "node:test"
 
 const { default: plugin } = await import("../.kilo/plugin/specialist-commands.ts")
-const { approved, tokenize } = await import("../.kilo/lib/specialist-commands.ts")
+const { approved, loadLists, refusal, tokenize } = await import("../.kilo/lib/specialist-commands.ts")
 
 const project = realpathSync(mkdtempSync(join(tmpdir(), "specialist-commands-")))
 mkdirSync(join(project, ".scratch", "node-smith", "ex"), { recursive: true })
@@ -22,6 +22,25 @@ symlinkSync("/etc", join(project, "sub", "esc"))
 mkdirSync(join(project, "a", "b", "c"), { recursive: true })
 symlinkSync("a/b/c", join(project, "link"))
 writeFileSync(join(project, "src", "a.txt"), "")
+writeFileSync(join(project, "src", "main.weft"), "")
+writeFileSync(join(project, ".env"), "")
+writeFileSync(join(project, "front", ".env.local"), "")
+writeFileSync(join(project, "secrets.env"), "")
+writeFileSync(join(project, "access-apps.json"), "")
+mkdirSync(join(project, "dash"))
+writeFileSync(join(project, "dash", "-f"), "")
+const far = realpathSync(mkdtempSync(join(tmpdir(), "weft-outside-")))
+mkdirSync(join(far, "far", "in"), { recursive: true })
+writeFileSync(join(far, "far", "sib"), "")
+mkdirSync(join(project, ".scratch", "a", "b"), { recursive: true })
+for (const link of ["farlink", ".scratch/a/farlink", ".scratch/designer/farlink"]) symlinkSync(join(far, "far", "in"), join(project, link))
+mkdirSync(join(project, "fake"))
+symlinkSync("../.env", join(project, "fake", ".env.example"))
+symlinkSync(".env", join(project, "envlink"))
+symlinkSync("/etc/passwd", join(project, "passwdlink"))
+symlinkSync("/tmp", join(project, ".scratch", "designer", "outlink"))
+symlinkSync("/tmp/weft-no-such-file", join(project, ".scratch", "designer", "dangling"))
+symlinkSync("loop", join(project, "loop"))
 
 // `agent`: null for the main session, else the subagent's agent name.
 // `want`: "allow" (goes on and is noted as approved), "deny" (the hook throws),
@@ -37,7 +56,7 @@ const cases: Case[] = [
   ["run-digger", "weft events abc --on prod", "deny"],
   ["run-digger", "weft --on prod events abc", "deny"],
   ["run-digger", "weft events abc --json > out.json", "deny"],
-  ["run-digger", "weft events abc 2>&1", "deny"],
+  ["run-digger", "weft events abc 2>&1", "allow"],
   ["run-digger", "weft events abc | jq .", "deny"],
   ["run-digger", "weft events $(cat x)", "deny"],
   ["run-digger", "timeout 15 weft status --json", "allow"],
@@ -337,6 +356,290 @@ const cases: Case[] = [
   // a function name spelled with Unicode escapes
   ["run-digger", "psql -h localhost -d app -c \"BEGIN TRANSACTION READ ONLY\" -c \"SELECT U&\\\"pg!0074erminate_backend\\\" UESCAPE '!'(pid) FROM pg_stat_activity\"", "deny"],
   ["run-digger", "psql app -c 'BEGIN TRANSACTION READ ONLY' -c \"SELECT u&'\\\\0041'\"", "deny"],
+  // `{P}` is the project folder, written in full.
+  // `2>&1`, written just so; any other redirection only into a folder of `.scratch/`
+  ["run-digger", "weft validate 2>&1", "allow"],
+  ["run-digger", "weft events abc --json 2>&1", "allow"],
+  ["frontend-builder", "pnpm run build 2>&1 | tail -20", "allow"],
+  ["run-digger", "2>&1 grep x src/a.txt", "allow"],
+  ["run-digger", "grep x src/a.txt 2>&1x", "deny"],
+  ["run-digger", "grep x src/a.txt 2>&12", "deny"],
+  ["run-digger", "grep x src/a.txt 2>& 1", "deny"],
+  ["run-digger", "grep x src/a.txt 2 >&1", "deny"],
+  ["run-digger", "grep x src/a.txt2>&1", "deny"],
+  ["run-digger", "grep x src/a.txt '2'>&1", "deny"],
+  ["run-digger", "grep x src/a.txt 2>&1>/tmp/x", "deny"],
+  ["run-digger", "grep x src/a.txt 2>&1 >/tmp/x", "deny"],
+  ["run-digger", "grep x src/a.txt >&2", "deny"],
+  ["run-digger", "grep x src/a.txt >& /tmp/x", "deny"],
+  ["run-digger", "grep x src/a.txt 2>&-", "deny"],
+  ["run-digger", "grep x src/a.txt 2>/dev/null", "deny"],
+  ["run-digger", "grep x src/a.txt 2> .scratch/designer/x", "deny"],
+  ["run-digger", "grep x src/a.txt > .scratch/designer/x.txt", "allow"],
+  ["run-digger", "grep x src/a.txt >> .scratch/designer/x.txt 2>&1", "allow"],
+  ["run-digger", "grep x src/a.txt >.scratch/designer/new/x.txt", "allow"],
+  ["run-digger", "grep x src/a.txt > {P}/.scratch/designer/x.txt", "allow"],
+  ["run-digger", "cd ./.scratch/designer && grep x y > z", "allow"],
+  ["node-smith", "cd {P}/.scratch/designer && cat x.txt > y.txt", "allow"],
+  ["run-digger", "grep x src/a.txt > .scratch/x.txt", "deny"],
+  ["run-digger", "grep x src/a.txt > .scratch", "deny"],
+  ["run-digger", "grep x src/a.txt > src/x.txt", "deny"],
+  ["run-digger", "grep x src/a.txt > .scratch/designer/../x.txt", "deny"],
+  ["run-digger", "grep x src/a.txt > .scratch/designer/../../src/main.weft", "deny"],
+  ["run-digger", "grep x src/a.txt > ~/.scratch/a/x", "deny"],
+  ["run-digger", "grep x src/a.txt > .scratch/designer/*", "deny"],
+  ["run-digger", "grep x src/a.txt >| .scratch/designer/x.txt", "deny"],
+  ["run-digger", "grep x src/a.txt >", "deny"],
+  ["run-digger", "grep x src/a.txt > > .scratch/designer/x.txt", "deny"],
+  ["run-digger", "> .scratch/designer/x.txt", "deny"],
+  // a link in `.scratch/` leading out, one that leads to no file yet included
+  ["run-digger", "grep x src/a.txt > .scratch/designer/outlink/x.txt", "deny"],
+  ["run-digger", "grep x src/a.txt > .scratch/designer/dangling", "deny"],
+  // operators run together, which hid a redirection from the check
+  ["run-digger", "weft status &> /tmp/x", "deny"],
+  ["run-digger", "weft status &>> /tmp/x", "deny"],
+  ["run-digger", "weft status &&> /tmp/x", "deny"],
+  ["run-digger", "weft status ;> /tmp/x", "deny"],
+  ["run-digger", "weft status |> /tmp/x", "deny"],
+  ["run-digger", "weft status ;; weft status", "deny"],
+  // an operator in quotes is text, never a separator
+  ["node-smith", "weft test-node X '&&' weft validate --tier live", "deny"],
+  ["red-teamer", "grep -n '&&' src/a.txt", "allow"],
+  ["red-teamer", "grep -n 'a|b' src/a.txt", "allow"],
+  ["red-teamer", "grep -n ';' src/a.txt", "allow"],
+  ["red-teamer", "grep -n '>' src/a.txt", "allow"],
+  ["red-teamer", "grep -n a|b src/a.txt", "deny"],
+  ["red-teamer", "grep -n a|sort src/a.txt", "deny"],
+  // filters: they read the pipe and nothing else
+  ["run-digger", "weft describe-nodes --list | grep -i postgres | sort | uniq -c | head -5", "allow"],
+  ["run-digger", "weft validate 2>&1 | tail -n 20", "allow"],
+  ["run-digger", "weft validate |& tail -n 20", "allow"],
+  ["run-digger", "weft events abc | tail -20", "allow"],
+  ["deployer", "weft status --on prod --json | wc -l", "allow"],
+  ["run-digger", "weft validate | sort -t, -nrk2,2 -u", "allow"],
+  ["run-digger", "weft validate | sort -t '|' -k 2n", "allow"],
+  ["run-digger", "weft validate | head -c 200", "allow"],
+  ["run-digger", "weft validate | cat", "allow"],
+  ["run-digger", "weft validate | tail -20 src/a.txt", "deny"],
+  ["run-digger", "weft validate | cat src/a.txt", "deny"],
+  ["run-digger", "weft validate | sort src/a.txt", "deny"],
+  ["run-digger", "weft validate | sort -o src/a.txt", "deny"],
+  ["run-digger", "weft validate | sort -osrc/a.txt", "deny"],
+  ["run-digger", "weft validate | sort -uo src/a.txt", "deny"],
+  ["run-digger", "weft validate | sort --output=src/a.txt", "deny"],
+  ["run-digger", "weft validate | sort --ou src/a.txt", "deny"],
+  ["run-digger", "weft validate | sort --compress-program=sh", "deny"],
+  ["run-digger", "weft validate | sort --files0-from=src/a.txt", "deny"],
+  ["run-digger", "weft validate | sort -T /tmp", "deny"],
+  ["run-digger", "weft validate | uniq src/a.txt src/b.txt", "deny"],
+  ["run-digger", "weft validate | uniq - src/b.txt", "deny"],
+  ["run-digger", "weft validate | wc --files0-from=src/a.txt", "deny"],
+  ["run-digger", "weft validate | tail -f", "deny"],
+  ["run-digger", "weft validate | xargs cat", "deny"],
+  ["run-digger", "weft validate | tee src/a.txt", "deny"],
+  ["run-digger", "sort src/a.txt", "deny"],
+  ["run-digger", "uniq src/a.txt src/b.txt", "deny"],
+  ["run-digger", "cat src/a.txt | sort | uniq -d", "allow"],
+  // a pipe out of weft, then `&&`: the filter's result would stand for weft's
+  ["group-builder", "weft validate | tail -1 && weft run", "deny"],
+  ["group-builder", "weft validate 2>&1 | tail -1 && weft run", "deny"],
+  ["group-builder", "weft validate | tail -1 || weft run", "deny"],
+  ["group-builder", "weft validate | grep x | tail -1 && weft run", "deny"],
+  ["group-builder", "timeout 60 weft validate | tail -1 && weft run", "deny"],
+  ["node-smith", "cd ./src && weft validate | tail -1 && weft run", "deny"],
+  ["group-builder", "weft validate && weft parse | tail -1", "allow"],
+  ["group-builder", "weft validate | tail -1; weft parse", "allow"],
+  ["group-builder", "cat src/a.txt | head -1 && weft validate", "allow"],
+  // reading a file: inside the project, never a secret, never without an end
+  ["red-teamer", "cat src/a.txt", "allow"],
+  ["red-teamer", "cat -n src/main.weft src/a.txt", "allow"],
+  ["red-teamer", "cat {P}/src/a.txt", "allow"],
+  ["red-teamer", "cat src/*.txt", "allow"],
+  ["red-teamer", "ls", "allow"],
+  ["red-teamer", "ls -la src", "allow"],
+  ["red-teamer", "ls src/*.weft", "allow"],
+  ["red-teamer", "head -40 src/main.weft", "allow"],
+  ["red-teamer", "head -n 40 src/main.weft | tail -n 20", "allow"],
+  ["red-teamer", "tail -n +5 src/main.weft", "allow"],
+  ["red-teamer", "tail --lines=5 src/main.weft", "allow"],
+  ["red-teamer", "wc -l src/main.weft src/a.txt", "allow"],
+  ["red-teamer", "wc -l < src/main.weft", "allow"],
+  ["red-teamer", "cat", "deny"],
+  ["red-teamer", "tail -5", "deny"],
+  ["red-teamer", "cat -", "deny"],
+  ["red-teamer", "cat /etc/passwd", "deny"],
+  ["red-teamer", "cat ../x", "deny"],
+  ["red-teamer", "cat ~/.ssh/id_rsa", "deny"],
+  ["red-teamer", "cat out/passwd", "deny"],
+  ["red-teamer", "cat passwdlink", "deny"],
+  ["red-teamer", "cat linkou*/passwd", "deny"],
+  ["red-teamer", "head -n 5 /etc/passwd", "deny"],
+  ["red-teamer", "head -n5 src/a.txt /etc/passwd", "deny"],
+  ["red-teamer", "wc -l /etc/passwd", "deny"],
+  ["red-teamer", "wc --files0-from=src/a.txt", "deny"],
+  ["red-teamer", "ls /etc", "deny"],
+  ["red-teamer", "ls ..", "deny"],
+  ["red-teamer", "ls out", "deny"],
+  ["red-teamer", "ls -RL src", "deny"],
+  ["red-teamer", "cat .env", "deny"],
+  ["red-teamer", "cat front/.env.local", "deny"],
+  ["red-teamer", "cat envlink", "deny"],
+  ["red-teamer", "cat secrets.env", "deny"],
+  ["red-teamer", "cat *.env", "deny"],
+  ["red-teamer", "cat src/../.ENV", "deny"],
+  ["red-teamer", "head -5 access-apps.json", "deny"],
+  ["red-teamer", "cat < .env", "deny"],
+  ["red-teamer", "grep x < .env", "deny"],
+  ["red-teamer", "tail -f src/a.txt", "deny"],
+  ["red-teamer", "tail -F src/a.txt", "deny"],
+  ["red-teamer", "tail -5f src/a.txt", "deny"],
+  ["red-teamer", "tail -qf src/a.txt", "deny"],
+  ["red-teamer", "tail --follow src/a.txt", "deny"],
+  ["red-teamer", "tail --fol=name src/a.txt", "deny"],
+  ["red-teamer", "tail --pid=1 src/a.txt", "deny"],
+  ["red-teamer", "tail dash/*", "allow"],
+  ["node-smith", "cd ./dash && tail *", "deny"],
+  ["red-teamer", "less src/a.txt", "deny"],
+  // `cd` by its full path
+  ["node-smith", "cd {P}/src && grep x main.weft", "allow"],
+  ["node-smith", "cd {P} && grep x src/main.weft", "allow"],
+  ["node-smith", "cd {P}/ && grep x src/main.weft", "allow"],
+  ["node-smith", "cd '{P}/src' && cat main.weft", "allow"],
+  ["node-smith", "cd {P}x && ls", "deny"],
+  ["node-smith", "cd {P}/none && ls", "deny"],
+  ["node-smith", "cd {P}/../ && ls", "deny"],
+  ["node-smith", "cd {P}/src/../src && ls", "deny"],
+  ["node-smith", "cd {P}/out && ls", "deny"],
+  ["node-smith", "cd {P}/link && ls", "deny"],
+  ["node-smith", "cd / && ls", "deny"],
+  ["node-smith", "cd {P}/sub && cat esc/hostname", "deny"],
+  ["node-smith", "cd ./src > .scratch/designer/x && ls", "deny"],
+  // where a part runs once a `cd` may or may not have happened
+  ["node-smith", "cd ./src && cat main.weft; cat main.weft", "allow"],
+  ["node-smith", "cd ./sub && ls; cat esc/hostname", "deny"],
+  ["node-smith", "weft validate && cd ./src && ls; cat ../clip.mp4", "deny"],
+  ["node-smith", "cd ./src && ls & cat ../clip.mp4", "deny"],
+  ["node-smith", "cd ./src && ls\ncat ../clip.mp4", "deny"],
+  ["node-smith", "grep x src/a.txt | cd ./src && ls", "deny"],
+  ["node-smith", "cd {P}/src && ls\ncd {P}/sub && ls", "allow"],
+  // several lines: each judged on its own, as after a `;`
+  ["run-digger", "grep x src/a.txt\ngrep y src/a.txt", "allow"],
+  ["run-digger", "\ngrep x src/a.txt;\n\ngrep y src/a.txt\n", "allow"],
+  ["run-digger", "weft status\nweft ps", "allow"],
+  ["run-digger", "grep x src/a.txt\nrm -rf src", "deny"],
+  ["run-digger", "grep x src/a.txt\n=ls", "deny"],
+  ["run-digger", "grep x src/a.txt &&\nweft validate", "deny"],
+  ["run-digger", "grep x src/a.txt |\ntail -1", "deny"],
+  ["run-digger", "grep x \\\nsrc/a.txt", "deny"],
+  ["run-digger", "grep 'x\nrm -rf y' src/a.txt", "deny"],
+  ["run-digger", "grep \"x\nrm\" src/a.txt", "deny"],
+  ["run-digger", "grep x src/a.txt\r\ngrep y src/a.txt", "deny"],
+  ["run-digger", "cat << EOF\nx\nEOF", "deny"],
+  ["run-digger", "grep x src/a.txt &", "deny"],
+  ["run-digger", "\n", "deny"],
+  ["run-digger", "", "deny"],
+  ["node-smith", "cd ./src\nls", "deny"],
+  ["group-builder", "weft validate | tail -1\nweft parse", "allow"],
+  // the site's own scripts, and the server on a port
+  ["frontend-builder", "pnpm build --mode production", "allow"],
+  ["frontend-builder", "pnpm check", "allow"],
+  ["frontend-builder", "pnpm test --run", "allow"],
+  ["designer", "pnpm exec svelte-check --threshold error", "allow"],
+  ["designer", "pnpm exec tsc --noEmit", "allow"],
+  ["frontend-builder", "pnpm dev --port 5174 --strictPort", "allow"],
+  ["frontend-builder", "pnpm run dev --port 5174 --strictPort", "allow"],
+  ["frontend-builder", "pnpm publish", "deny"],
+  ["frontend-builder", "pnpm exec sh -c id", "deny"],
+  ["group-builder", "pnpm build", "deny"],
+  ["frontend-builder", "lsof -i :5174", "deny"],
+  ["frontend-builder", "lsof -i:5174", "deny"],
+  ["designer", "lsof -ti :5174", "deny"],
+  ["designer", "lsof -ti:5174", "deny"],
+  ["designer", "lsof", "deny"],
+  ["designer", "lsof -i", "deny"],
+  ["designer", "lsof -i :http", "deny"],
+  ["designer", "lsof -i :1-65535", "deny"],
+  ["designer", "lsof -i @10.0.0.1:80", "deny"],
+  ["designer", "lsof -i :5174 -r", "deny"],
+  ["designer", "lsof -p 1", "deny"],
+  ["designer", "lsof -ti :5174 | xargs kill", "deny"],
+  ["node-smith", "lsof -i :5174", "deny"],
+  ["designer", "ps aux", "deny"],
+  ["designer", "kill \u0664\u0662", "deny"],
+  // what stays refused
+  ["designer", "pkill -f vite", "deny"],
+  ["run-digger", "git status", "deny"],
+  ["run-digger", "curl https://example.com", "deny"],
+  ["run-digger", "cat $HOME/x", "deny"],
+  ["run-digger", "cat `ls`", "deny"],
+  ["run-digger", "cat {src/a.txt,/etc/passwd}", "deny"],
+  ["group-builder", "weft activate", "deny"],
+  ["group-builder", "weft validate; weft resync", "deny"],
+  ["group-builder", "weft validate\nweft deactivate", "deny"],
+  ["node-smith", "weft test-node X | tail -5; weft test-node X --tier live", "deny"],
+  ["run-digger", "weft validate | weft events abc --on prod", "deny"],
+  ["node-smith", "grep x<src/a.txt", "allow"],
+  ["node-smith", "grep x 0<src/a.txt", "deny"],
+  ["node-smith", "grep x link<1-9>.scratch/designer/x", "deny"],
+  ["red-teamer", "cat loop", "deny"],
+  // a `cd` after `||`, which a command that works skips
+  ["node-smith", "weft status || cd ./.scratch/a/b && weft status > ../y", "deny"],
+  ["node-smith", "weft status || cd ./sub && cat ../outside/x", "deny"],
+  ["node-smith", "cat src/a.txt && weft validate || cd ./src && ls", "deny"],
+  // `link/..` is the folder above what the link leads to
+  ["node-smith", "cat farlink/../sib", "deny"],
+  ["node-smith", "cat < farlink/../sib", "deny"],
+  ["node-smith", "grep x farlink/../sib", "deny"],
+  ["node-smith", "grep x farlink/../s*", "deny"],
+  ["node-smith", "ls farlink/..", "deny"],
+  ["node-smith", "cat src/a.txt > .scratch/a/farlink/../pwn", "deny"],
+  ["designer", "ffmpeg -f mp4 -i clip.mp4 .scratch/designer/farlink/../pwn.mp4", "deny"],
+  ["node-smith", "cat link/../../../src/a.txt", "allow"],
+  // zsh writes over a file with `>!`, `>>!` and `>|`
+  ["node-smith", "cd ./.scratch/a && weft validate >! /abs/x", "deny"],
+  ["node-smith", "cd ./.scratch/a && weft validate >>! /abs/x", "deny"],
+  ["node-smith", "cat src/a.txt >!.scratch/a/x", "deny"],
+  ["node-smith", "cat src/a.txt >| .scratch/a/x", "deny"],
+  ["node-smith", "cat src/a.txt 2>! .scratch/a/x", "deny"],
+  // a process id is a short number
+  ["designer", "kill 1", "deny"],
+  ["designer", "kill 999999999999999999999999999999", "deny"],
+  // the project folder, for a specialist that only reads
+  ["run-digger", "cd {P} && cat src/a.txt", "allow"],
+  ["run-digger", "cd {P} && weft status", "allow"],
+  ["deployer", "cd {P}/src && weft status --on prod", "allow"],
+  ["red-teamer", "cd / && ls", "deny"],
+  // a folder to put output in, under `.scratch/` only
+  ["run-digger", "mkdir -p .scratch/run-digger", "allow"],
+  ["run-digger", "mkdir -p .scratch/new/deep {P}/.scratch/other && cat src/a.txt > .scratch/new/deep/x", "allow"],
+  ["run-digger", "mkdir .scratch/x", "deny"],
+  ["run-digger", "mkdir -p .scratch", "deny"],
+  ["run-digger", "mkdir -p src/x", "deny"],
+  ["run-digger", "mkdir -p .scratch/x src/x", "deny"],
+  ["run-digger", "mkdir -p .scratch/../src/x", "deny"],
+  ["run-digger", "mkdir -p .scratch/a/farlink/x", "deny"],
+  ["run-digger", "mkdir -p -m 777 .scratch/x", "deny"],
+  ["run-digger", "mkdir -p /tmp/x", "deny"],
+  // each makes `new` on its way
+  ["run-digger", "mkdir -p new/../.scratch/x", "deny"],
+  ["run-digger", "mkdir -p .scratch/new/../y", "deny"],
+  // the example of an env file holds only names
+  ["run-digger", "cat .env.example", "allow"],
+  ["run-digger", "cat front/.env.local.sample", "allow"],
+  ["run-digger", "head -5 .env.template", "allow"],
+  ["run-digger", "cat .env.example.bak", "deny"],
+  ["run-digger", "cat fake/.env.example", "deny"],
+  // `--` and colors
+  ["run-digger", "cat -- src/a.txt", "allow"],
+  ["run-digger", "cat -- /etc/passwd", "deny"],
+  ["run-digger", "weft validate | sort -- src/a.txt", "deny"],
+  ["run-digger", "ls --color=never src", "allow"],
+  ["run-digger", "ls --color=x src", "deny"],
+  // patterns each shell reads its own way, or that look through too much
+  ["run-digger", "ls .env*", "deny"],
+  ["run-digger", "ls src/**", "deny"],
+  ["run-digger", "ls */*/*/*/x*", "deny"],
+  ["run-digger", "rg --files -g '*.weft' src", "allow"],
 ]
 
 const clientFor = (agent: string | null) => ({
@@ -353,7 +656,7 @@ for (const [agent, command, want, tool = "bash", extra = {}] of cases) {
     const callID = `call_${index}`
     let thrown: Error | undefined
     try {
-      await hooks["tool.execute.before"]({ tool, sessionID: "s", callID }, { args: { command, ...extra } })
+      await hooks["tool.execute.before"]({ tool, sessionID: "s", callID }, { args: { command: command.replaceAll("{P}", project), ...extra } })
     } catch (error) {
       thrown = error as Error
     }
@@ -368,8 +671,81 @@ test("a refusal names the specialist's list", async () => {
   const hooks = await plugin({ client: clientFor("red-teamer"), directory: project })
   await assert.rejects(
     hooks["tool.execute.before"]({ tool: "bash", sessionID: "s", callID: "c" }, { args: { command: "weft run" } }),
-    /`weft run` is not on your list\. As red-teamer you may run only: weft describe-nodes, weft validate, weft parse, weft status, weft daemon logs, grep, rg\. Do it another way, or report BLOCKED with the exact command\./,
+    /`weft run` is not on your list\. As red-teamer you may run only: weft describe-nodes, weft validate, weft parse, weft status, weft daemon logs, cd, mkdir, ls, cat, head, tail, wc, sort, uniq, grep, rg\. Do it another way, or report BLOCKED with the exact command\./,
   )
+})
+
+test("a refusal says what to type instead", async () => {
+  const cases: [agent: string, command: string, instead: string][] = [
+    ["frontend-builder", "kill 4242", "`background_process` tool"],
+    ["group-builder", "weft validate | tail -1 && weft run", "`weft validate ... && <next command>` with no pipe"],
+    ["run-digger", "ls src/**", "holds `**`"],
+    ["run-digger", "ls .env*", "`ls -a`"],
+    ["run-digger", "weft validate 2> x", "errors already come back"],
+    ["run-digger", "jq . x", "its own flags"],
+    ["run-digger", "echo x", "file tool"],
+    ["run-digger", "awk 1 x", "`grep`"],
+    ["run-digger", "tee x", "> .scratch/<name>/<file>`"],
+    ["run-digger", "pwd", "you are in `"],
+    ["run-digger", "mkdir x", "`mkdir -p .scratch/<name>`"],
+    ["frontend-builder", "pnpm lint", "`pnpm run lint`"],
+    ["run-digger", "tail -f src/a.txt", "`tail -n 50 <file>`"],
+    ["run-digger", "grep x src/a.txt > x", "> .scratch/<name>/<file>`"],
+    ["run-digger", "cat .env", "`grep -c '^NAME=' .env`"],
+    ["run-digger", "sort src/a.txt", "`cat src/a.txt | sort`"],
+    ["run-digger", "find . -name x", "`rg --files <folder>`"],
+  ]
+  for (const [agent, command, instead] of cases) {
+    const hooks = await plugin({ client: clientFor(agent), directory: project })
+    await assert.rejects(
+      hooks["tool.execute.before"]({ tool: "bash", sessionID: "s", callID: "c" }, { args: { command } }),
+      (error: Error) => error.message.includes(instead),
+      command,
+    )
+  }
+})
+
+test("a command runs only from a folder inside the project", async () => {
+  const hooks = await plugin({ client: clientFor("run-digger"), directory: project })
+  for (const workdir of ["/tmp", "out", ".."]) {
+    await assert.rejects(
+      hooks["tool.execute.before"]({ tool: "bash", sessionID: "s", callID: "c" }, { args: { command: "rg x", workdir } }),
+      /runs only from a folder inside the project/,
+    )
+  }
+})
+
+test("a list file of the wrong shape refuses, rather than naming no specialist", () => {
+  const path = join(far, "lists.json")
+  for (const broken of [
+    [], null, { "run-digger": null }, { "run-digger": ["weft status"] }, { "run-digger": { commands: null } },
+    { "run-digger": { commands: [5] } }, { "run-digger": { commands: [{ check: "ls" }] } }, { "run-digger": { commands: [""] } },
+    ]) {
+    writeFileSync(path, JSON.stringify(broken))
+    assert.throws(() => loadLists(path), JSON.stringify(broken))
+  }
+})
+
+test("a check ends quickly, whatever the command", () => {
+  const slow = realpathSync(mkdtempSync(join(tmpdir(), "specialist-commands-slow-")))
+  mkdirSync(join(slow, "src"))
+  mkdirSync(join(slow, "many"))
+  for (let i = 0; i < 60; i++) symlinkSync(".", join(slow, "many", `link${i}`))
+  writeFileSync(join(slow, "a".repeat(200)), "")
+  const quick: [string, string | null][] = [
+    [Array(15).fill(`cd ${slow}/src && ls`).join("\n"), null],
+    ["ls " + "*a".repeat(60) + "*b", null],
+    ["ls many/*/*/*", "took too long"],
+    ["grep x " + "a ".repeat(10_000), "characters"],
+    [Array(51).fill("ls").join("\n"), "make several calls"],
+  ]
+  for (const [command, instead] of quick) {
+    const start = performance.now()
+    const reason = refusal(command, loadLists()["node-smith"], slow, slow)
+    assert.ok(performance.now() - start < 2000, command.slice(0, 60))
+    if (instead === null) assert.equal(reason, null)
+    else assert.ok(reason?.includes(instead), `${command.slice(0, 60)}: ${reason}`)
+  }
 })
 
 test("a session that cannot be read refuses the command", async () => {

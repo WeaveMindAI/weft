@@ -380,7 +380,7 @@ something they do not cover calls the ctx directly in a node of its own:
 | `ctx.values().instance(id).get()` / `.set(node, field, value)` / `.clear(node, field)` / `.apply()` / `.forget()` | What was given for an instance's `@instance_filled` fields: read (the `GetInstanceValues` node), change in one go (the `SetInstanceValues` node; `apply()` returns the triggers it set up again), or forget all |
 | `ctx.connections().instance(id).list()` / `.forget()` | An instance's connections (forgetting takes the values naming them) |
 | `ctx.instances().list()` | Every instance weft holds anything for, with counts and states and the events waiting on a field not yet filled (the `ListInstances` node) |
-| `ctx.costs().instance(id).service(s).since(t).list()` | What an instance cost (the `InstanceCosts` node, with the total) |
+| `ctx.costs().instance(id).service(s).since(t).list(limit)` | What an instance cost, a page at a time, newest run first, with the totals on the first page (the `InstanceCosts` node) |
 | `ctx.runs().instance(id).clean(running, stop_self)` | An instance's runs |
 | `ctx.tokens().mint_for_instance(id, expires_in)` / `.instance(id).revoke()` | Instance tokens |
 | `ctx.storage(StorageScope::instance())` | The run's instance's own files |

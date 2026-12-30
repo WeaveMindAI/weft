@@ -27,6 +27,7 @@
       "weft ps*": "allow",
       "weft follow*": "allow",
       "weft daemon status": "allow",
+      "weft daemon start": "allow",
       "weft daemon logs*": "allow",
       "weft catalog update": "allow",
       "weft activate*": "allow",
@@ -65,7 +66,6 @@
       "weft frontend ls*": "allow",
       "pnpm*": "allow",
       "node --env-file=.env build*": "allow",
-      "weft daemon start*": "ask",
       "weft daemon stop*": "ask",
       "weft daemon restart*": "ask",
       "weft daemon remove*": "ask"

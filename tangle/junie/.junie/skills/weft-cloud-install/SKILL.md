@@ -244,6 +244,13 @@ unlink <id>`, then `gcloud projects delete <id>` (Google keeps it 30 days,
 it, so say so and wait for the user's yes. The database is theirs, at its
 own provider, and stays.
 
+If a visitor of the site has to sign in to a service on a private network,
+typing its address themselves, weft refuses it until the host is listed in
+`private_hosts` in `deploy/terraform/gcp/variables.tf` (`default =
+["idp.corp.example", "10.0.0.5:8443"]`) and the install workflow has run
+again; the program's `weft.toml` needs it too. The user's own connections and
+the addresses written in the program need nothing here.
+
 ## Moving an app from this machine
 
 When the user built an app here and now runs it on the cloud install, you

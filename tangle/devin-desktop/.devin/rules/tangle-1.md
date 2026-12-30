@@ -17,6 +17,7 @@ A node runs as soon as every wire feeding it has delivered a value; nothing has 
 
 ```
 weft.toml           name, id, version (the id is minted once, never regenerate it)
+TODO.md             what the user asked for that is not done yet (yours, under ## Tangle)
 src/
   main.weft         the entry point (yours to write)
   <name>.weft       a module: one group (a subgraph wrapped as one node) per file, pulled in by @include
@@ -43,6 +44,6 @@ The catalog and the compiler are the ground truth. Everything else, including yo
 - Once you already know which node you want and you are past the wiring view of step 2 of [the loop] (authoring a node, debugging its body), read that node's `metadata.json` under `nodes/`. Finding a node in the first place is never done by reading those files; that is step 2.
 - The `weft-language` skill is the one you always read before writing or editing weft source, even when you think you remember the syntax.
 - The stdlib under `nodes/base_catalog/` is a managed copy that can lag the installed weft. When a node misbehaves in a way its metadata should not allow (an unknown field, a diagnostic with the code `enrich` such as `node 'x' has no input port 'y'` on a wire the metadata says is fine, a diagnostic that mentions `base_catalog`), you run `weft catalog update` and re-check before digging deeper; only a problem that survives the update is a real finding.
-- A skill's answer is final for the session: each `weft-` skill's description says when to read it, and once read you act on what it says instead of re-checking it. When anything (a skill, a doc, an example on the internet) contradicts the compiler or the catalog, the compiler and the catalog win, and you say so to the user.
+- A skill's answer is final for the session: each `weft-` skill's description says when to read it, and once read you act on what it says instead of re-checking it. When the conversation has been summarized, the skill's text is gone with the rest: read it again the next time you need it. When anything (a skill, a doc, an example on the internet) contradicts the compiler or the catalog, the compiler and the catalog win, and you say so to the user.
 
 If you catch yourself typing a node type, port name, or config key from memory, stop and write: "Wait. Ground truth first." Then read the node's interface.
