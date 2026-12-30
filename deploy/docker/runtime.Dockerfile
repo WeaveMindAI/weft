@@ -78,8 +78,9 @@ RUN case "${TARGETARCH:-amd64}" in \
       arm64) arch=aarch64 ;; \
       *) echo "no Docker build for ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
-    && curl -fsSL "https://download.docker.com/linux/static/stable/${arch}/docker-${DOCKER_VERSION}.tgz" \
-       | tar -xz -C /tmp \
+    && curl -fsSL --retry 5 --retry-all-errors -o /tmp/docker.tgz \
+       "https://download.docker.com/linux/static/stable/${arch}/docker-${DOCKER_VERSION}.tgz" \
+    && tar -xzf /tmp/docker.tgz -C /tmp \
     && cp /tmp/docker/docker /usr/local/bin/docker
 
 FROM debian:trixie-slim
