@@ -9,7 +9,7 @@
 #   examples                  every project in examples/ compiles
 #   parse-only                the build without weft-core's runtime layer
 #   js graph|connect|syntax|vscode|browser
-#   bridge | tangle | docs | terraform | workflows
+#   bridge | images | tangle | docs | terraform | workflows
 #   python <file>             a container's own test file
 #   script <file>             a script's own test
 #   nothing <path>            a path no check reads
@@ -28,6 +28,7 @@ plan_of() { # path
     Cargo.toml | Cargo.lock | crates/*/Cargo.toml | .config/hakari.toml)
       printf '%s\n' hack parse-only examples ;;
   esac
+  case "$path" in catalog/*/*/images/*) echo images ;; esac
   case "$path" in
     docs/*) echo docs ;;
     # The examples are compiled by the CLI, through the catalog.

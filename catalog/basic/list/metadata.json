@@ -1,7 +1,7 @@
 {
   "type": "List",
   "label": "Build a list",
-  "description": "Build one list from wired values, one input port per item: `List(first: String, second: String)` gives `[first, second]`, in the order the ports are written. Every item is one type `T`, worked out from what is wired; items of different kinds need the list's type declared (`-> (list: List[Media])` holds an Image and a Video). Ports are required, so a closed branch skips the node; an item written `name?:` is left out when nothing arrives (no gap, no null).",
+  "description": "Build one list from wired values, one input port per item: `List(first: String, second: String)` gives `[first, second]`, in the order the ports are written. The list's type comes from what is wired, or from the types written on the ports: `List(photo: Image, clip: Video)` gives a `List[Image | Video]`. To wire items of different kinds, write their types that way, or declare the list's (`-> (list: List[Media])`), which every item then has to fit. Ports are required, so a closed branch skips the node; an item written `name?:` is left out when nothing arrives (no gap, no null).",
   "tags": [
     "list",
     "array",
@@ -16,7 +16,7 @@
     {
       "name": "list",
       "type": "List[T]",
-      "description": "The items in written order. Declare its type when the items are of different kinds: `-> (list: List[Media])`."
+      "description": "The items in written order. Declare its type to hold every item to it: `-> (list: List[Media])`."
     }
   ],
   "features": {

@@ -138,7 +138,8 @@ cp -r tangle/kilo-code/{kilo.json,.kilo} <project>/
 
 A project holds the version of Tangle that installed it. `weft tangle
 update` inside the project re-copies it from the checkout, replacing every
-file Tangle owns and leaving anything the assistant wrote beside them
+file Tangle owns (one somebody edited is saved under `.weft/replaced/` first)
+and leaving anything else in those folders
 alone, a root `AGENTS.md` and a root `kilo.jsonc` included. That is why Tangle
 keeps what a user asks of it in `AGENTS.md`, and a permission they want kept in
 `kilo.jsonc`, and never edits its own files. `VERSION` marks the

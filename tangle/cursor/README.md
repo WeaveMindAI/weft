@@ -90,8 +90,8 @@ takes no system prompt and cannot turn its tools off, so the
 prompt-engineer's trial of a new prompt on two real inputs goes through the
 program: Tangle runs the stage on each input and sends back what came out.
 
-**No project memory the update keeps.** `weft tangle update` replaces every
-entry it ships under `.cursor/`, the whole `rules/` folder included, so
+**No memory in Tangle's own files.** `weft tangle update` replaces every
+file it ships under `.cursor/`, the rule that is Tangle itself included, so
 Tangle writes what a user asks of it into `.cursor/memory.md`, a file the
 template does not ship, and the rule tells Tangle to read it at the start of
 every session. The project's root `AGENTS.md` is not used for this: the Codex

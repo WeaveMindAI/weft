@@ -3436,7 +3436,9 @@ pub struct NodeFeatures {
     /// variable (`T`) instead makes every created input and the output
     /// that uses `T` one type, which is what a join wants: two branches
     /// of different types then fail to unify instead of silently
-    /// meeting at an unresolved port.
+    /// meeting at an unresolved port. Types the program writes on its
+    /// inputs make `T` their union, unless something else says what `T`
+    /// is (a declared output), and then each one has to fit it.
     #[serde(default, rename = "customInputType", skip_serializing_if = "Option::is_none")]
     pub custom_input_type: Option<WeftType>,
     /// The type every ADDED output port takes (one a wire reading it

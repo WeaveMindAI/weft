@@ -23,8 +23,10 @@ worth it is still open.
 
 **Type rules in metadata.** `FirstInOrder` wants an output whose type metadata
 cannot write down as one type: the union of its created inputs. Today every
-input it creates shares one type variable, so it cannot join a `String` branch
-with a `Number` one. The plan is a
+input made in its body or by a wire shares one type variable, which the first of
+them sets, so `FirstInOrder { a: words.value, b: count.value }` cannot join a
+`String` branch with a `Number` one. It can when you name the inputs in the
+header, as in `FirstInOrder(a, b)`, or declare its output. The plan is a
 small rule language in `metadata.json`, read the way `portsFromConfig` is, for
 "the union of these inputs". It is the whole feature or nothing, because a half rule would
 send the editor, the validator and the runtime three different answers about one

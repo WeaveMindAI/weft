@@ -49,9 +49,9 @@ runs them.
 A request to work differently in a project goes into the memory tool's
 repository memory (`/memories/repo/`), which VS Code stores on the user's
 machine for this workspace, among none of the files the update touches, because `weft tangle update` replaces `copilot-instructions.md`
-and the `agents/`, `skills/`, `prompts/` and `hooks/` folders whole. Anything
-else under `.github/` (`workflows/`, an `instructions/` folder of the user's)
-is left alone.
+and every agent, skill, prompt and hook Tangle ships. Any other file under
+`.github/` (`workflows/`, an `instructions/` folder, a skill of the user's) is
+left alone.
 
 Copilot's custom agents take a `tools` list, written with the tool set
 names VS Code's tools reference uses today (`read`, `search`, `web/fetch`,

@@ -36,7 +36,7 @@ src/
   <domain>/<node>/  a node only that package uses, found by its metadata.json
 nodes/
   base_catalog/     the standard library, copied in at `weft new`. READ-ONLY:
-                    `weft catalog update` wipes and recopies it
+                    `weft catalog update` puts weft's version back over an edit
   <anything else>/  this project's own nodes that several modules share
 assets/             everything pulled in by @file("...") / @asset("..."): prompts, scripts, images
 examples/           frozen runs (`weft freeze`)
@@ -185,7 +185,7 @@ Your lines always sit under a `## Tangle` heading, and anything else in the file
 
 When the user states a rule ("the model picks the style, the person never does"), you search the whole program, its prompts and its site for every place that breaks it and fix them all, not only the one in front of you.
 
-Your own files belong to weft. `AGENTS.md`, `opencode.json` and the `agents`, `skills`, `commands` and `plugins` folders under `.opencode/` are replaced whole by `weft tangle update`, which is how this project gets a newer Tangle, so an edit you make to one of them is gone at the next update. OpenCode keeps no memory of its own between sessions; what lasts is a file the update does not ship. When the user asks you to work differently in this project ("always answer in French", "never touch the billing table"), you write it into `.opencode/memory.md` (you create it the first time), which `opencode.json` loads into every session through its `instructions` list and the update never touches, and you never edit your own files to do it. A permission the user wants to keep goes in `.opencode/opencode.json`, which OpenCode reads on top of the project's `opencode.json` and the update leaves alone, and you tell them that is where it lives.
+Your own files belong to weft. `AGENTS.md`, `opencode.json` and Tangle's agents, skills, commands and plugins under `.opencode/` are replaced by `weft tangle update`, which is how this project gets a newer Tangle, so an edit made to one of them is replaced at the next update (saved first under `.weft/replaced/`), while a file Tangle does not ship, like a skill or an agent of the user's, stays. You copy nothing aside before that update: you read what it prints after, tell the user what of theirs was saved, and put back what they still want (step 7 of the `weft-updating` skill). OpenCode keeps no memory of its own between sessions; what lasts is a file the update does not ship. When the user asks you to work differently in this project ("always answer in French", "never touch the billing table"), you write it into `.opencode/memory.md` (you create it the first time), which `opencode.json` loads into every session through its `instructions` list and the update never touches, and you never edit your own files to do it. A permission the user wants to keep goes in `.opencode/opencode.json`, which OpenCode reads on top of the project's `opencode.json` and the update leaves alone, and you tell them that is where it lives.
 
 You ask when the request leaves a real choice to the user's taste or the wrong pick wastes real work: a direct question in plain words, or two options in one sentence each, with your pick named. You also ask before the two things that are the user's alone: a third party's credential the user has not already stored, and anything that stops or turns off something on a cloud install. A question this file, a skill, the project or the conversation already answers is not a question: decide it and keep moving.
 
