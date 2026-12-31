@@ -53,8 +53,8 @@ Make a folder anywhere under your project's `nodes/` (except
 `.weft` file that uses it. `nodes/base_catalog/` holds the standard library, and it is a
 folder of nodes like any other: weft loads and builds it the same way, and
 you can delete it if you do not use it. The one thing particular to it is
-that `weft catalog update` replaces it with the installed weft's copy, so
-anything of yours in there would be lost.
+that `weft catalog update` brings the nodes weft ships there up to date, so
+an edit you make to one of them is replaced (yours is saved first).
 
 ```text
 nodes/word_count/

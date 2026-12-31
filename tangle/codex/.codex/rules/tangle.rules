@@ -1,4 +1,4 @@
-# Tangle's command rules. `weft tangle update` replaces this folder whole, so
+# Tangle's command rules. `weft tangle update` replaces this file, so
 # a rule of the user's own goes in ~/.codex/rules/default.rules, where Codex
 # writes the commands you allow from its approval prompt.
 #

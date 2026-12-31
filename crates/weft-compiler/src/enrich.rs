@@ -337,6 +337,8 @@ pub fn enrich_collecting(
     // source line it was written on. Read while the node loop holds
     // `project.nodes` mutably, so it is collected up front.
     let incoming_wires = incoming_wires_by_node(project);
+    // The nodes whose type types the inputs a program adds, by node id.
+    let mut added_inputs: std::collections::HashMap<String, AddedInputs> = std::collections::HashMap::new();
 
     for node in project.nodes.iter_mut() {
         // An opaque `@include` node (interface parse only): its file's
@@ -732,28 +734,22 @@ pub fn enrich_collecting(
                 None => settled.push((var, concrete)),
             }
         }
-        // Added inputs that every one declare the same type name it for the
-        // node's outputs too: `List(a: String, b: String)` hands out a
-        // `List[String]`. When one of them declares none (one a wire or a
-        // constant made among them) or they differ (an Image and a Video),
-        // they name nothing here: what is wired in and out decides, or the
-        // program declares the output.
-        if let Some(custom) = &meta.features.custom_input_type {
-            let mut named = node.inputs.iter().filter(|p| !catalog_inputs.iter().any(|c| c.name == p.name)).map(|input| {
-                let mut bindings = Vec::new();
-                collect_type_var_bindings(custom, &input.port_type, &mut bindings);
-                bindings
-            });
-            if let Some(first) = named.next().filter(|first| named.all(|other| other == *first)) {
-                for (var, concrete) in first {
-                    if !settled.iter().any(|(v, _)| *v == var) {
-                        settled.push((var, concrete));
-                    }
-                }
-            }
-        }
+        // What the node type makes of the inputs the program adds: read
+        // before the declared types go in, held at every place once the
+        // wires are in too (`resolve_type_vars`).
+        let mut added = meta
+            .features
+            .custom_input_type
+            .as_ref()
+            .and_then(|takes| AddedInputs::of(takes, node, &catalog_inputs, &catalog_outputs));
         for (var, concrete) in &settled {
             substitute_type_var_on(node, var, concrete);
+            if let Some(added) = &mut added {
+                added.takes.substitute_var(var, concrete);
+            }
+        }
+        if let Some(added) = added {
+            added_inputs.insert(node.id.clone(), added);
         }
         // The instance's own `@require_one_of` groups were lowered from
         // source onto `node.features` before enrich; the catalog's
@@ -913,7 +909,7 @@ pub fn enrich_collecting(
     // type variable in the project unresolved, and the validator then
     // buried the one real error under an `unresolved-typevar` for
     // every Switch, Debug and `_should_flow` in the file.
-    resolve_type_vars(project);
+    resolve_type_vars(project, &added_inputs, &mut errors);
     refuse_unstorable(project, &mut errors);
 
     // A trigger that fires with the outputs its program added has its
@@ -1123,7 +1119,16 @@ fn holds_empty(ty: &WeftType) -> bool {
 /// target, and each stretch binds its two ends against each other, so a
 /// port that declares a concrete type is what both sides of it agree to
 /// and a port typed by a variable takes what reaches it and hands it on.
-fn resolve_type_vars(project: &mut ProjectDefinition) {
+///
+/// `added_inputs` are the nodes whose type types the inputs a program
+/// adds: the types written on those say what the node's variables are,
+/// and once everything is worked out each one is held to it, at every
+/// place ([`AddedInputs::misfits`], reported into `errors`).
+fn resolve_type_vars(
+    project: &mut ProjectDefinition,
+    added_inputs: &std::collections::HashMap<String, AddedInputs>,
+    errors: &mut Vec<EnrichError>,
+) {
     use weft_core::frames::Located;
     use weft_core::project::graph::GraphView;
     let graph = weft_core::project::graph::ProjectGraph::new(project);
@@ -1136,7 +1141,7 @@ fn resolve_type_vars(project: &mut ProjectDefinition) {
         .into_iter()
         .filter_map(|at| {
             let node = &project.nodes[*position.get(&at.id)?];
-            Some((at, PlacePorts::of(node)))
+            Some((at, PlacePorts::of(node, added_inputs.get(&node.id).cloned())))
         })
         .collect();
     for at in weft_core::project::places::every_group_place(project) {
@@ -1189,6 +1194,42 @@ fn resolve_type_vars(project: &mut ProjectDefinition) {
         changed
     };
 
+    // Added inputs whose types are all known say what the node's variables
+    // are: the union of those types. The ones the program wrote say it
+    // before any wire does, so what reads the output is held to it; one
+    // whose type its own wire tells says it as soon as that is known. An
+    // input nothing is wired to or written on brings no value, so it is
+    // not waited for.
+    let wired: std::collections::HashSet<(&Located, &str)> = stretches
+        .iter()
+        .filter(|(_, _, (_, side, _))| *side == weft_core::project::CrossingSide::In)
+        .map(|(_, _, (at, _, port))| (at, port.as_str()))
+        .collect();
+    // Whether something reaches an input that its type could still come from.
+    let waits = |at: &Located, node: usize, name: &str| {
+        wired.contains(&(at, name)) || project.nodes[node].port_literals.contains_key(name)
+    };
+    let settle_added = |typed: &mut std::collections::BTreeMap<Located, PlacePorts>| {
+        let mut named: Vec<(Located, String, WeftType)> = Vec::new();
+        for (at, ports) in typed.iter() {
+            let (Some(added), Some(&node)) = (&ports.added, position.get(&at.id)) else { continue };
+            if !added.takes.contains_unresolved_leaf() {
+                continue;
+            }
+            if added.names.iter().any(|name| ports.open_input(name) && waits(at, node, name)) {
+                continue;
+            }
+            let made = added.made(ports, &project.nodes[node]);
+            named.extend(made.into_iter().map(|(var, ty)| (at.clone(), var, ty)));
+        }
+        let mut changed = false;
+        for (at, var, concrete) in &named {
+            changed |= substitute(&mut *typed, at, var, concrete);
+        }
+        changed
+    };
+    settle_added(&mut typed);
+
     // A constant written on a port pins the variables of its type the
     // way a wire would (`KeepFile { file: @asset("cat.png", Image) }`
     // makes `T` an Image, so the `T` it hands out is one too): the
@@ -1198,7 +1239,7 @@ fn resolve_type_vars(project: &mut ProjectDefinition) {
     // A constant a metadata wire wrote is of its metadata port's type,
     // which it states (`port_literal_types`), never the record its JSON
     // reads as.
-    let mut literal_bindings: Vec<(Located, String, WeftType)> = Vec::new();
+    let mut constants: Vec<(Located, String, WeftType, &serde_json::Value)> = Vec::new();
     for (at, ports) in &typed {
         let (literals, stated) = match position.get(&at.id) {
             Some(&node) => (&project.nodes[node].port_literals, &project.nodes[node].port_literal_types),
@@ -1217,22 +1258,49 @@ fn resolve_type_vars(project: &mut ProjectDefinition) {
             }
             let literal = stated.get(name).cloned().unwrap_or_else(|| crate::file_ref::literal_type(value));
             if !literal.contains_unresolved_leaf() {
-                let mut bindings = Vec::new();
-                collect_type_var_bindings(port_type, &literal, &mut bindings);
-                literal_bindings.extend(
-                    bindings
-                        .into_iter()
-                        .filter(|(_, ty)| !holds_empty(ty))
-                        .map(|(name, ty)| (at.clone(), name, ty)),
-                );
+                constants.push((at.clone(), name.clone(), literal, value));
             }
         }
     }
-    for (at, name, concrete) in &literal_bindings {
-        substitute(&mut typed, at, name, concrete);
-    }
+    // An added input the header names with no type has its own, which its
+    // wire tells, while one a wire or a key made is typed by the node's
+    // variable: a node with both waits for the first kind, so the variable
+    // holds them all whichever line comes first. `forced` once nothing else
+    // moves: what is waited for may itself wait for this node.
+    let mut forced = false;
     loop {
         let mut changed = false;
+        let held: std::collections::HashSet<Located> = typed
+            .iter()
+            .filter(|(at, ports)| {
+                let (Some(added), Some(&node)) = (&ports.added, position.get(&at.id)) else { return false };
+                let (untyped, others): (Vec<&String>, Vec<&String>) =
+                    added.names.iter().filter(|name| ports.open_input(name)).partition(|name| added.untyped.contains(name));
+                !forced && !others.is_empty() && untyped.iter().any(|name| waits(at, node, name))
+            })
+            .map(|(at, _)| at.clone())
+            .collect();
+        let waiting = |typed: &std::collections::BTreeMap<Located, PlacePorts>, at: &Located, var: &str| {
+            held.contains(at)
+                && typed.get(at).and_then(|ports| ports.added.as_ref()).is_some_and(|added| added.takes_names(var))
+        };
+        for (at, name, literal, value) in &constants {
+            let Some(port_type) = typed.get(at).and_then(|ports| ports.on(weft_core::project::CrossingSide::In, name)).cloned() else {
+                continue;
+            };
+            let mut bindings = Vec::new();
+            collect_type_var_bindings(&port_type, literal, &mut bindings);
+            for (var, ty) in bindings {
+                if holds_empty(&ty) || waiting(&typed, at, &var) {
+                    continue;
+                }
+                let ty = match (typed.get(at), position.get(&at.id)) {
+                    (Some(ports), Some(&node)) => ports.beside_others(&project.nodes[node], name, &var, ty, Some(*value)),
+                    _ => ty,
+                };
+                changed |= substitute(&mut typed, at, &var, &ty);
+            }
+        }
         for ((from, from_side, from_port), keys, (to, to_side, to_port)) in &stretches {
             let Some(from_type) = typed.get(from).and_then(|ports| ports.on(*from_side, from_port)).cloned() else { continue };
             let Some(to_type) = typed.get(to).and_then(|ports| ports.on(*to_side, to_port)).cloned() else { continue };
@@ -1246,17 +1314,68 @@ fn resolve_type_vars(project: &mut ProjectDefinition) {
             // would leave nested vars unresolved forever.
             let mut bindings = Vec::new();
             collect_type_var_bindings(&to_type, &delivered, &mut bindings);
-            for (name, concrete) in &bindings {
-                changed |= substitute(&mut typed, to, name, concrete);
+            for (name, concrete) in bindings {
+                if waiting(&typed, to, &name) {
+                    continue;
+                }
+                let concrete = match (typed.get(to), position.get(&to.id)) {
+                    (Some(ports), Some(&node)) => ports.beside_others(&project.nodes[node], to_port, &name, concrete, None),
+                    _ => concrete,
+                };
+                changed |= substitute(&mut typed, to, &name, &concrete);
             }
             let mut bindings = Vec::new();
             collect_type_var_bindings(&delivered, &to_type, &mut bindings);
             for (name, concrete) in &bindings {
+                if waiting(&typed, from, name) {
+                    continue;
+                }
                 changed |= substitute(&mut typed, from, name, concrete);
             }
         }
-        if !changed {
+        if changed || settle_added(&mut typed) {
+            forced = false;
+        } else if held.is_empty() {
             break;
+        } else {
+            forced = true;
+        }
+    }
+
+    // A constant is what its input takes when it can be: one the header
+    // names with no type is read as the type the node ended up with, and
+    // cast to it below like any other (`cast_literals`), rather than held
+    // to the shape its JSON happens to have.
+    for (at, ports) in typed.iter_mut() {
+        let (Some(added), Some(&node)) = (&ports.added, position.get(&at.id)) else { continue };
+        if added.takes.contains_unresolved_leaf() {
+            continue;
+        }
+        for (name, ty) in &mut ports.inputs {
+            let Some(value) = added.constant(name, &project.nodes[node]) else { continue };
+            if !wired.contains(&(at, name.as_str()))
+                && constant_fits(value, &added.takes, |ty, value| ty.cast_value(value).is_ok())
+            {
+                *ty = added.takes.clone();
+            }
+        }
+    }
+
+    // The same finding at two places is reported once.
+    let mut reported: std::collections::HashSet<(&str, String)> = std::collections::HashSet::new();
+    for (at, ports) in &typed {
+        let (Some(added), Some(&node)) = (&ports.added, position.get(&at.id)) else { continue };
+        let node = &project.nodes[node];
+        for message in added.misfits(node, ports) {
+            if reported.insert((node.id.as_str(), message.clone())) {
+                errors.push(EnrichError {
+                    code: "enrich",
+                    span: node.header_span_or_default(),
+                    file: node.source_file.clone(),
+                    subjects: vec![node.id.clone()],
+                    message,
+                });
+            }
         }
     }
 
@@ -1343,19 +1462,327 @@ fn refuse_unstorable(project: &ProjectDefinition, errors: &mut Vec<EnrichError>)
 /// or a group's), which side of it, and the port.
 type Slot = (weft_core::frames::Located, weft_core::project::CrossingSide, String);
 
+/// The inputs a program added to a node whose type types them
+/// (`customInputType`), and what holds them together: a variable that type
+/// names is one type across all of them and the outputs it is on. Types
+/// are matched and never the node's name, so every node with the same
+/// metadata gets the same rule.
+#[derive(Clone, PartialEq)]
+struct AddedInputs {
+    /// The added inputs, in written order.
+    names: Vec<String>,
+    /// `customInputType` as the metadata writes it.
+    pattern: WeftType,
+    /// The same, with what each variable turned out to be: what every
+    /// added input has to fit.
+    takes: WeftType,
+    /// The ones the header names with no type.
+    untyped: Vec<String>,
+    /// The node type's outputs that use one of those variables.
+    outputs: Vec<AddedInputsOutput>,
+}
+
+/// An output typed by what the added inputs hold.
+#[derive(Clone, PartialEq)]
+struct AddedInputsOutput {
+    name: String,
+    /// Its type in the metadata, variables and all.
+    own: WeftType,
+    declared: OutputDeclaration,
+}
+
+/// What the program wrote on such an output.
+#[derive(Clone, Copy, PartialEq)]
+enum OutputDeclaration {
+    /// No type of its own, or `File` for weft to store what the node sends.
+    None,
+    /// A type that names the variables (`List[Image]` on a `List[T]`).
+    NamesThem,
+    /// A type that names none of them, though it may be one (`List[Image]
+    /// | List[Video]` on a `List[T]`).
+    NamesNone,
+}
+
+impl AddedInputs {
+    /// `None` when the program added no input: the ones the node type
+    /// declares or makes from the node's config (`portsFromConfig`) have
+    /// their own types. Read off the merged node, before anything is
+    /// substituted into its ports.
+    fn of(
+        pattern: &WeftType,
+        node: &weft_core::project::NodeDefinition,
+        catalog_inputs: &[InputDefinition],
+        catalog_outputs: &[PortDefinition],
+    ) -> Option<Self> {
+        let added: Vec<&InputDefinition> =
+            node.inputs.iter().filter(|p| !catalog_inputs.iter().any(|own| own.name == p.name)).collect();
+        if added.is_empty() {
+            return None;
+        }
+        let mut variables = std::collections::BTreeSet::new();
+        pattern.collect_type_vars(&mut variables);
+        let outputs = catalog_outputs
+            .iter()
+            .filter_map(|own| {
+                let mut used = std::collections::BTreeSet::new();
+                own.port_type.collect_type_vars(&mut used);
+                used.retain(|var| variables.contains(var));
+                if used.is_empty() {
+                    return None;
+                }
+                let port = node.outputs.iter().find(|p| p.name == own.name)?;
+                let stored = matches!(node.output_shapes.get(&own.name), Some(OutputShape::StoredWhole(_)));
+                let mut bindings = Vec::new();
+                collect_type_var_bindings(&own.port_type, &port.port_type, &mut bindings);
+                let declared = if stored || port.port_type == own.port_type {
+                    OutputDeclaration::None
+                } else if used.iter().all(|var| bindings.iter().any(|(named, _)| named == var)) {
+                    OutputDeclaration::NamesThem
+                } else {
+                    OutputDeclaration::NamesNone
+                };
+                Some(AddedInputsOutput { name: own.name.clone(), own: own.port_type.clone(), declared })
+            })
+            .collect();
+        Some(Self {
+            names: added.iter().map(|p| p.name.clone()).collect(),
+            pattern: pattern.clone(),
+            takes: pattern.clone(),
+            untyped: added
+                .iter()
+                .filter(|p| p.is_untyped(weft_core::weft_type::PortSide::Input))
+                .map(|p| p.name.clone())
+                .collect(),
+            outputs,
+        })
+    }
+
+    /// Each added input whose type is known at this place, with it.
+    fn held<'a>(&'a self, ports: &'a PlacePorts) -> Vec<(&'a str, &'a WeftType)> {
+        self.names
+            .iter()
+            .filter_map(|name| Some((name.as_str(), ports.on(weft_core::project::CrossingSide::In, name)?)))
+            .filter(|(_, ty)| !ty.contains_unresolved_leaf())
+            .collect()
+    }
+
+    /// The constant written on an added input the header names with no
+    /// type. One an instance or the install fills later is not known yet.
+    fn constant<'n>(&self, name: &str, node: &'n weft_core::project::NodeDefinition) -> Option<&'n serde_json::Value> {
+        let value = self.untyped.iter().any(|untyped| untyped == name).then(|| node.port_literals.get(name)).flatten()?;
+        (!weft_core::picks::fills_later(value)).then_some(value)
+    }
+
+    /// Whether `var` is a variable of the node type still to be worked out.
+    fn takes_names(&self, var: &str) -> bool {
+        let mut open = std::collections::BTreeSet::new();
+        self.takes.collect_type_vars(&mut open);
+        open.contains(var)
+    }
+
+    /// What `types`, written on added inputs, say the variables are. A
+    /// variable never stands for a stream, so one written where a whole
+    /// value goes (refused, [`Self::misfits`]) says what its items are, and
+    /// the output is not left open over the same mistake.
+    fn named<'a>(&self, types: impl Iterator<Item = &'a WeftType>) -> Vec<(String, WeftType)> {
+        let streams = self.pattern.as_generator().is_some();
+        variables_named(&self.pattern, types.map(|ty| if streams { ty } else { ty.as_generator().unwrap_or(ty) }))
+    }
+
+    /// What the added inputs whose types are known make each variable. A
+    /// constant that already is a value of what the others make adds
+    /// nothing: only one that is not brings the type its JSON reads as.
+    fn made(&self, ports: &PlacePorts, node: &weft_core::project::NodeDefinition) -> Vec<(String, WeftType)> {
+        let (constants, typed): (Vec<_>, Vec<_>) = self
+            .held(ports)
+            .into_iter()
+            .map(|(name, ty)| (ty, self.constant(name, node)))
+            .partition(|(_, constant)| constant.is_some());
+        let mut made = self.named(typed.into_iter().map(|(ty, _)| ty));
+        for (ty, constant) in constants {
+            let takes = with_variables(&self.pattern, &made);
+            let fits = |value| constant_fits(value, &takes, |ty, value| ty.validate_value(value).is_ok());
+            if !takes.contains_unresolved_leaf() && (WeftType::is_compatible(ty, &takes) || constant.is_some_and(fits)) {
+                continue;
+            }
+            join_variables(&mut made, self.named(std::iter::once(ty)));
+        }
+        made
+    }
+
+    /// Whether an added input of type `given` is one the node takes. Where
+    /// the node type names a variable, its values are values of what every
+    /// added input holds; a stream is one only where the added inputs are
+    /// streams, item by item, since a variable never stands for one. Where
+    /// it is a plain type, nothing else is typed by the input, so a type
+    /// that may hold one is taken: the run holds the value to the type the
+    /// program wrote, not to the node's, and the node's code meets the rest
+    /// (a null on `String | Null`). A type that never holds one is refused,
+    /// and so is one that may bring a secret the node's type does not
+    /// declare, which would reach the node as a sealed marker.
+    fn takes(&self, given: &WeftType) -> bool {
+        if !self.pattern.contains_unresolved_leaf() {
+            return given.may_share_a_value(&self.takes) && !given.may_hold_a_secret_undeclared_in(&self.takes);
+        }
+        match (given.as_generator(), self.takes.as_generator()) {
+            (Some(given), Some(takes)) => WeftType::is_compatible(given, takes),
+            (Some(_), None) if self.takes.is_unresolved() => false,
+            _ => WeftType::is_compatible(given, &self.takes),
+        }
+    }
+
+    /// What is wrong at one place once every type is worked out: each
+    /// added input the node does not take, or else each output declared as
+    /// something the added inputs do not make.
+    fn misfits(&self, node: &weft_core::project::NodeDefinition, ports: &PlacePorts) -> Vec<String> {
+        let (id, node_type) = (&node.id, &node.node_type);
+        let held = self.held(ports);
+        // The output that would hold every one of them, to write instead.
+        let holds_all = self.named(held.iter().map(|(_, ty)| *ty));
+        let mut wrong = Vec::new();
+        for (name, given) in &held {
+            if self.takes(given) {
+                continue;
+            }
+            let takes = &self.takes;
+            let pinned = self.outputs.iter().find(|output| output.declared == OutputDeclaration::NamesThem);
+            let written = !self.untyped.iter().any(|untyped| untyped == name);
+            let or_else = if written {
+                format!("write `{name}: {takes}`")
+            } else {
+                format!("give '{name}' a value of type {takes}")
+            };
+            wrong.push(if given.as_generator().is_some() && takes.as_generator().is_none() {
+                format!(
+                    "node '{id}': input '{name}' is {given}, a stream, and {node_type} takes one whole value on each \
+                     input a program adds: read the stream in a node of its own, and wire what that node sends into '{name}'"
+                )
+            } else if self.named(std::iter::once(*given)).is_empty() {
+                // A shape still open is shown by one type of it.
+                let mut variables = std::collections::BTreeSet::new();
+                takes.collect_type_vars(&mut variables);
+                let text = WeftType::primitive(weft_core::weft_type::WeftPrimitive::String);
+                let example = with_variables(takes, &variables.iter().map(|var| (var.clone(), text.clone())).collect::<Vec<_>>());
+                let like = if variables.is_empty() { "" } else { "a type like " };
+                let instead = if given.may_hold_a_secret_undeclared_in(takes) {
+                    "wire what goes into it through a node that takes the secret and reveals it (ctx.reveal), since a \
+                     secret stays sealed on its way"
+                } else {
+                    "convert what you wire into it if it is something else"
+                };
+                format!(
+                    "node '{id}': input '{name}' is {given}, and {node_type} takes {like}{example} on each input a program \
+                     adds: declare it `{name}: {example}`, and {instead}"
+                )
+            } else if let Some(output) = pinned {
+                let declared = ports
+                    .on(weft_core::project::CrossingSide::Out, &output.name)
+                    .unwrap_or(&output.own);
+                format!(
+                    "node '{id}': input '{name}' is {given}, which does not fit in {takes}: the output '{out}' is declared \
+                     {declared}, so each input the program adds has to be {takes}. Declare an output that holds them all, \
+                     `-> ({out}: {all})`, or {or_else}",
+                    out = output.name,
+                    all = output.holding(&holds_all),
+                )
+            } else {
+                let here = if written { String::new() } else { format!(" (here `{name}: {given}`)") };
+                format!(
+                    "node '{id}': input '{name}' is {given}, which does not fit in {takes}, the type everything else declared \
+                     on '{id}' or wired to it gives the inputs the program adds. Write a type on every input you add{here}, \
+                     and {node_type} takes them all, or {or_else}"
+                )
+            });
+        }
+        if !wrong.is_empty() {
+            return wrong;
+        }
+        let mut resolved = Vec::new();
+        collect_type_var_bindings(&self.pattern, &self.takes, &mut resolved);
+        for output in self.outputs.iter().filter(|output| output.declared == OutputDeclaration::NamesNone) {
+            let Some(declared) = ports.on(weft_core::project::CrossingSide::Out, &output.name) else { continue };
+            let made = output.holding(&resolved);
+            // Read through a declared name, which is nominal: the node
+            // makes the shape, and the program's name for it is the program's.
+            if made.contains_unresolved_leaf()
+                || declared.contains_unresolved_leaf()
+                || WeftType::is_compatible(&made, declared.structural())
+            {
+                continue;
+            }
+            wrong.push(format!(
+                "node '{id}': the output '{out}' is declared {declared}, and the inputs the program adds make it {made}, \
+                 which does not fit: declare it `-> ({out}: {made})`",
+                out = output.name,
+            ));
+        }
+        wrong
+    }
+}
+
+impl AddedInputsOutput {
+    /// This output's type with each variable in `types` put in.
+    fn holding(&self, types: &[(String, WeftType)]) -> WeftType {
+        with_variables(&self.own, types)
+    }
+}
+
+/// `ty` with each variable in `types` put in.
+fn with_variables(ty: &WeftType, types: &[(String, WeftType)]) -> WeftType {
+    let mut ty = ty.clone();
+    for (var, concrete) in types {
+        ty.substitute_var(var, concrete);
+    }
+    ty
+}
+
+/// Whether the constant `value` fits `ty`: by the type it reads as, or
+/// because `holds` says `ty` takes the value itself (`{ role: "x" }` where
+/// a declared record goes). A file marker only ever counts as the type it
+/// declares, since its text is not the value.
+fn constant_fits(value: &serde_json::Value, ty: &WeftType, holds: impl Fn(&WeftType, &serde_json::Value) -> bool) -> bool {
+    let read = crate::file_ref::literal_type(value);
+    WeftType::is_compatible(&read, ty) || (read == WeftType::infer(value) && holds(ty, value))
+}
+
+/// What `types`, each written where `pattern` is expected, say its
+/// variables are: for each variable, the union of what they name for it.
+/// A type still open names nothing.
+fn variables_named<'a>(pattern: &WeftType, types: impl Iterator<Item = &'a WeftType>) -> Vec<(String, WeftType)> {
+    let mut named: Vec<(String, WeftType)> = Vec::new();
+    for ty in types {
+        let mut bindings = Vec::new();
+        collect_type_var_bindings(pattern, ty, &mut bindings);
+        join_variables(&mut named, bindings);
+    }
+    named
+}
+
+/// Put `more` into `named`, each variable the union of what both say.
+fn join_variables(named: &mut Vec<(String, WeftType)>, more: Vec<(String, WeftType)>) {
+    for (var, concrete) in more {
+        match named.iter_mut().find(|(known, _)| *known == var) {
+            Some((_, held)) => *held = WeftType::union(vec![held.clone(), concrete]),
+            None => named.push((var, concrete)),
+        }
+    }
+}
+
 /// One place's copy of what type resolution works out: a node's port
 /// types, in the node's port order, what it sends on each output weft
-/// stores whole (whose port is typed `File`), and its type parameters.
+/// stores whole (whose port is typed `File`), its type parameters, and
+/// what its type takes on the inputs the program added.
 #[derive(Clone, PartialEq)]
 struct PlacePorts {
     inputs: Vec<(String, WeftType)>,
     outputs: Vec<(String, WeftType)>,
     stored: Vec<(String, WeftType)>,
     type_params: Vec<weft_core::weft_type::TypeParam>,
+    added: Option<AddedInputs>,
 }
 
 impl PlacePorts {
-    fn of(node: &weft_core::project::NodeDefinition) -> Self {
+    fn of(node: &weft_core::project::NodeDefinition, added: Option<AddedInputs>) -> Self {
         Self {
             inputs: node.inputs.iter().map(|p| (p.name.clone(), p.port_type.clone())).collect(),
             outputs: node.outputs.iter().map(|p| (p.name.clone(), p.port_type.clone())).collect(),
@@ -1368,6 +1795,7 @@ impl PlacePorts {
                 })
                 .collect(),
             type_params: node.type_params.clone(),
+            added,
         }
     }
 
@@ -1377,6 +1805,7 @@ impl PlacePorts {
             outputs: group.out_ports.iter().map(|p| (p.name.clone(), p.port_type.clone())).collect(),
             stored: Vec::new(),
             type_params: group.type_params.clone(),
+            added: None,
         }
     }
 
@@ -1390,8 +1819,48 @@ impl PlacePorts {
         ports.iter().find(|(name, _)| name == port).map(|(_, ty)| ty)
     }
 
+    /// Whether the type of the input `name` is still to be worked out.
+    fn open_input(&self, name: &str) -> bool {
+        self.on(weft_core::project::CrossingSide::In, name).is_some_and(WeftType::contains_unresolved_leaf)
+    }
+
+    /// What `var` is once a value of type `concrete` reaches the input
+    /// `port`: on an added input, what the others hold is in it too,
+    /// whichever line comes first. A `constant` that already is a value of
+    /// what they hold adds nothing.
+    fn beside_others(
+        &self,
+        node: &weft_core::project::NodeDefinition,
+        port: &str,
+        var: &str,
+        concrete: WeftType,
+        constant: Option<&serde_json::Value>,
+    ) -> WeftType {
+        let Some(added) = self.added.as_ref().filter(|added| added.names.iter().any(|name| name == port)) else {
+            return concrete;
+        };
+        if !added.takes_names(var) {
+            return concrete;
+        }
+        let made = added.made(self, node);
+        let Some((_, others)) = made.iter().find(|(named, _)| named == var) else { return concrete };
+        let takes = with_variables(&added.takes, &made);
+        let typed_by_node = self.on(weft_core::project::CrossingSide::In, port) == Some(&added.takes);
+        let fits = |value| constant_fits(value, &takes, |ty, value| ty.validate_value(value).is_ok());
+        if typed_by_node && !takes.contains_unresolved_leaf() && constant.is_some_and(fits) {
+            return others.clone();
+        }
+        WeftType::union(vec![others.clone(), concrete])
+    }
+
     fn substitute(&mut self, var_name: &str, concrete: &WeftType) -> bool {
-        let types = self.inputs.iter_mut().chain(self.outputs.iter_mut()).chain(self.stored.iter_mut()).map(|(_, ty)| ty);
+        let types = self
+            .inputs
+            .iter_mut()
+            .chain(self.outputs.iter_mut())
+            .chain(self.stored.iter_mut())
+            .map(|(_, ty)| ty)
+            .chain(self.added.iter_mut().map(|added| &mut added.takes));
         substitute_in(types, &mut self.type_params, var_name, concrete)
     }
 }
@@ -1549,7 +2018,8 @@ fn incoming_wires_by_node(
 /// A wired port takes the `T_Auto` sentinel by default, which resolves
 /// against the edge like any other type variable, so the port ends up
 /// with the source port's type. A node type that wants every created
-/// input to share ONE type (a join) says so with `customInputType`.
+/// input to share ONE type (a join) says so with `customInputType`
+/// ([`AddedInputs`]).
 /// A port fed by a LITERAL has no edge to resolve against, so its type
 /// is inferred from the literal; a `null` literal infers nothing and is
 /// refused rather than guessed.

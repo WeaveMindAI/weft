@@ -6,6 +6,7 @@
 //! optional inputs needs, and the words `file` and `asset` as plain
 //! values.
 
+use weft_catalog::FsCatalog;
 use weft_compiler::enrich::enrich_collecting;
 use weft_compiler::enrich::EnrichPolicy;
 use weft_compiler::validate::validate;
@@ -17,7 +18,11 @@ use weft_core::weft_type::WeftType;
 /// Compile, enrich and validate `source` read from `fs`: every message
 /// any stage produced, with the project.
 fn check_in(source: &str, fs: CompileFs) -> (weft_core::ProjectDefinition, Vec<String>, Vec<Diagnostic>) {
-    let catalog = stdlib();
+    check_with(stdlib(), source, fs)
+}
+
+/// [`check_in`] against `catalog`.
+fn check_with(catalog: &FsCatalog, source: &str, fs: CompileFs) -> (weft_core::ProjectDefinition, Vec<String>, Vec<Diagnostic>) {
     let mut project = match compile_with_mode(source, uuid::Uuid::new_v4(), fs, IncludeMode::Full, None) {
         Ok(project) => project,
         Err(errors) => panic!("compile failed: {errors:?}"),
@@ -276,8 +281,9 @@ two._should_flow = c.ok
     assert!(codes(&d).contains(&"run-undecided"), "{d:?}");
 }
 
-/// A List's items share one `T`, so an Image and a Video together need
-/// the list's type declared: `List[Media]` pins `T` to Media and both fit.
+/// A List's items share one `T`, so an Image and a Video wired in with no
+/// type written on them need the list's type declared: `List[Media]` pins
+/// `T` to Media and both fit.
 #[test]
 fn a_list_mixes_kinds_when_its_type_is_declared() {
     let mixed = r#"
@@ -557,29 +563,332 @@ fn an_output_stored_whole_is_typed_by_what_is_wired() {
     }
 }
 
-/// Added inputs declared with one type name it for the node's outputs;
-/// ones that differ name none, and the output's own declaration stands.
+/// The types written on added inputs name the node's outputs: their union,
+/// one type when they agree. A type declared on the output stands instead.
 #[test]
-fn added_inputs_of_one_type_type_the_output() {
-    let list = |source: &str| {
+fn added_inputs_type_the_output() {
+    for (source, port, expected) in [
+        ("l = List(a: String, b: String) { a: \"x\", b: \"y\" }\n", "list", "List[String]"),
+        ("l = List(a: String, b: Number) { a: \"x\", b: 1 }\n", "list", "List[String | Number]"),
+        ("l = List(a: String, b: Number) -> (list: List[Json]) { a: \"x\", b: 1 }\n", "list", "List[Json]"),
+        ("l = List(a: String) { a: \"x\" }\n", "list", "List[String]"),
+        ("l = List(a: Image, b: Video, c: Image)\n", "list", "List[Image | Video]"),
+        ("l = List(a: Image, b: Video | Null, c?: Audio)\n", "list", "List[Image | Video | Null | Audio]"),
+        ("l = List(a: Image, b: Video) -> (list: List[Media])\n", "list", "List[Media]"),
+        ("l = List(a: Access[slack], b: Access[openai])\n", "list", "List[Access[slack] | Access[openai]]"),
+        ("l = FirstInOrder(a: Image, b: Video)\n", "value", "Image | Video"),
+        ("l = FirstInOrder(a: Image, b: Video) -> (value: Media)\n", "value", "Media"),
+    ] {
         let (project, enrich_errors, _) = check(source);
-        assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
-        output_type(&project, "l", "list")
-    };
-    assert_eq!(list("l = List(a: String, b: String) { a: \"x\", b: \"y\" }\n"), ty("List[String]"));
-    assert_eq!(list("l = List(a: String, b: Number) { a: \"x\", b: 1 }\n"), ty("List[T]"));
-    assert_eq!(list("l = List(a: String, b: Number) -> (list: List[Json]) { a: \"x\", b: 1 }\n"), ty("List[Json]"));
-    assert_eq!(list("l = List(a: String) { a: \"x\" }\n"), ty("List[String]"));
+        assert!(enrich_errors.is_empty(), "{source}: {enrich_errors:?}");
+        assert_eq!(output_type(&project, "l", port), ty(expected), "{source}");
+    }
+    // A named type on the output, and one naming no `T` that still holds
+    // what the inputs make.
+    let (_, enrich_errors, _) = check("type Pics = List[Image]\nl = List(a: Image) -> (list: Pics)\n");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    let (_, enrich_errors, _) = check("l = List(a: Image) -> (list: List[Image] | List[Video])\n");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
 }
 
-/// One added input with no type of its own and the declared ones name
-/// nothing, so they refuse nothing that fits beside them. One its wire made
-/// takes the node's `T`, which the wire tells; one the header names has a
-/// type to itself, and what reads the output tells `T`.
+/// What reads the output is held to what the written types make it, in a
+/// group and in a loop too, whichever line comes first.
 #[test]
-fn an_added_input_with_no_type_leaves_the_output_to_the_wires() {
-    for (node, output, wired, named) in [("List", "list", "List[String | Null]", "List[T]"), ("FirstInOrder", "value", "String | Null", "T")] {
-        for (header, expected) in [("(a: String)", wired), ("(a: String, b)", named)] {
+fn a_reader_is_held_to_what_the_added_inputs_make() {
+    let src = "src = ExecPython() -> (img: Image, vid: Video) { code: \"return {}\" }\n";
+    for (node, output, one, both) in [
+        ("List", "list", "List[Image]", "List[Media]"),
+        ("FirstInOrder", "value", "Image", "Media"),
+    ] {
+        let reading = |takes: &str, reader_first: bool| {
+            let fed = format!("l = {node}(a: Image, b: Video)\nl.a = src.img\nl.b = src.vid\n");
+            let read = format!("use = ExecPython(x: {takes}) {{ code: \"return {{}}\" }}\nuse.x = l.{output}\n");
+            check(&if reader_first { format!("{src}{read}{fed}") } else { format!("{src}{fed}{read}") })
+        };
+        for reader_first in [false, true] {
+            let (_, enrich_errors, d) = reading(one, reader_first);
+            assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+            let message = message_of(&d, "type-mismatch");
+            assert!(message.contains("Image | Video"), "{message}");
+            let (_, enrich_errors, d) = reading(both, reader_first);
+            assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+            assert!(!codes(&d).contains(&"type-mismatch"), "{d:?}");
+        }
+    }
+    let (_, _, d) = check(
+        "l = List(a: String, b: Number) { a: \"x\", b: 1 }\nuse = ExecPython(x: List[String]) { code: \"return {}\" }\nuse.x = l.list\n",
+    );
+    assert!(message_of(&d, "type-mismatch").contains("List[String | Number]"), "{d:?}");
+
+    let (_, _, d) = check(&format!(
+        "{src}g = Group(a: Image, b: Video) -> (all: List[Image]) {{\n  l = List(a: Image, b: Video)\n  l.a = self.a\n  l.b = self.b\n  self.all = l.list\n}}\ng.a = src.img\ng.b = src.vid\n"
+    ));
+    assert!(message_of(&d, "type-mismatch").contains("Image | Video"), "{d:?}");
+    let (_, _, d) = check(
+        "many = Loop(ns: List[Number]) -> (rows: List[List[Number] | Null]) {\n  over: [\"ns\"]\n  l = List(n: Number, s: String) { s: \"x\" }\n  l.n = self.ns\n  self.rows = l.list\n}\nmany.ns = [1, 2]\n",
+    );
+    assert!(message_of(&d, "type-mismatch").contains("Number | String"), "{d:?}");
+}
+
+/// An added input that does not fit what the node's output is declared as
+/// is refused, naming the input, both types and an output that would hold
+/// them all, and that output builds.
+#[test]
+fn an_added_input_fits_the_declared_output() {
+    for (source, says) in [
+        ("l = List(a: Image, b: Video) -> (list: List[Image])\n", ["input 'b' is Video", "'list' is declared List[Image]", "`-> (list: List[Image | Video])`"]),
+        ("l = List(a: Video) -> (list: List[Image])\n", ["input 'a' is Video", "'list' is declared List[Image]", "`-> (list: List[Video])`"]),
+        ("l = List(a: String, b: Number) -> (list: List[String])\n", ["input 'b' is Number", "'list' is declared List[String]", "`-> (list: List[String | Number])`"]),
+        ("l = FirstInOrder(a: Image, b: Video) -> (value: Image)\n", ["input 'b' is Video", "'value' is declared Image", "`-> (value: Image | Video)`"]),
+        ("l = FirstInOrder(a: String) -> (value: File)\n", ["input 'a' is String", "'value' is declared File", "`-> (value: String)`"]),
+        // Null is a value like any other, on an optional input too.
+        ("l = List(a?: String | Null) -> (list: List[String])\n", ["input 'a' is String | Null", "'list' is declared List[String]", "`-> (list: List[String | Null])`"]),
+        // A sealed value never passes for the plain one.
+        ("l = List(a: Secret[String]) -> (list: List[String])\n", ["input 'a' is Secret[String]", "'list' is declared List[String]", "`-> (list: List[Secret[String]])`"]),
+        ("l = List(a: { t: Secret[String] }) -> (list: List[JsonDict])\n", ["input 'a' is", "'list' is declared List[JsonDict]", "Secret[String]"]),
+        ("l = List(a: Access) -> (list: List[Access[slack]])\n", ["input 'a' is Access", "'list' is declared List[Access[slack]]", "`-> (list: List[Access])`"]),
+        // An output declared as something that names no `T`.
+        ("l = List(a: Image, b: Video) -> (list: List[Image] | List[Video])\n", ["output 'list' is declared", "make it List[Image | Video]", "`-> (list: List[Image | Video])`"]),
+    ] {
+        let (_, enrich_errors, _) = check(source);
+        assert_eq!(enrich_errors.len(), 1, "{source}: {enrich_errors:?}");
+        for part in says {
+            assert!(enrich_errors[0].contains(part), "{source}: no `{part}` in {enrich_errors:?}");
+        }
+    }
+    // The other way out for an input with a written type is to write another.
+    let (_, enrich_errors, _) = check("l = List(a: Image, b: Video) -> (list: List[Image])\n");
+    assert!(enrich_errors[0].contains("or write `b: Image`"), "{enrich_errors:?}");
+    let (_, enrich_errors, _) = check("l = List(a: Image, b: Video) -> (list: List[Image | Video])\n");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+}
+
+/// A stream is no whole value, and a node that takes one plain type on its
+/// added inputs is held to it the same way.
+#[test]
+fn an_added_input_is_a_type_the_node_takes() {
+    let (_, enrich_errors, _) = check("l = List(a: Generator[Number])\n");
+    assert!(enrich_errors.iter().any(|e| e.contains("input 'a'") && e.contains("a stream")), "{enrich_errors:?}");
+    // Said once: the output is not left open over it.
+    let (_, enrich_errors, d) = check("l = List(a: Generator[Number])\nshow = Debug\nshow.data = l.list\n");
+    assert_eq!(enrich_errors.len(), 1, "{enrich_errors:?}");
+    assert!(!codes(&d).contains(&"unresolved-typevar"), "{d:?}");
+    let (_, enrich_errors, _) = check("t = TagRun(n: Number)\n");
+    assert!(enrich_errors.iter().any(|e| e.contains("input 'n' is Number") && e.contains("declare it `n: String`")), "{enrich_errors:?}");
+    let (_, enrich_errors, _) = check("t = TagRun(n: String)\n");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+}
+
+/// A constant on an input the header names with no type is judged as a
+/// value of what the node's inputs are, and cast to it like any constant,
+/// never held to the shape its JSON happens to have.
+#[test]
+fn a_constant_on_an_untyped_added_input_is_judged_by_its_value() {
+    let rec = "type Rec = { role: String, note?: String }\n";
+    for (source, port, expected) in [
+        ("l = List(a) -> (list: List[{ role: String }]) { a: { \"role\": \"x\" } }\n", "list", "List[{ role: String }]"),
+        ("l = List(a) -> (list: List[Rec]) { a: { \"role\": \"x\" } }\n", "list", "List[Rec]"),
+        ("l = List(a: Rec, b) { a: { \"role\": \"x\" }, b: { \"role\": \"y\" } }\n", "list", "List[Rec]"),
+        ("l = List(a: Rec) { a: { \"role\": \"x\" }, b: { \"role\": \"y\" } }\n", "list", "List[Rec]"),
+        ("l = FirstInOrder(a) -> (value: Rec) { a: { \"role\": \"x\" } }\n", "value", "Rec"),
+        ("l = FirstInOrder(a: Rec, b) { b: { \"role\": \"y\" } }\n", "value", "Rec"),
+        ("l = List(a) -> (list: List[Number]) { a: \"5\" }\n", "list", "List[Number]"),
+        ("l = List(a, b) { a: 1, b: \"x\" }\n", "list", "List[Number | String]"),
+    ] {
+        let (project, enrich_errors, d) = check(&format!("{rec}{source}"));
+        assert!(enrich_errors.is_empty(), "{source}: {enrich_errors:?}");
+        assert!(!codes(&d).contains(&"config-type-mismatch"), "{source}: {d:?}");
+        let made = output_type(&project, "l", port).to_string();
+        let expected = if expected.contains("Rec") { expected.to_string() } else { ty(expected).to_string() };
+        assert_eq!(made, expected, "{source}");
+    }
+    let (project, _, _) = check("l = List(a) -> (list: List[Number]) { a: \"5\" }\n");
+    let five = project.nodes.iter().find(|n| n.id == "l").expect("the node").port_literals.get("a").cloned();
+    assert_eq!(five.and_then(|v| v.as_f64()), Some(5.0), "cast like any constant");
+    // What reads the output says what it is, and the constants are that.
+    let (_, enrich_errors, d) = check(&format!(
+        "{rec}l = List(a, b) {{ a: {{ \"role\": \"x\" }}, b: {{ \"role\": \"y\", \"note\": \"z\" }} }}\nuse = ExecPython(x: List[Rec]) {{ code: \"return {{}}\" }}\nuse.x = l.list\n"
+    ));
+    assert!(enrich_errors.is_empty() && !codes(&d).contains(&"type-mismatch"), "{enrich_errors:?} {d:?}");
+    // One that is no such value is still refused, a file by its kind.
+    for refused in [
+        "l = List(a) -> (list: List[{ role: String }]) { a: { \"rule\": \"x\" } }\n",
+        "l = List(a) -> (list: List[String]) { a: @asset(\"cat.png\", Image) }\n",
+    ] {
+        let (_, enrich_errors, _) = check(refused);
+        assert!(enrich_errors.iter().any(|e| e.contains("input 'a' is")), "{refused}: {enrich_errors:?}");
+    }
+}
+
+/// A node that takes a plain type on its added inputs refuses only a type
+/// that never holds one, and takes a type that may.
+#[test]
+fn a_plain_added_input_takes_what_may_be_one() {
+    for fine in [
+        "t = TagRun(chat: String | Null)\n",
+        "t = StopTagged(chat: Json)\n",
+        "type Id = String\nt = TagRun(chat: Id)\n",
+        "src = ExecPython() -> (maybe: String | Null) { code: \"return {}\" }\nt = TagRun(chat)\nt.chat = src.maybe\n",
+    ] {
+        let (_, enrich_errors, _) = check(fine);
+        assert!(enrich_errors.is_empty(), "{fine}: {enrich_errors:?}");
+    }
+    for never in ["t = TagRun(n: Number)\n", "t = StopTagged(n: Number | Null)\n", "t = TagRun(n: List[String])\n"] {
+        let (_, enrich_errors, _) = check(never);
+        assert!(enrich_errors.iter().any(|e| e.contains("input 'n' is")), "{never}: {enrich_errors:?}");
+    }
+}
+
+/// A secret on an added input is refused wherever the node's plain type
+/// declares none: the node would get its sealed marker as data.
+#[test]
+fn a_plain_added_input_refuses_a_secret_its_type_does_not_declare() {
+    let (_nodes, catalog) = with_test_nodes();
+    for refused in [
+        "t = TagRun(n: String | Secret[String])\n",
+        "t = TagRun(n: Secret[String])\n",
+        "t = TakesJson(n: { k: Secret[String] })\n",
+        "t = TakesJson(n: List[{ k: Secret[String] }])\n",
+        "t = TakesTexts(n: List[Secret[String]])\n",
+        "src = ExecPython() -> (key: { k: Secret[String] }) { code: \"return {}\" }\nt = TakesJson(n)\nt.n = src.key\n",
+    ] {
+        let (_, enrich_errors, _) = check_with(&catalog, refused, CompileFs::none());
+        assert!(
+            enrich_errors.iter().any(|e| e.contains("input 'n' is") && e.contains("ctx.reveal")),
+            "{refused}: {enrich_errors:?}"
+        );
+    }
+    for fine in [
+        "t = TakesJson(n: { k: String })\n",
+        "t = TakesTexts(n: List[String])\n",
+        "t = TakesKeys(n: { k: Secret[String] })\n",
+    ] {
+        let (_, enrich_errors, _) = check_with(&catalog, fine, CompileFs::none());
+        assert!(enrich_errors.is_empty(), "{fine}: {enrich_errors:?}");
+    }
+}
+
+/// Nodes of the test's own, beside the stdlib: `Gather` also makes a
+/// Number input per entry of its `slots`, `Joiner` takes lists, and the
+/// `Takes...` ones a plain type each.
+fn with_test_nodes() -> (tempfile::TempDir, FsCatalog) {
+    let nodes = tempfile::tempdir().expect("tempdir");
+    for (node_type, rest) in [
+        (
+            "Gather",
+            r#""inputs": [{ "name": "slots", "type": "List[JsonDict]", "required": true }],
+               "outputs": [{ "name": "all", "type": "List[T]" }],
+               "portsFromConfig": { "field": "slots", "specs": [
+                 { "kind": "number", "keyField": "port", "label": "a number", "addsInputs": [{ "nameTemplate": "{key}", "portType": "Number" }] }
+               ] },
+               "features": { "canAddInputPorts": true, "customInputType": "T" }"#,
+        ),
+        (
+            "Joiner",
+            r#""inputs": [], "outputs": [{ "name": "all", "type": "List[T]" }],
+               "features": { "canAddInputPorts": true, "customInputType": "List[T]" }"#,
+        ),
+        (
+            "TakesJson",
+            r#""inputs": [], "outputs": [], "features": { "canAddInputPorts": true, "customInputType": "Json" }"#,
+        ),
+        (
+            "TakesTexts",
+            r#""inputs": [], "outputs": [], "features": { "canAddInputPorts": true, "customInputType": "List[String]" }"#,
+        ),
+        (
+            "TakesKeys",
+            r#""inputs": [], "outputs": [],
+               "features": { "canAddInputPorts": true, "customInputType": "{ k: Secret[String] }" }"#,
+        ),
+    ] {
+        let dir = nodes.path().join(node_type.to_lowercase());
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("mod.rs"), "// node impl\n").expect("write");
+        std::fs::write(
+            dir.join("metadata.json"),
+            format!(r#"{{ "type": "{node_type}", "label": "{node_type}", "description": "a test node", {rest} }}"#),
+        )
+        .expect("write");
+    }
+    let stdlib = weft_catalog::stdlib_root().expect("stdlib root");
+    let catalog = FsCatalog::discover_roots(&[stdlib.as_path(), nodes.path()]).expect("catalog");
+    for node_type in ["Gather", "Joiner", "TakesJson", "TakesTexts", "TakesKeys"] {
+        assert!(weft_core::node::MetadataCatalog::lookup(&catalog, node_type).is_some(), "{node_type} loads: {:?}", catalog.problems());
+    }
+    (nodes, catalog)
+}
+
+/// An input the node makes from its own config has the type its metadata
+/// gives it, and is not one the program added.
+#[test]
+fn an_input_made_from_config_is_not_an_added_one() {
+    let (_nodes, catalog) = with_test_nodes();
+    for output in ["", " -> (all: List[String])"] {
+        let source = format!(
+            "g = Gather(a: String){output} {{\n  slots: [{{ \"kind\": \"number\", \"port\": \"count\" }}]\n  a: \"x\"\n  count: 1\n}}\n"
+        );
+        let (project, enrich_errors, _) = check_with(&catalog, &source, CompileFs::none());
+        assert!(enrich_errors.is_empty(), "{source}: {enrich_errors:?}");
+        let gather = project.nodes.iter().find(|n| n.id == "g").expect("the node");
+        assert!(gather.inputs.iter().any(|p| p.name == "count" && p.port_type == ty("Number")), "{:?}", gather.inputs);
+        assert_eq!(output_type(&project, "g", "all"), ty("List[String]"), "{source}");
+    }
+}
+
+/// A type the node takes that is still open is shown by an example, never
+/// by the metadata's own variable.
+#[test]
+fn an_open_shape_is_shown_by_an_example() {
+    let (_nodes, catalog) = with_test_nodes();
+    let (_, enrich_errors, _) = check_with(&catalog, "j = Joiner(n: Number)\n", CompileFs::none());
+    assert_eq!(enrich_errors.len(), 1, "{enrich_errors:?}");
+    assert!(enrich_errors[0].contains("a type like List[String]") && !enrich_errors[0].contains("[T]"), "{enrich_errors:?}");
+    let (project, enrich_errors, _) = check_with(&catalog, "j = Joiner(a: List[Image], b: List[Video])\n", CompileFs::none());
+    // Each list fits a list of both.
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    assert_eq!(output_type(&project, "j", "all"), ty("List[Image | Video]"));
+}
+
+/// Inputs the header names with no type join one a wire made, whichever
+/// line comes first.
+#[test]
+fn an_untyped_header_input_joins_a_wire_made_one() {
+    let src = "src = ExecPython() -> (img: Image, vid: Video) { code: \"return {}\" }\n";
+    for wires in ["l.b = src.img\nl.c = src.vid\n", "l.c = src.vid\nl.b = src.img\n"] {
+        let (project, enrich_errors, d) = check(&format!("{src}l = List(b)\n{wires}"));
+        assert!(enrich_errors.is_empty(), "{wires}: {enrich_errors:?}");
+        assert!(!codes(&d).contains(&"type-mismatch"), "{wires}: {d:?}");
+        assert_eq!(output_type(&project, "l", "list"), ty("List[Image | Video]"), "{wires}");
+    }
+}
+
+/// Two records joined: a key both have is read off either, and one only
+/// some have is refused, showing an output declaration that builds.
+#[test]
+fn a_key_is_read_off_joined_records() {
+    let program = |output: &str, key: &str, takes: &str| {
+        check(&format!(
+            "pick = FirstInOrder(a: {{ text: String }}, b: {{ text: String, score: Number }}){output}\nuse = ExecPython(x: {takes}) {{ code: \"return {{}}\" }}\nuse.x = pick.value.{key}\n"
+        ))
+    };
+    let (_, enrich_errors, d) = program("", "text", "String");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    assert!(!codes(&d).contains(&"deref-path") && !codes(&d).contains(&"type-mismatch"), "{d:?}");
+    let (_, _, d) = program("", "score", "Number");
+    assert!(message_of(&d, "deref-path").contains("`{text: String, score?: Number}`"), "{d:?}");
+    let (_, enrich_errors, d) = program(" -> (value: { text: String, score?: Number })", "score", "Number");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    assert!(!codes(&d).contains(&"deref-path") && !codes(&d).contains(&"type-mismatch"), "{d:?}");
+}
+
+/// An added input with no type written takes its wire's, and the ones
+/// beside it are in the output's type with it: made by the wire or named
+/// in the header, whichever line comes first.
+#[test]
+fn an_added_input_with_no_type_is_typed_by_its_wire() {
+    for (node, output, expected) in [("List", "list", "List[String | Null]"), ("FirstInOrder", "value", "String | Null")] {
+        for header in ["(a: String)", "(a: String, b)"] {
             let source = format!(
                 "src = ExecPython() -> (maybe: String | Null) {{ code: \"return {{}}\" }}\nl = {node}{header} {{ a: \"x\" }}\nl.b = src.maybe\n"
             );
@@ -589,6 +898,91 @@ fn an_added_input_with_no_type_leaves_the_output_to_the_wires() {
             assert_eq!(output_type(&project, "l", output), ty(expected), "{source}");
         }
     }
+    // The wire's type and the written one differ, and so do a constant's.
+    let src = "src = ExecPython() -> (img: Image, vid: Video) { code: \"return {}\" }\n";
+    for header in ["(a: Image)", "(a: Image, b)"] {
+        let (project, enrich_errors, d) = check(&format!("{src}l = List{header}\nl.b = src.vid\nl.a = src.img\n"));
+        assert!(enrich_errors.is_empty(), "{header}: {enrich_errors:?}");
+        assert!(!codes(&d).contains(&"type-mismatch"), "{header}: {d:?}");
+        assert_eq!(output_type(&project, "l", "list"), ty("List[Image | Video]"), "{header}");
+    }
+    let (project, enrich_errors, _) = check("l = List(a: String) { a: \"x\", b: 1 }\n");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    assert_eq!(output_type(&project, "l", "list"), ty("List[String | Number]"));
+}
+
+/// No way in for a value that does not fit when some types are written and
+/// others come from wires: every mix is refused somewhere.
+#[test]
+fn a_mix_of_written_and_wired_inputs_is_held_to_one_type() {
+    let src = "src = ExecPython() -> (img: Image, vid: Video) { code: \"return {}\" }\n";
+    let read = "use = ExecPython(x: List[Image]) { code: \"return {}\" }\nuse.x = l.list\n";
+    for header in ["(a: Image)", "(a: Image, b)", "(a, b)", ""] {
+        let fed = format!("l = List{header}\nl.a = src.img\nl.b = src.vid\n");
+        for source in [format!("{src}{fed}{read}"), format!("{src}{read}{fed}")] {
+            let (_, enrich_errors, d) = check(&source);
+            let refused = enrich_errors.iter().any(|e| e.contains("input 'b' is Video")) || codes(&d).contains(&"type-mismatch");
+            assert!(refused, "{source}: {enrich_errors:?} {d:?}");
+        }
+        let declared = format!("{src}l = List{header} -> (list: List[Image])\nl.a = src.img\nl.b = src.vid\n");
+        let (_, enrich_errors, d) = check(&declared);
+        let refused = enrich_errors.iter().any(|e| e.contains("input 'b' is Video")) || codes(&d).contains(&"type-mismatch");
+        assert!(refused, "{declared}: {enrich_errors:?} {d:?}");
+    }
+    // Nothing declares the output and a reader says what it takes: the way
+    // out is to write the types.
+    let (_, enrich_errors, _) = check(&format!("{src}{read}l = List(a, b)\nl.a = src.img\nl.b = src.vid\n"));
+    assert_eq!(enrich_errors.len(), 1, "{enrich_errors:?}");
+    assert!(enrich_errors[0].contains("input 'b' is Video") && enrich_errors[0].contains("Write a type on every input you add"), "{enrich_errors:?}");
+}
+
+/// A list weft stores whole is typed by its inputs like any other, so a
+/// secret beside a plain text is refused.
+#[test]
+fn a_stored_list_of_mixed_inputs_is_checked_for_secrets() {
+    let src = "src = ExecPython() -> (key: Secret[String]) { code: \"return {}\" }\n";
+    for list in ["l = List(a: Secret[String], b: String) -> (list: File)\n", "l = List(a: String, b) -> (list: File)\nl.b = src.key\n"] {
+        let (_, enrich_errors, _) = check(&format!("{src}{list}"));
+        assert!(enrich_errors.iter().any(|e| e.contains("declared `File`") && e.contains("secret or a live handle")), "{list}: {enrich_errors:?}");
+    }
+    use weft_core::storage::fit::OutputShape;
+    let (project, enrich_errors, _) = check("l = List(a: String, b: Number) -> (list: File) { a: \"x\", b: 1 }\n");
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    let list = project.nodes.iter().find(|n| n.id == "l").expect("the node");
+    assert_eq!(list.output_shapes.get("list"), Some(&OutputShape::StoredWhole(ty("List[String | Number]"))));
+}
+
+/// A bound the program writes is held to what the inputs make of it.
+#[test]
+fn a_bound_holds_what_the_added_inputs_make() {
+    let (_, _, d) = check("l = List[T: Media](a: Image, b: String)\n");
+    let message = message_of(&d, "type-bound");
+    assert!(message.contains("Image | String"), "{message}");
+    let (_, enrich_errors, d) = check("l = List[T: Media](a: Image, b: Video)\n");
+    assert!(enrich_errors.is_empty() && !codes(&d).contains(&"type-bound"), "{enrich_errors:?} {d:?}");
+}
+
+/// An included file's list is typed at each place: a value one site sends
+/// that does not fit is refused, and the site beside it is fine.
+#[test]
+fn an_included_files_added_inputs_are_held_per_place() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join("lib")).expect("mkdir");
+    std::fs::write(
+        dir.path().join("lib/both.weft"),
+        "Group(x: T) -> (all: List[Media]) {\n  l = List(x) -> (list: List[Media])\n  l.x = self.x\n  self.all = l.list\n}\n",
+    )
+    .expect("write");
+    let source = |second: &str| {
+        format!(
+            "src = ExecPython() -> (img: Image, txt: String) {{ code: \"return {{}}\" }}\none = @include(\"lib/both.weft\")\none.x = src.img\ntwo = @include(\"lib/both.weft\")\ntwo.x = src.{second}\n"
+        )
+    };
+    let (_, enrich_errors, _) = check_in(&source("img"), CompileFs::disk(dir.path()));
+    assert!(enrich_errors.is_empty(), "{enrich_errors:?}");
+    let (_, enrich_errors, _) = check_in(&source("txt"), CompileFs::disk(dir.path()));
+    assert_eq!(enrich_errors.len(), 1, "{enrich_errors:?}");
+    assert!(enrich_errors[0].contains("input 'x' is String"), "{enrich_errors:?}");
 }
 
 /// A null is never stored as a file, so an output that may send one says so

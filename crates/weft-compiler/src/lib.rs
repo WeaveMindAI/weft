@@ -77,6 +77,10 @@ pub mod hash;
 // off.
 #[cfg(feature = "build")]
 pub mod codegen;
+// The files weft copies into a project and refreshes: the standard library,
+// Tangle, the connect library.
+#[cfg(feature = "build")]
+pub mod project_copies;
 #[cfg(feature = "build")]
 pub mod worker_image;
 // The `weft-isolate` program every worker build runs (codegen emits its

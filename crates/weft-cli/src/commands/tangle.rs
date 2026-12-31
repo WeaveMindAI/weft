@@ -1,16 +1,17 @@
-//! `weft tangle update`: re-copy the project's Tangle personas, skills
-//! and commands from the installed weft, the way `weft catalog update`
-//! re-copies the base node catalog.
+//! `weft tangle update`: bring the project's Tangle personas, skills and
+//! commands up to date with the installed weft, the way `weft catalog
+//! update` does for the base node catalog.
 //!
 //! Tangle lives in the project as ordinary files, so a project holds the
-//! version that installed it. This is how it catches up: every file the
-//! template owns is replaced, everything the assistant put there itself
-//! is left alone, and the diff is the user's to read.
+//! version that installed it. This is how it catches up: the files Tangle
+//! put there are replaced, one somebody changed is saved first, and
+//! everything else in those folders (a skill, an agent, a setting of the
+//! person's own) is left alone (`weft_compiler::project_copies`).
 
 use anyhow::Result;
 
 use super::new::{
-    install_tangle, known_assistants, resolve_assistants, tangle_installed, AssistantSpec, ASSISTANTS, FALLBACK,
+    install_tangle, installed_assistants, known_assistants, resolve_assistants, AssistantSpec, CODEX, FALLBACK,
 };
 use super::Ctx;
 
@@ -21,12 +22,20 @@ pub async fn update(ctx: Ctx, assistants: Vec<String>) -> Result<()> {
     // With no flag, refresh what the project already has. With one, that
     // is also how Tangle is added to a project created without it.
     let chosen: Vec<&'static AssistantSpec> = if assistants.is_empty() {
-        std::iter::once(&FALLBACK)
-            .chain(ASSISTANTS.iter())
-            .filter(|spec| tangle_installed(&root, spec))
-            .collect()
+        installed_assistants(&root)?
     } else {
-        resolve_assistants(&assistants)?
+        let chosen = resolve_assistants(&assistants)?;
+        // Both live in `AGENTS.md` and `.agents/`, so a project has one.
+        if chosen.iter().any(|spec| spec.dir == FALLBACK.dir)
+            && installed_assistants(&root)?.iter().any(|spec| spec.dir == CODEX)
+        {
+            anyhow::bail!(
+                "this project has Tangle for Codex, in the same AGENTS.md and .agents/ that '{}' installs, so an \
+                 assistant that reads those already has it. `weft tangle update` brings it up to date",
+                FALLBACK.shorthand
+            );
+        }
+        chosen
     };
 
     if chosen.is_empty() {

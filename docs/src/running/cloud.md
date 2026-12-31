@@ -407,8 +407,9 @@ prod`, everything else is back anyway, and `off` says what went wrong. If the
 message says the project's copy of the standard nodes is older than this
 weft, run `weft catalog update` in that folder once your weft checkout and CLI
 are on the new commit, since it copies the standard nodes from the checkout
-on your machine (it replaces `nodes/base_catalog/`, so any edits you made in
-there are lost); otherwise fix what it says. Then run `weft resync --on prod`
+on your machine (if you edited one of them, your version is saved first and the
+command names it, so put it back before the next step if you still want it);
+otherwise fix what it says. Then run `weft resync --on prod`
 there, which builds the project and brings back what the upgrade took down.
 
 If you want weft gone, delete the GCP project you made for it: weft and

@@ -173,9 +173,9 @@ anything that needs you. For what each step does, go and read
 If something in a project does not come back with `weft maintenance off`,
 everything else is back anyway, and `off` says what went wrong. If the
 message says the project's copy of the standard nodes is older than this
-weft, run `weft catalog update` in that folder (it replaces
-`nodes/base_catalog/`, so any edits you made in there are lost); otherwise
-fix what it says. Then run `weft resync` there, which builds the project and
+weft, run `weft catalog update` in that folder (if you edited a standard node,
+your version is saved first and the command names it, so put it back before the
+next step if you still want it); otherwise fix what it says. Then run `weft resync` there, which builds the project and
 brings back what the update took down.
 
 If your install's database was built before executions were renamed runs,

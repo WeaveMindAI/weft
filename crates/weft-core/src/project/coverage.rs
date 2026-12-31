@@ -18,7 +18,7 @@ pub const BASE_CATALOG_DIR: &str = "base_catalog";
 
 /// Whether a project-relative path (forward slashes) is the standard
 /// library's folder itself (`nodes/base_catalog`), the one folder
-/// `weft catalog update` writes from the installed weft.
+/// `weft catalog update` brings up to date with the installed weft.
 pub fn is_base_catalog(rel: &str) -> bool {
     rel.strip_prefix(NODES_DIR).and_then(|rest| rest.strip_prefix('/')) == Some(BASE_CATALOG_DIR)
 }
@@ -191,6 +191,9 @@ mod tests {
         }
         for no in [
             ".weft/target/x",
+            // What weft copied into the project, by hash: a refresh of
+            // those files alone is no new version.
+            ".weft-copies.json",
             ".git/HEAD",
             ".github/workflows/ci.weft",
             ".vscode/settings.json",

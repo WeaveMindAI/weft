@@ -117,9 +117,10 @@ For adding a box and drawing an arrow yourself, go and read
 |---|---|
 | `src/main.weft` | The program |
 | `weft.toml` | Its name and its permanent id |
-| `nodes/base_catalog/` | Every node weft ships, copied in so the build never reaches outside your project. `weft catalog update` replaces this folder wholesale after you update weft, so keep nothing of your own in here |
+| `nodes/base_catalog/` | Every node weft ships, copied in so the build never reaches outside your project. `weft catalog update` brings it up to date after you update weft, so keep your own nodes outside it |
 | `nodes/` (anywhere else) | Nodes you write yourself. A node can also sit under `src/`, next to the module that uses it |
 | `CLAUDE.md`, `.claude/` | Tangle, for whichever assistant you picked |
+| `.weft-copies.json` | What weft wrote in this project, so an update can tell its files from yours |
 | `.weft/` | Build state, generated |
 
 Two more folders turn up later rather than now: `layouts/`, the first time you

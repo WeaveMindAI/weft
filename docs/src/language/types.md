@@ -94,6 +94,19 @@ or else the type of the port it feeds. A port you declare in a header with no
 type, like `(x)`, gets a type variable of its own, so for a group
 `g = Group(x) -> (y: String)`, writing `g.x = 3` makes `x` a `Number`. A type variable nothing pins is the `unresolved-typevar` error.
 
+Some nodes, `List` and `FirstInOrder` among them, give one type variable to
+every input you add. If you want to put different types together, write them on
+the inputs, and the output holds all of them:
+
+```weft
+gallery = List(photo: Image, clip: Video)
+```
+
+`gallery.list` is a `List[Image | Video]`. If you declare the output yourself,
+every input has to fit what you declared. With `-> (list: List[Media])` after
+those inputs it builds, and with `-> (list: List[Image])` the build stops and
+names `clip`.
+
 A type variable can be limited to some types. A group says so right after
 the word `Group`, `blur = Group[T: Media](file: T) -> (out: T)`, and so can a
 node you declare inline (`ExecPython[T: Media](f: T)`). A node's author does
@@ -210,7 +223,11 @@ on a key inside one.
 
 Each step of the path has to name a field of a record. A `JsonDict` has no
 declared fields, so reading a key off one is the `deref-path` error telling you
-to declare the type on the source port, or `Cast` it first.
+to declare the type on the source port, or `Cast` it first. Off a union of
+records you can read the keys all of them have: a wire typed
+`{ text: String } | { text: String, score: Number }` has a `text` and no
+`score`. If you want `score`, declare the output as one record both fit,
+`{ text: String, score?: Number }`.
 
 The interesting case is an optional field. If you read `?`-marked key and it is
 missing, or it is `null`, **the wire closes**. It does not deliver `null`. So

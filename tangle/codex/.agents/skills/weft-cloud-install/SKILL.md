@@ -180,9 +180,9 @@ not come back, `off` says what and why, brings everything
 else back, and still ends the maintenance. If the message says the project's copy of the
 standard nodes is older than this weft, run `weft catalog update` in its
 folder once the user's checkout and CLI are on the new commit, since it copies
-from that checkout (it deletes any edits the user made under
-`nodes/base_catalog/`, so check with them first); otherwise fix what the error
-says. Then `weft resync --on prod` in that folder brings back what the upgrade
+from that checkout (if it says it saved a node somebody edited, settle that
+before the resync, the way step 7 of the `weft-updating` skill says); otherwise
+fix what the error says. Then `weft resync --on prod` in that folder brings back what the upgrade
 took down. Each program on it with
 infrastructure then needs `weft infra upgrade --on prod`, which you run
 yourself: the new weft builds each piece's image anew, and `weft status --on

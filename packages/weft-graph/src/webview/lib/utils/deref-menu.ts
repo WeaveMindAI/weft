@@ -1,3 +1,4 @@
+import { unionOf, type RecordField } from '../../../protocol';
 import { parseWeftType, weftTypeToString, weftTypeToWireString, type WeftType } from '../types';
 
 /// One key the user may read next off a wire's value.
@@ -10,7 +11,7 @@ export interface DerefKey {
 
 /// The keys a wire could read one level below `path`, given the source
 /// port's type text: the fields of the record found there, in declared
-/// order. `null` when that level has no keys (a `JsonDict`, a `Json`, a scalar, a
+/// order (of a union of records, the ones all of them have). `null` when that level has no keys (a `JsonDict`, a `Json`, a scalar, a
 /// type that does not parse), which is when the menu says to declare
 /// the shape or Cast first.
 export function derefKeys(sourceType: string, path: string[]): DerefKey[] | null {
@@ -53,7 +54,23 @@ function typeAt(ty: WeftType | null, path: string[]): WeftType | null {
 	return ty;
 }
 
-function recordFields(ty: WeftType | null): { name: string; ty: WeftType; optional: boolean }[] | null {
+/// The keys a value of type `ty` has: a record's fields, and off a union
+/// of records the keys every one of them has, each typed by the union of
+/// theirs and optional when it is on any of them.
+// SYNC: recordFields <-> crates/weft-core/src/deref.rs field_at
+function recordFields(ty: WeftType | null): RecordField[] | null {
 	while (ty && ty.kind === 'named') ty = ty.body;
-	return ty && ty.kind === 'record' ? ty.fields : null;
+	if (ty?.kind === 'record') return ty.fields;
+	if (ty?.kind !== 'union') return null;
+	const records: RecordField[][] = [];
+	for (const member of ty.types) {
+		const fields = recordFields(member);
+		if (!fields) return null;
+		records.push(fields);
+	}
+	return (records[0] ?? []).flatMap((field) => {
+		const all = records.flatMap((fields) => fields.filter((f) => f.name === field.name));
+		if (all.length < records.length) return [];
+		return [{ name: field.name, ty: unionOf(all.map((f) => f.ty)), optional: all.some((f) => f.optional) }];
+	});
 }

@@ -20,6 +20,8 @@ use std::process::Command;
 
 use anyhow::Context;
 
+use weft_compiler::project_copies::ProjectCopy;
+
 use super::Ctx;
 
 /// One supported AI coding assistant: which template directory under
@@ -40,6 +42,12 @@ pub struct AssistantSpec {
     /// `(name in the project, path inside the template dir)` pairs, each
     /// copied into the project.
     pub links: &'static [(&'static str, &'static str)],
+    /// Files in the project that no other assistant's Tangle puts there, at
+    /// least one of them in every version of this one: how
+    /// [`installed_assistants`] knows an install that is not in the
+    /// project's record. The fallback's is the exception, Codex's Tangle has
+    /// it too.
+    pub witnesses: &'static [&'static str],
     /// Signs that the assistant is installed here; any one is enough.
     /// Empty when weft knows no honest sign, so the row is never shown as
     /// found (it stays pickable).
@@ -85,6 +93,7 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
         shorthand: "cc",
         name: "Claude Code",
         links: &[("CLAUDE.md", "CLAUDE.md"), (".claude", ".claude")],
+        witnesses: &[".claude/skills/weft-running/SKILL.md"],
         found_by: &[Sign::Program("claude"), Sign::Extension("anthropic.claude-code")],
         open: Opener::Terminal("claude"),
     },
@@ -93,6 +102,7 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
         shorthand: "kc",
         name: "Kilo Code",
         links: &[("kilo.json", "kilo.json"), (".kilo", ".kilo")],
+        witnesses: &[".kilo/skills/weft-running/SKILL.md"],
         found_by: &[Sign::Extension("kilocode.kilo-code"), Sign::Program("kilo")],
         open: Opener::Editor("code"),
     },
@@ -101,6 +111,7 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
         shorthand: "cu",
         name: "Cursor",
         links: &[(".cursor", ".cursor")],
+        witnesses: &[".cursor/skills/weft-running/SKILL.md"],
         found_by: &[Sign::Program("cursor"), Sign::Program("cursor-agent")],
         open: Opener::Editor("cursor"),
     },
@@ -113,6 +124,10 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
             (".agents", ".agents"),
             (".codex", ".codex"),
         ],
+        // The first of its own files a refresh writes, so a move from the
+        // fallback stopped part way already reads as Codex's; and one its
+        // Tangle had from the start, which the first was not.
+        witnesses: &[".codex/agents/deployer.toml", ".codex/agents/node-smith.toml"],
         found_by: &[Sign::Program("codex"), Sign::Extension("openai.chatgpt")],
         open: Opener::Terminal("codex"),
     },
@@ -121,6 +136,7 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
         shorthand: "gh",
         name: "GitHub Copilot",
         links: &[(".github", ".github")],
+        witnesses: &[".github/skills/weft-running/SKILL.md"],
         found_by: &[
             Sign::Extension("github.copilot-chat"),
             Sign::Extension("github.copilot"),
@@ -133,6 +149,7 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
         shorthand: "gc",
         name: "Gemini CLI",
         links: &[("GEMINI.md", "GEMINI.md"), (".gemini", ".gemini")],
+        witnesses: &[".gemini/skills/weft-running/SKILL.md"],
         found_by: &[Sign::Program("gemini")],
         open: Opener::Terminal("gemini"),
     },
@@ -141,6 +158,7 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
         shorthand: "cl",
         name: "Cline",
         links: &[(".clinerules", ".clinerules"), (".cline", ".cline")],
+        witnesses: &[".cline/skills/weft-running/SKILL.md"],
         found_by: &[Sign::Extension("saoudrizwan.claude-dev"), Sign::Program("cline")],
         open: Opener::Editor("code"),
     },
@@ -153,6 +171,7 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
             ("opencode.json", "opencode.json"),
             (".opencode", ".opencode"),
         ],
+        witnesses: &[".opencode/skills/weft-running/SKILL.md"],
         found_by: &[Sign::Program("opencode")],
         open: Opener::Terminal("opencode"),
     },
@@ -161,6 +180,7 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
         shorthand: "dd",
         name: "Devin Desktop",
         links: &[(".devin", ".devin"), (".windsurf", ".windsurf")],
+        witnesses: &[".windsurf/skills/weft-running/SKILL.md"],
         // Renamed from Windsurf in June 2026; weft knows neither the
         // command it installs now nor where it keeps extensions.
         found_by: &[],
@@ -171,6 +191,7 @@ pub const ASSISTANTS: &[AssistantSpec] = &[
         shorthand: "ju",
         name: "JetBrains Junie",
         links: &[(".junie", ".junie")],
+        witnesses: &[".junie/skills/weft-running/SKILL.md"],
         found_by: &[Sign::Program("junie")],
         open: Opener::Terminal("junie"),
     },
@@ -190,6 +211,7 @@ pub const FALLBACK: AssistantSpec = AssistantSpec {
     shorthand: "agents",
     name: "another assistant (a plain AGENTS.md)",
     links: &[("AGENTS.md", "AGENTS.md"), (".agents", ".agents")],
+    witnesses: &[".agents/skills/weft-running/SKILL.md"],
     found_by: &[],
     open: Opener::App("your assistant"),
 };
@@ -636,14 +658,6 @@ fn assemble_atomically<T>(
     Ok(value)
 }
 
-/// The one file every Tangle template puts inside the assistant's own
-/// directory. A project HAS Tangle for an assistant when this file is
-/// there under one of that assistant's names, which is how
-/// `weft tangle update` knows what to refresh: nothing but an install
-/// writes it, so a `.github/` an assistant made for itself is not
-/// mistaken for a persona.
-const WITNESS: &str = "skills/weft-running/SKILL.md";
-
 /// Names an assistant writes into its own directory that are not ours
 /// to ship: dependency trees, lockfiles and scratch state that the
 /// checkout picks up from being used as a project itself, and the
@@ -672,16 +686,48 @@ fn left_out_of_template(name: &str) -> bool {
     TEMPLATE_EXCLUDE.contains(&name) || weft_core::project::coverage::is_python_cache(name)
 }
 
-/// True when `root` already holds Tangle for `spec`.
-pub fn tangle_installed(root: &Path, spec: &AssistantSpec) -> bool {
-    spec.links
-        .iter()
-        .any(|(name, _)| root.join(name).join(WITNESS).is_file())
+/// The name a project's record keeps `spec`'s Tangle under.
+fn copy_name(spec: &AssistantSpec) -> String {
+    format!("tangle:{}", spec.dir)
 }
 
-/// Copy every selected Tangle persona out of the weft checkout into
-/// `root`, replacing what the template owns and leaving alone anything
-/// the assistant itself put there. Every template is checked before a
+/// The assistants the project at `root` has Tangle for: the ones its record
+/// names, while a file weft wrote for them is still there, and the ones
+/// installed before there was a record, by one of their
+/// witnesses.
+///
+/// Codex and the fallback both live in `AGENTS.md` and `.agents/`, so a
+/// project has one or the other: Codex wherever its own files are. Both are
+/// there when an older weft took each for the other, or when a move from
+/// the fallback to Codex was stopped part way, and refreshing Codex settles
+/// either ([`tangle_copy`]).
+pub fn installed_assistants(root: &Path) -> anyhow::Result<Vec<&'static AssistantSpec>> {
+    let recorded = weft_compiler::project_copies::recorded(root)?;
+    let in_record = |spec: &AssistantSpec| {
+        recorded.get(&copy_name(spec)).is_some_and(|files| files.iter().any(|file| root.join(file).is_file()))
+    };
+    let mut installed: Vec<&'static AssistantSpec> = std::iter::once(&FALLBACK)
+        .chain(ASSISTANTS.iter())
+        .filter(|spec| {
+            let unrecorded = |witness: &&str| !recorded.values().any(|files| files.contains(Path::new(witness)));
+            in_record(spec) || spec.witnesses.iter().any(|witness| unrecorded(witness) && root.join(witness).is_file())
+        })
+        .collect();
+    if installed.iter().any(|spec| spec.dir == CODEX) {
+        installed.retain(|spec| spec.dir != FALLBACK.dir);
+    }
+    Ok(installed)
+}
+
+/// The `dir` of the one assistant whose Tangle sits where the fallback's
+/// does.
+pub const CODEX: &str = "codex";
+
+/// Bring every selected Tangle persona in `root` up to date with the weft
+/// checkout, installing one that is not there, by the rules of
+/// `weft_compiler::project_copies`: a file the assistant or a person added
+/// anywhere in those folders stays, and one of Tangle's that somebody
+/// changed is saved before it is replaced. Every template is read before a
 /// byte is written, so a bad later assistant cannot leave an earlier one
 /// half installed.
 ///
@@ -696,110 +742,93 @@ pub fn tangle_installed(root: &Path, spec: &AssistantSpec) -> bool {
 pub fn install_tangle(root: &Path, assistants: &[&AssistantSpec]) -> anyhow::Result<()> {
     let repo = weft_catalog::weft_repo_root()
         .map_err(|e| anyhow::anyhow!("locating the weft checkout for tangle: {e}"))?;
-    let mut pairs = Vec::new();
+    let copies = assistants
+        .iter()
+        .map(|spec| tangle_copy(spec, &repo.join("tangle")))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    super::project_copies::refresh(root, &copies)?;
+    Ok(())
+}
 
-    for spec in assistants {
-        let template = repo.join("tangle").join(spec.dir);
-        if !template.is_dir() {
-            anyhow::bail!(
-                "the tangle template for {} is missing in this weft checkout (expected {}); \
-                 git pull the checkout, or create the project without --assistant {}",
-                spec.dir,
-                template.display(),
-                spec.dir
-            );
-        }
+/// `spec`'s part of a project, from its folder in `templates` (the
+/// checkout's `tangle/`). Codex's takes the place of the fallback's, and in
+/// a project from before the record takes out the fallback's files too: they
+/// are what an older weft left there beside Codex's own.
+fn tangle_copy(spec: &AssistantSpec, templates: &Path) -> anyhow::Result<ProjectCopy> {
+    let copy = once_shipped(template_copy(spec, templates)?, spec, &retired_files(spec));
+    if spec.dir != CODEX {
+        return Ok(copy);
+    }
+    let fallback = template_copy(&FALLBACK, templates)?;
+    let its_files = fallback.paths().map(Path::to_path_buf).chain(retired_files(&FALLBACK)).collect::<Vec<_>>();
+    Ok(once_shipped(copy.in_place_of(copy_name(&FALLBACK)), &FALLBACK, &its_files))
+}
 
-        for (link_name, rel) in spec.links {
-            let source = template.join(rel);
-            // metadata follows links: a dangling source in the template
-            // must not become a half-written entry in the project.
-            if let Err(error) = std::fs::metadata(&source) {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    anyhow::bail!(
-                        "the tangle template for {} is incomplete in this weft checkout ({} is missing); \
-                         git pull the checkout, or create the project without --assistant {}",
-                        spec.dir,
-                        source.display(),
-                        spec.dir
-                    );
-                }
-                return Err(error).with_context(|| format!("inspect {}", source.display()));
+/// `copy`, with `files` weft's wherever `spec`'s Tangle was installed before
+/// there was a record.
+fn once_shipped(copy: ProjectCopy, spec: &AssistantSpec, files: &[PathBuf]) -> ProjectCopy {
+    spec.witnesses.iter().fold(copy, |copy, witness| copy.once_shipped(witness, files.iter().cloned()))
+}
+
+/// Where `spec`'s Tangle once put files it no longer ships.
+fn retired_files(spec: &AssistantSpec) -> Vec<PathBuf> {
+    let folder = format!("tangle/{}/", spec.dir);
+    let retired = weft_compiler::project_copies::retired_under(&folder).map(Path::new);
+    retired
+        .filter_map(|path| spec.links.iter().find_map(|(name, rel)| Some(Path::new(name).join(path.strip_prefix(rel).ok()?))))
+        .collect()
+}
+
+/// The template of `spec` as it lands in a project.
+fn template_copy(spec: &AssistantSpec, templates: &Path) -> anyhow::Result<ProjectCopy> {
+    let template = &templates.join(spec.dir);
+    if !template.is_dir() {
+        anyhow::bail!(
+            "the tangle template for {} is missing in this weft checkout (expected {}); \
+             git pull the checkout, or create the project without --assistant {}",
+            spec.dir,
+            template.display(),
+            spec.dir
+        );
+    }
+    let mut copy = ProjectCopy::new(copy_name(spec), left_out_of_template, named_like_tangle);
+    for (link_name, rel) in spec.links {
+        let source = template.join(rel);
+        // metadata follows links: a dangling source in the template
+        // must not become a half-written entry in the project.
+        if let Err(error) = std::fs::metadata(&source) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow::bail!(
+                    "the tangle template for {} is incomplete in this weft checkout ({} is missing); \
+                     git pull the checkout, or create the project without --assistant {}",
+                    spec.dir,
+                    source.display(),
+                    spec.dir
+                );
             }
-            pairs.push((root.join(link_name), source));
+            return Err(error).with_context(|| format!("inspect {}", source.display()));
         }
+        copy = copy.with(link_name, &source)?;
     }
-
-    for (dest, source) in pairs {
-        merge_template(&source, &dest)?;
-    }
-    Ok(())
+    Ok(copy)
 }
 
-/// Put the template at `source` into `dest`, entry by entry. A file
-/// replaces whatever is at `dest`; a directory keeps everything the
-/// template does not name (an assistant's own `worktrees/`, its
-/// installed `node_modules/`) and replaces everything it does.
-///
-/// An earlier weft installed these as symlinks into the checkout, so a
-/// `dest` that IS a link is removed rather than written through: that
-/// would edit the checkout itself and leave the project still pointing
-/// at it.
-fn merge_template(source: &Path, dest: &Path) -> anyhow::Result<()> {
-    let linked = std::fs::symlink_metadata(dest)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false);
-    if linked {
-        std::fs::remove_file(dest)
-            .with_context(|| format!("remove the old tangle link at {}", dest.display()))?;
-    }
-    if !source.is_dir() {
-        return replace_with_template(source, dest);
-    }
-    std::fs::create_dir_all(dest).with_context(|| format!("create {}", dest.display()))?;
-    for entry in std::fs::read_dir(source)
-        .with_context(|| format!("read the tangle template at {}", source.display()))?
-    {
-        let entry = entry.with_context(|| format!("read the tangle template at {}", source.display()))?;
-        let name = entry.file_name();
-        if left_out_of_template(&name.to_string_lossy()) {
-            continue;
-        }
-        replace_with_template(&entry.path(), &dest.join(&name))?;
-    }
-    Ok(())
-}
-
-/// Throw away whatever is at `dest` and write the template's copy of it,
-/// so a file the template dropped since the last install does not linger
-/// in the project claiming to be part of Tangle.
-fn replace_with_template(source: &Path, dest: &Path) -> anyhow::Result<()> {
-    match std::fs::symlink_metadata(dest) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(dest)
-            .with_context(|| format!("replace {}", dest.display()))?,
-        Ok(_) => {
-            std::fs::remove_file(dest).with_context(|| format!("replace {}", dest.display()))?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("inspect {}", dest.display())),
-    }
-    if source.is_dir() {
-        weft_compiler::build::copy_dir_filtered(source, dest, &left_out_of_template)
-            .map_err(|e| anyhow::anyhow!("copy {} into {}: {e}", source.display(), dest.display()))
-    } else {
-        std::fs::copy(source, dest)
-            .with_context(|| format!("copy {} into {}", source.display(), dest.display()))?;
-        Ok(())
-    }
+/// Whether a file or folder Tangle does not ship is called what Tangle
+/// calls its own (`weft-running/`). Most of what sits beside Tangle's files
+/// is the person's, so only these are named after an update: an old skill
+/// would go on teaching the weft of its time.
+fn named_like_tangle(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("weft-"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        assemble_atomically, merge_template, no_assistant_error, open_lines, picker_lines, picker_rows,
-        resolve_assistants, shell_word, tangle_installed, AssistantSpec, Opener, Sign, ASSISTANTS, FALLBACK,
-        WITNESS,
+        assemble_atomically, install_tangle, installed_assistants, no_assistant_error, open_lines, picker_lines, picker_rows,
+        resolve_assistants, shell_word, tangle_copy, template_copy, AssistantSpec, Opener, Sign, ASSISTANTS, CODEX,
+        FALLBACK,
     };
+    use crate::commands::project_copies::refresh;
 
     fn spec(dir: &str) -> &'static AssistantSpec {
         std::iter::once(&FALLBACK).chain(ASSISTANTS.iter()).find(|a| a.dir == dir).unwrap()
@@ -981,22 +1010,36 @@ mod tests {
     }
 
     #[test]
-    fn every_template_carries_the_witness_under_one_of_its_own_names() {
-        // `weft tangle update` finds what a project has by looking for
-        // WITNESS under each of an assistant's names. A template that
-        // stopped shipping it would go silently un-refreshable.
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("checkout root")
-            .to_path_buf();
+    fn a_witness_is_shipped_by_its_own_template_and_by_no_other() {
+        // `weft tangle update` finds an install that is not recorded by it.
+        // A template that stopped shipping it would go silently
+        // un-refreshable, and one that is in two templates installs the
+        // other assistant's Tangle too.
+        let templates = weft_catalog::weft_repo_root().unwrap().join("tangle");
         for spec in std::iter::once(&FALLBACK).chain(ASSISTANTS.iter()) {
-            let template = repo.join("tangle").join(spec.dir);
-            let found = spec
-                .links
-                .iter()
-                .any(|(_, rel)| template.join(rel).join(WITNESS).is_file());
-            assert!(found, "{} ships no {WITNESS} under any of its names", spec.dir);
+            for other in std::iter::once(&FALLBACK).chain(ASSISTANTS.iter()) {
+                let copy = template_copy(other, &templates).unwrap();
+                let expected = other.dir == spec.dir || (spec.dir == FALLBACK.dir && other.dir == CODEX);
+                for witness in spec.witnesses {
+                    let ships = copy.paths().any(|path| path == std::path::Path::new(witness));
+                    assert_eq!(ships, expected, "{} and {witness} of {}", other.dir, spec.dir);
+                }
+            }
+        }
+    }
+
+    /// A path one Tangle retired and another ships today would be taken out
+    /// of the other's folders.
+    #[test]
+    fn no_retired_tangle_file_is_shipped_by_another_template() {
+        let templates = weft_catalog::weft_repo_root().unwrap().join("tangle");
+        let all = || std::iter::once(&FALLBACK).chain(ASSISTANTS.iter());
+        let retired: Vec<_> = all().flat_map(super::retired_files).collect();
+        assert_eq!(retired.len(), 26, "every retired file has a place in a project");
+        for spec in all() {
+            for path in template_copy(spec, &templates).unwrap().paths() {
+                assert!(!retired.iter().any(|gone| gone == path), "{} ships {}", spec.dir, path.display());
+            }
         }
     }
 
@@ -1072,45 +1115,89 @@ mod tests {
     #[test]
     fn a_refresh_replaces_what_tangle_owns_and_keeps_what_the_assistant_made() {
         let temp = tempfile::tempdir().unwrap();
-        let template = temp.path().join("template");
-        std::fs::create_dir_all(template.join("agent")).unwrap();
-        std::fs::write(template.join("agent/tangle.md"), "new").unwrap();
-        std::fs::write(template.join("node_modules"), "never copied").unwrap();
-        std::fs::create_dir_all(template.join("hooks/__pycache__")).unwrap();
-        std::fs::write(template.join("hooks/check.py"), "hook").unwrap();
-        std::fs::write(template.join("hooks/__pycache__/check.pyc"), "never copied").unwrap();
-        std::fs::write(template.join("settings.local.json"), "the checkout's own").unwrap();
+        let templates = temp.path().join("tangle");
+        let kilo = spec("kilo-code");
+        let template = templates.join(kilo.dir);
+        let write = |path: std::path::PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(template.join("kilo.json"), "{}");
+        write(template.join(".kilo/agent/tangle.md"), "old");
+        write(template.join(".kilo/agent/dropped.md"), "gone after this");
+        write(template.join(".kilo/node_modules/x"), "never copied");
+        write(template.join(".kilo/settings.local.json"), "the checkout's own");
+        write(template.join(".kilo/hooks/check.py"), "hook");
+        write(template.join(".kilo/hooks/__pycache__/check.pyc"), "never copied");
+        let root = temp.path().join("project");
+        let dest = root.join(".kilo");
+        refresh(&root, &[tangle_copy(kilo, &templates).unwrap()]).unwrap();
 
-        // A project whose last install left a stale agent behind, and
-        // whose assistant keeps its own scratch state in the same tree.
-        let dest = temp.path().join("project/.kilo");
-        std::fs::create_dir_all(dest.join("agent")).unwrap();
-        std::fs::create_dir_all(dest.join("worktrees")).unwrap();
-        std::fs::write(dest.join("agent/tangle.md"), "old").unwrap();
-        std::fs::write(dest.join("agent/dropped.md"), "gone after this").unwrap();
-        std::fs::write(dest.join("worktrees/mine"), "the assistant's").unwrap();
-        std::fs::write(dest.join("settings.local.json"), "the user's").unwrap();
+        // The assistant keeps its own state in the same tree, and the
+        // template moves on.
+        write(dest.join("worktrees/mine"), "the assistant's");
+        write(dest.join("settings.local.json"), "the user's");
+        write(template.join(".kilo/agent/tangle.md"), "new");
+        std::fs::remove_file(template.join(".kilo/agent/dropped.md")).unwrap();
+        let leftovers = refresh(&root, &[tangle_copy(kilo, &templates).unwrap()]).unwrap();
 
-        merge_template(&template, &dest).unwrap();
-
-        assert_eq!(std::fs::read_to_string(dest.join("agent/tangle.md")).unwrap(), "new");
+        let read = |path: &str| std::fs::read_to_string(dest.join(path)).unwrap();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert_eq!(read("agent/tangle.md"), "new");
         assert!(!dest.join("agent/dropped.md").exists(), "a dropped template file goes");
         assert!(!dest.join("node_modules").exists(), "an assistant's own tree never travels");
-        assert_eq!(std::fs::read_to_string(dest.join("hooks/check.py")).unwrap(), "hook");
-        assert!(
-            !dest.join("hooks/__pycache__").exists(),
-            "the bytecode a hook left in the checkout never travels"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dest.join("settings.local.json")).unwrap(),
-            "the user's",
-            "the person's own settings survive a refresh"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dest.join("worktrees/mine")).unwrap(),
-            "the assistant's",
-            "what the assistant put there survives a refresh"
-        );
+        assert_eq!(read("hooks/check.py"), "hook");
+        assert!(!dest.join("hooks/__pycache__").exists(), "the bytecode a hook left in the checkout never travels");
+        assert_eq!(read("settings.local.json"), "the user's", "the person's own settings survive a refresh");
+        assert_eq!(read("worktrees/mine"), "the assistant's", "what the assistant put there survives a refresh");
+        assert!(!root.join(".weft/replaced").exists(), "none of that was anybody's edit");
+    }
+
+    /// The real templates, in a project made before weft noted what it
+    /// wrote: whatever a person added in a folder Tangle ships (their own
+    /// skills and agents most of all) is still there after an update, an
+    /// edited `settings.json` is saved, a specialist an older Tangle shipped
+    /// is taken out, and a skill called what Tangle calls its own is named.
+    #[test]
+    fn an_update_keeps_the_skills_and_agents_somebody_added() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let full = root.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        };
+        let read = |path: &str| std::fs::read_to_string(root.path().join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let claude = spec("claude-code");
+        install_tangle(root.path(), &[claude]).unwrap();
+        std::fs::remove_file(root.path().join(weft_compiler::project_copies::RECORD_FILE)).unwrap();
+        let added = [
+            ".claude/skills/pdf/SKILL.md",
+            ".claude/skills/pdf/scripts/deep/read.py",
+            ".claude/agents/my-agent.md",
+            ".claude/commands/mine.md",
+            ".claude/hooks/mine.py",
+        ];
+        for path in added {
+            write(path, "mine");
+        }
+        write(".claude/skills/weft-gone/SKILL.md", "an older Tangle's");
+        write(".claude/agents/catalog-scout.md", "an older Tangle's");
+        write(".claude/settings.json", "{\"mine\": true}");
+
+        let repo = weft_catalog::weft_repo_root().unwrap();
+        let copies = [tangle_copy(claude, &repo.join("tangle")).unwrap()];
+        let leftovers = refresh(root.path(), &copies).unwrap();
+        for path in added {
+            assert_eq!(read(path), "mine");
+        }
+        assert_eq!(leftovers, vec![std::path::PathBuf::from(".claude/skills/weft-gone")]);
+        assert_ne!(read(".claude/settings.json"), "{\"mine\": true}");
+        let saved: Vec<_> = std::fs::read_dir(root.path().join(".weft/replaced")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(std::fs::read_to_string(saved[0].join(".claude/settings.json")).unwrap(), "{\"mine\": true}");
+        assert!(!saved[0].join("CLAUDE.md").exists(), "a file already up to date is not saved");
+        assert_eq!(std::fs::read_to_string(saved[0].join(".claude/agents/catalog-scout.md")).unwrap(), "an older Tangle's");
+        assert!(!root.path().join(".claude/agents/catalog-scout.md").exists());
     }
 
     #[test]
@@ -1119,16 +1206,24 @@ mod tests {
         // Writing through one would edit the checkout and leave the
         // project still pointing at it.
         let temp = tempfile::tempdir().unwrap();
-        let template = temp.path().join("template");
-        std::fs::create_dir_all(template.join("agent")).unwrap();
-        std::fs::write(template.join("agent/tangle.md"), "new").unwrap();
+        let templates = temp.path().join("tangle");
+        let template = templates.join("kilo-code");
+        std::fs::create_dir_all(template.join(".kilo/agent")).unwrap();
+        std::fs::write(template.join("kilo.json"), "{}").unwrap();
+        std::fs::write(template.join(".kilo/agent/tangle.md"), "new").unwrap();
 
-        let dest = temp.path().join(".kilo");
-        std::os::unix::fs::symlink(&template, &dest).unwrap();
-        merge_template(&template, &dest).unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["kilo.json", ".kilo"] {
+            std::os::unix::fs::symlink(template.join(name), root.join(name)).unwrap();
+        }
+        refresh(&root, &[tangle_copy(spec("kilo-code"), &templates).unwrap()]).unwrap();
 
-        assert!(!std::fs::symlink_metadata(&dest).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_to_string(dest.join("agent/tangle.md")).unwrap(), "new");
+        for name in ["kilo.json", ".kilo"] {
+            assert!(!std::fs::symlink_metadata(root.join(name)).unwrap().file_type().is_symlink(), "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(root.join(".kilo/agent/tangle.md")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(template.join("kilo.json")).unwrap(), "{}", "the checkout is untouched");
     }
 
     #[test]
@@ -1136,13 +1231,157 @@ mod tests {
         // An assistant that made its own `.kilo/` (Kilo does) must not
         // read as a project that has Tangle.
         let temp = tempfile::tempdir().unwrap();
-        let kilo = &ASSISTANTS[1];
         std::fs::create_dir_all(temp.path().join(".kilo/worktrees")).unwrap();
-        assert!(!tangle_installed(temp.path(), kilo));
+        assert!(installed(temp.path()).is_empty());
 
-        std::fs::create_dir_all(temp.path().join(".kilo").join(WITNESS).parent().unwrap()).unwrap();
-        std::fs::write(temp.path().join(".kilo").join(WITNESS), "skill").unwrap();
-        assert!(tangle_installed(temp.path(), kilo));
+        let witness = temp.path().join(spec("kilo-code").witnesses[0]);
+        std::fs::create_dir_all(witness.parent().unwrap()).unwrap();
+        std::fs::write(witness, "skill").unwrap();
+        assert_eq!(installed(temp.path()), ["kilo-code"]);
+    }
+
+    fn installed(root: &std::path::Path) -> Vec<&'static str> {
+        installed_assistants(root).unwrap().iter().map(|spec| spec.dir).collect()
+    }
+
+    fn forget_the_record(root: &std::path::Path) {
+        std::fs::remove_file(root.join(weft_compiler::project_copies::RECORD_FILE)).unwrap();
+    }
+
+    /// An update refreshes what was installed and nothing else, recorded or
+    /// not.
+    #[test]
+    fn each_assistant_is_found_alone_with_and_without_a_record() {
+        for spec in std::iter::once(&FALLBACK).chain(ASSISTANTS.iter()) {
+            let root = tempfile::tempdir().unwrap();
+            install_tangle(root.path(), &[spec]).unwrap();
+            assert_eq!(installed(root.path()), [spec.dir]);
+            forget_the_record(root.path());
+            assert_eq!(installed(root.path()), [spec.dir]);
+        }
+    }
+
+    /// Codex's Tangle had no deployer at first; a project from then is
+    /// Codex's all the same.
+    #[test]
+    fn a_codex_project_from_before_its_deployer_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        install_tangle(root.path(), &[spec("codex")]).unwrap();
+        forget_the_record(root.path());
+        std::fs::remove_file(root.path().join(".codex/agents/deployer.toml")).unwrap();
+        assert_eq!(installed(root.path()), ["codex"]);
+    }
+
+    /// An assistant installed before the record is still found once another
+    /// one's files are recorded.
+    #[test]
+    fn a_record_of_one_assistant_does_not_hide_another() {
+        let root = tempfile::tempdir().unwrap();
+        install_tangle(root.path(), &[spec("cursor")]).unwrap();
+        forget_the_record(root.path());
+        install_tangle(root.path(), &[spec("claude-code")]).unwrap();
+        assert_eq!(installed(root.path()), ["claude-code", "cursor"]);
+    }
+
+    /// OpenCode and Codex both write `AGENTS.md`, and a project can have
+    /// both.
+    #[test]
+    fn codex_and_opencode_live_in_one_project() {
+        let root = tempfile::tempdir().unwrap();
+        let both = [spec("codex"), spec("opencode")];
+        install_tangle(root.path(), &both).unwrap();
+        assert_eq!(installed(root.path()), ["codex", "opencode"]);
+        forget_the_record(root.path());
+        assert_eq!(installed(root.path()), ["codex", "opencode"]);
+    }
+
+    /// An older weft put the fallback's Tangle into a Codex project and
+    /// Codex's into a fallback one. Either way the next update leaves
+    /// Codex's alone, with nobody's own skill touched.
+    #[test]
+    fn a_project_an_older_weft_mixed_comes_out_as_codex() {
+        let root = tempfile::tempdir().unwrap();
+        let mine = root.path().join(".agents/skills/mine/SKILL.md");
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        std::fs::write(&mine, "mine").unwrap();
+        install_tangle(root.path(), &[&FALLBACK]).unwrap();
+        forget_the_record(root.path());
+        // Codex's files on top, the way the older weft copied them.
+        let codex = weft_catalog::weft_repo_root().unwrap().join("tangle/codex");
+        for (name, _) in spec("codex").links {
+            let status = std::process::Command::new("cp").arg("-R").arg(codex.join(name)).arg(root.path()).status().unwrap();
+            assert!(status.success());
+        }
+        assert!(root.path().join(".agents/skills/node-smith/SKILL.md").is_file());
+
+        assert_eq!(installed(root.path()), ["codex"]);
+        install_tangle(root.path(), &[spec("codex")]).unwrap();
+        assert!(!root.path().join(".agents/skills/node-smith").exists());
+        assert!(root.path().join(".agents/skills/weft-running/SKILL.md").is_file());
+        assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+        assert_eq!(installed(root.path()), ["codex"]);
+    }
+
+    /// A project with an `AGENTS.md` and skills of its own that never had a
+    /// Tangle: a skill called like one of the fallback's specialists is not
+    /// the fallback's.
+    #[test]
+    fn a_first_codex_install_keeps_a_skill_called_like_a_specialist() {
+        let root = tempfile::tempdir().unwrap();
+        let skill = root.path().join(".agents/skills/designer/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "mine").unwrap();
+        std::fs::write(root.path().join("AGENTS.md"), "mine").unwrap();
+        install_tangle(root.path(), &[spec("codex")]).unwrap();
+        assert_eq!(std::fs::read_to_string(&skill).unwrap(), "mine");
+        let saved: Vec<_> = std::fs::read_dir(root.path().join(".weft/replaced")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(std::fs::read_to_string(saved[0].join("AGENTS.md")).unwrap(), "mine");
+    }
+
+    /// The fallback from before the record, moved to Codex: the fallback's
+    /// specialists go, told by its own witness.
+    #[test]
+    fn installing_codex_over_an_older_fallback_takes_its_specialists_out() {
+        let root = tempfile::tempdir().unwrap();
+        install_tangle(root.path(), &[&FALLBACK]).unwrap();
+        forget_the_record(root.path());
+        install_tangle(root.path(), &[spec("codex")]).unwrap();
+        assert!(!root.path().join(".agents/skills/designer").exists());
+        assert_eq!(installed(root.path()), ["codex"]);
+    }
+
+    /// Stopped after the first of Codex's own files: a plain update goes on
+    /// with Codex, and what is left of the fallback goes.
+    #[test]
+    fn a_move_to_codex_stopped_part_way_is_finished_by_a_plain_update() {
+        let codex = spec("codex");
+        let templates = weft_catalog::weft_repo_root().unwrap().join("tangle");
+        let copy = template_copy(codex, &templates).unwrap();
+        let first = copy.paths().find(|path| path.starts_with(".codex")).unwrap();
+        assert_eq!(first, std::path::Path::new(codex.witnesses[0]));
+
+        let root = tempfile::tempdir().unwrap();
+        install_tangle(root.path(), &[&FALLBACK]).unwrap();
+        let witness = root.path().join(codex.witnesses[0]);
+        std::fs::create_dir_all(witness.parent().unwrap()).unwrap();
+        std::fs::copy(templates.join("codex").join(codex.witnesses[0]), witness).unwrap();
+        assert_eq!(installed(root.path()), ["codex"]);
+        install_tangle(root.path(), &installed_assistants(root.path()).unwrap()).unwrap();
+        assert!(!root.path().join(".agents/skills/node-smith").exists());
+        assert!(!root.path().join(".weft/replaced").exists(), "all of it was weft's");
+    }
+
+    /// Moving a recorded project from the fallback to Codex takes the
+    /// fallback's own files out, unsaved: the record says they are weft's.
+    #[test]
+    fn installing_codex_takes_the_fallbacks_place() {
+        let root = tempfile::tempdir().unwrap();
+        install_tangle(root.path(), &[&FALLBACK]).unwrap();
+        install_tangle(root.path(), &[spec("codex")]).unwrap();
+        assert!(!root.path().join(".agents/skills/node-smith").exists());
+        assert!(!root.path().join(".weft/replaced").exists());
+        assert_eq!(installed(root.path()), ["codex"]);
     }
 
     #[test]

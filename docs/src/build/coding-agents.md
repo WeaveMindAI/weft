@@ -213,9 +213,9 @@ that machine stops being able to renew. An API key has none of this.
 If you want a different loop (tools of your own, a check in place of a person
 writing the next message), copy `nodes/base_catalog/agents/conversation.weft`
 into your `src/`, change the copy, and include it from there
-(`@include("conversation.weft")` in `src/main.weft`): an edit in
-`base_catalog/` itself is overwritten by the next `weft catalog update`. It is
-built around these nodes:
+(`@include("conversation.weft")` in `src/main.weft`). If you edit it in
+`base_catalog/` itself, the next `weft catalog update` puts weft's version back
+and saves yours under `.weft/replaced/`. The loop is built around these nodes:
 
 - `AskAgent` gives the agent one thing per firing: a `message`, the `answer` to
   its question, or the `toolResult` of a call it made. Each firing ends on the
