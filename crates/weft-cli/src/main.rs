@@ -866,9 +866,11 @@ enum Cmd {
     /// pages show the same connection pickers the editor shows, and
     /// each instance of the program gets its own connect page. Lands in
     /// `front/src/lib/weft-connect` (the default SvelteKit `$lib`)
-    /// unless `--into` names another folder; that folder is the
-    /// library's, replaced whole each time. Run it again after updating
-    /// weft.
+    /// unless `--into` names another folder. Run it again after updating
+    /// weft: it brings the library's files up to date and leaves every
+    /// other file in that folder alone. One of the library's that you
+    /// edited, or a file of yours where the library has one, is first
+    /// saved under `.weft/replaced/`, and the command names it.
     ConnectLib {
         /// The folder to copy it into, relative to the project root.
         #[arg(long, value_name = "dir")]
@@ -1122,11 +1124,11 @@ enum Cmd {
 #[derive(Debug, Subcommand)]
 enum CatalogAction {
     /// Re-sync `nodes/base_catalog/` from the installed weft's
-    /// bundled catalog. Wipes and recopies: picks up edited node
-    /// source, added nodes, and removed nodes. Your own nodes
-    /// (anywhere else under `nodes/`) are untouched. Anything you
-    /// edited in place under `base_catalog/` IS overwritten; copy a
-    /// node out of `base_catalog/` first if you want to keep changes.
+    /// bundled catalog: changed nodes, new ones, and the ones weft no
+    /// longer ships taken out. A file you added stays, unless weft ships
+    /// one at that same path. That one, and a file of weft's that you
+    /// edited, is replaced too, but yours is first saved under
+    /// `.weft/replaced/`, and the command names it.
     Update,
     /// Store this weft's standard library in an install's files ahead of
     /// any project, so a project's first deploy there has none of its
@@ -1194,11 +1196,13 @@ enum CiCmd {
 #[derive(Debug, Subcommand)]
 enum TangleAction {
     /// Re-copy this project's Tangle files from the installed weft.
-    /// Every file the template owns is replaced, so edits you made to
-    /// the personas, skills or commands in place ARE overwritten;
-    /// anything the assistant wrote next to them is left alone. With
-    /// no flag it refreshes the assistants the project already has;
-    /// `--assistant <name>` also installs one that is not here yet.
+    /// A file you or your assistant added, your own skills and agents
+    /// included, stays, unless Tangle ships one at that same path. That
+    /// one, and a file of Tangle's that you edited, is replaced too, but
+    /// yours is first saved under `.weft/replaced/`, and the command names
+    /// it. With no flag it refreshes the
+    /// assistants the project already has; `--assistant <name>` also
+    /// installs one that is not here yet.
     Update {
         /// Assistant to install or refresh (repeatable). Same names
         /// and shorthands as `weft new --assistant`.

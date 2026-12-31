@@ -27,7 +27,8 @@ expect "the compiler also compiles the examples and the parse-only build" \
 expect "a workspace file covers every crate" "examples, hack, parse-only, rust all" Cargo.lock crates/weft-broker/src/lib.rs
 expect "a path no rule names covers every crate" "rust all" newfolder/thing.txt
 expect "a node" "examples, rust all" catalog/slack/send/mod.rs
-expect "the WhatsApp bridge has tests of its own" "bridge, rust all" catalog/bailey/bridge/images/bridge/src/a.js
+expect "the WhatsApp bridge has tests of its own, and its image is built" "bridge, images, rust all" catalog/bailey/bridge/images/bridge/src/a.js
+expect "a container image without tests is built" "examples, images, rust all" catalog/postgres/database/images/pooler/Dockerfile
 expect "the graph ships inside the editor" "js graph, js vscode" packages/weft-graph/src/protocol.ts
 expect "the connect library ships in both extensions and the CLI" \
   "js browser, js connect, js vscode, rust weft-cli" packages/weft-connect/src/index.ts

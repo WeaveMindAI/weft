@@ -602,8 +602,10 @@ The shape, unless the user asks for another:
   import it from `$lib/weft-connect` and `$lib/weft-connect/svelte` (and
   the pass-through from `$lib/weft-connect/server`); the README it copies
   along has the lines that mount both. Run it again
-  after weft is updated, and never edit inside that folder, because the next
-  run replaces it.
+  after weft is updated, and never edit the files it copied, because the next
+  run replaces them (one somebody edited is saved under
+  `.weft/replaced/<time>/` first, and named). Any other file in that folder
+  stays.
 - **A cron in the program stops idle instances**: weft stops none by itself,
   so the program keeps a last-used time per instance and stops or removes
   the ones idle past the limit the user chose (the `weft-instances` skill).

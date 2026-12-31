@@ -276,7 +276,7 @@ one; that is a request to the model, and nothing enforces it. If you want a
 person to approve those actions, or a check on certain others, write your own
 agent around `perform.weft`. Copy
 `agent.weft` out of `nodes/base_catalog/computer/` into your own code,
-because `weft catalog update` replaces that folder; it already includes
+because `weft catalog update` replaces an edit made there; it already includes
 `perform.weft` by its `__catalog/` path, so the copy works as it is. If you
 want your own system prompt, copy `agent_prompt.md` too and point the
 `@file` at it. For the approval step itself, `HumanQuery` asks a person

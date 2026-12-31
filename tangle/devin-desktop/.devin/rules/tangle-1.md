@@ -25,7 +25,7 @@ src/
   <domain>/<node>/  a node only that package uses, found by its metadata.json
 nodes/
   base_catalog/     the standard library, copied in at `weft new`. READ-ONLY:
-                    `weft catalog update` wipes and recopies it
+                    `weft catalog update` puts weft's version back over an edit
   <anything else>/  this project's own nodes that several modules share
 assets/             everything pulled in by @file("...") / @asset("..."): prompts, scripts, images
 examples/           frozen runs (`weft freeze`)

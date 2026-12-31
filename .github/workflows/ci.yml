@@ -445,10 +445,24 @@ jobs:
       - run: pnpm -C extension-browser check
       - run: pnpm -C extension-browser test
 
+  # The tests above read the containers' code without building them. The
+  # images a change touches are built here; the nightly run and one asked
+  # for by hand build them all, since a base image also moves by itself.
+  container-images:
+    name: container images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - env:
+          SINCE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event_name == 'push' && github.event.before || '--all' }}
+        run: scripts/build-changed-images.sh "$SINCE"
+
   # The name the main ruleset requires (see the `rust` job).
   editor:
     name: graph + editor
-    needs: [graph, connect, syntax, vscode, bridge, postgres-credential, computer-container, tangle, browser]
+    needs: [graph, connect, syntax, vscode, bridge, postgres-credential, computer-container, container-images, tangle, browser]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     env:

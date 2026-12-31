@@ -276,8 +276,11 @@ score = ExecPython -> (out: String) {
 Created ports keep written order, and whether a node reads that order is the
 node's own business, stated in its description. Two catalog examples:
 `FirstInOrder` emits its first input that carried a value, so reordering its
-lines changes which branch wins, and `List` puts its inputs into one list, in port order, and you declare the list's
-type on its output. An optional port (`name?:`) that got nothing is left out.
+lines changes which branch wins, and `List` puts its inputs into one list, in port order.
+When what you wire into one of the two is of different types, write the type on
+each input and the output holds them all: `List(a: Image, b: Video)` makes a
+`List[Image | Video]`. Or declare the output, and every input has to fit it. An
+optional port (`name?:`) that got nothing is left out.
 If you want several wired values as one list (the tools an agent offers, into
 `LlmInference`'s `tools`), that is `List`, never a Python node that returns
 `[a, b]`:

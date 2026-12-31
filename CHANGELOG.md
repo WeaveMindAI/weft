@@ -4,7 +4,7 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
-## Unreleased
+## 2026-12-31 (0.2.304)
 
 **What you need to do:**
 
@@ -62,6 +62,71 @@ library, run `weft connect-lib` again to get this there.
 
 **Forgetting a connection or removing a project also removes the account name**
 its last sign-in had left in the database.
+
+## 2026-12-31 (0.2.303)
+
+**What you need to do:**
+
+**If a project uses WhatsApp, update its bridge: this fixes security holes.** The
+library the bridge speaks to WhatsApp with had several, among them one that let
+a crafted message crash the bridge. In the project's folder, run `weft catalog
+update`, `weft resync` and then `weft infra upgrade`. The upgrade restarts the
+bridge on its new image and keeps its disk. If the bridge is stopped, run `weft
+infra start` instead of the upgrade.
+
+**If files of yours disappeared after `weft tangle update`, that was our bug, and
+git still has them if you had committed them.** Before this version the command
+deleted the skills, agents, commands and hooks you had added beside Tangle's. If
+it happened to you, run `git log --diff-filter=D --name-only` to find the files,
+and `git checkout <a commit that still had them> -- <path>` to bring each back.
+
+**Commit `.weft-copies.json`** once an update has written it at the root of your
+project: it is how weft knows which files are its own. The first update of a
+project that has none saves every file of weft's that differs, whether you
+edited it or not, under `.weft/replaced/<time>/`. Files an older weft shipped
+and this one does not are saved there too, then taken out. Any other file stays,
+and the command lists the ones that could be left over from an older weft. If one
+of those stops nodes from building, the command says so.
+
+**If you build with Tangle, run `weft tangle update` in each project**, so Tangle
+knows all this.
+
+**If a build now says an input does not fit the output a node declares, look at
+the types written on that node.** On a node that gives the inputs you add one
+shared type, like `List` and `FirstInOrder`, those types decide what comes out.
+If you declare the output, every input has to fit it: `List(a: Image, b: Video)
+-> (list: List[Image])` used to build and is now refused, and the message names
+the input and the output to declare instead. On a node that takes one plain type
+there, like `TagRun`, an input that can never hold it (`TagRun(n: Number)`) is
+refused too, and so is one that may bring a secret the node does not declare
+(`TagRun(n: String | Secret[String])`). You meet this at the next build of the
+project, `weft resync` and `weft maintenance off` included.
+
+**What is new:**
+
+**Updating never deletes your files.** `weft tangle update`, `weft catalog update`
+and `weft connect-lib` leave alone every file weft did not put there. The one
+exception is a file of yours at the exact path where weft ships one: yours is
+saved first. If you edited one of weft's files, your version is saved under
+`.weft/replaced/<time>/` before weft's takes its place, and the command lists it.
+
+**`weft tangle update` in a Codex project no longer installs a second Tangle.** It
+also added the one for other assistants, and the reverse. A project where that
+happened is Codex's after the next update, and the extra files are saved and
+taken out.
+
+**A `List` of different kinds knows its type.** `List(a: Image, b: Video)` is a
+`List[Image | Video]`, so wiring it into an input that takes only images is
+refused when you build. `FirstInOrder` does the same.
+
+**You can read a key off a union of records when all of them have it.**
+`pick.value.text` works when `pick.value` is `{ text: String } | { text: String,
+score: Number }`.
+
+**The WhatsApp bridge no longer answers with an empty message.** When a phone
+could not read a message and asked for it again, the bridge could send an empty
+one in its place. It now sends the message itself if it sent it lately, and
+nothing otherwise.
 
 ## 2026-12-30 (0.2.302)
 

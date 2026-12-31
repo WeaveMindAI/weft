@@ -85,8 +85,41 @@ The package is built again once its files change, so fix it and run the command 
 | Command | What it does |
 |---|---|
 | `weft new <name> [--assistant <who>] [--remember] [--ci <cloud>]` | Scaffolds `weft.toml`, `src/main.weft`, `nodes/`, a git repo and a `.gitignore`. `--assistant` copies Tangle into this project only, and is repeatable. If you leave it out, the default `--remember` saved is used, and with no default weft asks you to pick from a list, the assistants it found on your machine first. With nobody to ask (no terminal, or `--json`) it stops and lists the values instead. `--assistant none` is how you make a project without Tangle; `--assistant none --remember` also clears the default, so the next `weft new` asks again. It ends by printing the command that opens the project in your assistant. `--ci gcp` also writes the deploy workflow. If any step fails, nothing is written |
-| `weft catalog update` | Re-copies `nodes/base_catalog/` from the installed weft. Replaces the folder, so your edits in there go |
-| `weft tangle update [--assistant <who>]` | Re-copies Tangle. Replaces every file the template owns; anything your assistant wrote beside them stays |
+| `weft catalog update` | Brings `nodes/base_catalog/` up to date with the installed weft. For what happens to files you added or edited in there, go and read [updating a project's copies](#updating-a-projects-copies) |
+| `weft tangle update [--assistant <who>]` | Brings Tangle up to date with the installed weft, by [the same rules](#updating-a-projects-copies): your own skills and agents stay. `--assistant` also adds Tangle for an assistant the project does not have yet |
+
+### Updating a project's copies
+
+`weft catalog update`, `weft tangle update` and `weft connect-lib` each refresh
+files weft copied into your project. The folders are yours to add to, so they
+go file by file:
+
+- If you or your assistant added a file, it stays, wherever it is. The one
+  exception is a file at the very path where weft ships one: yours is saved
+  first, like an edited one, then replaced.
+- If you edited one of weft's files, yours is saved under
+  `.weft/replaced/<time>/`, at the same path, and weft's new version takes its
+  place. The command lists every file it saved. Copy back what you still want,
+  then delete that folder: weft never does.
+- If you left one of weft's files alone, it is replaced, or removed when weft no
+  longer ships it.
+
+To tell those apart, weft notes what it wrote in `.weft-copies.json`, at the
+root of the project. Commit it with the rest. If git leaves a merge conflict in
+it, keep either side; if you delete it, the next update saves every file that
+differs from weft's before replacing it.
+
+A project from before that file existed has no such note, so its first update
+does the same: it saves every weft file that changed, whether you edited it or
+weft did. It knows every path an older weft shipped, so what stands at one that
+weft has since dropped is saved there too, then taken out.
+
+After each update, the command lists the files left in weft's folders that this
+weft does not ship. If one of them can stop nodes from building (a second copy
+of a node, or a `.rs` file at the root of a package, which is compiled into
+every node there), it says so and names the one to delete.
+
+If an update is stopped part way, run the same command again and it finishes.
 
 ## Run something
 
@@ -382,7 +415,7 @@ naming those flags.
 | `weft token ls` | The tokens you have, by their recognizer prefix, each with its scope and whether it may switch triggers off |
 | `weft token revoke <id>` | Revoke one |
 | `weft options <node> <field> [--search <text>]` | Lists the choices a field with a searchable list offers (a model, a spreadsheet, a channel), the same list the editor shows when you search that field, read through the connection picked for that node. One `id  label` line each; the id is what you write in the field. `<node>` is the node's name as written in your source (`path/to/file.weft:name` when two files use that name), and `<field>` is its input's name |
-| `weft connect-lib` | Copies weft's connect library into the project's frontend (`front/src/lib/weft-connect`, or the folder `--into` names), so its pages show the editor's connection pickers and list fields, and each instance gets its own settings page. The folder is the library's: each run replaces it, so run it again after updating weft and keep your own code outside it |
+| `weft connect-lib` | Copies weft's connect library into the project's frontend (`front/src/lib/weft-connect`, or the folder `--into` names), so its pages show the editor's connection pickers and list fields, and each instance gets its own settings page. Run it again after updating weft: it refreshes the library's files and leaves your own code in that folder alone, by [the same rules](#updating-a-projects-copies) as the catalog |
 
 ## Cloud installs
 
@@ -551,8 +584,7 @@ default.
 | `weft deactivate --running cancel` (or `resync`, or an infra verb) | The runs going now, cancelled |
 | `weft maintenance on --running cancel` | Every run going now on the install, cancelled |
 | `weft activate --held drop` | Everything the triggers held while they were down, answers people sent to waiting runs included, the events the program sent them for a date, and the runs paused on them are cancelled |
-| `weft catalog update` | Anything you edited under `nodes/base_catalog/` |
-| `weft tangle update` | Your edits to the Tangle files the template owns |
+| `weft catalog update`, `weft tangle update`, `weft connect-lib` | Your edits to the files weft put there, each saved first under `.weft/replaced/<time>/` |
 | `weft freeze <name>` | The previous `examples/<name>.json`, replaced whole |
 | `weft infra terminate` | Every infra resource, **disks included**, unless the node preserves them |
 | `weft connect --forget <id>` | A stored connection. Other projects using it then fail at run time asking for a reconnect |

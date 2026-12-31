@@ -24,6 +24,16 @@ describe('derefKeys', () => {
 		expect(derefKeys(profile, ['nope'])).toBeNull();
 	});
 
+	it('offers the keys every record of a union has', () => {
+		const union = '{ text: String, n: Number } | { text: Number, n?: Number, score: Number }';
+		expect(derefKeys(union, [])).toEqual([
+			{ name: 'text', optional: false, type: 'String | Number' },
+			{ name: 'n', optional: true, type: 'Number' },
+		]);
+		expect(derefType(union, ['score'])).toEqual({ kind: 'absent' });
+		expect(derefKeys('{ a: Number } | Null', [])).toBeNull();
+	});
+
 	it('peels a named type', () => {
 		expect(derefKeys('Profile={ wpm: Number }', [])).toEqual([{ name: 'wpm', optional: false, type: 'Number' }]);
 	});

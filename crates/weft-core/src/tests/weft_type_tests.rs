@@ -2871,3 +2871,60 @@ fn is_access_reads_bare_named_and_unions() {
         assert!(!WeftType::parse(no).unwrap().is_access(), "{no}");
     }
 }
+
+/// Two types share a value when some value is of both, in either order.
+#[test]
+fn may_share_a_value_asks_for_one_value_of_both() {
+    for (a, b, want) in [
+        ("String", "String", true),
+        ("String | Null", "String", true),
+        ("Json", "String", true),
+        ("String", "Number", false),
+        ("Number | Null", "String", false),
+        ("Secret[String]", "String", false),
+        ("Generator[String]", "String", false),
+        ("Name=String", "String", true),
+        ("List[String]", "List[Number]", true),
+        ("List[Image]", "Json", true),
+        ("JsonDict", "{ a: String }", true),
+        ("JsonDict", "String", false),
+        ("Image", "Json", false),
+        ("Media", "Image", true),
+    ] {
+        let (left, right) = (WeftType::parse(a).unwrap(), WeftType::parse(b).unwrap());
+        assert_eq!(left.may_share_a_value(&right), want, "{a} and {b}");
+        assert_eq!(right.may_share_a_value(&left), want, "{b} and {a}");
+    }
+}
+
+/// A secret has to sit where the other type declares one, at any depth
+/// and in every union member.
+#[test]
+fn a_secret_undeclared_in_the_other_type_is_found_at_any_depth() {
+    for (given, target, want) in [
+        ("String", "Json", false),
+        ("Secret[String]", "Secret[String]", false),
+        ("Secret[String]", "String", true),
+        ("String | Secret[String]", "String", true),
+        ("String | Secret[String]", "String | Secret[String]", false),
+        ("Name=Secret[String]", "Json", true),
+        ("{ k: Secret[String] }", "Json", true),
+        ("{ k: Secret[String] }", "JsonDict", true),
+        ("{ k: Secret[String] }", "{ k: Secret[String] }", false),
+        ("{ k: Secret[String] }", "{ k: String }", true),
+        ("{ k: Secret[String] }", "{ a: String, .. }", true),
+        ("{ k: Secret[String] }", "Dict[String, Secret[String]]", false),
+        ("{ k: Secret[String] }", "Dict[String, String]", true),
+        ("Dict[String, Secret[String]]", "Dict[String, String]", true),
+        ("Dict[String, Secret[String]]", "{ k: Secret[String] }", false),
+        ("Dict[String, Secret[String]]", "{ k: Secret[String], .. }", true),
+        ("Dict[String, Secret[String]]", "{ k: String }", true),
+        ("List[Secret[String]]", "List[String]", true),
+        ("List[Secret[String]]", "List[Secret[String]]", false),
+        ("List[Secret[String]]", "String | List[Secret[String]]", false),
+        ("List[{ k: Secret[String] } | Null]", "List[Json]", true),
+    ] {
+        let (left, right) = (WeftType::parse(given).unwrap(), WeftType::parse(target).unwrap());
+        assert_eq!(left.may_hold_a_secret_undeclared_in(&right), want, "{given} into {target}");
+    }
+}

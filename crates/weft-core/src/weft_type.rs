@@ -1555,6 +1555,58 @@ impl WeftType {
         }
     }
 
+    /// Whether some value could be of both types, so a value of this one
+    /// may turn out to be one of `other` (`String | Null` or `Json` against
+    /// `String`), where [`Self::is_compatible`] asks it of every value. Two
+    /// lists always do (the empty one), and two object types are taken to:
+    /// what their keys hold is for the value to say.
+    pub fn may_share_a_value(&self, other: &WeftType) -> bool {
+        let is_object = |ty: &WeftType| matches!(ty, WeftType::Dict(_) | WeftType::JsonDict | WeftType::Record { .. });
+        match (self.structural(), other.structural()) {
+            (WeftType::Union(members), other) => members.iter().any(|member| member.may_share_a_value(other)),
+            (this, WeftType::Union(members)) => members.iter().any(|member| this.may_share_a_value(member)),
+            (WeftType::List(_), WeftType::List(_) | WeftType::Json) | (WeftType::Json, WeftType::List(_)) => true,
+            (this, other) if is_object(this) && is_object(other) => true,
+            (this, WeftType::Json) if is_object(this) => true,
+            (WeftType::Json, other) if is_object(other) => true,
+            (this, other) => Self::is_compatible(this, other) || Self::is_compatible(other, this),
+        }
+    }
+
+    /// Whether a value of this type may hold a secret where `target`
+    /// declares none, so whoever takes a `target` could get a sealed
+    /// marker as if it were data. Asked at every depth and of every union
+    /// member, where [`Self::may_share_a_value`] is content with one value
+    /// that fits.
+    pub fn may_hold_a_secret_undeclared_in(&self, target: &WeftType) -> bool {
+        if !self.holds_secret() {
+            return false;
+        }
+        match (self.structural(), target.structural()) {
+            (WeftType::Union(members), target) => members.iter().any(|m| m.may_hold_a_secret_undeclared_in(target)),
+            (this, WeftType::Union(members)) => members.iter().all(|m| this.may_hold_a_secret_undeclared_in(m)),
+            (WeftType::Secret(_), WeftType::Secret(_)) => false,
+            (WeftType::List(a), WeftType::List(b))
+            | (WeftType::Generator(a), WeftType::Generator(b))
+            | (WeftType::Dict(a), WeftType::Dict(b)) => a.may_hold_a_secret_undeclared_in(b),
+            // A dict may have any key: the declared ones, and on an open
+            // record others too.
+            (WeftType::Dict(value), WeftType::Record { fields, open }) => {
+                *open || fields.iter().any(|f| value.may_hold_a_secret_undeclared_in(&f.ty))
+            }
+            (WeftType::Record { fields, .. }, WeftType::Dict(value)) => {
+                fields.iter().any(|f| f.ty.may_hold_a_secret_undeclared_in(value))
+            }
+            (WeftType::Record { fields, .. }, WeftType::Record { fields: declared, .. }) => {
+                fields.iter().any(|f| match declared.iter().find(|d| d.name == f.name) {
+                    Some(d) => f.ty.may_hold_a_secret_undeclared_in(&d.ty),
+                    None => f.ty.holds_secret(),
+                })
+            }
+            _ => true,
+        }
+    }
+
     /// Is every value of this type made only of JSON, so it fits a
     /// `Json` port? Text, numbers, booleans and null are; a list, a dict
     /// or a record is when what it holds is; a union when every member

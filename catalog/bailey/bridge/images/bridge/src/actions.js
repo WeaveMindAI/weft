@@ -113,7 +113,7 @@ export function createActionRouter(bridge, messageStore) {
         waveform = await getAudioWaveform(buffer);
         if (!waveform?.length) {
           return {
-            error: `cannot decode the ${resolvedMime} audio (${buffer.length} bytes) into a waveform, so it would arrive as a plain audio file instead of a voice note; send Ogg Opus, mp3, wav or flac`,
+            error: `cannot decode the ${resolvedMime} audio (${buffer.length} bytes) into a waveform, so it would arrive as a plain audio file instead of a voice note; send Ogg Opus, mp3, m4a, aac, wav or flac`,
           };
         }
       }

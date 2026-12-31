@@ -1,7 +1,7 @@
 {
   "type": "FirstInOrder",
   "label": "First in order",
-  "description": "Emit the first wired input, in written order, that carried a value; nothing if none did. `checked: review.answer` above `quick: draft.answer` prefers the checked one when both arrive. A join: its inputs are optional and it needs no gate, since \"the first of these branches\" is when it runs.",
+  "description": "Emit the first wired input, in written order, that carried a value; nothing if none did. `checked: review.answer` above `quick: draft.answer` prefers the checked one when both arrive. A join: its inputs are optional and it needs no gate, since \"the first of these branches\" is when it runs. To join branches of different types, write them on the inputs: `FirstInOrder(photo: Image, clip: Video)` gives an `Image | Video`.",
   "tags": [
     "flow",
     "join",
@@ -16,7 +16,7 @@
     {
       "name": "value",
       "type": "T",
-      "description": "The first input that carried a value. Closed when none did."
+      "description": "The first input that carried a value. Closed when none did. Declare its type to hold every input to it: `-> (value: Media)`."
     }
   ],
   "features": {

@@ -130,7 +130,8 @@ cp -r tangle/claude-code/{CLAUDE.md,.claude} <project>/
 
 A project holds the version of Tangle that installed it. `weft tangle
 update` inside the project re-copies it from the checkout, replacing every
-file Tangle owns and leaving anything the assistant wrote beside them
+file Tangle owns (one somebody edited is saved under `.weft/replaced/` first)
+and leaving anything else in those folders
 alone, `.claude/settings.local.json` included. That is why Tangle keeps
 what a user asks of it in its memory and never edits its own files. `VERSION` marks the
 template release; it is meant to track a tag of this repository, and the

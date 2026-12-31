@@ -38,8 +38,8 @@ a specialist that has not reported uses a background `sleep 1200` when the
 assistant can tell Tangle it ended, and a check at the start of each of
 Tangle's turns when it cannot.
 
-`weft tangle update` replaces `AGENTS.md` and `.agents/skills/` whole, and
-keeps anything else under `.agents/`. So what the user asks Tangle to keep
+`weft tangle update` replaces `AGENTS.md` and the skills Tangle ships under
+`.agents/skills/`, and keeps any other file, a skill of the user's included. So what the user asks Tangle to keep
 doing goes into the assistant's own memory, or into `.agents/tangle-memory.md`
 when it has none, and the persona reads that file at the start of a session.
 

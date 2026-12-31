@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{BuildError, BuildResult};
+#[cfg(feature = "build")]
+use crate::project_copies::{retired_under, ProjectCopy, Refresh};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectManifest {
@@ -344,7 +346,7 @@ impl Project {
         // here the project owns all its nodes and the build never
         // reaches back into the weft installation. The user's own
         // nodes live elsewhere under `nodes/`; `base_catalog/` is the
-        // managed mirror that `weft catalog update` re-syncs.
+        // folder `weft catalog update` brings up to date.
         seed_base_catalog(root)?;
 
         Self::load(root)
@@ -403,9 +405,7 @@ impl Project {
         self.root.join(NODES_DIR)
     }
 
-    /// The managed stdlib mirror under `nodes/`. Seeded at `weft new`
-    /// and re-synced by `weft catalog update`. The user's own nodes
-    /// live elsewhere under `nodes/`, never here.
+    /// The project's copy of the standard library ([`base_catalog_dir`]).
     #[cfg(feature = "build")]
     pub fn base_catalog_dir(&self) -> PathBuf {
         base_catalog_dir(&self.root)
@@ -457,48 +457,43 @@ impl Project {
 /// `nodes/base_catalog/` under a project root: the standard library, a
 /// folder of nodes like any other. Loading, validating, building and
 /// hashing treat it as any node folder, and a project may leave it out.
-/// The only thing particular to it is `weft catalog update` (which
-/// `weft new` runs to seed it), replacing it from the installation.
+/// The only thing particular to it is `weft catalog update`, which brings
+/// the files weft put there up to date with the installation.
 #[cfg(feature = "build")]
 pub fn base_catalog_dir(project_root: &Path) -> PathBuf {
     project_root.join(NODES_DIR).join(BASE_CATALOG_DIR)
 }
 
-/// (Re)seed `nodes/base_catalog/` from the weft installation's bundled
-/// catalog. Wipes the existing `base_catalog/` and copies the current
-/// catalog in: picks up edited node source, added nodes, and removed
-/// nodes in one shot. The user's own nodes (anywhere else under
-/// `nodes/`) are untouched. Used by `weft new` and `weft catalog
-/// update`. (A future registry replaces `stdlib_root()` as the source;
-/// the destination shape stays the same.)
+/// The installation's bundled catalog as the copy a project keeps at
+/// `nodes/base_catalog/`. (A future registry replaces `stdlib_root()` as
+/// the source; the destination shape stays the same.)
 #[cfg(feature = "build")]
-pub fn seed_base_catalog(project_root: &Path) -> BuildResult<()> {
-    let dest = base_catalog_dir(project_root);
-    clear_base_catalog(&dest).map_err(BuildError::Io)?;
-    // Same node-tree exclude the build's staging copy uses, so a seed
-    // source that ever carries a build/cache dir (a `target/`, a
-    // `node_modules/`) doesn't get cloned into the user's `nodes/`.
-    crate::build::copy_dir_filtered(
-        &weft_catalog::stdlib_root().map_err(BuildError::Build)?,
-        &dest,
-        &weft_catalog::is_node_tree_excluded,
-    )
+pub fn base_catalog_copy() -> BuildResult<ProjectCopy> {
+    let stdlib = weft_catalog::stdlib_root().map_err(BuildError::Build)?;
+    // The exclude every node-tree walk uses, so a checkout holding a build
+    // or cache folder (a `target/`, a `node_modules/`) does not hand it to
+    // the project.
+    let top = Path::new(NODES_DIR).join(BASE_CATALOG_DIR);
+    let copy = ProjectCopy::new("catalog", weft_catalog::is_node_tree_excluded, |_| true)
+        .with(&top, &stdlib)
+        .map_err(|e| BuildError::Build(format!("{e:#}")))?;
+    // The folder itself is what only weft makes: its files moved around too
+    // much over the versions for one of them to tell.
+    Ok(copy.once_shipped(&top, retired_under("catalog/").map(|path| top.join(path))))
 }
 
-/// Remove what sits at `dest` before the standard library is copied
-/// there. A symlink is removed as a link, live or dangling: what it
-/// points at (the checkout's `catalog/`, for a shipped example) is never
-/// touched, and the copy that follows is real files.
+/// Bring `nodes/base_catalog/` up to date with the installation's bundled
+/// catalog, making it when it is not there, by the rules of
+/// [`crate::project_copies`]: a file somebody added stays, one somebody
+/// changed is saved first. `weft catalog update` does the same and also
+/// says what was saved and what was left.
 #[cfg(feature = "build")]
-fn clear_base_catalog(dest: &Path) -> std::io::Result<()> {
-    // `symlink_metadata`, not `exists`: `exists` follows the link, so a
-    // dangling one reads as nothing there and the copy then fails on it.
-    match std::fs::symlink_metadata(dest) {
-        // `remove_dir_all` on a link removes the link itself.
-        Ok(_) => std::fs::remove_dir_all(dest),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+pub fn seed_base_catalog(project_root: &Path) -> BuildResult<()> {
+    let copy = base_catalog_copy()?;
+    Refresh::prepare(project_root, &[copy])
+        .and_then(Refresh::apply)
+        .map_err(|e| BuildError::Build(format!("{e:#}")))?;
+    Ok(())
 }
 
 /// The source folder and the entry file inside it (`src/main.weft`).
@@ -777,31 +772,69 @@ mod find_tests {
         );
     }
 
-    /// `weft catalog update` on a linked `nodes/base_catalog` takes the
-    /// link away and leaves what it pointed at alone, live or dangling,
-    /// so the copy that follows lands as real files.
-    #[cfg(all(unix, feature = "build"))]
+    /// `weft catalog update` on a linked `nodes/base_catalog` (what the
+    /// checkout's `examples/` ship) puts real files in place of the link and
+    /// leaves what it pointed at alone, live or dangling.
+    #[cfg(feature = "build")]
     #[test]
-    fn clearing_a_linked_base_catalog_removes_the_link_only() {
-        let project = tempfile::tempdir().unwrap();
+    fn seeding_over_a_linked_base_catalog_replaces_the_link_only() {
         let elsewhere = tempfile::tempdir().unwrap();
         std::fs::write(elsewhere.path().join("kept.txt"), "x").unwrap();
+        for target in [elsewhere.path().to_path_buf(), elsewhere.path().join("gone")] {
+            let project = tempfile::tempdir().unwrap();
+            let dest = base_catalog_dir(project.path());
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &dest).unwrap();
+            seed_base_catalog(project.path()).unwrap();
+            assert!(std::fs::symlink_metadata(&dest).unwrap().is_dir());
+            assert!(dest.join("basic/text/metadata.json").is_file());
+            assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 1, "nothing is written through the link");
+        }
+    }
+
+    /// A project from before the record, still holding the shared file the
+    /// `bailey` package dropped: left there, it would compile into the
+    /// package and break it.
+    #[cfg(feature = "build")]
+    #[test]
+    fn a_shared_file_an_older_weft_shipped_is_saved_and_taken_out() {
+        let project = tempfile::tempdir().unwrap();
         let dest = base_catalog_dir(project.path());
-        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        seed_base_catalog(project.path()).unwrap();
+        std::fs::remove_file(project.path().join(crate::project_copies::RECORD_FILE)).unwrap();
+        for (file, text) in [("bridge_api.rs", "an older weft's"), ("mine.rs", "mine")] {
+            std::fs::write(dest.join("bailey").join(file), text).unwrap();
+        }
+        let refresh = Refresh::prepare(project.path(), &[base_catalog_copy().unwrap()]).unwrap();
+        let saved = refresh.saved().unwrap().clone();
+        let leftovers = refresh.apply().unwrap();
+        let old = Path::new("nodes/base_catalog/bailey/bridge_api.rs");
+        assert_eq!(saved.files, [old]);
+        assert_eq!(std::fs::read_to_string(project.path().join(&saved.folder).join(old)).unwrap(), "an older weft's");
+        assert_eq!(leftovers, [Path::new("nodes/base_catalog/bailey/mine.rs")]);
+        let catalog = crate::build::build_project_catalog(project.path()).unwrap();
+        let bailey = catalog.package_named("bailey").expect("the package loads");
+        let mut shared: Vec<_> = bailey.shared_rs.iter().filter_map(|path| path.file_name()).collect();
+        shared.sort();
+        assert_eq!(shared, ["media.rs", "mine.rs"]);
+    }
 
-        std::os::unix::fs::symlink(elsewhere.path(), &dest).unwrap();
-        clear_base_catalog(&dest).unwrap();
-        assert!(std::fs::symlink_metadata(&dest).is_err(), "the link is gone");
-        assert!(elsewhere.path().join("kept.txt").exists(), "what it pointed at is untouched");
-
-        std::os::unix::fs::symlink(project.path().join("gone"), &dest).unwrap();
-        clear_base_catalog(&dest).unwrap();
-        assert!(std::fs::symlink_metadata(&dest).is_err(), "a dangling link is gone too");
-
-        // Nothing there, and a real folder: both end with nothing there.
-        clear_base_catalog(&dest).unwrap();
-        std::fs::create_dir_all(dest.join("logic")).unwrap();
-        clear_base_catalog(&dest).unwrap();
-        assert!(!dest.exists());
+    /// A node somebody put inside the standard library's own folder is
+    /// still there after an update, and still loads.
+    #[cfg(feature = "build")]
+    #[test]
+    fn a_node_added_inside_the_base_catalog_survives_a_seed() {
+        let project = tempfile::tempdir().unwrap();
+        seed_base_catalog(project.path()).unwrap();
+        let shipped = base_catalog_dir(project.path()).join("basic/text");
+        let mine = base_catalog_dir(project.path()).join("basic/my_text");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::copy(shipped.join("mod.rs"), mine.join("mod.rs")).unwrap();
+        let metadata = std::fs::read_to_string(shipped.join("metadata.json")).unwrap();
+        std::fs::write(mine.join("metadata.json"), metadata.replacen("\"Text\"", "\"MyText\"", 1)).unwrap();
+        seed_base_catalog(project.path()).unwrap();
+        let catalog = crate::build::build_project_catalog(project.path()).unwrap();
+        assert!(catalog.entry("MyText").is_some(), "{:?}", catalog.problems());
+        assert!(catalog.entry("Text").is_some());
     }
 }

@@ -95,7 +95,8 @@ members are auto-detected as immediate subdirs holding a
 members as `use super::<file>;`. A package root may hold a partial
 `metadata.json` of defaults every member inherits (key-by-key, member wins;
 `type`/`label`/`description` are never inherited). Never place any of this
-under `nodes/base_catalog/`: `weft catalog update` wipes it.
+under `nodes/base_catalog/`: those are weft's own nodes, and `weft catalog update`
+puts weft's version back over any edit made there.
 
 Each package compiles as its own crate, so a node sees its own package's
 shared files and nothing else, until its package says otherwise. If it needs

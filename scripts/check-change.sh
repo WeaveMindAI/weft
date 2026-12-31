@@ -63,7 +63,7 @@ changed() { git diff --no-renames --name-only "$base" -- && git ls-files --other
 paths="$(changed)" || exit 1
 if [ "$pr" = 1 ]; then
   plan="$(printf '%s\n' "rust all" examples parse-only "js graph" "js connect" "js syntax" "js vscode" "js browser" \
-    bridge tangle docs terraform workflows hack bump db-all \
+    bridge images tangle docs terraform workflows hack bump db-all \
     "python catalog/postgres/database/images/credential/test_bootstrap.py" \
     "python catalog/computer/computer/images/computer/test_computer.py"
     # SYNC: which files are script tests <-> .github/workflows/ci.yml (script tests)
@@ -246,6 +246,7 @@ small_lane() {
     case "$kind" in
       docs) lane check docs docs_build ;;
       bridge) lane check bridge bash -c 'node --test catalog/bailey/bridge/images/bridge/src/*.test.js' ;;
+      images) [ "$quick" = 1 ] || lane check images scripts/build-changed-images.sh "$base" ;;
       tangle) lane check tangle tangle_tests ;;
       terraform) lane check terraform terraform_validate ;;
       python) lane check "python-$(basename "$what" .py)" python3 "$what" ;;

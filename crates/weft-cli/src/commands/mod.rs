@@ -34,6 +34,7 @@ pub mod status;
 pub mod test_node;
 pub mod tangle;
 pub mod connect_lib;
+pub mod project_copies;
 pub mod instance_values;
 pub mod token;
 pub mod connect;

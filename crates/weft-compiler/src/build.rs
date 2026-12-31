@@ -1002,7 +1002,7 @@ pub fn install_of_cache_key(key: &str) -> Option<&str> {
 /// staged files are dated by their content instead
 /// ([`package_source_mtime`], through [`copy_dir_dated`]).
 /// `exclude` names the entries left out, at any depth.
-pub fn copy_dir_filtered(src: &Path, dst: &Path, exclude: &dyn Fn(&str) -> bool) -> BuildResult<()> {
+pub(crate) fn copy_dir_filtered(src: &Path, dst: &Path, exclude: &dyn Fn(&str) -> bool) -> BuildResult<()> {
     copy_dir_dated(src, dst, exclude, FileDates::Mirrored)
 }
 

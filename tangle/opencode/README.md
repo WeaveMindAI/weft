@@ -111,7 +111,7 @@ own, so Tangle starts the `designer` itself, in the same message as the
 `frontend-builder`, and hands the designer's report to the frontend-builder
 afterwards.
 
-`weft tangle update` replaces `AGENTS.md`, `opencode.json` and every folder
+`weft tangle update` replaces `AGENTS.md`, `opencode.json` and every file
 under `.opencode/` that this template ships, and keeps anything else. So
 `opencode.json` lists `.opencode/memory.md` in its `instructions`, and that
 file, which the template does not ship, is where Tangle writes down what the

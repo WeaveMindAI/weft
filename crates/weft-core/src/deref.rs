@@ -13,7 +13,7 @@
 use serde_json::Value;
 
 use crate::project::{Edge, ProjectDefinition};
-use crate::weft_type::WeftType;
+use crate::weft_type::{RecordField, WeftType};
 
 /// Why a path cannot be read off a type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,9 @@ pub enum PathError {
     IntoSecret { at: usize, ty: String },
     /// The record at segment `at` has no field `key`.
     NoSuchKey { at: usize, key: String, available: Vec<String> },
+    /// The union at segment `at` has `key` on some of its records only.
+    /// `one_record` is a record every one of them fits, which has it.
+    NotOnEveryRecord { at: usize, key: String, ty: String, one_record: String },
 }
 
 impl std::fmt::Display for PathError {
@@ -45,33 +48,90 @@ impl std::fmt::Display for PathError {
                 "no key '{key}' here. Available: {}",
                 if available.is_empty() { "none".to_string() } else { available.join(", ") }
             ),
+            PathError::NotOnEveryRecord { key, ty, one_record, .. } => write!(
+                f,
+                "only some of the types in '{ty}' have a key '{key}'; declare the type there as one record they \
+                 all fit, `{one_record}`"
+            ),
         }
     }
 }
 
 /// The type a wire carries after reading `path` off a value of `ty`:
 /// each segment must name a field of the record at that level
-/// (nominal aliases peel), and the result is the last field's type.
-/// An empty path is the type itself.
+/// (nominal aliases peel), and the result is the last field's type. A
+/// union of records has the keys all of them have ([`field_at`]). An
+/// empty path is the type itself.
 pub fn walk_path(ty: &WeftType, path: &[String]) -> Result<WeftType, PathError> {
     let mut current = ty.clone();
     for (at, key) in path.iter().enumerate() {
-        if matches!(current.structural(), WeftType::Secret(_)) {
-            return Err(PathError::IntoSecret { at, ty: current.to_string() });
-        }
-        let WeftType::Record { fields, .. } = current.structural() else {
-            return Err(PathError::NotARecord { at, ty: current.to_string() });
-        };
-        let Some(field) = fields.iter().find(|f| &f.name == key) else {
-            return Err(PathError::NoSuchKey {
-                at,
-                key: key.clone(),
-                available: fields.iter().map(|f| f.name.clone()).collect(),
-            });
-        };
-        current = field.ty.clone();
+        current = field_at(&current, key, at)?.ty;
     }
     Ok(current)
+}
+
+/// The field `key` of a value of type `ty`. Off a union, every member has
+/// to be a record that has it: its type is then the union of theirs, and
+/// it may be absent when it may be on any of them, so an absent or null
+/// one closes the wire. The compiler and the run both read a key through
+/// here, so they agree on what a wire carries.
+// SYNC: field_at <-> packages/weft-graph/src/webview/lib/utils/deref-menu.ts recordFields
+fn field_at(ty: &WeftType, key: &str, at: usize) -> Result<RecordField, PathError> {
+    let mut records = Vec::new();
+    records_in(ty, ty, at, &mut records)?;
+    if let [fields] = records.as_slice() {
+        return fields.iter().find(|f| f.name == key).cloned().ok_or_else(|| PathError::NoSuchKey {
+            at,
+            key: key.to_string(),
+            available: fields.iter().map(|f| f.name.clone()).collect(),
+        });
+    }
+    // Every key of the union as one record each member fits.
+    let mut merged: Vec<RecordField> = Vec::new();
+    for field in records.iter().flat_map(|fields| fields.iter()) {
+        if merged.iter().any(|known| known.name == field.name) {
+            continue;
+        }
+        let same: Vec<&RecordField> =
+            records.iter().filter_map(|fields| fields.iter().find(|f| f.name == field.name)).collect();
+        merged.push(RecordField {
+            name: field.name.clone(),
+            ty: WeftType::union(same.iter().map(|f| f.ty.clone()).collect()),
+            optional: same.len() < records.len() || same.iter().any(|f| f.optional),
+        });
+    }
+    let on_every = |name: &str| records.iter().all(|fields| fields.iter().any(|f| f.name == name));
+    let found = merged.iter().find(|f| f.name == key).cloned();
+    match found {
+        Some(field) if on_every(key) => Ok(field),
+        Some(_) => Err(PathError::NotOnEveryRecord {
+            at,
+            key: key.to_string(),
+            ty: ty.to_string(),
+            one_record: WeftType::record(merged).to_string(),
+        }),
+        None => Err(PathError::NoSuchKey {
+            at,
+            key: key.to_string(),
+            available: merged.iter().map(|f| f.name.clone()).filter(|name| on_every(name)).collect(),
+        }),
+    }
+}
+
+/// The fields of each record `ty` may be, into `records`; `whole` is the
+/// type an error names.
+fn records_in<'t>(ty: &'t WeftType, whole: &WeftType, at: usize, records: &mut Vec<&'t [RecordField]>) -> Result<(), PathError> {
+    match ty.structural() {
+        WeftType::Record { fields, .. } => records.push(fields),
+        WeftType::Union(members) => {
+            for member in members {
+                records_in(member, whole, at, records)?;
+            }
+        }
+        WeftType::Secret(_) => return Err(PathError::IntoSecret { at, ty: ty.to_string() }),
+        _ => return Err(PathError::NotARecord { at, ty: whole.to_string() }),
+    }
+    Ok(())
 }
 
 /// What a projection produced.
@@ -91,13 +151,8 @@ pub enum Projection {
 pub fn project_value(value: &Value, ty: &WeftType, path: &[String]) -> Result<Projection, String> {
     let mut current_value = value;
     let mut current_ty = ty.clone();
-    for key in path {
-        let WeftType::Record { fields, .. } = current_ty.structural() else {
-            return Err(format!("'{current_ty}' has no keys to read (path {})", path.join(".")));
-        };
-        let Some(field) = fields.iter().find(|f| &f.name == key) else {
-            return Err(format!("no key '{key}' in '{current_ty}' (path {})", path.join(".")));
-        };
+    for (at, key) in path.iter().enumerate() {
+        let field = field_at(&current_ty, key, at).map_err(|why| format!("{why} (path {})", path.join(".")))?;
         // Only optional fields use null to mean absence. A required
         // nullable field carries null as an ordinary value.
         let next = current_value.as_object().and_then(|o| o.get(key))
@@ -105,7 +160,7 @@ pub fn project_value(value: &Value, ty: &WeftType, path: &[String]) -> Result<Pr
         match next {
             Some(v) => {
                 current_value = v;
-                current_ty = field.ty.clone();
+                current_ty = field.ty;
             }
             None if field.optional => return Ok(Projection::Closed { key: key.clone() }),
             None => {
@@ -194,6 +249,44 @@ mod tests {
     fn a_nominal_alias_peels_at_every_level() {
         let t = WeftType::parse("Profile={ wpm: Number }").expect("self-contained named type");
         assert_eq!(walk_path(&t, &path(&["wpm"])).unwrap(), ty("Number"));
+    }
+
+    /// A key every record of a union has is read off whichever arrives,
+    /// and the run reads what the compiler typed.
+    #[test]
+    fn a_key_every_record_of_a_union_has_is_read_off_any_of_them() {
+        let t = ty("{ text: String, n: Number } | { text: Number, n?: Number, score: Number }");
+        assert_eq!(walk_path(&t, &path(&["text"])).unwrap(), ty("String | Number"));
+        for (value, text) in [
+            (json!({ "text": "hi", "n": 1 }), json!("hi")),
+            (json!({ "text": 3, "score": 2 }), json!(3)),
+        ] {
+            assert_eq!(project_value(&value, &t, &path(&["text"])).unwrap(), Projection::Value(text));
+        }
+        // Optional on one of them: absent closes the wire.
+        assert_eq!(walk_path(&t, &path(&["n"])).unwrap(), ty("Number"));
+        assert_eq!(
+            project_value(&json!({ "text": 3, "score": 2 }), &t, &path(&["n"])).unwrap(),
+            Projection::Closed { key: "n".into() }
+        );
+    }
+
+    #[test]
+    fn a_key_some_records_of_a_union_lack_shows_the_record_to_declare() {
+        let t = ty("{ text: String } | { text: String, score: Number }");
+        let refused = walk_path(&t, &path(&["score"])).unwrap_err();
+        assert!(refused.to_string().contains("`{text: String, score?: Number}`"), "{refused}");
+        assert!(project_value(&json!({ "text": "hi" }), &t, &path(&["score"])).is_err());
+        assert_eq!(
+            walk_path(&t, &path(&["nope"])),
+            Err(PathError::NoSuchKey { at: 0, key: "nope".into(), available: vec!["text".into()] })
+        );
+        // A member with no keys at all: nothing to read.
+        assert!(matches!(walk_path(&ty("{ a: Number } | Null"), &path(&["a"])), Err(PathError::NotARecord { .. })));
+        assert!(matches!(
+            walk_path(&ty("{ a: Number } | Secret[{ a: Number }]"), &path(&["a"])),
+            Err(PathError::IntoSecret { .. })
+        ));
     }
 
     #[test]

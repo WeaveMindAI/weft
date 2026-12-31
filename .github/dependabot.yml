@@ -24,6 +24,12 @@ updates:
       - /catalog/bailey/bridge/images/bridge
     schedule:
       interval: weekly
+    # These two describe the oldest VS Code the extension runs on
+    # (`engines.vscode`) and the Node inside it, so they move with it.
+    ignore:
+      - dependency-name: "@types/vscode"
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       npm:
         applies-to: version-updates
