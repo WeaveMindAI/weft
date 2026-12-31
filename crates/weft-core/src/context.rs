@@ -1431,8 +1431,20 @@ impl RunContext {
     /// A node with a library of its own that can reach outside is only
     /// taken with `_retry` once its metadata says it does this, or does
     /// nothing weft cannot see (`features.declaresOutsideWork`).
+    ///
+    /// Work that can fail knowing it did nothing (a mail its server turned
+    /// away) goes through [`Self::do_outside`] instead, which takes it back.
     pub fn done_outside(&self, what: impl Into<String>) -> WeftResult<()> {
         self.handle.effects().map_or(Ok(()), |effects| effects.does(what))
+    }
+
+    /// Do `work` outside weft where weft cannot see it, saying so: like
+    /// [`Self::done_outside`] right before it, except that `what` no longer
+    /// counts when `work` fails with [`crate::error::temporary`], which says
+    /// nothing was done. So a program's `_retry` tries the node again after
+    /// a refusal that may pass, and never after the work went through.
+    pub async fn do_outside<T>(&self, what: impl Into<String>, work: impl std::future::Future<Output = WeftResult<T>>) -> WeftResult<T> {
+        crate::retry::acting(self.handle.effects(), Some(what.into()), work).await
     }
 }
 

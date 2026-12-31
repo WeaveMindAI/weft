@@ -45,6 +45,7 @@ use crate::registry::Entry;
 /// How long a worker gets to answer one question. In real time whatever the
 /// install's clock factor, like everything here: how long a loaded machine
 /// keeps a process from answering does not scale.
+// SYNC: ANSWER_WITHIN > RECEIVE_WITHIN, and 2 * ANSWER_WITHIN < OFFER_HOLDS <-> crates/weft-engine/src/front_port.rs RECEIVE_WITHIN, OFFER_HOLDS
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// How many questions in a row a worker leaves unanswered before it is
@@ -198,7 +199,8 @@ impl State {
 pub(crate) enum Port {
     No,
     /// It did not say: an earlier life's not asked yet, or one that was
-    /// told to take the port or give it up and has not answered since.
+    /// told to take the port, hand it over or give it up and has not
+    /// answered since.
     Unknown,
     Yes,
 }

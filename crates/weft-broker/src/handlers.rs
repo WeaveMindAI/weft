@@ -2455,7 +2455,7 @@ pub(crate) fn store_err_after_writes(e: anyhow::Error) -> (StatusCode, String) {
 }
 
 fn store_answer(e: anyhow::Error, written: Written) -> (StatusCode, String) {
-    if let Some(answer) = database_unreached(&e, written) {
+    if let Some(answer) = database_unreached(&e, written).or_else(|| out_of_room(&e)) {
         return answer;
     }
     let (status, message) = weft_access_store::client_error(e);
@@ -2481,7 +2481,8 @@ pub(crate) fn internal<E: std::fmt::Display>(e: E) -> (StatusCode, String) {
 /// A failed database call, as a caller that can wait must tell it
 /// apart: 503 when the database could not be reached right now (asking
 /// again will work once it can), with [`NOT_DONE`] when no connection
-/// could even be had, so nothing ran and a write may be sent again; 500
+/// could even be had, so nothing ran and a write may be sent again; 507
+/// when a disk is full ([`out_of_room`]), which only a person ends; 500
 /// for anything else (a row that does not decode fails the same way every
 /// time). The worker's journal client sends a write again on a 503 that
 /// did nothing, waits out any 503 on a read, and fails the run otherwise.
@@ -2519,12 +2520,28 @@ enum Written {
 /// The answer to a call that failed on `e`, having committed `written`
 /// before it.
 fn failure_answer(e: anyhow::Error, written: Written) -> (StatusCode, String) {
-    database_unreached(&e, written).unwrap_or_else(|| internal(e))
+    database_unreached(&e, written).or_else(|| out_of_room(&e)).unwrap_or_else(|| internal(e))
+}
+
+/// The answer to a call that failed on `e` because the file store or the
+/// database has no room left: a 507 that says so in full, since it is the
+/// person running the install who ends it, and its words name no table and
+/// no key. `None` for any other failure.
+fn out_of_room(e: &anyhow::Error) -> Option<(StatusCode, String)> {
+    let why = match e.downcast_ref::<weft_platform_traits::StoreFull>() {
+        Some(full) => full.to_string(),
+        None if db::database_disk_full(e) => db::DISK_FULL.to_string(),
+        None => return None,
+    };
+    tracing::error!(target: "weft_broker", "out of room: {e:#}");
+    Some((StatusCode::INSUFFICIENT_STORAGE, why))
 }
 
 /// The answer to a call that failed on `e` because the database could
 /// not be reached, having committed `written` before it; `None` when the
-/// database was reached and `e` is some other failure.
+/// database was reached and `e` is some other failure. Only [`NOT_DONE`]
+/// says nothing ran.
+// SYNC: the 503 of a lost connection <-> crates/weft-dispatcher/src/broker_admin.rs (refused)
 fn database_unreached(e: &anyhow::Error, written: Written) -> Option<(StatusCode, String)> {
     if let Some(why) = db::database_no_connection(e) {
         // Said with every other call that got no connection, as what kept
@@ -2560,6 +2577,19 @@ mod tests {
         let bad_row = anyhow::Error::from(db::Error::NoRow);
         assert_eq!(unavailable_or_internal(bad_row).0, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(unavailable_or_internal(anyhow::anyhow!("undecodable row")).0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// A file store with no room left is said in full, whatever the call
+    /// had written, and never as a 503, which would be asked again for
+    /// good; the failure under it stays in the log.
+    #[test]
+    fn a_full_file_store_is_said_in_full() {
+        for written in [Written::Nothing, Written::Maybe] {
+            let full = anyhow::anyhow!("object-store put t/secret")
+                .context(weft_platform_traits::StoreFull("no room left".into()))
+                .context("runtime-store op failed");
+            assert_eq!(failure_answer(full, written), (StatusCode::INSUFFICIENT_STORAGE, "no room left".to_string()));
+        }
     }
 
     /// "Nothing was done" is said only by a call that wrote nothing before

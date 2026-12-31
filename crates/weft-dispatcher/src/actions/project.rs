@@ -109,7 +109,7 @@ pub(crate) async fn summary_of(
             .activations
             .list(summary.id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("activations: {e}")))?;
+            .map_err(|e| crate::api::unavailable_or_internal("read the project's triggers", e))?;
         crate::activation_store::aggregate(
             activations.iter().filter(|a| a.key.owner == weft_core::instance::Owner::Shared).map(|a| &a.lifecycle),
         )
@@ -126,7 +126,7 @@ pub(crate) async fn list(state: &DispatcherState, actor: &Actor) -> Result<Vec<P
         .projects
         .list(actor.tenant().as_str())
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("list projects: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the projects", e))?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         out.push(summary_of(state, item).await?);
@@ -142,7 +142,9 @@ pub(crate) async fn list(state: &DispatcherState, actor: &Actor) -> Result<Vec<P
 /// not exist.
 pub(crate) async fn declare(state: &DispatcherState, actor: &Actor, request: &DeclareRequest) -> Result<ProjectSummary, Refused> {
     let summary = declare_project(state, request.id, &request.name, actor.tenant()).await?;
-    summary_of(state, summary).await
+    // The project is declared by now, so a failure is no longer one
+    // nothing of the request ran before.
+    summary_of(state, summary).await.map_err(crate::api::after_writes)
 }
 
 /// Make sure the project row exists under `tenant`: registered with an
@@ -153,13 +155,13 @@ pub(crate) async fn declare_project(
     name: &str,
     tenant: &crate::tenant::TenantId,
 ) -> Result<crate::project_store::StoredProjectSummary, (StatusCode, String)> {
-    match state.projects.tenant_for(id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("tenant_for: {e}")))? {
+    match state.projects.tenant_for(id).await.map_err(|e| crate::api::unavailable_or_internal("read who owns the project", e))? {
         Some(owner) if owner == tenant.as_str() => {
             return state
                 .projects
                 .get(id)
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("get project: {e}")))?
+                .map_err(|e| crate::api::unavailable_or_internal("read the project", e))?
                 .ok_or((StatusCode::NOT_FOUND, crate::authenticator::NO_SUCH_PROJECT.to_string()))?
                 .unless_removing();
         }
@@ -176,7 +178,7 @@ pub(crate) async fn declare_project(
             if crate::project_store::ProjectRemoving::is(&e) {
                 crate::project_store::ProjectRemoving::refusal()
             } else {
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("declare the project: {e}"))
+                crate::api::unwritten_or_internal("declare the project", e)
             }
         })?
         .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "declaring the project registered nothing".to_string()))?;
@@ -201,7 +203,7 @@ pub(crate) async fn get(state: &DispatcherState, actor: &Actor, id: uuid::Uuid) 
         .projects
         .get(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("get project: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the project", e))?
         .ok_or(StatusError::NotMyProject)?;
     Ok(summary_of(state, summary).await?)
 }
@@ -228,12 +230,12 @@ pub(crate) async fn status(
         .projects
         .get(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("get project: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the project", e))?
         .ok_or(StatusError::NotMyProject)?;
     let registered = state
         .registered(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("project: {e:#}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the project's program", e))?
         // A registered project missing its definition is a real
         // inconsistency, NOT "no such project": Other (no marker), so
         // the CLI bubbles it loudly instead of skipping the gate.
@@ -241,16 +243,16 @@ pub(crate) async fn status(
     let project = &registered.program;
     let listener_running = crate::listener::project_is_listening(&state.pg_pool, id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("listener status: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read whether the project is listening", e))?;
 
-    let internal = |what: &'static str| move |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{what}: {e:#}"));
-    let binary_hash = state.projects.running_binary_hash(id).await.map_err(internal("running_binary_hash"))?;
+    let unread = |what: &'static str| move |e: anyhow::Error| crate::api::unavailable_or_internal(what, e);
+    let binary_hash = state.projects.running_binary_hash(id).await.map_err(unread("read the running build"))?;
     let definition_hash = registered.definition_hash.clone();
     let cuts = state.trigger_cuts(id, &registered).await.map_err(crate::api::project::cuts_refused)?;
     let desired = Desired::registered(state, id, &registered, binary_hash.as_deref()).await?.requested_by(request);
     let snapshot = gather_action_snapshot(state, id, project, &desired).await?;
     let (infra, instance_infra) = infra_entries(project, &cuts, &snapshot.infra, &snapshot.activations, &desired);
-    let traffic = crate::api::project::TriggerTraffic::of(&state.pg_pool, id, crate::lease::now_unix()).await.map_err(internal("trigger traffic"))?;
+    let traffic = crate::api::project::TriggerTraffic::of(&state.pg_pool, id, crate::lease::now_unix()).await.map_err(unread("read the triggers' traffic"))?;
     let has_infra = snapshot.has_infra;
     let has_triggers = snapshot.has_triggers;
     let infra_rollup = snapshot.infra_rollup.clone();
@@ -279,13 +281,13 @@ pub(crate) async fn status(
         state.runs.list_runs(actor.tenant().as_str(), &program_runs),
         state.runs.list_runs(actor.tenant().as_str(), &every_run),
     )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("list runs: {e}")))?;
+    .map_err(|e| crate::api::unavailable_or_internal("read the project's runs", e))?;
     let last = runs.runs.first();
     let running = state
         .runs
         .going_run_ids_for_project(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("runs going: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the runs going", e))?;
     // Oldest first, so the LAST is the most recently started. The
     // editor's action bar follows "the latest run" and nothing else on
     // the wire says which that is; sorting these by id, as this used
@@ -336,7 +338,7 @@ pub(crate) async fn status(
         built: binary_hash.is_some(),
         builds: crate::build::ledger::running(&state.pg_pool, Some(id))
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("running builds: {e:#}")))?
+            .map_err(|e| crate::api::unavailable_or_internal("read the builds going", e))?
             .into_iter()
             // A build not made on the builder yet has no id there to name.
             .filter_map(|b| {
@@ -349,7 +351,7 @@ pub(crate) async fn status(
             })
             .collect(),
         address: project_address(state, id).await,
-        stuck_workers: state.runner.stuck_workers(id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("stuck workers: {e:#}")))?,
+        stuck_workers: state.runner.stuck_workers(id).await.map_err(|e| crate::api::unavailable_or_internal("read the project's stuck workers", e))?,
         orphaned_infra,
         infra_rollup,
         infra_busy: snapshot.infra_busy,
@@ -360,14 +362,14 @@ pub(crate) async fn status(
         instances,
         limited: limited_entries(state, id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("limit refusals: {e}")))?,
+            .map_err(|e| crate::api::unavailable_or_internal("read what the limits refused", e))?,
         heavy_outputs: heavy_outputs(
             project,
-            weft_journal_store::weights::of_project(&state.pg_pool, id, crate::lease::now_unix()).await.map_err(internal("the outputs too heavy for a wire"))?,
+            weft_journal_store::weights::of_project(&state.pg_pool, id, crate::lease::now_unix()).await.map_err(unread("read the outputs too heavy for a wire"))?,
         ),
         trigger_runs: trigger_runs(state, id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("run counts: {e}")))?,
+            .map_err(|e| crate::api::unavailable_or_internal("count the triggers' runs", e))?,
         unanswered: unanswered_for(state, id).await?,
         resync: snapshot.resync.as_ref().map(crate::task_kinds::resync::ResyncState::standing),
     })
@@ -413,7 +415,7 @@ pub(crate) async fn cancel_build(state: &DispatcherState, actor: &Actor, id: uui
         .projects
         .request_cancel_build(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("request_cancel_build: {e}")))?;
+        .map_err(|e| crate::api::unwritten_or_internal("cancel the build", e))?;
     if !flipped {
         return Err((
             StatusCode::PRECONDITION_FAILED,
@@ -454,7 +456,7 @@ pub(crate) async fn quiesce(
         .projects
         .mark_removing(id)
         .await
-        .map_err(|e| crate::api::unavailable_or_internal("start removing the project", e))?;
+        .map_err(|e| crate::api::unwritten_or_internal("start removing the project", e))?;
     if !marked || !deactivate_project(state, id).await? {
         return Err(StatusError::NotMyProject);
     }
@@ -484,7 +486,7 @@ pub(crate) async fn remove(state: &DispatcherState, actor: &Actor, id: uuid::Uui
         .projects
         .mark_removing(id)
         .await
-        .map_err(|e| crate::api::unavailable_or_internal("start removing the project", e))?;
+        .map_err(|e| crate::api::unwritten_or_internal("start removing the project", e))?;
     if !marked {
         // A concurrent rm dropped the row after our gate.
         return Err(StatusError::NotMyProject);
@@ -654,39 +656,42 @@ pub(crate) async fn follow(
     look: weft_task_wire::stopping::Deadline,
 ) -> Result<Following, StatusError> {
     actor.may_act_on(state, id).await?;
-    let internal = |what: &str, e: String| (StatusCode::INTERNAL_SERVER_ERROR, format!("{what}: {e}"));
+    // A follow writes nothing, so a read the database did not take is asked
+    // again, whichever it is.
+    let unread = crate::api::unavailable_or_internal;
+    let unreadable = |what: &str, e: serde_json::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{what}: {e}"));
     let outcome = weft_task_store::terminal::wait_for_terminal_in_project_before(&state.pg_pool, &state.signals, task, id, look)
         .await
-        .map_err(|e| internal("follow the task", format!("{e:#}")))?
+        .map_err(|e| unread("follow the task", e))?
         .ok_or((StatusCode::NOT_FOUND, format!("project {id} has no task {task} to follow")))?;
     let kind = || async {
         let kind: Option<String> = state
             .pg_pool
             .scalar_opt("SELECT kind FROM task WHERE id = $1 AND project_id = $2", &[&task, &id])
             .await
-            .map_err(|e| internal("read the task", e.to_string()))?;
+            .map_err(|e| unread("read the task", e.into()))?;
         Ok::<_, StatusError>(kind.as_deref().and_then(weft_task_wire::TaskKind::parse))
     };
     use weft_task_wire::TaskKind;
     match outcome.status {
         weft_core::task::TaskStatus::Pending | weft_core::task::TaskStatus::Claimed => {
             let said = || async {
-                weft_task_store::tasks::progress(&state.pg_pool, task).await.map_err(|e| internal("read where the task is", format!("{e:#}")))
+                weft_task_store::tasks::progress(&state.pg_pool, task).await.map_err(|e| unread("read where the task is", e))
             };
             let turning_on = || async {
-                crate::task_kinds::activate::progress(state, id, task).await.map_err(|e| internal("read where the activation is", format!("{e:#}")))
+                crate::task_kinds::activate::progress(state, id, task).await.map_err(|e| unread("read where the activation is", e))
             };
             Ok(Following::Going(match kind().await? {
-                Some(TaskKind::Activate) => turning_on().await?.map(serde_json::to_value).transpose().map_err(|e| internal("where the activation is", e.to_string()))?,
+                Some(TaskKind::Activate) => turning_on().await?.map(serde_json::to_value).transpose().map_err(|e| unreadable("where the activation is", e))?,
                 // What the resync's task said, with the activation it
                 // drives now: the bring-back of an owner can take minutes.
                 Some(TaskKind::Resync) => {
                     let progress: weft_core::deactivation::ResyncProgress = match said().await? {
-                        Some(said) => serde_json::from_value(said).map_err(|e| internal("read where the resync is", e.to_string()))?,
+                        Some(said) => serde_json::from_value(said).map_err(|e| unreadable("read where the resync is", e))?,
                         None => Default::default(),
                     };
                     let going = weft_core::deactivation::ResyncGoing { progress, turning_on: turning_on().await? };
-                    Some(serde_json::to_value(going).map_err(|e| internal("where the resync is", e.to_string()))?)
+                    Some(serde_json::to_value(going).map_err(|e| unreadable("where the resync is", e))?)
                 }
                 _ => said().await?,
             }))
@@ -704,7 +709,7 @@ pub(crate) async fn follow(
             if kind().await? != Some(weft_task_wire::TaskKind::Resync) {
                 return Err(StatusError::Other(StatusCode::CONFLICT, error));
             }
-            let held = state.projects.resync(id).await.map_err(|e| internal("read the resync", format!("{e:#}")))?;
+            let held = state.projects.resync(id).await.map_err(|e| unread("read the resync", e))?;
             let (status, message) = resync_stopped(held.and_then(|held| held.plan.stopped), error);
             Err(StatusError::Other(status, message))
         }

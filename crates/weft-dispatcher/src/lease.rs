@@ -51,22 +51,12 @@ pub const UPGRADE_ISSUE_DOMAIN: &str = "weft_upgrade_issue";
 pub const DOMAINS_DOMAIN: &str = "weft_domains";
 
 
-
-/// Turn a failure of [`with_project_transition_lock`] into the answer an
-/// HTTP caller should get.
-///
-/// Every caller of that lock goes through here so they cannot disagree
-/// about the same failure. One kind is left: the lock's own database
-/// work failed, which is a server error. WAITING is not a failure and
-/// never arrives here, because the wait has no deadline
-/// (`weft_task_store::locks::with_lock_waiting`).
-pub fn lock_answer(what: &str, e: anyhow::Error) -> (axum::http::StatusCode, String) {
-    (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("{what}: {e}"))
-}
-
 /// Hold the per-project transition lock for `project_id`, waiting behind
 /// the current holder, on the dispatcher's lock pool
-/// (`DispatcherState::lock_pool`). The state-level rejection happens
+/// (`DispatcherState::lock_pool`). The wait has no deadline, so an error is
+/// the lock's own database work, or a read `body` made before it wrote
+/// anything (what it answers once it wrote travels inside its value):
+/// answered through `crate::api::unwritten_or_internal`. The state-level rejection happens
 /// inside `body`, which re-reads the row under the lock. Every holder
 /// does a few database writes and returns (the version tree's writes in
 /// `api::versions`, the start of an infra sync in `api::infra`, which

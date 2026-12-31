@@ -227,11 +227,12 @@ program for a missing need, look at the `[build.worker]` section of
   Without the `{{install_runtime_system_packages}}` placeholder in it, every
   program whose nodes have a `run` need is refused.
 - `package_manager` (`apt`, `dnf`, `apk` or `brew`): how the nodes' needs
-  are installed. It is required when the image's name before its tag
-  (ignoring case) contains none of `debian`, `ubuntu`, `alpine`, `rocky`,
+  are installed. weft reads the last part of the image's name, before
+  its tag and whatever the registry (`python` in
+  `docker.io/library/python:3.12`). It is required when that part (ignoring
+  case) contains none of `debian`, `ubuntu`, `alpine`, `rocky`,
   `almalinux`, `centos`, `fedora`, `amazonlinux`, `oraclelinux`, `rhel`,
-  `homebrew` or `/brew`, and does not itself start with `python` (so
-  `docker.io/library/python:3.12` needs it and `python:3.12` does not);
+  or `homebrew`, is not `brew`, and does not start with `python`;
   without it the build fails with `base_image ... is of no family weft
   knows`. When set, it wins over the family weft reads from the name.
 - `distro`: which release the image is, written as the key a node's
@@ -242,8 +243,15 @@ program for a missing need, look at the `[build.worker]` section of
   release unknown: a node whose packages differ by release then fails the
   build with a message naming `[build.worker] distro`, and a Debian 13
   image pinned by digest alone (`debian@sha256:...`) no longer starts from
-  the prebuilt compiler image until `distro = "debian_13"` is set. When
-  set, it wins over the tag.
+  the prebuilt compiler image until `distro = "debian_13"` is set. A `distro`
+  that contradicts the tag of an official image (`debian:bookworm-slim` with
+  `debian_13`) is refused when the project loads: delete `distro`, or change
+  `base_image` to that release. An image counts as official when the last part of
+  its name is exactly `debian`, `ubuntu`, `python` and the like, in a private
+  registry too.
+  If its tag is wrong about the release, name it by its digest alone and
+  `distro` decides, as it does for any other name (`acme/debian-tools:12`) and
+  with a `dockerfile_template`.
 
 A build that fails with `none matches the project's base image` means a
 node's need has packages for this manager but not for this distro: add a

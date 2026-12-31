@@ -72,7 +72,9 @@ impl Asked {
                 front.release().await;
                 None
             }
-            (Ask::TakePort, None) => Some(NotTaken::failed("it was not started as its project's front")),
+            (Ask::TakePort | Ask::OfferPort(_) | Ask::ReceivePort(_), None) => Some(NotTaken::failed("it was not started as its project's front")),
+            (Ask::OfferPort(at), Some(front)) => front.offer(at).await.err().map(|e| NotTaken::failed(&format!("{e:#}"))),
+            (Ask::ReceivePort(at), Some(front)) => front.receive(at).await.err().map(|e| NotTaken::failed(&format!("{e:#}"))),
             (Ask::TakePort, Some(front)) => match front.take().await {
                 Ok(Ok(())) => None,
                 Ok(Err(PortHeld(_))) => Some(NotTaken::HeldElsewhere),
@@ -214,17 +216,21 @@ pub(crate) mod tests {
 
     impl Fronted {
         fn up(front: impl FnOnce(SocketAddr, axum::Router, tokio_util::sync::CancellationToken) -> Arc<FrontPort>) -> Self {
+            let worker = Self::without_the_port(free_tcp(), front);
+            assert!(worker.weft.ask(Ask::TakePort).unwrap().holds_port);
+            worker
+        }
+
+        fn without_the_port(project: SocketAddr, front: impl FnOnce(SocketAddr, axum::Router, tokio_util::sync::CancellationToken) -> Arc<FrontPort>) -> Self {
             let io = crate::context::io_runtime().unwrap();
             let main = tokio::runtime::Builder::new_multi_thread().worker_threads(THREADS).enable_all().build().unwrap();
-            let (at, project) = (free_udp(), free_tcp());
+            let at = free_udp();
             let app = axum::Router::new().route("/", axum::routing::get(|| async { "hi" }));
             let port = main.block_on(async {
                 let front = front(project, app, tokio_util::sync::CancellationToken::new());
                 AskPort::open(&io, at, KEY.into(), Asked::new(idle(), Some(front))).await.unwrap()
             });
-            let weft = Weft::asking(at);
-            assert!(weft.ask(Ask::TakePort).unwrap().holds_port);
-            Self { main, _port: port, weft, project }
+            Self { main, _port: port, weft: Weft::asking(at), project }
         }
 
         /// Hold every thread the nodes run on, by code that never yields,
@@ -293,6 +299,28 @@ pub(crate) mod tests {
         assert!(weft.ask(Ask::TakePort).unwrap().holds_port, "and it takes the port back");
 
         drop(let_go);
+    }
+
+    /// The port is handed over with every thread of both versions held by
+    /// their nodes, and the new one answers its callers once it has one
+    /// free.
+    #[test]
+    fn a_port_is_handed_over_with_every_thread_of_both_versions_held() {
+        use std::io::{Read as _, Write as _};
+        let old = Fronted::up(FrontPort::at);
+        let new = Fronted::without_the_port(old.project, FrontPort::at);
+        let _old_threads = old.hold_threads();
+        let let_go = new.hold_threads();
+        let at = uuid::Uuid::new_v4();
+        assert_eq!(old.weft.ask(Ask::OfferPort(at)).unwrap().not_taken, None);
+        assert!(new.weft.ask(Ask::ReceivePort(at)).unwrap().holds_port);
+        while old.weft.ask(Ask::HowAreYou).unwrap().holds_port {}
+        let mut caller = new.caller();
+        caller.write_all(b"GET / HTTP/1.1\r\nhost: here\r\nconnection: close\r\n\r\n").unwrap();
+        drop(let_go);
+        let mut answer = String::new();
+        caller.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200") && answer.ends_with("hi"), "{answer:?}");
     }
 
     /// Two workers were given one port: only the one it is for answers a

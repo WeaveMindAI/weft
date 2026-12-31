@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use weft::node::NodeOutput;
 use weft::{Access, RunContext, Node, NodeManifest, WeftResult};
 
-use super::postgres::{connect, quote_ident, WrittenBy};
+use super::postgres::{connect, quote_ident, WrittenBy, RAN_THE_SQL};
 
 /// The INSERT for a table and its column names: quoted identifiers,
 /// one placeholder per column, RETURNING *.
@@ -53,7 +53,7 @@ impl Node for PostgresInsertRowNode {
         // add to it. A column it could not read back is refused before
         // the row is written, and a stored value it could not read back
         // undoes the insert.
-        let answered = client.query_json(&sql, &[], &params, WrittenBy::Node).await?;
+        let answered = ctx.do_outside(RAN_THE_SQL, client.query_json(&sql, &[], &params, WrittenBy::Node)).await?;
         // `RETURNING *` answers exactly one row for one inserted row;
         // none means the insert was discarded (a rule or trigger on
         // the table), and inventing an empty row would send a

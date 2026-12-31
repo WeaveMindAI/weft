@@ -35,7 +35,7 @@ pub use flows::{
     delete_published_grants, finish_picker, forget_instance_grants, forget_project_access, list_grants, load_picker,
     instance_connection_counts, instance_value_counts, instance_values, own_sign_in_services, publish_grant, published_connection,
     ConnectionValue, InstanceValueWrite,
-    take_connect_result, BeginPicker, GrantOwnerScope, OAuthComplete, PickerSession, ProviderSaid,
+    read_connect_result, BeginPicker, GrantOwnerScope, OAuthComplete, PickerSession, ProviderSaid,
     PublishAccess, write_pushed_values,
 };
 pub use picks::{
@@ -418,8 +418,8 @@ pub static GROUP: weft_task_store::SchemaGroup = weft_task_store::SchemaGroup {
             ON access_picker (created_at);
         -- The browser flows' outcome (a consent's grant, a picker's
         -- pick), parked for the EDITOR to poll (the flow finished in a
-        -- page the editor cannot see). One row per state nonce;
-        -- consumed on read.
+        -- page the editor cannot see). One row per state nonce; a read
+        -- moves created_at back, so it is over shortly after.
         CREATE TABLE IF NOT EXISTS access_connect_result (
             state TEXT PRIMARY KEY,
             tenant_id TEXT NOT NULL,
@@ -607,6 +607,7 @@ pub const SPEC_FILLS: &[weft_task_store::documents::Fill] = &[weft_task_store::d
 /// there as it is (a connection id is a uuid, found nowhere else in it).
 /// Run twice, the second run finds no duplicate and changes nothing.
 // SYNC: the exclusive key <-> access_grant_one_exclusive (the DDL above), crate::flows::exclusive_row
+// SYNC: an outcome is found by the id in its text <-> crates/weft-access-store/src/flows.rs delete_connections
 // SYNC: what names a grant <-> instance_value, install_pick, install_service_pick, access_connect, access_picker, access_connect_result, signal_subscription (the DDL above), crates/weft-dispatcher/src/store/postgres.rs (signal.access_id)
 const EXCLUSIVE_FOLD: weft_task_store::DataStep = weft_task_store::DataStep {
     table: "access_grant",

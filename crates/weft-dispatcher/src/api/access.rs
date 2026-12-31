@@ -33,7 +33,7 @@ use weft_core::storage::Tenanted;
 
 use weft_access_store::ProviderSaid;
 
-use super::access_store_error;
+use super::{access_store_error, access_store_unwritten, SAFE_AGAIN};
 use crate::authenticator::CallerTenant;
 use crate::state::DispatcherState;
 
@@ -263,7 +263,7 @@ pub async fn delete_grant(
     weft_access_store::delete_grant(&state.pg_pool, &caller.0 .0, id, weft_access_store::GrantOwnerScope::Author)
         .await
         .map(Json)
-        .map_err(access_store_error)
+        .map_err(|e| access_store_unwritten("delete the connection", SAFE_AGAIN, e))
 }
 
 // ---------- Connect flows ----------
@@ -315,16 +315,17 @@ pub struct ConnectStatusQuery {
 }
 
 /// GET /access/connect/status?state=: the editor's poll after opening
-/// the consent page. Answers the parked outcome once (`{"grant":..}`
-/// or `{"error":..}`), or `null` while the consent is still pending.
-/// 410 once nothing is live under the state (unknown, already taken,
+/// the consent page. Answers the parked outcome (`{"grant":..}`
+/// or `{"error":..}`), or `null` while the consent is still pending. Asked
+/// again it answers the same, for two minutes once it was read.
+/// 410 once nothing is live under the state (unknown, read before that,
 /// or expired): the poll stops there.
 pub async fn connect_status(
     State(state): State<DispatcherState>,
     caller: CallerTenant,
     Query(q): Query<ConnectStatusQuery>,
 ) -> Result<Json<Option<serde_json::Value>>, ApiError> {
-    weft_access_store::take_connect_result(&state.pg_pool, &caller.0 .0, &q.state)
+    weft_access_store::read_connect_result(&state.pg_pool, &caller.0 .0, &q.state)
         .await
         .map(Json)
         .map_err(access_store_error)
@@ -448,7 +449,7 @@ pub async fn picker_begin(
     let base = crate::api::request_base(&headers)?;
     let picker_state = weft_access_store::begin_picker(&state.pg_pool, &caller.0 .0, req)
         .await
-        .map_err(access_store_error)?;
+        .map_err(|e| access_store_unwritten("open the picker", SAFE_AGAIN, e))?;
     // Built from THIS request's own host, like every other link a
     // caller is about to fetch. The editor asks for this address and
     // then opens it in the person's browser, so it has to be the

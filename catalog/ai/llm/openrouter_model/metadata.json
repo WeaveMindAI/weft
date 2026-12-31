@@ -76,5 +76,8 @@
         "field": "model"
       }
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

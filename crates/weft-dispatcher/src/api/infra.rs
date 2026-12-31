@@ -537,8 +537,8 @@ pub(crate) async fn triggers_reached(
     registered: &crate::state::Registered,
     reach: &crate::infra_reach::InfraReach,
 ) -> Result<Vec<weft_core::activation::ActivationKey>, (StatusCode, String)> {
-    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("activations: {e:#}"));
-    let activations = state.activations.list(id).await.map_err(internal)?;
+    let unread = |e: anyhow::Error| crate::api::unavailable_or_internal("read the project's triggers", e);
+    let activations = state.activations.list(id).await.map_err(unread)?;
     let cuts = state.trigger_cuts(id, registered).await.map_err(crate::api::project::cuts_refused)?;
     let reached = crate::infra_reach::activations_reached(reach, &activations, &cuts);
     if let Some(busy) = reached.iter().find(|a| a.lifecycle.status == crate::activation_store::ProjectStatus::Activating) {
@@ -547,7 +547,7 @@ pub(crate) async fn triggers_reached(
             format!("trigger {} has this infra in its cut and is being switched on; wait for it, or cancel it first", busy.key),
         ));
     }
-    let on = state.activations.list_on(id).await.map_err(internal)?;
+    let on = state.activations.list_on(id).await.map_err(unread)?;
     Ok(crate::infra_reach::live_triggers_reached(reach, &on, &cuts))
 }
 
@@ -630,7 +630,7 @@ pub(crate) async fn begin_sync(
     let registered = &*registered.program;
     let observed = infra_node::observe(&state.pg_pool, id, registered)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("infra copies: {e:#}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra copies", e))?;
     let off: Vec<String> = resolve_infra_nodes(registered, nodes, instance)?
         .into_keys()
         .filter(|place| !matches!(observed.status_of(place, instance), Some(InfraNodeStatus::Running | InfraNodeStatus::Provisioning)))
@@ -666,7 +666,7 @@ pub(crate) async fn gate_sync(
             .projects
             .get(id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("get project: {e}")))?
+            .map_err(|e| crate::api::unavailable_or_internal("read the project", e))?
             .ok_or((StatusCode::NOT_FOUND, "project not found".into()))?
             .unless_removing()?;
     }
@@ -674,7 +674,7 @@ pub(crate) async fn gate_sync(
         .projects
         .transition(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("transition: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read whether the project is changing", e))?
         .unwrap_or(crate::project_store::ProjectTransition::None);
     if let Some(why) = transition.refusal() {
         return Err(StatusError::Other(StatusCode::CONFLICT, format!("infra cannot change right now: {why}")));
@@ -683,7 +683,7 @@ pub(crate) async fn gate_sync(
     // in `apply_sync` (the locked re-check is the race-safe one).
     if crate::api::project::infra_setup_in_flight(state, id, Some(instance))
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("infra_setup_in_flight: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra setups under way", e))?
     {
         return Err(StatusError::Other(
             StatusCode::CONFLICT,
@@ -761,7 +761,7 @@ async fn apply_sync(
             Ok(crate::api::project::start_infra_setup(state, id, instance, places).await)
         })
         .await
-        .map_err(|e| crate::lease::lock_answer("project transition lock", e));
+        .map_err(|e| crate::api::unwritten_or_internal("take the project's lock", e));
     // Orphans terminated above are a part of the request that went through.
     let answer = |e: (StatusCode, String)| if reaped { crate::api::after_writes(e) } else { e };
     Ok(started.map_err(answer)?.map_err(answer)?.map(|run| BegunSync { run }))
@@ -1019,7 +1019,7 @@ pub(crate) async fn tenant_of(state: &DispatcherState, id: uuid::Uuid) -> Result
         .tenant_router
         .tenant_for_project(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| crate::api::unavailable_or_internal("read who owns the project", e))?
         .as_str()
         .to_string())
 }
@@ -1169,7 +1169,7 @@ pub(crate) async fn live_endpoint_url(
     ))?;
     let row = infra_node::get(&state.pg_pool, id, node, instance)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("infra_node lookup: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra copy", e))?
         .ok_or_else(|| match instance {
             Some(instance) => (StatusCode::NOT_FOUND, format!("instance '{instance}' has no copy of infra node '{node}'")),
             None => (StatusCode::NOT_FOUND, "no such infra node".to_string()),
@@ -1191,7 +1191,7 @@ pub(crate) async fn live_endpoint_url(
     weft_task_store::PostgresInfraReader::new(state.pg_pool.clone())
         .address_of(id, record, allowed)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("infra_node lookup: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra copy", e))?
         .map_err(|why| (StatusCode::NOT_FOUND, why))
 }
 

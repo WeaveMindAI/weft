@@ -1515,6 +1515,14 @@ pub struct AssetsHeldResponse {
     pub unheld: std::collections::BTreeMap<String, String>,
 }
 
+/// `GET /v1/storage/why-full` on the broker (and its admin twin), asked
+/// once the bucket failed to take a part: why it has no room left, in
+/// words a person can act on, or `None` when that is not what failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhyFullResponse {
+    pub why: Option<String>,
+}
+
 /// `POST /storage/files/download`: a download link for one of the
 /// caller's files, answered as a [`PresignResult`].
 #[derive(Debug, Clone, Serialize, Deserialize)]

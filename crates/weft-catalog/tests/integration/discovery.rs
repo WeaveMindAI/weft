@@ -604,3 +604,21 @@ fn a_node_with_a_library_that_reaches_outside_is_known_by_its_dependencies() {
     assert_eq!(catalog.own_ways_outside("LlmInference"), ["minillmlib"]);
     assert!(catalog.own_ways_outside("SlackSendMessage").is_empty());
 }
+
+/// Every node of the standard library that a program may write `_retry` on
+/// says what the libraries it is built with do outside, so the compiler
+/// refuses `_retry` on none of them for that.
+#[test]
+fn every_standard_node_says_what_its_libraries_do_outside() {
+    use weft_core::node::MetadataCatalog;
+    let catalog = FsCatalog::discover(&weft_catalog::stdlib_root().expect("stdlib root")).expect("stdlib catalog");
+    let silent: Vec<String> = catalog
+        .all()
+        .into_iter()
+        .filter(|meta| !meta.features.is_trigger && !meta.requires_infra && !meta.features.pure)
+        .filter(|meta| !meta.features.declares_outside_work && !meta.features.safe_to_repeat)
+        .filter(|meta| !catalog.own_ways_outside(&meta.node_type).is_empty())
+        .map(|meta| meta.node_type.clone())
+        .collect();
+    assert!(silent.is_empty(), "add `declaresOutsideWork` or `safeToRepeat` to the metadata.json of {silent:?}");
+}

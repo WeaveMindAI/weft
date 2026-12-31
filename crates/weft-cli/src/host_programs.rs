@@ -7,21 +7,21 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use weft_platform_local::host_build::{self, CompileIn, HostBuilt, Toolchain};
+use weft_platform_local::host_build::{self, CompileIn, HostBuilt, Output, Toolchain};
 use weft_platform_local::images::Program;
 use weft_platform_local::{InstallLayout, MachineLayout, MachineToolchain};
 
-/// Compile the host build `staged` on this machine into `out_dir`, in
-/// `cache`, with its output in `log` (written fresh): the standard worker,
-/// or a node package's test server. Says so on stderr while every lane, or
-/// the seed, is held by another build.
+/// Compile the host build `staged` on this machine into `out`, in `cache`,
+/// with its output in `log` (written fresh): the standard worker, or a node
+/// package's test server. Says so on stderr while another build compiles
+/// the same program, or holds every lane or the seed.
 pub(crate) async fn compile(
     staged: &weft_compiler::build::StagedImageBuild,
-    out_dir: PathBuf,
+    out: Output,
     log: &Path,
     cache: CompileIn,
 ) -> Result<HostBuilt> {
-    compile_on(&MachineToolchain::from_env()?, &MachineLayout::here(), staged, out_dir, log, cache).await
+    compile_on(&MachineToolchain::from_env()?, &MachineLayout::here(), staged, out, log, cache).await
 }
 
 /// [`compile`] with the toolchain and the machine's folders given.
@@ -29,24 +29,11 @@ async fn compile_on(
     toolchain: &dyn Toolchain,
     machine: &MachineLayout,
     staged: &weft_compiler::build::StagedImageBuild,
-    out_dir: PathBuf,
+    out: Output,
     log: &Path,
     cache: CompileIn,
 ) -> Result<HostBuilt> {
-    let waiting = match cache {
-        CompileIn::Seed => "waiting for another weft compiling the standard worker on this machine",
-        CompileIn::Lane { .. } => "every compile lane of this machine is busy with other builds; waiting for one (WEFT_COMPILE_LANES sets how many)",
-    };
-    host_build::compile(
-        toolchain,
-        machine,
-        cache,
-        &staged.build_context,
-        out_dir,
-        log,
-        move || eprintln!("{waiting}"),
-    )
-    .await
+    host_build::compile(toolchain, machine, cache, &staged.build_context, out, log, |waiting| eprintln!("{waiting}")).await
 }
 
 /// A free compile lane of this machine's (`weft_platform_local::lanes`).
@@ -58,18 +45,20 @@ pub(crate) fn any_lane() -> Result<CompileIn> {
 /// workers run as processes): its folder in the machine's workers folder,
 /// named by `hash` (the stock worker's binary hash,
 /// `weft_compiler::build::stock_binary_hash` of a host build). When it is
-/// missing (or with `rebuild`) it is made from the release's prebuilt
+/// missing, or lacks a package a project's own build could not compile
+/// (or with `rebuild`), it is made from the release's prebuilt
 /// program when setup unpacked it there, else compiled on the machine in
 /// the seed every compile lane starts from, so a project with nodes of its
-/// own compiles only those. Answers its ref (`weft-worker:<hash>`), the one
+/// own compiles only those. Two installs starting on one weft version at
+/// once compile it once: the second waits and takes it
+/// (`host_build::compile`). Answers its ref (`weft-worker:<hash>`), the one
 /// every install's builds name it by: a project whose nodes are all the
 /// standard library's finds it there and compiles nothing.
 pub async fn ensure_standard_program(install: &weft_core::infra::Install, hash: &str, rebuild: bool) -> Result<String> {
     let image = weft_compiler::build::worker_image_tag(hash);
     let machine = MachineLayout::here();
     let workers = machine.workers();
-    let program = Program::Worker(hash);
-    if !rebuild && program.file(&workers).is_file() {
+    if !rebuild && host_build::is_there_whole(&Program::Worker(hash).dir(&workers)).await? {
         return Ok(image);
     }
     let (_stock, staged) = stage_standard_program()?;
@@ -80,7 +69,7 @@ pub async fn ensure_standard_program(install: &weft_core::infra::Install, hash: 
     );
     let log = InstallLayout::new(install.dir()).build_log(&image);
     eprintln!("compiling the standard worker on this machine, once per weft version (its log: {})", log.display());
-    compile_standard_program(&MachineToolchain::from_env()?, &machine, &staged, &log).await?;
+    compile_standard_program(&MachineToolchain::from_env()?, &machine, &staged, &log, rebuild).await?;
     Ok(image)
 }
 
@@ -97,7 +86,8 @@ pub async fn pack_standard_program(out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Compile `staged` and pack it into `out`. It is compiled into its folder
+/// Compile `staged`, whatever is there already, and pack it into `out`: a
+/// release publishes what it just compiled. It is compiled into its folder
 /// in the machine's workers folder, as any standard worker is: the sweep
 /// that ends a compile keeps in the seed only what the programs there were
 /// built from, so a program compiled anywhere else leaves the seed empty,
@@ -106,7 +96,7 @@ pub async fn pack_standard_program(out: &Path) -> Result<()> {
 async fn pack(toolchain: &dyn Toolchain, machine: &MachineLayout, staged: &weft_compiler::build::StagedImageBuild, out: &Path) -> Result<()> {
     let packing = tempfile::tempdir()?;
     let log = packing.path().join("build.log");
-    let folder = compile_standard_program(toolchain, machine, staged, &log).await.inspect_err(|_| {
+    let folder = compile_standard_program(toolchain, machine, staged, &log, true).await.inspect_err(|_| {
         if let Ok(text) = std::fs::read_to_string(&log) {
             eprintln!("{text}");
         }
@@ -150,36 +140,23 @@ fn stage_standard_program() -> Result<(weft_compiler::build::StockProject, weft_
 
 /// Compile `staged` in the machine's seed cache into its folder in the
 /// machine's workers folder, with its output in `log`; answers the folder.
-/// It must leave nothing out: every install uses it as
+/// One already there is taken unless `replace` says to compile over it.
+/// It must leave nothing out ([`Output::whole`]): every install uses it as
 /// built, reading no record of it, so a stock node that does not compile
-/// fails it here, naming the package, and the program the compile already
-/// placed there is removed, so no later start finds it there and
-/// runs it short of a package. The folder stays, with the holds other
-/// installs have on it: theirs build it again too. Whole, the seed is marked so
-/// every lane's cache may start from it (`host_build::compile`).
+/// fails it, naming the package, and nothing is put in the folder. Whole,
+/// the seed is marked so every lane's cache may start from it
+/// (`host_build::compile`).
 async fn compile_standard_program(
     toolchain: &dyn Toolchain,
     machine: &MachineLayout,
     staged: &weft_compiler::build::StagedImageBuild,
     log: &Path,
+    replace: bool,
 ) -> Result<PathBuf> {
     let out_dir = Program::Worker(&staged.content_hash).dir(&machine.workers());
-    match compile_on(toolchain, machine, staged, out_dir.clone(), log, CompileIn::Seed).await? {
-        HostBuilt::Built(record) => {
-            let record = weft_core::builds::LeftOut::parse(&record).map_err(anyhow::Error::msg)?;
-            if !record.is_empty() {
-                let program = out_dir.join(host_build::PROGRAM_FILE);
-                let kept = match std::fs::remove_file(&program) {
-                    Ok(()) => "so it was not kept".to_string(),
-                    Err(e) => format!("and it could not be removed ({e}); delete {} by hand", program.display()),
-                };
-                anyhow::bail!(
-                    "the standard worker left packages out because they did not compile, {kept}:\n  {}",
-                    record.packages.iter().map(|p| p.reason(Some(&log.display().to_string()))).collect::<Vec<_>>().join("\n  ")
-                );
-            }
-            Ok(out_dir)
-        }
+    let out = Output { dir: out_dir.clone(), replace, whole: true };
+    match compile_on(toolchain, machine, staged, out, log, CompileIn::Seed).await? {
+        HostBuilt::Built(_) => Ok(out_dir),
         HostBuilt::Failed(reason) => anyhow::bail!("the standard worker did not compile: {reason}\nits log: {}", log.display()),
     }
 }

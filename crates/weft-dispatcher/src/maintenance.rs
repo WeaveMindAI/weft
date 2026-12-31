@@ -114,7 +114,7 @@ pub(crate) async fn refuse_while_on(pool: &Pool) -> Result<(), ApiError> {
     match is_on(pool).await {
         Ok(false) => Ok(()),
         Ok(true) => Err((StatusCode::CONFLICT, weft_core::maintenance::IN_MAINTENANCE.to_string())),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("read whether the install is in maintenance: {e:#}"))),
+        Err(e) => Err(crate::api::unavailable_or_internal("read whether the install is in maintenance", e)),
     }
 }
 
@@ -237,19 +237,22 @@ pub async fn end(pool: &Pool) -> anyhow::Result<()> {
 /// a stop the supervisor has not reached yet reads `stopping`, a start
 /// `provisioning`, though the row still says what the copy was.
 // SYNC: the run states <-> crate::store::postgres::GROUP
+// SYNC: the build transitions <-> weft_core::projects::ProjectTransition
 pub async fn going(pool: &Pool, projects: &dyn crate::project_store::ProjectStoreOps, tenant: &str) -> anyhow::Result<Going> {
-    let (triggers_on, runs): (i64, i64) = pool
+    let (triggers_on, runs, builds): (i64, i64, i64) = pool
         .one(
             "SELECT \
                (SELECT count(*) FROM trigger_activation a JOIN project p ON p.id = a.project_id \
                  WHERE p.tenant_id = $1 AND a.status IN ('active', 'activating')), \
                (SELECT count(*) FROM run r JOIN project p ON p.id = r.project_id \
-                 WHERE p.tenant_id = $1 AND r.state IN ('queued', 'running'))",
+                 WHERE p.tenant_id = $1 AND r.state IN ('queued', 'running')), \
+               (SELECT count(*) FROM project p \
+                 WHERE p.tenant_id = $1 AND p.transition IN ('building', 'cancelling_build'))",
             &[&tenant],
         )
         .await?;
     let count = |n: i64| u64::try_from(n).unwrap_or_default();
-    let mut going = Going { triggers_on: count(triggers_on), runs: count(runs), ..Going::default() };
+    let mut going = Going { triggers_on: count(triggers_on), runs: count(runs), builds: count(builds), ..Going::default() };
     for project in projects.list(tenant).await? {
         // Gone since it was listed: nothing of it is on.
         let Some(definition) = projects.project(project.id).await? else { continue };
@@ -327,12 +330,12 @@ pub async fn left(pool: &Pool) -> anyhow::Result<Vec<ProjectLift>> {
 /// `GET /install/maintenance`: whether the install is in maintenance, what
 /// a lift brings back, and what is on.
 pub async fn state(State(state): State<DispatcherState>, caller: CallerTenant) -> Result<Json<MaintenanceState>, ApiError> {
-    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("read the maintenance: {e:#}"));
+    let unread = |e: anyhow::Error| crate::api::unavailable_or_internal("read the maintenance", e);
     let tenant = caller.0.as_str();
-    let names = project_names(&state, tenant).await?;
+    let names = project_names(&state, tenant).await.map_err(unread)?;
     let left = left(&state.pg_pool)
         .await
-        .map_err(internal)?
+        .map_err(unread)?
         .into_iter()
         .map(|lift| ProjectLeft {
             id: lift.project_id,
@@ -342,9 +345,9 @@ pub async fn state(State(state): State<DispatcherState>, caller: CallerTenant) -
         })
         .collect();
     Ok(Json(MaintenanceState {
-        since_unix: since(&state.pg_pool).await.map_err(internal)?,
+        since_unix: since(&state.pg_pool).await.map_err(unread)?,
         left,
-        going: going(&state.pg_pool, state.projects.as_ref(), tenant).await.map_err(internal)?,
+        going: going(&state.pg_pool, state.projects.as_ref(), tenant).await.map_err(unread)?,
     }))
 }
 
@@ -359,7 +362,7 @@ pub async fn on(
 ) -> Result<Json<MaintenanceOn>, ApiError> {
     let internal = |what: &str, e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{what}: {e:#}"));
     let request = body.map(|Json(b)| b).unwrap_or_default();
-    if let Some(task) = lift_under_way(&state.pg_pool).await.map_err(|e| internal("look for a lift under way", e))? {
+    if let Some(task) = lift_under_way(&state.pg_pool).await.map_err(|e| crate::api::unavailable_or_internal("look for a lift under way", e))? {
         return Err((
             StatusCode::CONFLICT,
             format!("the maintenance is being lifted (task {task}); follow it with `weft maintenance off`, then run this again"),
@@ -386,14 +389,14 @@ pub async fn on(
 /// maintenance is over, a project that could not come back still has its
 /// records, and this lifts those again.
 pub async fn off(State(state): State<DispatcherState>, caller: CallerTenant) -> Result<Json<LiftAnswer>, ApiError> {
-    let internal = |what: &str, e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("{what}: {e:#}"));
-    let on = is_on(&state.pg_pool).await.map_err(|e| internal("read whether the install is in maintenance", e))?;
-    if !on && left(&state.pg_pool).await.map_err(|e| internal("read what the maintenance left", e))?.is_empty() {
+    use crate::api::{unavailable_or_internal, unwritten_or_internal};
+    let on = is_on(&state.pg_pool).await.map_err(|e| unavailable_or_internal("read whether the install is in maintenance", e))?;
+    if !on && left(&state.pg_pool).await.map_err(|e| unavailable_or_internal("read what the maintenance left", e))?.is_empty() {
         return Ok(Json(LiftAnswer::NotOn));
     }
     let task = weft_task_store::tasks::enqueue_dedup(&state.pg_pool, crate::task_kinds::maintenance_lift::task(caller.0.as_str()))
         .await
-        .map_err(|e| internal("start the lift", e))?;
+        .map_err(|e| unwritten_or_internal("start the lift", e))?;
     Ok(Json(LiftAnswer::UnderWay { task: task.id() }))
 }
 
@@ -410,18 +413,18 @@ pub async fn follow(
         .pg_pool
         .scalar_opt("SELECT kind FROM task WHERE id = $1", &[&task])
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read the task: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the lift", e.into()))?;
     if kind.as_deref() != Some(weft_task_wire::TaskKind::MaintenanceLift.as_str()) {
         return Err((StatusCode::NOT_FOUND, format!("no lift {task} to follow (a finished one is forgotten after an hour)")));
     }
     let outcome = weft_task_store::terminal::wait_for_terminal_before(&state.pg_pool, &state.signals, task, hold.hold(&state.stopping))
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("follow the lift: {e:#}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("follow the lift", e))?;
     match outcome.status {
         weft_core::task::TaskStatus::Pending | weft_core::task::TaskStatus::Claimed => Ok(Json(weft_core::deactivation::Following::Going(
             weft_task_store::tasks::progress(&state.pg_pool, task)
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read where the lift is: {e:#}")))?,
+                .map_err(|e| crate::api::unavailable_or_internal("read where the lift is", e))?,
         ))),
         weft_core::task::TaskStatus::Complete => {
             Ok(Json(weft_core::deactivation::Following::Done(outcome.result.unwrap_or(serde_json::Value::Null))))
@@ -566,7 +569,7 @@ async fn cancel_going(state: &DispatcherState, id: uuid::Uuid) -> anyhow::Result
 /// recorded, is in the report, and comes back with the project's next
 /// `weft resync` ([`bring_back_project`]).
 pub(crate) async fn lift(state: &DispatcherState, tenant: &str, task: uuid::Uuid) -> anyhow::Result<LiftReport> {
-    let names = project_names(state, tenant).await.map_err(|(_, why)| anyhow::anyhow!(why))?;
+    let names = project_names(state, tenant).await?;
     let tell = Telling::on(Some(task));
     let setups = tokio::sync::Semaphore::new(SETUPS_AT_ONCE);
     let lifts = left(&state.pg_pool).await?;
@@ -576,7 +579,8 @@ pub(crate) async fn lift(state: &DispatcherState, tenant: &str, task: uuid::Uuid
         // A build that failed brings nothing back: what is recorded waits
         // for a build that runs on this weft.
         if rebuild(state, tenant, id, &mut lifted, &tell).await? {
-            run_steps(state, lift, &mut lifted, &tell, &setups).await?;
+            let ran = run_steps(state, lift, &mut lifted, &tell, &setups).await;
+            unless_gone(state, id, ran, &mut lifted).await?;
         }
         tell.done(&state.pg_pool, lifted).await
     }))
@@ -753,10 +757,26 @@ impl Telling {
 /// register it, through the same path a build takes
 /// (`crate::actions::build::build_and_register`), waiting for its images
 /// when they build. `false` when it failed, said in `lifted`.
+/// A version of the project already waiting on its images (a person built
+/// it during the maintenance) is waited for first, and is then the one
+/// built again: this rebuild is a newer ask, which would otherwise throw
+/// the person's version away for the code before it.
+/// A project removed meanwhile (`weft rm` works during a maintenance) has
+/// nothing to bring back: said in `lifted`, and the others go on.
 /// A project with no stored request (its build an older weft registered)
 /// is not built, said in `lifted`, and comes back on the build it has.
 async fn rebuild(state: &DispatcherState, tenant: &str, id: uuid::Uuid, lifted: &mut ProjectLifted, tell: &Telling) -> anyhow::Result<bool> {
     use crate::actions::build::Built;
+    if let Some(build) = crate::build::waiting::waiting_id(&state.pg_pool, id).await? {
+        tell.at(&state.pg_pool, lifted, LiftDoing::Building { build: Some(build) }).await?;
+        // However it ends (a failure is its own builder's to read, and one
+        // that is gone is nothing to wait for), what the project runs now
+        // is what is built again.
+        crate::build::waiting::wait_ended(state, id, build).await?;
+    }
+    if goes_away(state, id, REBUILDING, lifted).await? {
+        return Ok(false);
+    }
     let Some(source) = state.projects.running_build(id).await? else {
         lifted.skipped.push(
             "building it again on this weft: its running build is one an older weft registered, which kept nothing to build \
@@ -772,10 +792,10 @@ async fn rebuild(state: &DispatcherState, tenant: &str, id: uuid::Uuid, lifted: 
         Ok(Built::Registered(_)) => None,
         Ok(Built::Underway(underway)) => {
             tell.still(&state.pg_pool, lifted, LiftDoing::Building { build: Some(underway.build) }).await?;
-            let ended = crate::build::waiting::wait_ended(state, id, underway.build).await?;
-            match ended.state {
-                weft_core::builds::VersionBuildStatus::Registered => None,
-                _ => Some(format!("its build did not register: {}", ended.reason.unwrap_or_else(|| "it said not why".into()))),
+            match crate::build::waiting::wait_ended(state, id, underway.build).await? {
+                None => Some("its build was forgotten before it registered".into()),
+                Some(ended) if ended.state == weft_core::builds::VersionBuildStatus::Registered => None,
+                Some(ended) => Some(format!("its build did not register: {}", ended.reason.unwrap_or_else(|| "it said not why".into()))),
             }
         }
         Err(failed) => Some(failed.message),
@@ -785,11 +805,42 @@ async fn rebuild(state: &DispatcherState, tenant: &str, id: uuid::Uuid, lifted: 
             lifted.rebuilt = true;
             Ok(true)
         }
+        // A removal meanwhile ends the build, and is no failure of it.
         Some(why) => {
-            lifted.failed.push(format!("building it again on this weft: {why}"));
+            if !goes_away(state, id, REBUILDING, lifted).await? {
+                lifted.failed.push(format!("building it again on this weft: {why}"));
+            }
             Ok(false)
         }
     }
+}
+
+/// What a lift skips of a project that goes before its build is done
+/// ([`goes_away`]).
+const REBUILDING: &str = "building it again on this weft";
+
+/// Whether project `id` is gone, or `weft rm` is removing it, which is
+/// said in `lifted`, with `what` that skips: a lift brings nothing of it
+/// back.
+async fn goes_away(state: &DispatcherState, id: uuid::Uuid, what: &str, lifted: &mut ProjectLifted) -> anyhow::Result<bool> {
+    let goes = state.projects.get(id).await?.is_none_or(|project| project.removing);
+    if goes {
+        lifted.skipped.push(format!("{what}: the project was removed, or `weft rm` is removing it"));
+    }
+    Ok(goes)
+}
+
+/// How bringing back project `id` went (`ran`, [`run_steps`]), once a
+/// project removed under it is told apart: what failed of that one is the
+/// removal, said in `lifted` as skipped, and never ends the lift of the
+/// others.
+async fn unless_gone(state: &DispatcherState, id: uuid::Uuid, ran: anyhow::Result<()>, lifted: &mut ProjectLifted) -> anyhow::Result<()> {
+    let failed = ran.is_err() || !lifted.failed.is_empty();
+    if failed && goes_away(state, id, "bringing back what the maintenance took down", lifted).await? {
+        lifted.failed.clear();
+        return Ok(());
+    }
+    ran
 }
 
 /// Start `nodes`, `instance`'s recorded copies of project `id`, on the
@@ -926,12 +977,11 @@ async fn bring_back(state: &DispatcherState, id: uuid::Uuid, owner: &Owner, trig
 // =================================================================
 
 /// The name of each of `tenant`'s projects, by id.
-async fn project_names(state: &DispatcherState, tenant: &str) -> Result<BTreeMap<uuid::Uuid, String>, ApiError> {
+async fn project_names(state: &DispatcherState, tenant: &str) -> anyhow::Result<BTreeMap<uuid::Uuid, String>> {
     Ok(state
         .projects
         .list(tenant)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("list the projects: {e:#}")))?
+        .await?
         .into_iter()
         .map(|project| (project.id, project.name))
         .collect())
@@ -958,6 +1008,67 @@ fn owner_triggers(triggers: &BTreeMap<Owner, Vec<String>>) -> Vec<weft_core::act
         .iter()
         .map(|(owner, triggers)| weft_core::activation::OwnerTriggers { owner: owner.clone(), triggers: triggers.clone() })
         .collect()
+}
+
+// Needs a real Postgres: a module of this name runs under the `db` profile
+// (`.config/nextest.toml`).
+#[cfg(test)]
+mod db_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::task_kinds::register_signal::db_tests::{dispatcher, registered, TENANT};
+
+    /// A project removed while a lift waits for its waiting version ends
+    /// that wait: the lift skips the project, saying so, and fails nothing.
+    #[weft_db_macros::test]
+    async fn a_lift_goes_on_past_a_project_removed_while_its_build_waits(pool: Pool) {
+        let state = dispatcher(&pool).await;
+        let id = uuid::Uuid::new_v4();
+        registered(&state, id, Vec::new()).await;
+        pool.execute(
+            "INSERT INTO version_build (id, ask, project_id, tenant_id, project_name, manifest, inputs_version, program, images, waits_on, state, asked_at) \
+             VALUES ($1, 1, $2, $3, 'shop', '{}', 1, '{}', '{}', '[{\"image\":\"reg/worker:new\",\"name\":\"b\"}]', 'waiting', 1)",
+            &[&uuid::Uuid::new_v4(), &id, &TENANT],
+        )
+        .await
+        .unwrap();
+
+        let tell = Telling::on(None);
+        let mut lifted = ProjectLifted { id, ..Default::default() };
+        let brings_back = {
+            let mut lifting = std::pin::pin!(rebuild(&state, TENANT, id, &mut lifted, &tell));
+            assert!(tokio::time::timeout(Duration::from_millis(500), &mut lifting).await.is_err(), "it waits for the waiting version");
+            assert!(state.projects.mark_removing(id).await.unwrap());
+            crate::build::waiting::forget_project(&pool, id).await.unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(20), lifting).await.expect("the removal ends the wait");
+            ended.unwrap()
+        };
+        assert!(!brings_back);
+        assert!(lifted.failed.is_empty(), "{:?}", lifted.failed);
+        assert!(lifted.skipped.len() == 1 && lifted.skipped[0].contains("`weft rm` is removing it"), "{:?}", lifted.skipped);
+        assert_eq!(pool.scalar::<i64>("SELECT count(*) FROM version_build WHERE project_id = $1", &[&id]).await.unwrap(), 0);
+    }
+
+    /// A step that fails on a project removed under it is skipped with it;
+    /// one that fails on a project still there ends the lift, which is
+    /// tried again.
+    #[weft_db_macros::test]
+    async fn a_lift_goes_on_past_a_project_removed_as_it_is_brought_back(pool: Pool) {
+        let state = dispatcher(&pool).await;
+        let id = uuid::Uuid::new_v4();
+        registered(&state, id, Vec::new()).await;
+        let mut lifted = ProjectLifted { id, failed: vec!["infra db: gone".into()], ..Default::default() };
+        let broke = || Err(anyhow::anyhow!("its program was never recorded"));
+        assert!(unless_gone(&state, id, broke(), &mut lifted).await.is_err());
+        assert!(unless_gone(&state, id, Ok(()), &mut lifted).await.is_ok());
+        assert!(lifted.failed.len() == 1 && lifted.skipped.is_empty(), "{lifted:?}");
+
+        assert!(state.projects.mark_removing(id).await.unwrap());
+        unless_gone(&state, id, broke(), &mut lifted).await.unwrap();
+        assert!(lifted.failed.is_empty(), "{lifted:?}");
+        assert!(lifted.skipped.len() == 1 && lifted.skipped[0].contains("`weft rm` is removing it"), "{lifted:?}");
+    }
 }
 
 #[cfg(test)]

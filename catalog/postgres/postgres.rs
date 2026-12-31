@@ -31,24 +31,115 @@ use serde_json::{json, Map, Value};
 /// an input error that fails the run even with `_error` wired. Anything
 /// else (a broken constraint, a `fail(..)` the SQL raised, a missing
 /// privilege, a dropped connection) is the database's answer to this
-/// run, which a program can handle.
-pub fn refusal(message: String, e: &tokio_postgres::Error) -> WeftError {
-    let in_the_sql = e.code().is_some_and(|state| {
-        state.code().starts_with("42") && *state != tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
-    });
+/// run, which a program can handle. `left` is what the caller knows of
+/// what the SQL did, which decides whether a program's `_retry` may run it
+/// again ([`again`]).
+fn refusal(message: String, e: &tokio_postgres::Error, left: Left) -> WeftError {
+    let in_the_sql =
+        e.code().is_some_and(|state| state.code().starts_with("42") && *state != SqlState::INSUFFICIENT_PRIVILEGE);
     if in_the_sql {
-        WeftError::Input(message)
-    } else {
-        weft::error::node_error(message)
+        return WeftError::Input(message);
+    }
+    match again(ended(e.code(), broke(e)), left) {
+        Some(fact) => fact.failure(message),
+        None => weft::error::node_error(message),
     }
 }
+
+/// A failure met before any of the program's SQL was sent.
+fn before_the_sql(message: String, e: &tokio_postgres::Error) -> WeftError {
+    match again(ended(e.code(), broke(e)), Left::Nothing) {
+        Some(fact) => fact.failure(message),
+        None => weft::error::node_error(message),
+    }
+}
+
+/// How a statement ended, when it failed in a way that may pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// The server turned that statement away and said so: another
+    /// transaction was in its way, or it takes nobody yet.
+    TurnedAway,
+    /// The session went with it, so what it did before is not known from
+    /// this alone.
+    Lost,
+}
+
+/// What stays of what the SQL did once a statement of it failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// It ran in a transaction that never committed.
+    Nothing,
+    /// The server's own refusal undoes it whole; a lost answer leaves it
+    /// unknown (a commit, a statement running by itself).
+    NothingIfTurnedAway,
+    /// Some of it may have been committed.
+    Unknown,
+}
+
+/// Read a failure by its code, or, where the server sent none, by whether
+/// the connection `broke`. `None` for one that would not pass by itself.
+pub fn ended(code: Option<&SqlState>, broke: bool) -> Option<Ended> {
+    const TURNED_AWAY: [SqlState; 5] = [
+        SqlState::T_R_SERIALIZATION_FAILURE,
+        SqlState::T_R_DEADLOCK_DETECTED,
+        SqlState::LOCK_NOT_AVAILABLE,
+        SqlState::TOO_MANY_CONNECTIONS,
+        SqlState::CANNOT_CONNECT_NOW,
+    ];
+    match code {
+        Some(code) if TURNED_AWAY.contains(code) => Some(Ended::TurnedAway),
+        Some(code) if [SqlState::ADMIN_SHUTDOWN, SqlState::CRASH_SHUTDOWN].contains(code) => Some(Ended::Lost),
+        Some(_) => None,
+        None => broke.then_some(Ended::Lost),
+    }
+}
+
+/// Whether the connection itself failed: closed, refused, timed out. A
+/// certificate weft does not take, or a value the driver could not write,
+/// is an io error too, and fails the same way every time.
+fn broke(e: &tokio_postgres::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput};
+    let io = std::error::Error::source(e).and_then(|cause| cause.downcast_ref::<std::io::Error>());
+    e.is_closed() || io.is_some_and(|io| !matches!(io.kind(), InvalidData | InvalidInput))
+}
+
+/// What a program's `_retry` is told of a failure: that running the SQL
+/// again does nothing twice, that it might, or nothing at all when it
+/// would not help or the failure already says what stayed.
+pub fn again(ended: Option<Ended>, left: Left) -> Option<Temporary> {
+    match (ended?, left) {
+        (_, Left::Nothing) | (Ended::TurnedAway, Left::NothingIfTurnedAway) => Some(Temporary::nothing_done()),
+        (Ended::Lost, Left::NothingIfTurnedAway | Left::Unknown) => Some(Temporary::maybe_done()),
+        (Ended::TurnedAway, Left::Unknown) => None,
+    }
+}
+
+/// What stays of a statement of the author's that runs by itself. One that
+/// only reads or writes rows is undone whole when the server refuses it.
+/// Others can commit on their way (a `CALL`, a `DO`) or leave something
+/// behind (`CREATE INDEX CONCURRENTLY`).
+pub fn left_alone(statement: &str) -> Left {
+    let (word, _) = first_word(statement);
+    match ["select", "insert", "update", "delete", "merge", "with", "values", "table"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+        true => Left::NothingIfTurnedAway,
+        false => Left::Unknown,
+    }
+}
+
+/// How the nodes that run SQL say they did, for a program's `_retry`
+/// (`ctx.do_outside`).
+pub const RAN_THE_SQL: &str = "run its SQL";
+
 use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, Kind, ToSql, Type};
 use tokio_postgres::{Config, GenericClient, Row};
 
 use weft::access::OpenedConnection;
 use weft::storage::{wire_weight, wire_weight_said, StorageScope, MAX_WIRE_VALUE_BYTES};
 use weft::error::NodeErrExt;
+use weft::retry::Temporary;
 use weft::{RunContext, StorageHandle, WeftError, WeftResult};
 
 /// Where and how to dial, read off the connection. Pure, so the
@@ -113,10 +204,7 @@ pub async fn dialed_at(conn: &OpenedConnection, config: &Config) -> WeftResult<C
         return Ok(config);
     }
     let port = config.get_ports()[0];
-    let addresses = conn.addresses(host, port).await.map_err(|e| match e {
-        WeftError::NodeFailed(why) => WeftError::NodeFailed(format!("postgres: connect: {why}")),
-        other => other,
-    })?;
+    let addresses = conn.addresses(host, port).await.map_err(|e| e.reworded(|why| format!("postgres: connect: {why}")))?;
     for (nth, at) in addresses.iter().enumerate() {
         // `config` already names the host once.
         if nth > 0 {
@@ -251,7 +339,7 @@ async fn dial_with(ctx: &RunContext, conn: &OpenedConnection, config: &Config) -
         // Resolved again on every attempt, so a database that moved is found.
         match open(&dialed_at(conn, config).await?).await? {
             Ok(opened) => return Ok(opened),
-            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::TOO_MANY_CONNECTIONS) => {
+            Err(e) if e.code() == Some(&SqlState::TOO_MANY_CONNECTIONS) => {
                 if held_back.is_none() {
                     held_back = Some(HeldBack::begin());
                 }
@@ -301,7 +389,7 @@ fn connect_failed(e: tokio_postgres::Error) -> WeftError {
     } else {
         ""
     };
-    WeftError::NodeFailed(format!("postgres: connect: {}{hint}", pg_detail(&e)))
+    before_the_sql(format!("postgres: connect: {}{hint}", pg_detail(&e)), &e)
 }
 
 /// The most runs of one worker that hold a connection to one database at
@@ -566,7 +654,7 @@ pub async fn connect_alone(ctx: &RunContext, conn: &OpenedConnection) -> WeftRes
     client
         .batch_execute(STAYS_IDLE)
         .await
-        .map_err(|e| WeftError::NodeFailed(format!("postgres: keep the watching connection open while idle: {}", pg_detail(&e))))?;
+        .map_err(|e| before_the_sql(format!("postgres: keep the watching connection open while idle: {}", pg_detail(&e)), &e))?;
     Ok(client)
 }
 
@@ -627,7 +715,7 @@ pub async fn connect_listening(
     client
         .batch_execute(&format!("{STAYS_IDLE}; LISTEN {}", quote_ident(channel)?))
         .await
-        .map_err(|e| WeftError::NodeFailed(format!("postgres: keep the watching connection open while idle and LISTEN {channel}: {}", pg_detail(&e))))?;
+        .map_err(|e| before_the_sql(format!("postgres: keep the watching connection open while idle and LISTEN {channel}: {}", pg_detail(&e)), &e))?;
     Ok((client, rx))
 }
 
@@ -1548,10 +1636,15 @@ pub async fn query_json(
     by: WrittenBy,
     keep: &Keep,
 ) -> WeftResult<Answered> {
+    let left = match by {
+        WrittenBy::Author => left_alone(sql),
+        WrittenBy::Node => Left::Nothing,
+    };
     let failed = |failed: Failed| match failed {
         Failed::Server(e) => refusal(
             format!("postgres: run the query: {}", spell_parameters(&pg_detail(&e), names)),
             &e,
+            left,
         ),
         Failed::Unreadable(column) => column.refusal(by),
         Failed::Cell(e) => match by {
@@ -1561,8 +1654,8 @@ pub async fn query_json(
             )),
         },
         Failed::Unstored(e) => match by {
-            WrittenBy::Author => unstored(e, "what the query changed stays changed", Ran::Stays),
-            WrittenBy::Node => unstored(e, "the write was rolled back, so nothing was written", Ran::RolledBack),
+            WrittenBy::Author => unstored(e, "what the query changed stays changed", left),
+            WrittenBy::Node => unstored(e, "the write was rolled back, so nothing was written", left),
         },
     };
     match by {
@@ -1571,11 +1664,13 @@ pub async fn query_json(
             let tx = client
                 .transaction()
                 .await
-                .map_err(|e| weft::error::node_error(format!("postgres: begin the write: {}", pg_detail(&e))))?;
+                .map_err(|e| before_the_sql(format!("postgres: begin the write: {}", pg_detail(&e)), &e))?;
             let rows = query_checked(&tx, sql, params, keep).await.map_err(failed)?;
             // A deferred constraint is checked here, so a refusal stays
             // the database's answer the program can handle.
-            tx.commit().await.map_err(|e| refusal(format!("postgres: commit the write: {}", pg_detail(&e)), &e))?;
+            tx.commit()
+                .await
+                .map_err(|e| refusal(format!("postgres: commit the write: {}", pg_detail(&e)), &e, Left::NothingIfTurnedAway))?;
             Ok(rows)
         }
     }
@@ -1594,20 +1689,14 @@ enum Failed {
     Unstored(WeftError),
 }
 
-/// What becomes of what the SQL did when its rows cannot be stored.
-#[derive(Clone, Copy, PartialEq)]
-enum Ran {
-    Stays,
-    RolledBack,
-}
-
 /// The failure to store a statement's rows, saying `after`, what became of
-/// what the SQL did. Where that stays done, the failure of the store says
-/// nothing of whether the statement may run again, so it is final.
-fn unstored(e: WeftError, after: &str, ran: Ran) -> WeftError {
+/// what the SQL did. Unless nothing of it is left, the failure of the store
+/// says nothing of whether the statement may run again, so it is final.
+fn unstored(e: WeftError, after: &str, left: Left) -> WeftError {
     let said = Err::<(), _>(e).node_err(format!("postgres: store the rows ({after})")).expect_err("it is an error");
-    match (said, ran) {
-        (WeftError::Temporary { message, .. }, Ran::Stays) => WeftError::NodeFailed(message),
+    match (said, left) {
+        (said, Left::Nothing) => said,
+        (WeftError::Temporary { message, .. }, _) => WeftError::NodeFailed(message),
         (said, _) => said,
     }
 }
@@ -1721,7 +1810,7 @@ pub async fn store_rows_given(storage: &StorageHandle, rows: Vec<Result<Value, N
         })
     }));
     store_rows(storage, rows).await.map_err(|failed| match failed {
-        Failed::Unstored(e) => unstored(e, "the transaction was rolled back", Ran::RolledBack),
+        Failed::Unstored(e) => unstored(e, "the transaction was rolled back", Left::Nothing),
         Failed::Cell(why) => weft::error::node_error(why),
         Failed::Server(_) => weft::error::node_error("the statement failed"),
         Failed::Unreadable(_) => unreachable!("no statement was prepared"),
@@ -2289,26 +2378,29 @@ fn split(sql: &str) -> WeftResult<Option<PlaceholderSql>> {
 /// a single query's do), inside ONE transaction: a statement that
 /// fails rolls the ones before it back, so a half-run script never
 /// leaves the database between two states. Answers the rows of the
-/// LAST statement, the way a script does.
+/// LAST statement, the way a script does. A script that begins or ends a
+/// transaction itself takes that away, and a failure says so.
 async fn steps_json(
     client: &mut tokio_postgres::Client,
     steps: &[(Statement, Vec<Value>)],
     keep: &Keep,
 ) -> WeftResult<Answered> {
+    let (left, after) = after_a_step(steps.iter().map(|(statement, _)| statement.sql.as_str()));
     let tx = client
         .transaction()
         .await
-        .map_err(|e| weft::error::node_error(format!("postgres: begin the transaction: {}", pg_detail(&e))))?;
+        .map_err(|e| before_the_sql(format!("postgres: begin the transaction: {}", pg_detail(&e)), &e))?;
     let mut last = Answered::default();
     for (index, (statement, params)) in steps.iter().enumerate() {
         let failed = |e: tokio_postgres::Error| {
             refusal(
                 format!(
-                    "postgres: statement {} of the script: {} (the transaction was rolled back)",
+                    "postgres: statement {} of the script: {} ({after})",
                     index + 1,
                     spell_parameters(&pg_detail(&e), &statement.names)
                 ),
                 &e,
+                left,
             )
         };
         // Only the last statement's rows are answered, so only its
@@ -2318,10 +2410,10 @@ async fn steps_json(
                 Failed::Server(e) => failed(e),
                 Failed::Unreadable(column) => column.in_step(index + 1),
                 Failed::Cell(e) => weft::error::node_error(format!(
-                    "postgres: statement {} of the script: read a cell: {e} (the transaction was rolled back)",
+                    "postgres: statement {} of the script: read a cell: {e} ({after})",
                     index + 1
                 )),
-                Failed::Unstored(e) => unstored(e, "the transaction was rolled back", Ran::RolledBack),
+                Failed::Unstored(e) => unstored(e, after, left),
             })?;
         } else {
             let boxed = params_of(params);
@@ -2330,10 +2422,18 @@ async fn steps_json(
             tx.execute(statement.sql.as_str(), &refs).await.map_err(failed)?;
         }
     }
-    tx.commit()
-        .await
-        .map_err(|e| weft::error::node_error(format!("postgres: commit the transaction: {}", pg_detail(&e))))?;
+    let left = if left == Left::Nothing { Left::NothingIfTurnedAway } else { left };
+    tx.commit().await.map_err(|e| refusal(format!("postgres: commit the transaction: {}", pg_detail(&e)), &e, left))?;
     Ok(last)
+}
+
+/// What stays when a statement of a script that runs in one transaction
+/// fails, and how the failure says it.
+pub fn after_a_step<'a>(statements: impl IntoIterator<Item = &'a str>) -> (Left, &'static str) {
+    match statements.into_iter().any(controls_transaction) {
+        true => (Left::Unknown, "the script begins or ends a transaction itself, so what it committed before stays"),
+        false => (Left::Nothing, "the transaction was rolled back"),
+    }
 }
 
 /// Run the statements of a run of SQL files ([`plan_files`]) in order
@@ -2357,10 +2457,14 @@ async fn placed_json(
             let tx = client
                 .transaction()
                 .await
-                .map_err(|e| weft::error::node_error(format!("postgres: begin the transaction: {}", pg_detail(&e))))?;
+                .map_err(|e| before_the_sql(format!("postgres: begin the transaction: {}", pg_detail(&e)), &e))?;
             let last = run_placed(&tx, steps, after, false, keep).await?;
             tx.commit().await.map_err(|e| {
-                refusal(format!("postgres: commit the files: {} (nothing any file did was kept)", pg_detail(&e)), &e)
+                let kept = match e.code() {
+                    Some(_) => "nothing any file did was kept",
+                    None => "the answer was lost, so what the files did was either all kept or not at all",
+                };
+                refusal(format!("postgres: commit the files: {} ({kept})", pg_detail(&e)), &e, Left::NothingIfTurnedAway)
             })?;
             Ok(last)
         }
@@ -2386,8 +2490,8 @@ pub fn leaves_a_transaction_open<'a>(statements: impl IntoIterator<Item = &'a st
 /// inside a transaction (`CREATE INDEX CONCURRENTLY`, `VACUUM`) while
 /// the node itself put one around every file: the setting that runs it.
 /// Empty for any other refusal.
-pub fn only_outside_a_transaction(code: Option<&tokio_postgres::error::SqlState>) -> &'static str {
-    match code == Some(&tokio_postgres::error::SqlState::ACTIVE_SQL_TRANSACTION) {
+pub fn only_outside_a_transaction(code: Option<&SqlState>) -> &'static str {
+    match code == Some(&SqlState::ACTIVE_SQL_TRANSACTION) {
         true => ". Postgres runs this statement only outside a transaction, and `transaction: \"all_or_nothing\"` puts one around every file: set `transaction: \"per_statement\"` to run each statement by itself",
         false => "",
     }
@@ -2404,6 +2508,7 @@ async fn run_placed(
     simple: bool,
     keep: &Keep,
 ) -> WeftResult<Answered> {
+    let left = if simple { Left::Unknown } else { Left::Nothing };
     let mut last = Answered::default();
     for (index, (placed, params)) in steps.iter().enumerate() {
         let statement = &placed.statement;
@@ -2421,6 +2526,7 @@ async fn run_placed(
             refusal(
                 format!("postgres: {}: {}{alone} ({after})", placed.place(), spell_parameters(&pg_detail(&e), &statement.names)),
                 &e,
+                left,
             )
         };
         // Only the last statement's rows are answered, so only its
@@ -2432,7 +2538,7 @@ async fn run_placed(
                 Failed::Cell(e) => {
                     weft::error::node_error(format!("postgres: {}: read a cell: {e} ({})", placed.place(), after()))
                 }
-                Failed::Unstored(e) => unstored(e, after(), if simple { Ran::Stays } else { Ran::RolledBack }),
+                Failed::Unstored(e) => unstored(e, after(), left),
             })?;
         } else if simple && statement.names.is_empty() {
             client.batch_execute(statement.sql.as_str()).await.map_err(failed)?;
@@ -2476,12 +2582,13 @@ async fn script_json(
                 pg_detail(&e)
             ),
             &e,
+            Left::Unknown,
         ),
         Failed::Unreadable(column) => column.in_script(),
         Failed::Cell(e) => weft::error::node_error(format!(
             "postgres: every statement of the script ran, and what the last one answered could not be read: {e}"
         )),
-        Failed::Unstored(e) => unstored(e, "every statement of the script ran", Ran::Stays),
+        Failed::Unstored(e) => unstored(e, "every statement of the script ran", Left::Unknown),
     })
 }
 
@@ -2491,6 +2598,6 @@ async fn run_script_head(client: &tokio_postgres::Client, sql: &str) -> WeftResu
     client
         .simple_query(sql)
         .await
-        .map_err(|e| refusal(format!("postgres: run the script: {}", pg_detail(&e)), &e))?;
+        .map_err(|e| refusal(format!("postgres: run the script: {}", pg_detail(&e)), &e, Left::Unknown))?;
     Ok(())
 }

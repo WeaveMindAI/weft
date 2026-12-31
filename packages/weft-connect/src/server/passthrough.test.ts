@@ -642,7 +642,7 @@ describe('the pass-through', () => {
 
 	it("passes an upload's steps, and nothing else under files", async () => {
 		const { fetcher, seen } = fakeDispatcher(
-			() => new Response('being completed', { status: 409, headers: { 'x-weft-completing': '1' } }),
+			() => new Response('being completed', { status: 409, headers: { 'x-weft-completing': '1', 'x-weft-install': '1' } }),
 		);
 		const pass = weftPassThrough({ dispatcher: 'http://d', fetcher });
 		const res = await pass(
@@ -651,6 +651,8 @@ describe('the pass-through', () => {
 		);
 		// The "being completed, ask again" mark comes back with the answer.
 		expect(res.headers.get('x-weft-completing')).toBe('1');
+		// So does the mark that weft itself answered.
+		expect(res.headers.get('x-weft-install')).toBe('1');
 		expect(seen.map((r) => r.url)).toEqual(['http://d/files/upload/begin']);
 		expect(await seen[0].text()).toBe('{"slot":"weft-upload:t"}');
 		for (const [method, path] of [

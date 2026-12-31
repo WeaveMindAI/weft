@@ -1422,8 +1422,10 @@ means accepting that it may, rarely, happen twice.
 The compiler refuses it on a group, a loop, an included file, a trigger, an infra
 node, a node that answers the caller, a node that calls nothing, and as a wire:
 write it on the node that makes the call. It also refuses a node whose library
-reaches outside where weft cannot see it, such as the Postgres nodes and
-`SendEmail`: leave it off those. A run that keeps no record
+reaches outside where weft cannot see it, unless the node's metadata says it
+tells weft what it does there. The Postgres nodes and `SendEmail` do, so they
+take `_retry`: they are tried again only after a failure that left nothing done.
+A run that keeps no record
 (`recorded: false`) does not retry.
 
 When the call worked and the ANSWER is wrong (a model whose JSON does not fit the

@@ -14,6 +14,7 @@
 //!   install's units to the one of the two that runs them.
 //! - `kept_ports`: the host port each of those units' ports keeps on the
 //!   machine, from its first start until it is removed.
+//! - `object_store`: whether the machine's object store has room left.
 //! - `probe`: one network check of a unit's port.
 //! - `infra_names`: what those containers and their volumes are called,
 //!   and what happens to a disk named before the names carried the install
@@ -47,6 +48,7 @@ pub mod layout;
 pub mod machine_host;
 pub mod needs;
 pub mod news;
+pub mod object_store;
 pub mod probe;
 pub mod process_units;
 pub mod processes;

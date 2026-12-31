@@ -6,6 +6,7 @@
 //! dependency tree once instead of once per file.
 
 mod claims;
+mod disk_full;
 mod documents;
 mod leases;
 mod news_outbox;

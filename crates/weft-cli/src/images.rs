@@ -953,9 +953,8 @@ pub(crate) async fn docker_build(
     Ok(())
 }
 
-/// Hold the machine-wide lock on the file at `path`, waiting (on the
-/// blocking pool, so this thread's other futures keep going) while
-/// another weft process holds it, after saying `waiting` once.
+/// Hold the machine-wide lock on the file at `path`, waiting while another
+/// weft process holds it, after saying `waiting` once.
 pub(crate) async fn hold_file_lock(path: PathBuf, waiting: &'static str) -> Result<std::fs::File> {
     weft_platform_local::lanes::hold(&path, move || eprintln!("{waiting}")).await
 }

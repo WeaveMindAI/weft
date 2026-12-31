@@ -44,5 +44,8 @@
       "type": "LlmTool",
       "description": "The tool, for a List feeding an LLM node's `tools`, or anywhere an LlmTool goes."
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

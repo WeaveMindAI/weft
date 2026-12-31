@@ -62,6 +62,7 @@
     }
   ],
   "features": {
+    "declaresOutsideWork": true,
     "oneOfRequired": [["text", "media"]]
   },
   "validate": [

@@ -103,23 +103,52 @@ async fn read_via_public_export(http: &ClientWithMiddleware,
     .await
     .map_err(|e| body_error("google sheets: read export", e))?;
     // On the blocking pool, as the rows are (see `run`).
-    tokio::task::spawn_blocking(move || parse_csv_cells(&csv))
+    tokio::task::spawn_blocking(move || parse_csv_cells(csv))
         .await
         .node_err("google sheets: parse the export")?
 }
 
 /// CSV text -> cell grid. Pure, so parsing is testable offline.
-fn parse_csv_cells(csv_text: &str) -> WeftResult<Vec<Vec<String>>> {
+///
+/// Refuses an export Google stopped sending part way, which HTTP says
+/// nothing of: one that ends inside a quoted cell, or whose last row has
+/// fewer cells than the first. The export writes every row as wide as the
+/// tab, a row's empty last cells included, so a whole one has neither. One
+/// cut inside its very last cell, or right where a row ends, reads like a
+/// shorter tab.
+fn parse_csv_cells(mut csv_text: String) -> WeftResult<Vec<Vec<String>>> {
+    // A row of weft's own at the end: an open quote swallows it into the
+    // cell it is in, so it does not come back as a row.
+    const END: &str = "end";
+    csv_text.push_str("\r\n");
+    csv_text.push_str(END);
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
         .from_reader(csv_text.as_bytes());
-    let mut cells = Vec::new();
+    let mut cells: Vec<Vec<String>> = Vec::new();
     for record in reader.records() {
         let record = record.node_err("google sheets: csv row")?;
         cells.push(record.iter().map(str::to_string).collect());
     }
+    if !cells.pop().is_some_and(|last| last == [END]) {
+        return Err(cut_short("it ends in the middle of a cell"));
+    }
+    if let (Some(first), Some(last)) = (cells.first(), cells.last()) {
+        if last.len() < first.len() {
+            return Err(cut_short(&format!("its last row has {} of the tab's {} cells", last.len(), first.len())));
+        }
+    }
     Ok(cells)
+}
+
+/// The refusal of an export that is not whole. Reading it again may well
+/// go through, so a program's `_retry` may.
+fn cut_short(how: &str) -> weft::WeftError {
+    weft::error::temporary(format!(
+        "google sheets: Google stopped sending the sheet part way ({how}), so none of it is used. Run this again, or \
+         connect an account to read the sheet through Google's Sheets API, where a cut answer never reads as a whole one"
+    ))
 }
 
 #[cfg(feature = "node-tests")]

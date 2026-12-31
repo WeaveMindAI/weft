@@ -7,6 +7,7 @@
 //! it by that id alone. Each build starts on a fresh machine, so the
 //! worker's compile cache does not carry from one build to the next.
 
+use std::io::Read as _;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -117,36 +118,69 @@ fn build_body(req: &BuildRequest, bucket: &str, object: &str, account: &str, mac
 /// poll finds that step's output from the build alone.
 const RESULT_STEP_ID: &str = "weft-result";
 
+/// The most bytes of a step's output Cloud Build keeps. It drops the rest
+/// without a word (`results.buildStepOutputs` in its API reference: "Only
+/// the first 50KB of data is stored"), so the step refuses a larger one
+/// itself.
+const RESULT_LIMIT: usize = 50_000;
+
+/// What the result step exits with when the file is over [`RESULT_LIMIT`],
+/// for a poll to tell that end from any other: Cloud Build's own words for
+/// a failed step are its exit code and nothing it printed.
+const RESULT_TOO_LARGE: i64 = 93;
+
 /// The step that reads `path` out of the image the build step just made,
 /// without running it, into Cloud Build's step output (`$BUILDER_OUTPUT/
 /// output`, handed back base64-encoded in `results.buildStepOutputs` at
 /// the step's index; the command given to `docker create` is never run,
 /// it lets an image that names none be created). The steps share one Docker daemon, so the image is
 /// there before `images` pushes it. A file the image lacks fails the step,
-/// and with it the build. Every `$` is doubled: Cloud Build substitutes a
-/// single one itself and refuses a name it does not know.
+/// and with it the build.
+///
+/// The file goes gzipped, since Cloud Build keeps only so much of an
+/// output ([`RESULT_LIMIT`]): a worker's record names every package that
+/// did not compile and every node type in it, which packs about ten times
+/// smaller. One still too large fails the step with [`RESULT_TOO_LARGE`],
+/// which [`status_of`] puts in words. Every `$` is doubled: Cloud Build substitutes a single one itself
+/// and refuses a name it does not know.
 const RESULT_SCRIPT: &str = r#"set -e
 id=$$(docker create "$$1" weft-never-run)
 status=0
-docker cp "$$id:$$2" "$$BUILDER_OUTPUT/output" || status=$$?
+docker cp "$$id:$$2" /tmp/weft-result || status=$$?
 docker rm --force "$$id" >/dev/null || echo "could not remove the container $$id" >&2
-exit $$status"#;
+[ "$$status" = 0 ] || exit "$$status"
+gzip -9 -n -c /tmp/weft-result > "$$BUILDER_OUTPUT/output"
+size=$$(wc -c < "$$BUILDER_OUTPUT/output")
+if [ "$$size" -gt "$$3" ]; then
+  echo "weft: this build's $$2 is $$size bytes gzipped, and Cloud Build hands back at most $$3" >&2
+  exit "$$4"
+fi"#;
 
 fn result_step(image_ref: &str, path: &str) -> Value {
     json!({
         "id": RESULT_STEP_ID,
         "name": "gcr.io/cloud-builders/docker",
         "entrypoint": "bash",
-        // `bash -c <script> <$0> <$1> <$2>`: the image and the path go in
-        // as arguments, never spliced into the script.
-        "args": ["-c", RESULT_SCRIPT, RESULT_STEP_ID, image_ref, path],
+        // `bash -c <script> <$0> <$1> <$2> <$3> <$4>`: the image, the path,
+        // the limit and the exit code go in as arguments, never spliced
+        // into the script.
+        "args": ["-c", RESULT_SCRIPT, RESULT_STEP_ID, image_ref, path, RESULT_LIMIT.to_string(), RESULT_TOO_LARGE.to_string()],
+    })
+}
+
+/// Whether `build` failed on a result file too large to hand back
+/// ([`RESULT_TOO_LARGE`]).
+fn result_too_large(build: &Value) -> bool {
+    let steps = build.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    steps.iter().any(|step| {
+        step.get("id").and_then(Value::as_str) == Some(RESULT_STEP_ID) && step.get("exitCode").and_then(Value::as_i64) == Some(RESULT_TOO_LARGE)
     })
 }
 
 /// A succeeded build's result: the output of its [`RESULT_STEP_ID`] step,
-/// decoded, when it has one. That step's output missing, empty or not
-/// base64 is a failed build: the step exists because the request asked for
-/// the file.
+/// decoded, when it has one. That step's output missing, empty, or not a
+/// gzipped file in base64 is a failed build: the step exists because the
+/// request asked for the file.
 fn result_of(build: &Value) -> Result<Option<Vec<u8>>, String> {
     let steps = build.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let Some(index) = steps.iter().position(|step| step.get("id").and_then(Value::as_str) == Some(RESULT_STEP_ID)) else {
@@ -158,10 +192,17 @@ fn result_of(build: &Value) -> Result<Option<Vec<u8>>, String> {
         _ => return Err(format!("the build succeeded but its result step (step {index}) handed back no output")),
     };
     use base64::Engine as _;
-    match base64::engine::general_purpose::STANDARD.decode(encoded) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) => Err(format!("the build succeeded but its result step (step {index}) handed back an output that is not base64: {e}")),
-    }
+    let packed = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| format!("the build succeeded but its result step (step {index}) handed back an output that is not base64: {e}"))?;
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(packed.as_slice()).read_to_end(&mut bytes).map_err(|e| {
+        format!(
+            "the build succeeded but its result step (step {index}) handed back an output that is not a whole gzipped file ({e}); \
+             a build an older weft started ends this way: build again"
+        )
+    })?;
+    Ok(Some(bytes))
 }
 
 /// A build's options: its log goes to Cloud Logging only (Cloud Build
@@ -178,8 +219,7 @@ fn options(machine: Option<&str>) -> Value {
 /// How a Cloud Build build is doing, from its `status`.
 fn status_of(build: &Value) -> BuildStatus {
     let status = build.get("status").and_then(Value::as_str).unwrap_or("STATUS_UNKNOWN");
-    let detail = || {
-        let why = build.get("statusDetail").and_then(Value::as_str).unwrap_or(status);
+    let ended = |why: &str| {
         match build.get("logUrl").and_then(Value::as_str) {
             Some(log) => format!("{why} (the build's log: {log})"),
             None => why.to_string(),
@@ -190,10 +230,21 @@ fn status_of(build: &Value) -> BuildStatus {
             Ok(result) => BuildStatus::Succeeded { result },
             Err(why) => BuildStatus::Failed { reason: why },
         },
+        // A worker's result file is the list of the packages its build left
+        // out, so one this large is a project most of whose packages broke.
+        "FAILURE" if result_too_large(build) => BuildStatus::Failed {
+            reason: ended(&format!(
+                "so many node packages did not compile that their list, even gzipped, is over the {RESULT_LIMIT} bytes Cloud Build hands back. \
+                 If the project's copy of the standard nodes is old, run `weft catalog update` in its folder; else fix or remove the \
+                 packages the build's log names. Then build again. `weft run --referenced` compiles only the packages the program uses"
+            )),
+        },
         // Cancelled (by weft's own release, after the end was recorded, or
         // by somebody in the console) and expired (queued too long) are
         // ends Cloud Build knows and words: its words are the reason.
-        "FAILURE" | "INTERNAL_ERROR" | "TIMEOUT" | "CANCELLED" | "EXPIRED" => BuildStatus::Failed { reason: detail() },
+        "FAILURE" | "INTERNAL_ERROR" | "TIMEOUT" | "CANCELLED" | "EXPIRED" => BuildStatus::Failed {
+            reason: ended(build.get("statusDetail").and_then(Value::as_str).unwrap_or(status)),
+        },
         _ => BuildStatus::Pending,
     }
 }
@@ -519,27 +570,96 @@ mod tests {
         assert_eq!(step["name"], "gcr.io/cloud-builders/docker");
         assert_eq!(step["entrypoint"], "bash");
         let args: Vec<&str> = step["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
-        assert_eq!(args, ["-c", RESULT_SCRIPT, RESULT_STEP_ID, req.image_ref.as_str(), "/weft-left-out.json"]);
+        assert_eq!(args, ["-c", RESULT_SCRIPT, RESULT_STEP_ID, req.image_ref.as_str(), "/weft-left-out.json", "50000", "93"]);
         assert!(RESULT_SCRIPT.starts_with("set -e\n"));
-        assert!(RESULT_SCRIPT.contains(r#"docker cp "$$id:$$2" "$$BUILDER_OUTPUT/output""#));
         assert!(
             !RESULT_SCRIPT.replace("$$", "").contains('$'),
             "every `$` is doubled, or Cloud Build substitutes it"
         );
     }
 
-    /// A succeeded build answers its result step's output, decoded; that
-    /// output missing, empty or not base64 fails it.
+    /// The result step's script run here, with a `docker` that copies
+    /// `file` for an image that holds it: its exit code, its stderr, and
+    /// what it left as the step's output.
+    fn run_result_step(file: &[u8]) -> (Option<i32>, String, Vec<u8>) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("held");
+        std::fs::write(&held, file).unwrap();
+        let docker = dir.path().join("docker");
+        let fake = format!("#!/bin/sh\ncase \"$1\" in create) echo c1 ;; cp) cp '{}' \"$3\" ;; esac\n", held.display());
+        std::fs::write(&docker, fake).unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // What Cloud Build makes of a doubled `$`, and a scratch file of
+        // this test's own.
+        let copied = dir.path().join("copied");
+        let script = RESULT_SCRIPT.replace("$$", "$").replace("/tmp/weft-result", copied.to_str().unwrap());
+        let done = std::process::Command::new("bash")
+            .args(["-c", &script, RESULT_STEP_ID, "image", "/weft-left-out.json", &RESULT_LIMIT.to_string(), &RESULT_TOO_LARGE.to_string()])
+            .env("PATH", format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap()))
+            .env("BUILDER_OUTPUT", dir.path())
+            .output()
+            .unwrap();
+        let output = std::fs::read(dir.path().join("output")).unwrap_or_default();
+        (done.status.code(), String::from_utf8_lossy(&done.stderr).into_owned(), output)
+    }
+
+    fn succeeded_with(output: &[u8]) -> Value {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(output);
+        json!({ "status": "SUCCESS", "steps": [{ "args": ["build"] }, { "id": RESULT_STEP_ID }], "results": { "buildStepOutputs": ["", encoded] } })
+    }
+
+    /// A record of far more broken packages than Cloud Build's output could
+    /// carry as it is comes back whole; one too large even packed fails the
+    /// build, and the person reads what to do and where the log is.
+    #[test]
+    fn a_result_far_larger_than_a_step_output_comes_back_whole() {
+        let packages: Vec<Value> = (0..300)
+            .map(|i| {
+                json!({
+                    "package": format!("package_{i}"),
+                    "nodeTypes": [format!("ReadSomething{i}"), format!("WriteSomething{i}")],
+                    "error": format!("error[E0599]: no method named `emit_{i}` found for reference `&ExecutionContext` in the current scope at /weft/project-nodes/nodes/base_catalog/package_{i}/node/mod.rs:{i}"),
+                })
+            })
+            .collect();
+        let record = serde_json::to_vec(&json!({ "packages": packages })).unwrap();
+        assert!(record.len() > RESULT_LIMIT, "{}", record.len());
+        let (code, said, output) = run_result_step(&record);
+        assert_eq!(code, Some(0), "{said}");
+        assert_eq!(status_of(&succeeded_with(&output)), BuildStatus::Succeeded { result: Some(record) });
+
+        // Bytes nothing packs: a counter run through a multiplier.
+        let noise: Vec<u8> = (0u64..60_000).map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8 ^ (i.wrapping_mul(i).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40) as u8).collect();
+        let (code, said, _) = run_result_step(&noise);
+        assert_eq!(code, Some(RESULT_TOO_LARGE as i32), "{said}");
+        let failed = |code: i64| json!({ "status": "FAILURE", "statusDetail": "step exited with non-zero status", "logUrl": "https://log", "steps": [{ "args": ["build"] }, { "id": RESULT_STEP_ID, "exitCode": code }] });
+        let BuildStatus::Failed { reason } = status_of(&failed(RESULT_TOO_LARGE)) else { panic!("it failed") };
+        for told in ["50000 bytes", "`weft catalog update`", "`weft run --referenced`", "https://log"] {
+            assert!(reason.contains(told), "no {told:?} in: {reason}");
+        }
+        assert_eq!(
+            status_of(&failed(1)),
+            BuildStatus::Failed { reason: "step exited with non-zero status (the build's log: https://log)".into() },
+            "any other end of the step is Cloud Build's to word"
+        );
+    }
+
+    /// A succeeded build answers its result step's output, unpacked; that
+    /// output missing, empty, not base64 or not gzipped fails it.
     #[test]
     fn a_succeeded_build_answers_its_result_steps_output() {
         let steps = json!([{ "args": ["build"] }, { "id": RESULT_STEP_ID }]);
-        let ok = json!({ "status": "SUCCESS", "steps": steps, "results": { "buildStepOutputs": ["", "eyJwYWNrYWdlcyI6W119"] } });
-        assert_eq!(status_of(&ok), BuildStatus::Succeeded { result: Some(br#"{"packages":[]}"#.to_vec()) });
+        let (_, _, output) = run_result_step(br#"{"packages":[]}"#);
+        assert_eq!(status_of(&succeeded_with(&output)), BuildStatus::Succeeded { result: Some(br#"{"packages":[]}"#.to_vec()) });
         for (results, why) in [
             (json!({}), "no output"),
             (json!({ "buildStepOutputs": [""] }), "no output"),
             (json!({ "buildStepOutputs": ["", ""] }), "no output"),
             (json!({ "buildStepOutputs": ["", "not base64!"] }), "not base64"),
+            // What an older weft's step hands back: the file as it is.
+            (json!({ "buildStepOutputs": ["", "eyJwYWNrYWdlcyI6W119"] }), "build again"),
         ] {
             let BuildStatus::Failed { reason } = status_of(&json!({ "status": "SUCCESS", "steps": steps, "results": results })) else {
                 panic!("a build without its result succeeded: {results}")

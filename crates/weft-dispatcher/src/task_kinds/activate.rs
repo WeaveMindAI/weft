@@ -243,20 +243,21 @@ fn ended(result: Option<Value>) -> Ended {
 
 /// What a person following a completed `activate` task is answered: the
 /// activation's answer, or its refusal as the request would have refused.
-/// A step the database did not take is answered as a 500, never a 503: a
-/// 503 says the same look goes through later
-/// (`weft_core::install::asks_again`), and a follower would ask an ending
-/// that never changes forever. The activation itself is over, and `weft
-/// activate` asks again.
+/// One that would answer a 503 (a step the database did not take, or a
+/// failure stored with that status) is answered as a 500: a 503 says the
+/// same look goes through later (`weft_core::install::asks_again`), and a
+/// follower would ask an ending that never changes forever. The activation
+/// itself is over, and `weft activate` asks again.
 pub(crate) fn followed(result: Option<Value>) -> Result<Value, (StatusCode, String)> {
     let answer: Result<ActivateResponse, ActivateError> = ended(result).into();
     match answer {
         Ok(answer) => serde_json::to_value(answer).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("the activation's answer: {e}"))),
-        Err(ActivateError::Database(error)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("{error}; nothing of the activation is left, so `weft activate` tries it again once the database answers"),
-        )),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(match <(StatusCode, String)>::from(error) {
+            (StatusCode::SERVICE_UNAVAILABLE, error) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("{error}; `weft activate` tries it again once the install answers"))
+            }
+            refused => refused,
+        }),
     }
 }
 
@@ -312,10 +313,12 @@ mod tests {
     /// says to ask again, never a 503 it would keep asking.
     #[test]
     fn a_follower_never_reads_a_503_for_an_ending() {
-        let stored = serde_json::to_value(Ended::Database("the install's database was busy".into())).unwrap();
-        let (status, why) = followed(Some(stored)).unwrap_err();
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(why.contains("`weft activate` tries it again"), "{why}");
+        let busy = || "the install's database was busy".to_string();
+        for ended in [Ended::Database(busy()), Ended::Failed { status: 503, error: busy() }] {
+            let (status, why) = followed(Some(serde_json::to_value(ended).unwrap())).unwrap_err();
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(why.contains("`weft activate` tries it again"), "{why}");
+        }
         let refused = serde_json::to_value(Ended::Refused(ClaimRefused::Claimed)).unwrap();
         assert_eq!(followed(Some(refused)).unwrap_err().0, StatusCode::CONFLICT);
         assert!(followed(None).is_err(), "a task that answered nothing");

@@ -202,11 +202,12 @@ pub struct BuildSection {
 ///   (`apt`, `dnf`, `apk`, `brew`), deciding over the family read off its
 ///   name.
 /// - `distro`: which release the base image is, as the key a node's
-///   `deps.toml` names its packages by (`debian_13`, `ubuntu_24_04`),
-///   deciding over the release read off the image's tag. Needed when the
-///   tag names no release (`latest`, a digest) and a node's packages
-///   differ by release; checked when the project loads
-///   (`weft_core::needs::check_distro_key`).
+///   `deps.toml` names its packages by (`debian_13`, `ubuntu_24_04`), for
+///   an image whose tag does not say (`latest`, a digest, an image of the
+///   project's own). Needed when a node's packages differ by release.
+///   Checked when the project loads: its spelling
+///   (`weft_core::needs::check_distro_key`), and that it does not
+///   contradict a tag that does say (`worker_image::check_distro_agrees`).
 /// - `dockerfile_template`: path (relative to the project root)
 ///   to a user-provided Dockerfile template. When set, overrides the
 ///   built-in template entirely. Must use the same substitution
@@ -289,6 +290,9 @@ impl Project {
             weft_core::needs::check_distro_key(distro)
                 .map_err(|e| BuildError::Project(format!("{}: [build.worker] distro: {e}", manifest_path.display())))?;
         }
+        #[cfg(feature = "build")]
+        crate::worker_image::check_distro_agrees(&manifest.build.worker)
+            .map_err(|e| BuildError::Project(format!("{}: {e}", manifest_path.display())))?;
         let project = Self { root: root.to_path_buf(), manifest };
         // The program lives in `src/` (see `main_weft`). A project written
         // before that held it at the root; it is refused here, at load,
@@ -688,6 +692,16 @@ mod find_tests {
             let err = p.expect_err(bad).to_string();
             assert!(err.contains("[build.worker] distro") && err.contains("debian_13"), "{bad}: {err}");
         }
+    }
+
+    /// A `distro` that contradicts the base image's own tag is refused when
+    /// the project loads, not when a cloud build of it first runs.
+    #[cfg(feature = "build")]
+    #[test]
+    fn a_distro_that_contradicts_the_base_image_is_refused_at_load() {
+        let (_d, p) = project_with("[build.worker]\nbase_image = \"debian:bookworm-slim\"\ndistro = \"debian_13\"\n");
+        let err = p.expect_err("two releases for one image").to_string();
+        assert!(err.contains("weft.toml") && err.contains("debian_13") && err.contains("debian_12"), "{err}");
     }
 
     /// `Project::find` is three-way: a valid manifest loads, a missing manifest is

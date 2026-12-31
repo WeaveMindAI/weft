@@ -30,7 +30,7 @@ use weft_core::picks::ChangePicks;
 use weft_task_store::db::Client;
 
 use crate::activation_store::{ClaimRefused, ProjectStatus};
-use crate::api::access_store_error;
+use crate::api::{access_store_error, access_store_unwritten};
 use crate::instance_values::{owning_tenant, triggers_reading, wait_for_activations};
 use crate::state::DispatcherState;
 
@@ -74,7 +74,8 @@ pub(crate) async fn change_forgetting(
             Err(refused) => return Err(forget_made(state, project_id, made, refused).await),
         };
     let changed = settle(state, project_id, &live).await?;
-    let forgotten = forget_unused(state, &checked.tenant, &wrote.moved_off).await?;
+    // The picks are stored by now.
+    let forgotten = forget_unused(state, &checked.tenant, &wrote.moved_off).await.map_err(crate::api::after_writes)?;
     Ok(ValuesChanged { forgotten, ..changed })
 }
 
@@ -99,7 +100,9 @@ async fn forget_unused(state: &DispatcherState, tenant: &str, grants: &[uuid::Uu
             forgotten.push(*grant);
         }
     }
-    tx.commit().await.map_err(|e| access_store_error(e.into()))?;
+    tx.commit().await.map_err(|e| {
+        access_store_unwritten("forget the connections nothing uses any more", "`weft connect --list` shows the ones still there", e.into())
+    })?;
     Ok(forgotten)
 }
 
@@ -108,9 +111,11 @@ async fn forget_unused(state: &DispatcherState, tenant: &str, grants: &[uuid::Uu
 /// on a connection the owner already had (one they connected before with
 /// the same app and account), which other places may pick. Answers
 /// `refused`, with the connection's id when forgetting it failed, so it
-/// can be forgotten by hand.
+/// can be forgotten by hand; never as a `503`, since the connection was
+/// made before it.
 async fn forget_made(state: &DispatcherState, project_id: uuid::Uuid, made: Option<uuid::Uuid>, refused: ApiError) -> ApiError {
     let Some(made) = made else { return refused };
+    let refused = crate::api::after_writes(refused);
     let stays = |why: String| (refused.0, format!("{}; and the connection {made} made for it stays stored ({why}): forget it with `weft connect --forget {made}`", refused.1));
     let tenant = match owning_tenant(state, project_id).await {
         Ok(tenant) => tenant,
@@ -168,7 +173,7 @@ async fn check_change(state: &DispatcherState, project_id: uuid::Uuid, request: 
         .projects
         .running_program_identity(project_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("running program identity: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the running build", e))?;
     let project = match built {
         Some(_) => Some(crate::api::project::coherent_definition(state, project_id).await?.1),
         None => None,
@@ -233,7 +238,7 @@ pub async fn move_picks(
         .projects
         .running_program_identity(project_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("running program identity: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the running build", e))?;
     if built.is_none() {
         return Err((
             StatusCode::CONFLICT,
@@ -387,7 +392,7 @@ async fn store(
                 moved_off: Vec::new(),
             },
         };
-        tx.commit().await.map_err(|e| access_store_error(e.into()))?;
+        tx.commit().await.map_err(|e| crate::api::unwritten_or_internal("store the picks", e.into()))?;
         return Ok((
             wrote,
             reading.into_iter().filter(|a| a.lifecycle.status == ProjectStatus::Active).map(|a| a.key.clone()).collect(),

@@ -56,12 +56,12 @@ use weft_core::project::places::{named, Named};
 use weft_core::projects::{DatedDropped, DatedEvents, ProjectStatus};
 use weft_core::{ProjectDefinition, RunId};
 use futures::StreamExt as _;
-use weft_task_store::db::{Client, JsonText, Pool};
+use weft_task_store::db::{Client, JsonText, Param, Pool};
 use weft_task_store::parked_fires::{ParkAppend, ParkRefusal};
 
 use crate::actions::Refused;
 use crate::api::signal::{entry_fire, entry_of_trigger, fire_entry, EventRoad, Landed, TriggerEntrySignal};
-use crate::api::unavailable_or_internal;
+use crate::api::{unavailable_or_internal, unwritten_or_internal};
 use crate::state::DispatcherState;
 use crate::store::postgres::{drop_sent_arrivals, SentArrivals};
 use crate::task_kinds::resync::ResyncPlan;
@@ -839,24 +839,42 @@ async fn take_back(pool: &Pool, keyed: &Keyed<'_>, by: RunId, call: uuid::Uuid) 
 
 /// Drop every event instance `instance` has a part in: the dated ones its
 /// runs sent, whatever trigger they are for, the ones for its own copies,
-/// and what its runs sent that waits in a trigger's queue. The dated ones
-/// first: one whose date comes meanwhile leaves them for its queue, and is
-/// found there.
+/// and what its runs sent that waits in a trigger's queue.
 pub(crate) async fn forget(state: &DispatcherState, project: uuid::Uuid, instance: &InstanceId) -> Result<SendsForgotten, Refused> {
-    let (forgotten, room) = forget_in(&state.pg_pool, project, instance).await.map_err(|e| unavailable_or_internal("forget the events the instance sent", e))?;
+    let (forgotten, room) = forget_in(&state.pg_pool, project, instance).await.map_err(|e| unwritten_or_internal("forget the events the instance sent", e))?;
     crate::parked_drain::Sources::of(state).ask_again(room).await;
     Ok(SendsForgotten { forgotten })
 }
 
-/// The writes of [`forget`]: how many events went, and the room they left.
+/// Delete the rows of `table` that `which` (SQL over `params`) picks, locked
+/// by `key` first, so two of these over the same rows wait for each other
+/// rather than deadlock. For the same reason every transaction that takes
+/// more than one of them takes `dated_send`, then `dated_lost`, then the
+/// signals and their queues.
+async fn delete_in_order(db: &impl Client, table: &str, key: &str, which: &str, params: &[Param<'_>]) -> anyhow::Result<u64> {
+    db.execute(&format!("SELECT 1 FROM {table} WHERE {which} ORDER BY {key} FOR UPDATE"), params).await?;
+    Ok(db.execute(&format!("DELETE FROM {table} WHERE {which}"), params).await?)
+}
+
+/// [`delete_in_order`] of the dated events `which` picks.
+async fn delete_dated(db: &impl Client, which: &str, params: &[Param<'_>]) -> anyhow::Result<u64> {
+    delete_in_order(db, "dated_send", "fire_id", which, params).await
+}
+
+/// [`delete_in_order`] of the counts of dropped events `which` picks.
+async fn delete_lost(db: &impl Client, which: &str, params: &[Param<'_>]) -> anyhow::Result<u64> {
+    delete_in_order(db, "dated_lost", "trigger, instance_id", which, params).await
+}
+
+/// The writes of [`forget`], in one transaction: how many events went, and
+/// the room they left. The dated ones first: one whose date comes meanwhile
+/// is waited for, leaves them for its queue, and is found there.
 async fn forget_in(pool: &Pool, project: uuid::Uuid, instance: &InstanceId) -> anyhow::Result<(u64, Vec<crate::parked_drain::Room>)> {
-    let dated = pool
-        .execute("DELETE FROM dated_send WHERE project_id = $1 AND (sender_instance_id = $2 OR instance_id = $2)", &[&project, &instance.as_str()])
-        .await?;
     let mut conn = pool.get().await?;
     let tx = conn.transaction().await?;
+    let dated = delete_dated(&tx, "project_id = $1 AND (sender_instance_id = $2 OR instance_id = $2)", &[&project, &instance.as_str()]).await?;
+    delete_lost(&tx, "project_id = $1 AND instance_id = $2", &[&project, &instance.as_str()]).await?;
     let queued = drop_sent_arrivals(&tx, project, SentArrivals::By(instance)).await?;
-    tx.execute("DELETE FROM dated_lost WHERE project_id = $1 AND instance_id = $2", &[&project, &instance.as_str()]).await?;
     tx.commit().await?;
     Ok((dated + queued.events, queued.room))
 }
@@ -878,20 +896,13 @@ pub(crate) async fn waiting_by_instance(pool: &Pool, project: uuid::Uuid) -> any
 
 /// Drop the dated events waiting for the activations `keys`, and the count
 /// of the ones dropped before, in the transaction that drops what they
-/// hold.
+/// hold, before it takes their signals ([`delete_in_order`]).
 pub async fn drop_dated(db: &impl Client, project: uuid::Uuid, keys: &[ActivationKey]) -> anyhow::Result<u64> {
     let (triggers, instances) = crate::activation_store::key_arrays(keys);
-    db.execute(
-        "DELETE FROM dated_lost WHERE project_id = $1 AND (trigger, instance_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))",
-        &[&project, &triggers, &instances],
-    )
-    .await?;
-    Ok(db
-        .execute(
-            "DELETE FROM dated_send WHERE project_id = $1 AND (trigger, instance_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))",
-            &[&project, &triggers, &instances],
-        )
-        .await?)
+    let theirs = "project_id = $1 AND (trigger, instance_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))";
+    let dropped = delete_dated(db, theirs, &[&project, &triggers, &instances]).await?;
+    delete_lost(db, theirs, &[&project, &triggers, &instances]).await?;
+    Ok(dropped)
 }
 
 /// `keys` are on, in the transaction that turns them on: the dated events
@@ -951,11 +962,15 @@ pub(crate) async fn seen(pool: &Pool, project: uuid::Uuid, scope: &ActivationSco
             return Ok(());
         }
         let (triggers, instances) = crate::activation_store::key_arrays(&keys);
-        pool.execute(
-            "DELETE FROM dated_lost WHERE project_id = $1 AND last_unix < $4 AND (trigger, instance_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))",
+        let mut conn = pool.get().await?;
+        let tx = conn.transaction().await?;
+        delete_lost(
+            &tx,
+            "project_id = $1 AND last_unix < $4 AND (trigger, instance_id) IN (SELECT * FROM unnest($2::text[], $3::text[]))",
             &[&project, &triggers, &instances, &asked],
         )
         .await?;
+        tx.commit().await?;
         anyhow::Ok(())
     };
     if let Err(e) = cleared.await {
@@ -2382,6 +2397,65 @@ mod db_tests {
         let down = weft_core::take_down::TakeDown::REMOVE;
         crate::api::project::deactivate_scope(&state, project, &scope, &down, crate::take_down::TakeDownAsker::Outside).await.unwrap();
         assert_eq!(lost(&state, project).await, None);
+    }
+
+    /// An instance's events forgotten while a take-down drops what the same
+    /// triggers hold: one waits for the other, and both go through.
+    #[weft_db_macros::test]
+    async fn forgetting_an_instances_sends_waits_for_a_take_down_rather_than_deadlock(pool: Pool) {
+        let state = dispatcher(&pool).await;
+        let project = project(&state, 5).await;
+        signal(&state, project, "t-follow", "followUp", None).await;
+        let event = json!({ "chatId": "c1" });
+        let by = run(&state, project, Some("ada")).await;
+        send(&state, project, by, uuid::Uuid::new_v4(), &to("followUp"), Some(&event)).await.unwrap();
+        send_at(&state, project, by, uuid::Uuid::new_v4(), &to("followUp"), ahead(3600), "k", Some(&event)).await.unwrap();
+        pool.execute("INSERT INTO dated_lost (project_id, trigger, instance_id, count, last_unix, why) VALUES ($1, 'followUp', 'ada', 1, 1, 'w')", &[&project])
+            .await
+            .unwrap();
+        let waiting = |sessions: i64| {
+            let pool = pool.clone();
+            async move {
+                let all_wait = async {
+                    while pool
+                        .scalar::<i64>("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'", &[])
+                        .await
+                        .unwrap()
+                        < sessions
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(20), all_wait).await.expect("it waits on a lock");
+            }
+        };
+
+        // The signal held here stops the forgetting half way.
+        let mut conn = pool.get().await.unwrap();
+        let held = conn.transaction().await.unwrap();
+        held.execute("SELECT 1 FROM signal WHERE token = 't-follow' FOR UPDATE", &[]).await.unwrap();
+        let ada = InstanceId::new("ada").unwrap();
+        let forgetting = tokio::spawn({
+            let (pool, ada) = (pool.clone(), ada.clone());
+            async move { forget_in(&pool, project, &ada).await }
+        });
+        waiting(1).await;
+        let dropping = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let mut conn = pool.get().await?;
+                let tx = conn.transaction().await?;
+                drop_dated(&tx, project, &[ActivationKey::new("followUp", Owner::Shared), ActivationKey::new("followUp", Owner::Instance(ada))]).await?;
+                tx.commit().await?;
+                anyhow::Ok(())
+            }
+        });
+        waiting(2).await;
+        held.rollback().await.unwrap();
+        assert_eq!(forgetting.await.unwrap().unwrap().0, 2, "the queued event and the dated one");
+        dropping.await.unwrap().unwrap();
+        assert!(dated(&state).await.is_empty() && queued(&state, "t-follow").await.is_empty());
+        assert_eq!(pool.scalar::<i64>("SELECT count(*) FROM dated_lost", &[]).await.unwrap(), 0);
     }
 
     /// A run of an instance reaches its own copy; a run of none has to

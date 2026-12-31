@@ -41,7 +41,7 @@ use weft_core::instance_door::{FilledField, ValuesChanged};
 use weft_core::project::NodeDefinition;
 use weft_core::storage::Tenanted;
 
-use super::access_store_error;
+use super::{access_store_error, access_store_unwritten, SAFE_AGAIN};
 use crate::state::DispatcherState;
 
 type ApiError = (StatusCode, String);
@@ -237,7 +237,7 @@ pub(crate) async fn token_program(
     state
         .registered(project)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("project: {e:#}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the project's program", e))?
         .map(|registered| registered.program)
         .ok_or((StatusCode::NOT_FOUND, "this token's project no longer exists".to_string()))
 }
@@ -280,7 +280,7 @@ pub async fn delete_connection(
         weft_access_store::GrantOwnerScope::Instance { project_id: caller.project, instance: &caller.instance },
     )
     .await
-    .map_err(access_store_error)?;
+    .map_err(|e| access_store_unwritten("delete the connection", SAFE_AGAIN, e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -339,15 +339,16 @@ pub struct StatusQuery {
 }
 
 /// `GET /instance/connections/status?state=`: the connect page's poll after
-/// opening a consent or a chooser. `null` while it is live, the outcome
-/// once, then 410 (as for a state that is unknown or expired).
+/// opening a consent or a chooser. `null` while it is live, then the
+/// outcome, for two minutes once it was read, then 410 (as for a state that
+/// is unknown or expired).
 pub async fn connect_status(
     State(state): State<DispatcherState>,
     headers: HeaderMap,
     Query(q): Query<StatusQuery>,
 ) -> Result<Json<Option<serde_json::Value>>, ApiError> {
     let caller = instance_caller(&state, &headers).await?;
-    weft_access_store::take_connect_result(&state.pg_pool, &caller.tenant, &q.state)
+    weft_access_store::read_connect_result(&state.pg_pool, &caller.tenant, &q.state)
         .await
         .map(Json)
         .map_err(access_store_error)
@@ -468,7 +469,7 @@ pub async fn picker(
         weft_access_store::BeginPicker { for_instance: Some(caller.scope()), access_id, service, script, code, mime_types, grants },
     )
     .await
-    .map_err(access_store_error)?;
+    .map_err(|e| access_store_unwritten("open the picker", SAFE_AGAIN, e))?;
     let url = format!("{base}/access/picker/{picker_state}");
     Ok(Json(serde_json::json!({ "state": picker_state, "url": url })))
 }
@@ -568,7 +569,7 @@ pub async fn runs(
         .list_runs(&caller.tenant, &query)
         .await
         .map(|page| Json(plain_failures(page)))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("runs: {e:#}")))
+        .map_err(|e| crate::api::unavailable_or_internal("read the runs", e))
 }
 
 /// An instance token is a visitor of the program, never its owner: a

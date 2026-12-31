@@ -389,10 +389,20 @@ pub fn serverless_limits(config: &InstallConfig) -> Option<ServerlessLimits> {
 }
 
 /// The object store the install config names. A Cloud Storage bucket is
-/// reached through the platform's own Google client, so only on GCP.
-pub async fn object_store(settings: &ObjectStoreSettings, parts: &Parts) -> anyhow::Result<weft_platform_traits::SharedObjectStore> {
-    Ok(match settings {
-        ObjectStoreSettings::S3(s3) => weft_platform_traits::object_store_for(s3).await?,
+/// reached through the platform's own Google client, so only on GCP. A
+/// local install's is the machine's own store, which can be asked how much
+/// room it has.
+pub async fn object_store(config: &InstallConfig, parts: &Parts) -> anyhow::Result<weft_platform_traits::SharedObjectStore> {
+    Ok(match &config.object_store {
+        ObjectStoreSettings::S3(s3) => {
+            let space: Option<Arc<dyn weft_platform_traits::StoreSpace>> = match &config.platform {
+                PlatformConfig::Local(_) => {
+                    Some(Arc::new(weft_platform_local::object_store::MachineStoreSpace(Arc::new(weft_platform_local::DockerCli))))
+                }
+                PlatformConfig::Gcp(_) => None,
+            };
+            weft_platform_traits::object_store_for(s3, space).await?
+        }
         ObjectStoreSettings::Gcs(gcs) => {
             let google = parts
                 .google

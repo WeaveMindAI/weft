@@ -222,7 +222,7 @@ pub(crate) async fn fire_named_signal_by(
 ) -> Result<StatusCode, (StatusCode, String)> {
     let (row, queued) = named_gate(&state.pg_pool, token, fire_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal lookup: {e:#}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the signal", e))?
         .ok_or((StatusCode::NOT_FOUND, "unknown signal token".to_string()))?;
     let routing = gate_info(&row).map_err(NotDone::from)?;
     if !matches!(EventRoad::of(&routing), EventRoad::Entry) {
@@ -965,7 +965,7 @@ pub async fn cancel_signal(
         .registrations
         .signal_get(&signal_token)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal_get: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the signal", e))?
         .ok_or_else(unknown)?;
     if !scope.reaches_to_cancel(&row) {
         return Err(unknown());
@@ -1019,7 +1019,7 @@ pub async fn signal_file_for_token(
     let visible = scope
         .visible_signals(&state)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("filter: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the signals this token sees", e))?;
     // The same row set the listing serves. A row is listed only when
     // its kind rendered a consumer payload (a form does; a socket or a
     // poll returns nothing to show), so a row with none is not a
@@ -1131,7 +1131,7 @@ pub async fn list_signals_for_token(
     let visible = scope
         .visible_signals(&state)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("filter: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the signals this token sees", e))?;
     Ok(Json(Value::Array(consumer_listing(visible))))
 }
 
@@ -1213,7 +1213,7 @@ pub async fn clear_all_signals(
     let visible = scope
         .visible_signals(&state)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("filter: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the signals this token sees", e))?;
 
     let (run_ids, entry_signals) = cleared_by(&scope.row, visible);
 
@@ -1308,7 +1308,7 @@ async fn caller_token(state: &DispatcherState, token: &str) -> Result<crate::sto
         .tokens
         .get_signal_token(&hash)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal_token: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the token", e))?;
     live_caller_token(row, crate::lease::now_unix() as u64)
 }
 
@@ -1749,7 +1749,7 @@ async fn read_tenant_routes(pool: &weft_task_store::db::Pool, tenant: &str) -> R
     let rows: Vec<MountRow> = pool
         .all(&sql, &[&tenant])
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("route lookup: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the program's routes", e.into()))?;
     rows.into_iter()
         .map(|(token, mount_path, mount_methods, project_id, binary_hash, status, accepting_fires, fires_deadline_unix)| {
             let status = crate::activation_store::ProjectStatus::parse(&status)
@@ -1819,7 +1819,7 @@ pub(crate) async fn signal_live_at(
         .registrations
         .signal_entry_at(id, node, instance)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signal row: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the signal", e))?
         .ok_or((StatusCode::NOT_FOUND, format!("no signal for node '{node}'")))?;
     // Where a caller reaches this signal. The row is the authority (it
     // holds the tenant-namespaced mount path) and `public_path` is the

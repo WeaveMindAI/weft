@@ -318,7 +318,41 @@ pub trait ObjectStore: Send + Sync {
     /// never aborts an upload it is completing reads "gone" as "completed"
     /// and checks the object.
     async fn multipart_exists(&self, key: &str, upload_id: &str) -> Result<bool>;
+
+    /// Why the store has no room for a write, in words a person can act
+    /// on; `None` when it has room, or cannot tell (a cloud bucket has no
+    /// size of its own). Asked only once a write failed, never ahead of
+    /// one. A write this process makes itself already carries the answer
+    /// ([`StoreFull`]); a caller asks this for one made through a presigned
+    /// URL, whose uploader was only told the status.
+    async fn why_full(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
+
+/// Whether the store behind an S3 address has room left, asked of
+/// something other than its S3 API (which answers a write it has no room
+/// for like any failure of its own).
+#[async_trait]
+pub trait StoreSpace: Send + Sync {
+    /// Why it can take no more, in words a person can act on; `None` while
+    /// it can.
+    async fn why_full(&self) -> Result<Option<String>>;
+}
+
+/// A write to the store failed, and the store has no room left: why, in
+/// words a person can act on. It sits in the failure's `anyhow` chain, and
+/// `downcast_ref` on the whole error finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreFull(pub String);
+
+impl std::fmt::Display for StoreFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreFull {}
 
 /// An S3-compatible store's config: where the bucket lives and the key pair
 /// that reaches it. A local install points it at its bundled SeaweedFS.
@@ -389,9 +423,11 @@ impl ObjectStoreConfig {
 }
 
 /// Build an S3-compatible store from its settings (a Cloud Storage bucket
-/// reached as the process's own account is the Google platform's).
-pub async fn object_store_for(settings: &crate::config::S3StoreSettings) -> Result<SharedObjectStore> {
-    Ok(Arc::new(S3ObjectStore::new(&ObjectStoreConfig::from_settings(settings)?).await?))
+/// reached as the process's own account is the Google platform's). `space`
+/// is what says whether the store is full, when something can.
+pub async fn object_store_for(settings: &crate::config::S3StoreSettings, space: Option<Arc<dyn StoreSpace>>) -> Result<SharedObjectStore> {
+    let store = S3ObjectStore::new(&ObjectStoreConfig::from_settings(settings)?).await?;
+    Ok(Arc::new(S3ObjectStore { space, ..store }))
 }
 
 /// Production `ObjectStore` over the AWS Rust SDK's S3 client. The SDK is used
@@ -407,6 +443,8 @@ pub struct S3ObjectStore {
     /// `client`.
     presign_client: Option<aws_sdk_s3::Client>,
     bucket: String,
+    /// What says whether the store is full, when something can.
+    space: Option<Arc<dyn StoreSpace>>,
 }
 
 impl S3ObjectStore {
@@ -479,6 +517,38 @@ impl S3ObjectStore {
                 .filter(|p| p.as_str() != cfg.endpoint_url)
                 .map(|p| client_for(p)),
             bucket: cfg.bucket.clone(),
+            space: None,
+        }
+    }
+
+    /// The answer to a write, `what` naming it in its failure.
+    async fn written<T, E>(&self, sent: std::result::Result<T, aws_sdk_s3::error::SdkError<E>>, what: String) -> Result<T>
+    where
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        match sent {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                let status = e.raw_response().map(|r| r.status().as_u16());
+                Err(self.explained(status, anyhow::Error::new(e).context(what)).await)
+            }
+        }
+    }
+
+    /// The failure `e` of a write the store answered with `status`: with
+    /// [`StoreFull`] on it when the store itself failed (a 5xx) and says it
+    /// has no room left. A store that cannot be asked leaves `e` as it is.
+    async fn explained(&self, status: Option<u16>, e: anyhow::Error) -> anyhow::Error {
+        if !status.is_some_and(|status| status >= 500) {
+            return e;
+        }
+        match self.why_full().await {
+            Ok(Some(why)) => e.context(StoreFull(why)),
+            Ok(None) => e,
+            Err(ask) => {
+                tracing::warn!(target: "weft_platform_traits::object_store", "a write failed, and the store could not be asked how much room it has: {ask:#}");
+                e
+            }
         }
     }
 
@@ -593,14 +663,15 @@ impl S3ObjectStore {
 #[async_trait]
 impl ObjectStore for S3ObjectStore {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<()> {
-        self.client
+        let sent = self
+            .client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
             .body(aws_sdk_s3::primitives::ByteStream::from(bytes))
             .send()
-            .await
-            .with_context(|| format!("object-store put {key}"))?;
+            .await;
+        self.written(sent, format!("object-store put {key}")).await?;
         Ok(())
     }
 
@@ -728,15 +799,15 @@ impl ObjectStore for S3ObjectStore {
     }
 
     async fn create_multipart(&self, key: &str, content_type: &str) -> Result<String> {
-        let out = self
+        let sent = self
             .client
             .create_multipart_upload()
             .bucket(&self.bucket)
             .key(key)
             .content_type(content_type)
             .send()
-            .await
-            .with_context(|| format!("object-store create-multipart {key}"))?;
+            .await;
+        let out = self.written(sent, format!("object-store create-multipart {key}")).await?;
         out.upload_id()
             .map(|s| s.to_string())
             .ok_or_else(|| anyhow!("object-store create-multipart {key}: response carried no upload id"))
@@ -746,14 +817,8 @@ impl ObjectStore for S3ObjectStore {
         let (size, content_type) = self.head(from).await?.ok_or_else(|| anyhow!("object-store copy: no object at {from}"))?;
         let source = copy_source(&self.bucket, from);
         if size <= COPY_PIECE_BYTES {
-            self.client
-                .copy_object()
-                .bucket(&self.bucket)
-                .key(to)
-                .copy_source(&source)
-                .send()
-                .await
-                .with_context(|| format!("object-store copy {from} to {to}"))?;
+            let sent = self.client.copy_object().bucket(&self.bucket).key(to).copy_source(&source).send().await;
+            self.written(sent, format!("object-store copy {from} to {to}")).await?;
             // One request, so one piece.
             progress.copied_piece().await?;
             return Ok(size);
@@ -766,7 +831,7 @@ impl ObjectStore for S3ObjectStore {
             let mut parts = Vec::new();
             for (index, (start, end)) in copy_ranges(size).into_iter().enumerate() {
                 let part_number = i32::try_from(index + 1).map_err(|_| anyhow!("object-store copy {from}: too many parts"))?;
-                let out = self
+                let sent = self
                     .client
                     .upload_part_copy()
                     .bucket(&self.bucket)
@@ -776,8 +841,8 @@ impl ObjectStore for S3ObjectStore {
                     .copy_source(&source)
                     .copy_source_range(format!("bytes={start}-{end}"))
                     .send()
-                    .await
-                    .with_context(|| format!("object-store copy {from} to {to}, part {part_number}"))?;
+                    .await;
+                let out = self.written(sent, format!("object-store copy {from} to {to}, part {part_number}")).await?;
                 let etag = out
                     .copy_part_result()
                     .and_then(|r| r.e_tag())
@@ -841,7 +906,7 @@ impl ObjectStore for S3ObjectStore {
         part_number: i32,
         bytes: Bytes,
     ) -> Result<String> {
-        let out = self
+        let sent = self
             .client
             .upload_part()
             .bucket(&self.bucket)
@@ -850,8 +915,8 @@ impl ObjectStore for S3ObjectStore {
             .part_number(part_number)
             .body(aws_sdk_s3::primitives::ByteStream::from(bytes))
             .send()
-            .await
-            .with_context(|| format!("object-store upload-part {key} #{part_number}"))?;
+            .await;
+        let out = self.written(sent, format!("object-store upload-part {key} #{part_number}")).await?;
         out.e_tag()
             .map(|s| s.to_string())
             .ok_or_else(|| anyhow!("object-store upload-part {key} #{part_number}: response carried no etag"))
@@ -875,15 +940,16 @@ impl ObjectStore for S3ObjectStore {
         let completed = aws_sdk_s3::types::CompletedMultipartUpload::builder()
             .set_parts(Some(completed_parts))
             .build();
-        self.client
+        let sent = self
+            .client
             .complete_multipart_upload()
             .bucket(&self.bucket)
             .key(key)
             .upload_id(upload_id)
             .multipart_upload(completed)
             .send()
-            .await
-            .with_context(|| format!("object-store complete-multipart {key}"))?;
+            .await;
+        self.written(sent, format!("object-store complete-multipart {key}")).await?;
         // The completion response carries no size; a head on the now-visible
         // object is the authoritative answer.
         self.size(key)
@@ -923,6 +989,13 @@ impl ObjectStore for S3ObjectStore {
             Ok(_) => Ok(true),
             Err(e) if Self::is_not_found(&e) => Ok(false),
             Err(e) => Err(e).with_context(|| format!("object-store list-parts {key}")),
+        }
+    }
+
+    async fn why_full(&self) -> Result<Option<String>> {
+        match &self.space {
+            Some(space) => space.why_full().await,
+            None => Ok(None),
         }
     }
 }
@@ -1351,6 +1424,41 @@ pub type SharedObjectStore = Arc<dyn ObjectStore>;
 mod tests {
     use super::fake::{FakeCall, FakeObjectStore};
     use super::*;
+
+    /// Answers `Ok(Some)`, `Ok(None)` or an error, as it is told.
+    struct SaidSpace(std::result::Result<Option<&'static str>, &'static str>);
+
+    #[async_trait]
+    impl StoreSpace for SaidSpace {
+        async fn why_full(&self) -> Result<Option<String>> {
+            self.0.map(|why| why.map(String::from)).map_err(|e| anyhow!(e))
+        }
+    }
+
+    /// A write the store itself failed says the store is full when it is,
+    /// found through whatever context callers add; one the store refused
+    /// for another reason, one that got no answer, and one whose store has
+    /// room or cannot be asked keep their own failure.
+    #[tokio::test]
+    async fn a_failed_write_says_the_store_is_full_only_when_it_is() {
+        let failed = |said, status| async move {
+            let store = S3ObjectStore { space: Some(Arc::new(SaidSpace(said))), ..S3ObjectStore::clients(&store_at("https://files.example.com")).await };
+            store.explained(status, anyhow!("object-store put k")).await.context("a caller's own words")
+        };
+        let full = failed(Ok(Some("no room left")), Some(500)).await;
+        assert_eq!(full.downcast_ref::<StoreFull>(), Some(&StoreFull("no room left".into())));
+        assert!(format!("{full:#}").contains("object-store put k"), "{full:#}");
+        for (said, status) in [
+            (Ok(Some("no room left")), Some(403)),
+            (Ok(Some("no room left")), None),
+            (Ok(None), Some(500)),
+            (Err("docker is not there"), Some(500)),
+        ] {
+            let other = failed(said, status).await;
+            assert!(other.downcast_ref::<StoreFull>().is_none(), "{said:?} {status:?}: {other:#}");
+            assert!(format!("{other:#}").contains("object-store put k"), "{other:#}");
+        }
+    }
 
     /// Each audience is signed for the endpoint that caller reaches the
     /// store at: a browser the public one, the install (its runtime and

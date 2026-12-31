@@ -66,5 +66,8 @@
       "type": "Access[openai]",
       "description": "Wire into OpenAI Model nodes' `access` input."
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

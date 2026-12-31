@@ -1497,7 +1497,8 @@ export class GraphViewController {
     } catch (e) {
       const error =
         e instanceof HttpError ? `${e.body || e.message}` : e instanceof Error ? e.message : String(e);
-      this.post({ kind: 'accessResult', requestId, error });
+      const refused = e instanceof HttpError ? { status: e.status, fromInstall: e.fromInstall } : {};
+      this.post({ kind: 'accessResult', requestId, error, ...refused });
     }
   }
 

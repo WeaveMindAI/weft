@@ -356,7 +356,7 @@ pub async fn serve(config: InstallConfig, only: Option<CoreRole>) -> anyhow::Res
                     audiences: config.role_audiences(CoreRole::Broker),
                 },
                 identity: parts.identity.clone(),
-                object_store: platform::object_store(&config.object_store, &parts).await?,
+                object_store: platform::object_store(&config, &parts).await?,
                 entitlements: Arc::new(weft_broker::entitlement::LocalEntitlementSource::from_env()),
                 credentials: Arc::new(weft_broker::credential::FileCredentialSource::from_env()),
                 app_provider: Arc::new(weft_broker::app_provider::FileAppProvider::from_env()),

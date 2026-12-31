@@ -96,6 +96,19 @@ fn emitted_test_crate_has_the_expected_shape() {
     );
 }
 
+/// Cargo never warns somebody of a dependency weft put in a generated
+/// crate and the crate's code does not use: a package's crate can always
+/// reach `weft-providers`, whether or not it defines a meter.
+#[test]
+fn a_package_crate_allows_the_dependencies_weft_gives_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let emitted = emit_test_crate(&dir.path().join("slack"), stdlib(), "slack", &local(dir.path())).expect("emit");
+    let package_crate = &emitted.package_crates["slack"];
+    let manifest: toml::Value = toml::from_str(&std::fs::read_to_string(package_crate.join("Cargo.toml")).unwrap()).unwrap();
+    assert!(manifest["dependencies"].get("weft-providers").is_some(), "{manifest}");
+    assert_eq!(manifest["lints"]["cargo"]["unused_dependencies"].as_str(), Some("allow"));
+}
+
 /// The test workspace compiles under the weft workspace's own dev
 /// profile, so the third-party crates the two build into one target
 /// folder are one copy: the same `debug` for the members and for every

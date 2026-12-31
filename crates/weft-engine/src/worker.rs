@@ -150,8 +150,12 @@ struct Worker {
     plans: Arc<crate::plan::Plans>,
     /// Every drive this worker runs, the gate shutdown waits on.
     background: Arc<weft_core::in_flight::InFlight>,
-    /// Fired when the platform tells the worker to stop: every run it
-    /// drives has to leave (see the module doc), and no run is born here.
+    /// Fired the moment the platform tells the worker to stop, before
+    /// [`Self::stopping`], which waits for the callers a front had taken
+    /// ([`stop`]).
+    told_to_stop: tokio_util::sync::CancellationToken,
+    /// Fired when the worker stops: every run it drives has to leave (see
+    /// the module doc), and no run is born here.
     stopping: tokio_util::sync::CancellationToken,
     /// Fired [`HAND_BACK_GRACE`] after [`Self::stopping`]: the nodes still
     /// running are stopped where they are and their runs handed back. Each
@@ -1186,6 +1190,7 @@ fn new_worker(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config: &Wo
         cancels,
         plans: Arc::new(crate::plan::Plans::new(config.project_id, config.tenant_id.clone(), left_out)),
         background: weft_core::in_flight::InFlight::new("worker run"),
+        told_to_stop: tokio_util::sync::CancellationToken::new(),
         stopping,
         stopping_overdue: tokio_util::sync::CancellationToken::new(),
         run_cap: config.run_cap,
@@ -1234,7 +1239,7 @@ async fn fire_handler(State(state): State<ServerState>, headers: HeaderMap, Json
 /// How many runs `worker` drives, and whether it is stopping: what weft
 /// hears when it asks a local worker how it is (`crate::ask_port`).
 fn at_work(worker: &Worker) -> (u64, bool) {
-    (worker.cancels.count() as u64, worker.stopping.is_cancelled())
+    (worker.cancels.count() as u64, worker.told_to_stop.is_cancelled() || worker.stopping.is_cancelled())
 }
 
 // SYNC: the run call <-> weft_core::door_fire::RunDelivery, crates/weft-dispatcher/src/delivery.rs (run_on_worker)
@@ -1321,15 +1326,15 @@ pub async fn serve(catalog: Arc<dyn NodeCatalog>, clients: EngineClients, config
         told.tell();
     });
     let app = app.layer(axum::middleware::from_fn_with_state(memory, crate::busy::refuse_when_busy));
+    let stopping = worker.stopping.clone();
+    let app = app.layer(axum::middleware::map_response(mark_worker_answer));
+    let front = front_address.map(|addr| crate::front_port::FrontPort::at(addr, app.clone(), worker.stopping.clone()));
     // Told to stop, or nearing the cut of its line while its runs only
     // wait, the worker hands its recorded runs back and takes no new call,
     // while the calls it holds go on to their end. While it works, its line
     // is replaced before the cut instead.
-    stop_on_signal(&worker);
+    stop_on_signal(&worker, front.clone());
     keep_ahead_of_line_cut(&worker);
-    let stopping = worker.stopping.clone();
-    let app = app.layer(axum::middleware::map_response(mark_worker_answer));
-    let front = front_address.map(|addr| crate::front_port::FrontPort::at(addr, app.clone(), worker.stopping.clone()));
     // Open until this function returns: while the worker winds down, weft
     // still hears that it is finishing its runs.
     let answering = worker.clone();
@@ -1404,16 +1409,28 @@ async fn overdue_after_grace(overdue: &tokio_util::sync::CancellationToken) {
     overdue.cancel();
 }
 
-/// Stop the worker once the platform says to. A run that cannot be
-/// suspended carries on until the platform ends the process. Heard on the
+/// Stop `worker`, whose hold on the project's port is `front` on a local
+/// project's front: the callers it had taken there get their run first
+/// ([`crate::front_port::FrontPort::leave`]), since none is born once it
+/// stops.
+async fn stop(worker: &Worker, front: Option<&crate::front_port::FrontPort>) {
+    worker.told_to_stop.cancel();
+    if let Some(front) = front {
+        front.leave().await;
+    }
+    worker.stopping.cancel();
+}
+
+/// Stop the worker ([`stop`]) once the platform says to. A run that cannot
+/// be suspended carries on until the platform ends the process. Heard on the
 /// io thread, so a node that holds every other one does not keep the worker
 /// from being told.
-fn stop_on_signal(worker: &Worker) {
+fn stop_on_signal(worker: &Worker, front: Option<Arc<crate::front_port::FrontPort>>) {
     let worker = worker.clone();
     worker.clients.io.clone().spawn(async move {
         shutdown_signal().await;
         tracing::info!(target: "weft_engine::worker", "told to stop: every run that can be suspended is handed back once its running nodes end; the others carry on until the process goes");
-        worker.stopping.cancel();
+        stop(&worker, front.as_deref()).await;
         overdue_after_grace(&worker.stopping_overdue).await;
     });
 }
@@ -2347,7 +2364,7 @@ mod tests {
 
         // This test's one thread is the one the nodes run on: held from
         // here to the end.
-        stop_on_signal(&worker);
+        stop_on_signal(&worker, None);
         let me = std::process::id().to_string();
         let listening = || {
             let status = std::fs::read_to_string("/proc/self/status").unwrap();
@@ -2364,6 +2381,78 @@ mod tests {
         wait_for(&listening);
         assert!(std::process::Command::new("kill").args(["-TERM", &me]).status().unwrap().success());
         wait_for(&|| at_work(&worker) == (1, true));
+    }
+
+    /// Bears runs the way the worker does, each once `go` lets it, `came`
+    /// told of its caller first.
+    struct LateStarter {
+        starter: LiveStarter,
+        came: Arc<tokio::sync::Notify>,
+        go: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl crate::caller_conn::LiveStarter for LateStarter {
+        async fn bear(&self, admitted: Box<crate::door::Admitted>) -> Result<crate::caller_conn::Born, Response> {
+            self.came.notify_one();
+            self.go.notified().await;
+            crate::caller_conn::LiveStarter::bear(&self.starter, admitted).await
+        }
+    }
+
+    /// A front that handed its port to a new version and is told to stop at
+    /// once still serves the caller it had taken, whose run was not born
+    /// yet. Only then does it stop, and a front with nobody arriving does
+    /// at once.
+    #[tokio::test]
+    async fn a_caller_whose_run_is_not_born_yet_as_its_front_is_replaced_is_served() {
+        use crate::front_port::FrontPort;
+        weft_core::net::install_crypto_provider();
+        let mut trigger = crate::door::fake::route("t1", "route", "hello");
+        trigger.node_id = "trig".into();
+        let mut clients = clients(Arc::new(MemJournal::default()));
+        clients.door_broker = crate::door::fake::FakeDoorBroker::new(vec![trigger]);
+        clients.project = Arc::new(Programs([("def-1".to_string(), (*crate::plan::tests::chain()).clone())].into()));
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let catalog = crate::run_driver::engine_test_rig::catalog(vec![
+            ("Trig", Box::new(Sends { name: "trig", ran: ran.clone() })),
+            ("Pass", Box::new(Sends { name: "pass", ran: ran.clone() })),
+        ]);
+        let worker = worker_running(catalog, clients);
+        let (came, go) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let app = crate::caller_conn::connection_router(crate::caller_conn::ConnServerState {
+            door: worker.door.clone(),
+            weft_hop: WeftCredential::of(&config().secret),
+            clock: worker.clients.clock.clone(),
+            canceller: Arc::new(RegistryCanceller { cancels: worker.cancels.clone() }),
+            starter: Arc::new(LateStarter { starter: LiveStarter { worker: worker.clone() }, came: came.clone(), go: go.clone() }),
+        });
+        let addr = crate::ask_port::tests::free_tcp();
+        let old = FrontPort::at(addr, app, worker.stopping.clone());
+        let new = FrontPort::at(addr, Router::new(), tokio_util::sync::CancellationToken::new());
+        assert_eq!(old.take().await.unwrap(), Ok(()));
+        let caller = tokio::spawn(reqwest::get(format!("http://{addr}/hello")));
+        came.notified().await;
+
+        let at = uuid::Uuid::new_v4();
+        old.offer(at).await.unwrap();
+        new.receive(at).await.unwrap();
+        let stopping = tokio::spawn({
+            let (worker, old) = (worker.clone(), old.clone());
+            async move { stop(&worker, Some(&old)).await }
+        });
+        while !worker.told_to_stop.is_cancelled() {
+            tokio::task::yield_now().await;
+        }
+        // Everything the stop does without waiting for the caller is done.
+        settled().await;
+        go.notify_one();
+        let answer = caller.await.unwrap().unwrap();
+        let (status, run) = (answer.status(), answer.headers().get(weft_core::caller::RUN_ID_HEADER).cloned());
+        assert!(run.is_some(), "{status}: {}", answer.text().await.unwrap());
+        assert_eq!(*ran.lock().unwrap(), ["trig", "pass", "pass"], "its run went to its end");
+        tokio::time::timeout(std::time::Duration::from_secs(20), stopping).await.expect("it stops once the caller has its run").unwrap();
+        assert!(worker.stopping.is_cancelled() && new.held());
+        tokio::time::timeout(std::time::Duration::from_secs(20), new.leave()).await.expect("nobody is arriving: it leaves at once");
     }
 
     /// A worker told to stop while its only run waits vouches for nothing

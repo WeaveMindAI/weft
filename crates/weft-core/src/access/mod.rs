@@ -268,10 +268,11 @@ impl OpenedConnection {
     pub async fn addresses(&self, host: &str, port: u16) -> crate::error::WeftResult<Vec<std::net::SocketAddr>> {
         let (on, typed_by) = &self.dials;
         client::dialed_hosts(on, &self.values, *typed_by, host, port).addresses(host, port).await.map_err(|e| {
-            crate::error::WeftError::NodeFailed(match crate::outside::Refused::in_error(&e) {
-                Some(refused) => refused.to_string(),
-                None => format!("connecting to {host}:{port}: {e}"),
-            })
+            match crate::outside::Refused::in_error(&e) {
+                Some(refused) => crate::error::WeftError::NodeFailed(refused.to_string()),
+                // The name was not found, so nothing was dialed.
+                None => crate::error::temporary(format!("connecting to {host}:{port}: {e}")),
+            }
         })
     }
 

@@ -2,7 +2,7 @@
   "name": "weft-extension",
   "description": "Human-in-the-loop task manager for weft projects",
   "private": true,
-  "version": "1.0.95",
+  "version": "1.0.96",
   "packageManager": "pnpm@10.34.10",
   "type": "module",
   "scripts": {

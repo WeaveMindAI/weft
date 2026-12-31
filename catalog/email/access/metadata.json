@@ -102,5 +102,8 @@
       "type": "Access[email]",
       "description": "Wire into the email trigger and SendEmail."
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

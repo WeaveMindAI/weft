@@ -10,9 +10,11 @@
 //! lane, and a sweep can tell a lane in use from one free to clean.
 //! The seed every lane starts from has a lock of its own
 //! (`MachineLayout::seed_lock`), held while it is compiled and while a
-//! lane copies it.
+//! lane copies it. And each program being compiled has one
+//! ([`ProgramTurn`]), so two builds of the same program are one compile.
+//! A build takes them in this order: its program, its lane, the seed.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::layout::MachineLayout;
 
@@ -27,7 +29,9 @@ pub const DEFAULT_COMPILE_LANES: u32 = 4;
 /// start` hands it on to the install's runtime.
 pub const COMPILE_LANES_ENV: &str = "WEFT_COMPILE_LANES";
 
-/// How long a build waiting for a lane waits between looks.
+/// How long a wait for a lock waits between looks. Looking, never blocking
+/// on the lock: a blocked thread outlives the wait that wanted it, and the
+/// runtime could not stop until the other build ended.
 const LANE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How many lanes this machine has: [`COMPILE_LANES_ENV`] from this
@@ -81,16 +85,63 @@ impl Lane {
     /// The first free lane of `lanes`, waiting for one to free up when
     /// every one is held, after saying `on_wait` once.
     pub async fn take(machine: &MachineLayout, lanes: u32, on_wait: impl FnOnce()) -> anyhow::Result<Self> {
-        let mut on_wait = Some(on_wait);
+        let mut say = once(on_wait);
         loop {
             if let Some(lane) = Self::first_free(machine, lanes)? {
                 return Ok(lane);
             }
-            if let Some(say) = on_wait.take() {
-                say();
-            }
+            say();
             tokio::time::sleep(LANE_WAIT).await;
         }
+    }
+}
+
+/// One program's turn to be compiled, held by the one build compiling it:
+/// whoever else wants the same program waits here, then finds it there.
+/// Its lock file goes with the turn, so the machine keeps none for the
+/// programs it once compiled.
+#[derive(Debug)]
+pub struct ProgramTurn {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl ProgramTurn {
+    /// The turn of the program compiled into `dir`, waiting while another
+    /// build has it, after saying `on_wait` once.
+    pub async fn take(machine: &MachineLayout, dir: &Path, on_wait: impl FnOnce()) -> anyhow::Result<Self> {
+        let path = machine.program_lock(dir);
+        let mut say = once(on_wait);
+        loop {
+            let lock = hold(&path, &mut say).await?;
+            // The build that had the turn may have removed the file between
+            // this one's opening and locking it, and nobody else can find
+            // that one: only the file at the path is the turn.
+            if is_the_file_at(&lock, &path)? {
+                return Ok(Self { path, _lock: lock });
+            }
+        }
+    }
+}
+
+impl Drop for ProgramTurn {
+    /// Removed while still held, so nobody can hold the file this removes.
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.path) {
+            tracing::warn!(target: "weft_platform_local::lanes", error = %e, "could not remove the empty lock file {}; it blocks nothing", self.path.display());
+        }
+    }
+}
+
+/// Whether the open file `file` is the one at `path` right now.
+fn is_the_file_at(file: &std::fs::File, path: &Path) -> anyhow::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let failed = |e: std::io::Error| anyhow::anyhow!("read {}: {e}", path.display());
+    let held = file.metadata().map_err(failed)?;
+    match std::fs::metadata(path) {
+        Ok(there) => Ok((there.dev(), there.ino()) == (held.dev(), held.ino())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(failed(e)),
     }
 }
 
@@ -103,41 +154,46 @@ impl Lane {
 /// order (its lane, then the seed to copy it), so the two never wait on
 /// each other: taking the seed first would hold it while a build holding
 /// its lane waits for the seed.
-pub async fn hold_every_cache(machine: &MachineLayout, on_wait: impl FnOnce() + Send + 'static) -> anyhow::Result<Vec<std::fs::File>> {
+pub async fn hold_every_cache(machine: &MachineLayout, on_wait: impl FnOnce()) -> anyhow::Result<Vec<std::fs::File>> {
     let mut lanes: std::collections::BTreeSet<u32> = (0..lane_count()?).collect();
     match std::fs::read_dir(machine.compile_caches()) {
         Ok(entries) => lanes.extend(entries.filter_map(Result::ok).filter_map(|e| Some(MachineLayout::lane_cache_of(e.file_name().to_str()?)?.0))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => anyhow::bail!("read {}: {e}", machine.compile_caches().display()),
     }
-    let said = std::sync::Arc::new(std::sync::Mutex::new(Some(on_wait)));
+    let mut say = once(on_wait);
     let mut held = Vec::new();
     for number in lanes {
-        held.push(hold(&machine.lane_lock(number), say_once(&said)).await?);
+        held.push(hold(&machine.lane_lock(number), &mut say).await?);
     }
-    held.push(hold(&machine.seed_lock(), say_once(&said)).await?);
+    held.push(hold(&machine.seed_lock(), &mut say).await?);
     Ok(held)
 }
 
-/// `said`'s words, said by whichever wait comes first and never again.
-fn say_once<F: FnOnce() + Send + 'static>(said: &std::sync::Arc<std::sync::Mutex<Option<F>>>) -> impl FnOnce() + Send + 'static {
-    let said = said.clone();
+/// `say`, said by whichever wait comes first and never again.
+fn once(say: impl FnOnce()) -> impl FnMut() {
+    let mut say = Some(say);
     move || {
-        let say = said.lock().ok().and_then(|mut s| s.take());
-        if let Some(say) = say {
+        if let Some(say) = say.take() {
             say();
         }
     }
 }
 
-/// Hold the lock at `path`, waiting (on the blocking pool, so the caller's
-/// other futures keep going) while another weft process holds it, after
-/// saying `on_wait` once.
-pub async fn hold(path: &Path, on_wait: impl FnOnce() + Send + 'static) -> anyhow::Result<std::fs::File> {
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || weft_core::file_lock::hold(&path, on_wait).map_err(|e| anyhow::anyhow!("lock {}: {e}", path.display())))
-        .await
-        .map_err(|e| anyhow::anyhow!("a lock wait stopped: {e}"))?
+/// Hold the lock at `path`, waiting while another weft process holds it,
+/// after saying `on_wait` once. A wait dropped halfway leaves nothing
+/// behind ([`LANE_WAIT`]).
+pub async fn hold(path: &Path, on_wait: impl FnOnce()) -> anyhow::Result<std::fs::File> {
+    let mut say = once(on_wait);
+    loop {
+        // Opened again at each look, so a lock file its holder removed is
+        // never the one waited for.
+        if let Some(lock) = weft_core::file_lock::try_hold(path).map_err(|e| anyhow::anyhow!("lock {}: {e}", path.display()))? {
+            return Ok(lock);
+        }
+        say();
+        tokio::time::sleep(LANE_WAIT).await;
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +208,58 @@ mod tests {
             let e = parse_lane_count(Some(bad)).unwrap_err().to_string();
             assert!(e.contains(COMPILE_LANES_ENV), "{bad}: {e}");
         }
+    }
+
+    /// One build at a time has a program's turn, another program's is free
+    /// meanwhile, and the lock file goes with the turn, the waiter then
+    /// holding one that is really there.
+    #[tokio::test]
+    async fn a_programs_turn_is_one_builds_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = MachineLayout::new(dir.path());
+        let (abc, def) = (machine.workers().join("abc"), machine.workers().join("def"));
+        let first = ProgramTurn::take(&machine, &abc, || {}).await.unwrap();
+        ProgramTurn::take(&machine, &def, || panic!("another program waits for nothing")).await.unwrap();
+
+        let (said, waiting) = tokio::sync::oneshot::channel();
+        let second = tokio::spawn({
+            let (machine, abc) = (machine.clone(), abc.clone());
+            async move { ProgramTurn::take(&machine, &abc, move || said.send(()).unwrap()).await }
+        });
+        waiting.await.unwrap();
+        drop(first);
+        let second = second.await.unwrap().unwrap();
+        assert!(weft_core::file_lock::try_hold(&machine.program_lock(&abc)).unwrap().is_none(), "the waiter holds the file at the path");
+        drop(second);
+        assert!(!machine.program_lock(&abc).exists() && !machine.program_lock(&def).exists());
+    }
+
+    /// A build stopped while it waits (its install stopping) holds nothing
+    /// back: the runtime ends at once, though the lock is still held.
+    #[test]
+    fn a_wait_that_is_stopped_never_keeps_its_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = MachineLayout::new(dir.path());
+        let program = machine.workers().join("abc");
+        let _held = [machine.program_lock(&program), machine.seed_lock()].map(|path| weft_core::file_lock::try_hold(&path).unwrap().unwrap());
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (said, waiting) = std::sync::mpsc::channel();
+        let turn = runtime.spawn({
+            let (machine, said) = (machine.clone(), said.clone());
+            async move { ProgramTurn::take(&machine, &program, move || said.send(()).unwrap()).await.map(drop) }
+        });
+        let seed = runtime.spawn(async move { hold(&machine.seed_lock(), move || said.send(()).unwrap()).await.map(drop) });
+        for _ in 0..2 {
+            waiting.recv().unwrap();
+        }
+        turn.abort();
+        seed.abort();
+        let (ended, stopped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(runtime);
+            let _ = ended.send(());
+        });
+        stopped.recv_timeout(std::time::Duration::from_secs(10)).expect("the runtime stops while the locks are held");
     }
 
     /// Holding every cache holds the seed, each counted lane and any

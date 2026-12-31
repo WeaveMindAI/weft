@@ -143,16 +143,18 @@ If a route's trigger is down, however it was taken down, or still being set
 up, the worker answers `503` with a `Retry-After` at once, so a client that retries
 gets through once the trigger is on. When a new version of the program takes
 over, on your machine weft starts the new version's worker first. Once that
-worker is up, the old one gives the project's port up and the new one takes
-it straight away, so a caller is refused only for the instant between the
-two. The old worker keeps the runs it has and the calls it was already
-answering, and stops once it has nothing left to do.
+worker is up, the old one hands it the project's port still open, so no
+caller is refused or kept waiting while it moves. The old worker keeps the
+runs it has and the calls it was already answering, and stops once it has
+nothing left to do. If the old worker cannot hand the port over, because an
+older weft built it for example, it closes the port and the new one opens it
+again. Callers are then refused for the instant between the two.
 
 If the new version's worker cannot start, or cannot take the port, the port
 stays with (or goes back to) the old worker, the project keeps answering on
 the version before, and `weft status` says why. The port changes hands even
 while your nodes keep every thread of the old worker busy. A caller that had
-connected to the old worker by then is still answered there once a thread is
+been taken on by the old worker by then is still answered there once a thread is
 free. After a minute with none free, its connection is closed, and it has to
 call again.
 
@@ -398,8 +400,9 @@ the seed. Builds then take turns: when several agents ask for builds at
 once, one compiles and the others wait for the lane, then compile only what
 the build before them did not already leave in it. A build of a program
 this machine already has takes no lane at all, and neither does a run, so
-running code is never held up. Two asks for the same build of one project
-are one build, which both wait on. Each program weft compiles notes which
+running code is never held up. Two asks for the same program at once, from one
+install or from two, are one compile: the second waits for it and uses it.
+Each program weft compiles notes which
 compiled pieces and which source crates its build used, and after each
 build, weft keeps in that lane, in the seed and in the shared source crates
 (`~/.local/share/weft/worker-crates/`) only what some program still on this
@@ -431,14 +434,25 @@ section of `weft.toml` says how that image is built:
   alone), weft does not guess. Nodes whose packages are the same on every
   release still install. If one of your nodes names different packages for
   different releases, the build is refused and tells you to set `distro`.
-  When you set it, it wins over the tag. The fast build that starts from
+  If you set it to another release than the tag of an official image says
+  (`debian:bookworm-slim` with `debian_13`), weft refuses to load the
+  project: delete `distro`, or change `base_image` to that release. If the tag
+  is wrong about the image, name the image by its digest alone
+  (`debian@sha256:...`) and `distro` decides. weft goes by the last part of the
+  image's name, wherever the image is kept: `debian`, `ubuntu`, `alpine`,
+  `rockylinux`, `almalinux`, `centos`, `fedora`, `amazonlinux`, `oraclelinux`
+  and `python` count as the official images. So if your own registry has a
+  `registry.example.com/debian:12` whose `12` is your own numbering, name that
+  one by its digest too. `distro` also decides for an image with any other name
+  (`acme/debian-tools:12`) and when you set `dockerfile_template`. The fast build that starts from
   weft's prebuilt builder image is only used when the release is known to
   be `debian_13`, so if you pin `debian:trixie-slim` by digest alone, set
   `distro = "debian_13"` to keep it.
 
 If a project sets any of these, the cloud builds an image just for it,
-even when all its nodes come from weft's standard library. On your machine the section does
-nothing, because the worker runs with whatever the machine has. If your
+even when all its nodes come from weft's standard library. On your machine the section
+changes nothing about how the worker runs, because it runs with whatever the
+machine has, but weft still refuses a `distro` that contradicts the image's tag. If your
 machine is missing something your nodes need, `weft deps-install` installs
 it. If you also deploy the project, leave the section in: the cloud reads
 it from this same `weft.toml`.
@@ -1037,7 +1051,9 @@ time limit here, so a run that cannot pause is finished where it is. Only a
 worker that [hangs](#where-a-call-goes) is killed.
 When the new daemon sets up a project's own address again, the old worker
 hands the project's port to the new one first, the same way a new version
-takes over. A worker started by weft 0.2.296 or older cannot hand its port
+takes over. The old worker starts the run of every caller it had already taken
+before it stops, for up to a minute, and only then do the 5 seconds its running
+nodes get begin. A worker started by weft 0.2.296 or older cannot hand its port
 over: it is told to stop and killed 10 seconds later, which ends a run on it
 that cannot pause. If you update [with `weft maintenance on`
 first](cli.md#updating-weft), no run is left on it by then. If you would rather not wait for an old worker to exit,

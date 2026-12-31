@@ -258,14 +258,14 @@ pub async fn forget_if_unused(db: &impl Client, tenant: &str, grant_id: uuid::Uu
     if held.is_none() {
         return Ok(false);
     }
-    let forgotten = db
-        .execute(
-            "DELETE FROM access_grant WHERE id = $1 \
-             AND NOT EXISTS (SELECT 1 FROM install_pick WHERE grant_id = $1) \
-             AND NOT EXISTS (SELECT 1 FROM install_service_pick WHERE grant_id = $1) \
-             AND NOT EXISTS (SELECT 1 FROM signal_subscription WHERE access_id = $1)",
-            &[&grant_id],
-        )
-        .await?;
+    let forgotten = crate::flows::delete_connections(
+        db,
+        "id = $1 \
+         AND NOT EXISTS (SELECT 1 FROM install_pick WHERE grant_id = $1) \
+         AND NOT EXISTS (SELECT 1 FROM install_service_pick WHERE grant_id = $1) \
+         AND NOT EXISTS (SELECT 1 FROM signal_subscription WHERE access_id = $1)",
+        &[&grant_id],
+    )
+    .await?;
     Ok(forgotten > 0)
 }

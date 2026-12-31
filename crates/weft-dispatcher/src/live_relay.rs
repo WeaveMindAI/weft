@@ -40,11 +40,11 @@ pub(crate) async fn to_project(
     let path_and_query = if query.is_empty() { path.to_string() } else { format!("{path}?{query}") };
     let tenant = match state.tenant_router.tenant_for_project(project).await {
         Ok(tenant) => tenant,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("tenant lookup: {e:#}")).into_response(),
+        Err(e) => return crate::api::unavailable_or_internal("read who owns the project", e).into_response(),
     };
     let target = match crate::delivery::worker_target(state, tenant.as_str(), project, binary_hash).await {
         Ok(target) => target,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("the project's workers: {e:#}")).into_response(),
+        Err(e) => return crate::api::unavailable_or_internal("read which workers serve the project", e).into_response(),
     };
     let endpoint = match state.runner.endpoint(&target, weft_platform_traits::Patience::Brief).await {
         Ok(endpoint) => endpoint,

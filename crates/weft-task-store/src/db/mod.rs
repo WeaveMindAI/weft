@@ -60,6 +60,14 @@ const MOST_PAUSE: Duration = Duration::from_secs(1);
 /// database's own view of its sessions.
 pub const RECORD_POOL_APPLICATION: &str = "weft-records";
 
+/// The SQLSTATE of a statement the database had no disk left for.
+const DISK_FULL_CODE: &str = "53100";
+
+/// What a person is told when it answers that ([`database_disk_full`]).
+pub const DISK_FULL: &str = "the disk the install's database keeps its data on is full. On your own machine, free some disk \
+     space (`weft clean --images --all` drops the build caches no install uses); on a cloud install, give the database more \
+     storage. Then try again";
+
 /// What went wrong talking to the database.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -95,6 +103,7 @@ impl From<tokio_postgres::Error> for Error {
 /// part a person reading the error needs.
 fn said(e: &tokio_postgres::Error) -> String {
     match e.as_db_error() {
+        Some(db) if db.code().code() == DISK_FULL_CODE => format!("{DISK_FULL} (the database said: {db})"),
         Some(db) => format!("error returned from database: {db}"),
         None => match std::error::Error::source(e) {
             Some(cause) => format!("{e}: {cause}"),
@@ -185,6 +194,13 @@ pub fn busy(e: &Error) -> bool {
 /// [`busy`], anywhere in `e`'s chain.
 pub fn database_busy(e: &anyhow::Error) -> bool {
     e.chain().filter_map(|cause| cause.downcast_ref::<Error>()).any(busy)
+}
+
+/// Whether `e` is a statement the database had no disk left for
+/// ([`DISK_FULL`] says it to a person), anywhere in its chain. No wait
+/// makes room, so this is never a reason to ask again.
+pub fn database_disk_full(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|cause| cause.downcast_ref::<Error>()).any(|e| e.code() == Some(DISK_FULL_CODE))
 }
 
 /// [`no_connection`], of the first cause in `e`'s chain that has one.

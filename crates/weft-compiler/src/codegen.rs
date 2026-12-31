@@ -452,11 +452,13 @@ edition = "2021"
 name = "{name}"
 path = "src/main.rs"
 
+{lints}
 {features}
 [dependencies]
 {deps}"#,
         workspace = STANDALONE_WORKSPACE_HEADER,
         name = package_name,
+        lints = GENERATED_CRATE_LINTS,
         features = features_fragment,
         deps = deps_fragment,
     );
@@ -644,6 +646,13 @@ fn package_build_script(
     Ok((build_line, build_deps_fragment))
 }
 
+/// The lints of a crate weft writes the dependencies of: it is handed the
+/// same set whatever its code uses (a package that defines no meter of its
+/// own never names `weft-providers`), and cargo would warn of each one it
+/// leaves unused, on every build, to somebody who did not write that list.
+/// Cargo has no way to say so for one dependency.
+const GENERATED_CRATE_LINTS: &str = "[lints.cargo]\nunused_dependencies = \"allow\"\n";
+
 fn render_package_cargo_toml(
     catalog: &FsCatalog,
     pkg: &PackageEmit<'_>,
@@ -735,6 +744,7 @@ edition = "2021"
 [lib]
 path = "src/lib.rs"
 
+{lints}
 [features]
 # Compiles each node's `tests.rs` (gated in mod.rs behind
 # `#[cfg(feature = "node-tests")]`). Enabled ONLY by the per-package
@@ -747,6 +757,7 @@ node-tests = []
 {deps}{build_deps}"#,
         pkg_name = pkg.package.name,
         ident = pkg.module_ident,
+        lints = GENERATED_CRATE_LINTS,
         deps = deps_fragment,
         build_deps = build_deps_fragment,
     );

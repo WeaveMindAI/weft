@@ -135,6 +135,12 @@ export interface ResourceTransport {
 	openExternal(url: string): void;
 }
 
+/** The header the install sets on every answer it gives itself, so its own
+ *  `503` is told from one something in front of it gave in its place. A
+ *  site's pass-through passes it back.
+ *  SYNC: INSTALL_ANSWER_HEADER <-> crates/weft-core/src/install.rs INSTALL_ANSWER_HEADER, extension-vscode/src/dispatcher.ts INSTALL_ANSWER_HEADER */
+export const INSTALL_ANSWER_HEADER = 'x-weft-install';
+
 /** Where a website's pages reach weft: their own server, which passes the
  *  call on to the dispatcher (`server/passthrough.ts`). The browser never
  *  needs the dispatcher's address, which is often one it cannot reach.
@@ -229,7 +235,7 @@ abstract class BearerDoor {
 	}
 
 	/** The error a refusal of this door throws. */
-	protected abstract refused(message: string, status: number): Error;
+	protected abstract refused(message: string, status: number, fromInstall: boolean): Error;
 
 	protected async call<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
 		const resp = await this.fetcher(`${this.base}/${this.prefix}/${path}`, {
@@ -242,7 +248,7 @@ abstract class BearerDoor {
 		});
 		if (!resp.ok) {
 			const text = await resp.text().catch(() => '');
-			throw this.refused(text || `${method} /${this.prefix}/${path}: ${resp.status}`, resp.status);
+			throw this.refused(text || `${method} /${this.prefix}/${path}: ${resp.status}`, resp.status, resp.headers.has(INSTALL_ANSWER_HEADER));
 		}
 		if (resp.status === 204) return undefined as T;
 		const text = await resp.text();
@@ -260,11 +266,14 @@ abstract class BearerDoor {
 
 /** What the instance door refused, with the HTTP status it answered: 401
  *  for a token it does not know (or one that expired), 403 for a token
- *  that is not an instance token. */
+ *  that is not an instance token. `fromInstall`: weft itself answered
+ *  (`INSTALL_ANSWER_HEADER`), not something in front of it. */
+// SYNC: status, fromInstall <-> src/core/consent.ts (polled)
 export class InstanceDoorError extends Error {
 	constructor(
 		message: string,
 		readonly status: number,
+		readonly fromInstall: boolean,
 	) {
 		super(message);
 		this.name = 'InstanceDoorError';
@@ -290,8 +299,8 @@ export class InstanceDoor extends BearerDoor implements ConnectTransport, Fields
 		super(token, 'instance', WEFT_PASS_THROUGH_PATH, options);
 	}
 
-	protected refused(message: string, status: number): Error {
-		return new InstanceDoorError(message, status);
+	protected refused(message: string, status: number, fromInstall: boolean): Error {
+		return new InstanceDoorError(message, status, fromInstall);
 	}
 
 	connections(service: string): Promise<GrantSummary[]> {

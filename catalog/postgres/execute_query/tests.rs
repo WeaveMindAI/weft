@@ -14,12 +14,14 @@ use weft::storage::{StorageScope, StoredFile};
 use weft::{FakeRig, Node, NodeManifest, NodeMetadata, NodeTest, RunContext, WeftError, WeftResult, WeftType};
 
 use tokio_postgres::config::Host;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{Kind, Type};
 
 use super::super::postgres::{
-    self, carry, controls_transaction, dial_config, dialed_at, leaves_a_transaction_open, moment_from_bytes, numeric_from_bytes,
+    self, after_a_step, again, carry, controls_transaction, dial_config, dialed_at, ended, leaves_a_transaction_open, left_alone,
+    moment_from_bytes, numeric_from_bytes,
     only_outside_a_transaction, opens_transaction, params_of, placeholders, plan, plan_files, quote_ident, readable, single, spell_parameters, store_rows_given, vector_from_bytes, Carry, Commits, NoRow, Plan, Scalar,
-    Statement, WrittenBy,
+    Ended, Left, Statement, WrittenBy,
 };
 use super::{answer, emit, PostgresExecuteQueryNode};
 
@@ -64,6 +66,8 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("a_script_with_a_placeholder_still_needs_the_port", script_with_placeholder),
         NodeTest::fake("a_placeholder_without_a_port_refuses_before_dialing", missing_port),
         NodeTest::fake("a_declared_port_that_stayed_silent_is_not_a_refusal", silent_optional_port),
+        NodeTest::fake("a_database_that_could_not_be_reached_may_be_tried_again", tried_again),
+        NodeTest::basic("only_sql_that_left_nothing_may_run_again", runs_again),
         NodeTest::fake("a_refused_query_fails_the_run_when_error_is_unwired", refused_unwired),
         NodeTest::fake("a_refused_query_comes_out_on_error_when_it_is_wired", refused_wired),
         NodeTest::fake("a_visitor_s_connection_reaches_no_private_database", visitors_private_host),
@@ -833,6 +837,47 @@ async fn refused_query(rig: &FakeRig) -> weft::RigOutcome {
 async fn refused_unwired(rig: FakeRig) -> WeftResult<()> {
     let err = refused_query(&rig).await.failure()?;
     assert!(err.contains("postgres: connect"), "{err}");
+    Ok(())
+}
+
+/// Nothing was sent to a database that hung up on the sign-in, so a
+/// program's `_retry` may follow.
+async fn tried_again(rig: FakeRig) -> WeftResult<()> {
+    rig.with_retry();
+    let failed = refused_query(&rig).await.result.expect_err("nobody answers");
+    assert!(failed.temporary().is_some_and(weft::retry::Temporary::is_refusal), "{failed:?}");
+    assert_eq!(rig.would_repeat(), None);
+    Ok(())
+}
+
+/// A failure that may pass lets the SQL run again only when nothing it did
+/// can have stayed.
+fn runs_again() -> WeftResult<()> {
+    let turned_away = ended(Some(&SqlState::T_R_DEADLOCK_DETECTED), false);
+    assert_eq!(turned_away, Some(Ended::TurnedAway));
+    let lost = ended(None, true);
+    assert_eq!((lost, ended(Some(&SqlState::ADMIN_SHUTDOWN), false)), (Some(Ended::Lost), Some(Ended::Lost)));
+    for stays in [ended(Some(&SqlState::UNIQUE_VIOLATION), false), ended(Some(&SqlState::DISK_FULL), true), ended(None, false)] {
+        assert_eq!(stays, None, "it fails the same way again");
+    }
+
+    let nothing_done = |ended, left| again(ended, left).map(|fact| fact.is_refusal());
+    assert_eq!(nothing_done(turned_away, Left::Nothing), Some(true));
+    assert_eq!(nothing_done(lost, Left::Nothing), Some(true), "a transaction nobody committed");
+    assert_eq!(nothing_done(turned_away, Left::NothingIfTurnedAway), Some(true));
+    assert_eq!(nothing_done(lost, Left::NothingIfTurnedAway), Some(false), "the commit may have gone through");
+    assert_eq!(nothing_done(turned_away, Left::Unknown), None);
+    assert_eq!(nothing_done(lost, Left::Unknown), Some(false));
+    assert_eq!(nothing_done(None, Left::Nothing), None);
+
+    for whole in ["SELECT 1", "-- why\nupdate t set a = 1", "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x"] {
+        assert_eq!(left_alone(whole), Left::NothingIfTurnedAway, "{whole}");
+    }
+    for on_its_way in ["CALL settle()", "DO $$ BEGIN COMMIT; END $$", "CREATE INDEX CONCURRENTLY i ON t (a)"] {
+        assert_eq!(left_alone(on_its_way), Left::Unknown, "{on_its_way}");
+    }
+    assert_eq!(after_a_step(["INSERT INTO t VALUES ($1)", "SELECT 1"]).0, Left::Nothing);
+    assert_eq!(after_a_step(["INSERT INTO t VALUES ($1)", "COMMIT", "SELECT 1"]).0, Left::Unknown);
     Ok(())
 }
 

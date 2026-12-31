@@ -1,7 +1,7 @@
 {
   "type": "SendEmail",
   "label": "Send Email",
-  "description": "Sends an email from a mailbox over SMTP, works with any mail provider; set replyToMessageId to reply inside an existing thread. The runs of one worker share up to 3 signed-in connections to the mail server. A mail is handed to the server once: if the connection breaks while it goes out, the run fails saying the mail may have been sent, and nothing sends it again.",
+  "description": "Sends an email from a mailbox over SMTP, works with any mail provider; set replyToMessageId to reply inside an existing thread. The runs of one worker share up to 3 signed-in connections to the mail server. A mail is handed to the server once: if the connection breaks while it goes out, the run fails saying the mail may have been sent, and nothing sends it again. `_retry` follows the same rule: the node runs again only when the mail was not sent (the server could not be reached, or turned it away for now).",
   "tags": [
     "email",
     "smtp"
@@ -60,5 +60,8 @@
       "type": "String",
       "description": "Message-ID header of the sent mail."
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

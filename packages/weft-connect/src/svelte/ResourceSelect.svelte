@@ -17,6 +17,7 @@
 	// ONE control for every page that fills such a field: the weft editor
 	// plugs in a transport that signs with the author's connection, a
 	// an instance's page one that goes through the instance door.
+	import { polled } from '../core/consent';
 	import type { ResourceTransport } from '../core/transport';
 	import type { FieldConnection, LookupItem, ResourceSource } from '../core/wire';
 	import { onDestroy } from 'svelte';
@@ -227,7 +228,7 @@
 			for (;;) {
 				await new Promise((r) => setTimeout(r, 1000));
 				if (seq !== pollSeq) return;
-				const outcome = await transport.pickerOutcome(started.state);
+				const outcome = await polled(transport.pickerOutcome(started.state));
 				if (seq !== pollSeq) return;
 				if (!outcome) continue;
 				pickerOpen = false;

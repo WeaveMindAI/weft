@@ -75,9 +75,13 @@ has() { grep -qx -- "$1" <<< "$plan"; }
 
 # The Rust tests to run, as a nextest filter. The node test sweep is a
 # build of a second workspace inside one test, so it runs beside the
-# others instead of holding them up.
-# SYNC: the sweep's name <-> .github/workflows/ci.yml, crates/weft-compiler/tests/integration/node_test_sweep.rs
+# others instead of holding them up. The rest of the compiler's integration
+# tests run in one process, which reads the standard library once for them
+# all (scripts/run-compiler-tests.sh).
+# SYNC: the sweep's name <-> .github/workflows/ci.yml, scripts/run-compiler-tests.sh, crates/weft-compiler/tests/integration/node_test_sweep.rs
 sweep='test(=node_test_sweep::every_stdlib_node_test_passes)'
+# SYNC: the binary's name <-> .github/workflows/ci.yml, scripts/run-compiler-tests.sh
+one_process='binary_id(weft-compiler::integration)'
 rust="$(sed -n 's/^rust //p' <<< "$plan")"
 scope=""
 if [ "$rust" = all ]; then
@@ -260,16 +264,26 @@ build_tests() {
   cargo nextest list --workspace --locked --list-type binaries-only --message-format json > "$logs/binaries.json" \
     && cargo metadata --format-version 1 --locked > "$logs/cargo-metadata.json"
 }
-# The binaries the build above made, run without asking cargo again.
+# The binaries the build above made, run without asking cargo again. The
+# two runs go one after the other, so NEXTEST_TEST_THREADS stays the most
+# tests at once.
 run_tests() {
+  local rc=0
+  if in_scope "$one_process"; then scripts/run-compiler-tests.sh "$logs/binaries.json" || rc=1; fi
   cargo nextest run --no-fail-fast --no-tests=pass --status-level slow --final-status-level slow \
-    --binaries-metadata "$logs/binaries.json" --cargo-metadata "$logs/cargo-metadata.json" -E "($scope) - $sweep"
+    --binaries-metadata "$logs/binaries.json" --cargo-metadata "$logs/cargo-metadata.json" -E "($scope) - $one_process" || rc=1
+  return "$rc"
 }
 run_sweep() { cargo nextest run --workspace --locked -E "$sweep"; }
-# Asked of the build itself, which knows what depends on what.
-sweep_in_scope() {
-  [ "$scope" = 'all()' ] || cargo nextest list --binaries-metadata "$logs/binaries.json" --cargo-metadata "$logs/cargo-metadata.json" \
-    --message-format oneline -E "($scope) & $sweep" | grep -q .
+# Whether the tests of a filter are among the ones to run. Asked of the
+# build itself, which knows what depends on what.
+in_scope() { # filter
+  local found
+  [ "$scope" != 'all()' ] || return 0
+  # A list that could not be made is no reason to skip a test: it counts as in.
+  found="$(cargo nextest list --binaries-metadata "$logs/binaries.json" --cargo-metadata "$logs/cargo-metadata.json" \
+    --message-format oneline -E "($scope) & $1")" || return 0
+  [ -n "$found" ]
 }
 clippy() { cargo clippy --workspace --all-targets --locked -- -D warnings; }
 db_lane() {
@@ -281,7 +295,7 @@ db_lane() {
 # wait on each other. Clippy first: its errors are the ones to act on.
 cargo_lane() {
   check clippy with_build_slot clippy
-  if sweep_in_scope; then check sweep with_build_slot run_sweep; fi
+  if in_scope "$sweep"; then check sweep with_build_slot run_sweep; fi
   if has parse-only; then check parse-only with_build_slot cargo check -p weft-compiler --no-default-features --locked; fi
   if has examples; then check examples with_build_slot scripts/validate-examples.sh; fi
   if [ "$pr" = 1 ]; then check doc-tests with_build_slot cargo test --workspace --locked --doc; fi

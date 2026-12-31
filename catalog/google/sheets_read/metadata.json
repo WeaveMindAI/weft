@@ -1,7 +1,7 @@
 {
   "type": "GoogleSheetsRead",
   "label": "Google Sheets: Read",
-  "description": "Reads a Google Sheets tab's rows, signed in or (account left unconnected) from the share link of a sheet shared with 'anyone with the link'. One call reads one page: at most `maxRows` rows from `offset`, and no more than fit the 100 KB a wire carries; `nextOffset` is where the next page starts, and `hasMore` says whether there is one.",
+  "description": "Reads a Google Sheets tab's rows, signed in or (account left unconnected) from the share link of a sheet shared with 'anyone with the link'. One call reads one page: at most `maxRows` rows from `offset`, and no more than fit the 100 KB a wire carries; `nextOffset` is where the next page starts, and `hasMore` says whether there is one. If Google stops sending the sheet part way, the node fails and emits nothing; without an account, one cut inside its very last cell, or exactly where a row ends, cannot be told from a shorter sheet, so connect an account when a missing row would matter.",
   "tags": [
     "google",
     "sheets",

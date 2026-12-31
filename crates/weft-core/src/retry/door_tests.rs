@@ -518,6 +518,30 @@ async fn saying_what_is_done_outside_is_refused_after_the_body() {
     assert_eq!(said.await.as_deref(), Some("sent the first mail"));
 }
 
+/// Work done outside weft's sight counts once it went through, or may
+/// have, and not when it says nothing was done.
+#[tokio::test]
+async fn work_done_outside_stops_counting_only_when_it_did_nothing() {
+    fn sending(ends: fn() -> WeftResult<()>) -> impl Fn(RunContext) -> BoxFuture<'static, WeftResult<()>> + Send + Sync {
+        move |ctx| {
+            Box::pin(async move {
+                let sent = ctx.do_outside("sent the mail", async { ends() }).await;
+                assert_eq!(sent.is_ok(), ends().is_ok(), "the work's own answer comes back");
+                Ok(())
+            })
+        }
+    }
+    let sent = Some("sent the mail");
+    assert_eq!(left(true, sending(|| Ok(()))).await.as_deref(), sent);
+    assert_eq!(left(true, sending(|| Err(crate::error::temporary("busy")))).await, None);
+    for unknown in [
+        (|| Err(crate::retry::Temporary::maybe_done().failure("gone"))) as fn() -> WeftResult<()>,
+        || Err(crate::error::node_error("broken")),
+    ] {
+        assert!(left(true, sending(unknown)).await.is_some_and(|did| did.starts_with("sent the mail, and it failed")));
+    }
+}
+
 /// A client one firing put in a shared thing serves every later one: a
 /// call counts for the body that makes it, never for the one that was
 /// handed the client, whose try is over.

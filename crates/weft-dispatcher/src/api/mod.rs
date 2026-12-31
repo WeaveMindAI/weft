@@ -690,9 +690,13 @@ pub(crate) use weft_task_store::db::database_did_not_take;
 /// request it serves took effect: a `503` when the database did not take
 /// it ([`database_did_not_take`]), which the caller sends again as it is
 /// (`weft_core::install::asks_again`), a `500` naming the failure
-/// otherwise, which asking again would not fix. Only a call nothing of
-/// its request ran before (a read, or a request's first write) is
-/// answered through here: a `503` says nothing ran.
+/// otherwise, which asking again would not fix. Only a read nothing of
+/// its request ran before is answered through here, or a write that lands
+/// once however often the request is sent, keyed by an id it carries (the
+/// sends of `crate::sent_events`, `crate::actions::runs::start`): a
+/// connection lost
+/// half way answers `503` too. Any other write answers through
+/// [`unwritten_or_internal`].
 // SYNC: unavailable_or_internal <-> crates/weft-core/src/install.rs (asks_again)
 pub(crate) fn unavailable_or_internal(what: &str, e: anyhow::Error) -> (axum::http::StatusCode, String) {
     if let Some(answer) = not_taken(what, &e) {
@@ -702,25 +706,73 @@ pub(crate) fn unavailable_or_internal(what: &str, e: anyhow::Error) -> (axum::ht
     (axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("could not {what}: {e:#}"))
 }
 
+/// The answer to a write of a request that failed doing `what`, before
+/// anything of the request took effect: a `503` only when the write got no
+/// connection at all, so it did not run
+/// (`weft_task_store::db::database_no_connection`). A write whose
+/// connection was lost on the way may have been carried out with its answer
+/// lost, and sent again it would be done twice (a second setup run): a
+/// `500`, saying to look first. `what` is one statement or one transaction:
+/// a second one that got no connection comes after the first.
+pub(crate) fn unwritten_or_internal(what: &str, e: anyhow::Error) -> (axum::http::StatusCode, String) {
+    if weft_task_store::db::database_no_connection(&e).is_some() || !database_did_not_take(&e) {
+        return unavailable_or_internal(what, e);
+    }
+    answer_lost(what, "look at where things stand (`weft status`) before asking again", e)
+}
+
+/// The `500` of a write trying to `what` whose answer the database's lost
+/// connection took with it, saying what to do `then`.
+fn answer_lost(what: &str, then: &str, e: anyhow::Error) -> (axum::http::StatusCode, String) {
+    tracing::error!(target: "weft_dispatcher::api", error = %format!("{e:#}"), "the database's answer was lost while the install tried to {what}");
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        format!("the install lost the connection to its database while it tried to {what}, so it may or may not have gone through: {then} ({e:#})"),
+    )
+}
+
 /// A failed access store call (`weft_access_store`: connections, instance
 /// values, install picks, connect and picker sessions) as every dispatcher
 /// surface answers it: a `503` when the database did not take it, decided
 /// and logged as [`unavailable_or_internal`] does, under the same promise
 /// (nothing of the request it serves took effect before it); anything else
 /// through the store's own mapping (`weft_access_store::client_error`: a
-/// refusal the store names keeps its status, the rest is an opaque `500`),
-/// so the dispatcher and the broker answer a store failure alike. Every call
-/// site today is a read, the request's one statement, or a transaction
-/// that rolls back whole on the failure. A call that committed something
-/// before the store failed must never answer `503` through here.
+/// refusal the store names keeps its status, the rest is an opaque `500`,
+/// a database with no disk left aside, which only the person ends),
+/// so the dispatcher and the broker answer a store failure alike. For a
+/// read, a statement of a transaction not committed yet, or a write that
+/// asked again changes nothing more and is answered the same: a connection
+/// lost half way answers `503` too. Any other write answers through
+/// [`access_store_unwritten`].
 // SYNC: access_store_error <-> crates/weft-broker/src/handlers.rs (store_err), crates/weft-core/src/install.rs (asks_again)
 pub(crate) fn access_store_error(e: anyhow::Error) -> (axum::http::StatusCode, String) {
-    if let Some(answer) = not_taken("reach its database", &e) {
+    if let Some(answer) = not_taken("take this call", &e) {
         return answer;
+    }
+    if weft_task_store::db::database_disk_full(&e) {
+        tracing::error!(target: "weft_dispatcher::api", error = %format!("{e:#}"), "the database's disk is full");
+        return (axum::http::StatusCode::INSUFFICIENT_STORAGE, weft_task_store::db::DISK_FULL.to_string());
     }
     let (status, message) = weft_access_store::client_error(e);
     (axum::http::StatusCode::from_u16(status).expect("store status codes are valid"), message)
 }
+
+/// [`access_store_error`] for a store call that writes, trying to `what`:
+/// a `503` only when it got no connection at all, so nothing of it ran. One
+/// whose connection was lost on the way may have been carried out, and
+/// asked again would answer something else (a connection deleted already is
+/// not found): a `500`, saying what to do `then`.
+pub(crate) fn access_store_unwritten(what: &str, then: &str, e: anyhow::Error) -> (axum::http::StatusCode, String) {
+    if database_did_not_take(&e) && weft_task_store::db::database_no_connection(&e).is_none() {
+        return answer_lost(what, then, e);
+    }
+    access_store_error(e)
+}
+
+/// What to do after a lost answer ([`access_store_unwritten`]) when doing it
+/// a second time harms nothing, in words that fit an instance's caller,
+/// who has no CLI.
+pub(crate) const SAFE_AGAIN: &str = "asking again is safe, what is done already stays done";
 
 /// `answer` for a request part of which had already taken effect before
 /// it failed: a `503` (a later step the database did not take) becomes a
@@ -740,7 +792,14 @@ fn not_taken(what: &str, e: &anyhow::Error) -> Option<(axum::http::StatusCode, S
         return None;
     }
     tracing::warn!(target: "weft_dispatcher::api", error = %format!("{e:#}"), "could not {what}: the database is out of reach or too busy");
-    Some((axum::http::StatusCode::SERVICE_UNAVAILABLE, format!("the install could not {what} right now; try again shortly")))
+    let why = match weft_task_store::db::database_busy(e) {
+        true => "is too busy to take more work",
+        false => "does not answer",
+    };
+    Some((
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        format!("the install could not {what} right now: its database {why}; try again shortly"),
+    ))
 }
 
 #[cfg(test)]
@@ -764,6 +823,10 @@ mod unavailable_tests {
         assert!(db::database_busy(&full), "a full database is too busy");
         assert_eq!(status(full.context("read the build")), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(status(no_connection(db::NoConnection::Unreachable)), StatusCode::SERVICE_UNAVAILABLE, "out of reach");
+        // Which of the two it was.
+        let said = |why| super::unavailable_or_internal("read the build", no_connection(why)).1;
+        assert!(said(db::NoConnection::Busy).contains("could not read the build right now: its database is too busy"), "{}", said(db::NoConnection::Busy));
+        assert!(said(db::NoConnection::Unreachable).contains("its database does not answer"), "{}", said(db::NoConnection::Unreachable));
         let undecodable = anyhow::anyhow!("a version build state the ledger does not know: 'odd'");
         assert_eq!(status(undecodable), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(status(db::Error::NoRow.into()), StatusCode::INTERNAL_SERVER_ERROR);
@@ -793,6 +856,45 @@ mod unavailable_tests {
         assert_eq!(status(weft_access_store::AccessError::Gone("expired".into()).into()), StatusCode::GONE);
         let (code, message) = super::access_store_error(db::Error::NoRow.into());
         assert_eq!((code, message.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "access store error"));
+    }
+
+    /// A store call that writes answers the same: a 503 when it got no
+    /// connection, and the store's own refusals.
+    #[test]
+    fn an_access_store_write_that_never_ran_answers_503() {
+        let status = |e: anyhow::Error| super::access_store_unwritten("delete the connection", super::SAFE_AGAIN, e).0;
+        assert_eq!(status(no_connection(db::NoConnection::Busy)), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status(weft_access_store::AccessError::NotFound.into()), StatusCode::NOT_FOUND);
+        assert_eq!(status(db::Error::NoRow.into()), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}
+
+// Needs a real Postgres: a module of this name runs under the `db` profile
+// (`.config/nextest.toml`).
+#[cfg(test)]
+mod db_tests {
+    use axum::http::StatusCode;
+    use weft_task_store::db::{self, Client as _, Pool};
+
+    /// A connection lost while its statement ran: the statement may have
+    /// been carried out, so a write answers 500 and only a read may be sent
+    /// again. A write that got no connection never ran, and is a 503.
+    #[weft_db_macros::test]
+    async fn a_write_whose_answer_was_lost_is_never_a_503(pool: Pool) {
+        let lost = || async {
+            anyhow::Error::from(pool.execute("SELECT pg_terminate_backend(pg_backend_pid())", &[]).await.expect_err("the session ends under it"))
+        };
+        assert_eq!(super::unavailable_or_internal("read the build", lost().await).0, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, said) = super::unwritten_or_internal("start the run", lost().await);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{said}");
+        assert!(said.contains("may or may not have gone through"), "{said}");
+        assert_eq!(super::access_store_error(lost().await).0, StatusCode::SERVICE_UNAVAILABLE, "a read of the access store");
+        let (status, said) = super::access_store_unwritten("delete the connection", super::SAFE_AGAIN, lost().await);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{said}");
+        assert!(said.contains("may or may not have gone through: asking again is safe") && !said.contains("weft status"), "{said}");
+
+        let never_had = db::Error::NoConnection { why: db::NoConnection::Busy, refused: None };
+        assert_eq!(super::unwritten_or_internal("start the run", never_had.into()).0, StatusCode::SERVICE_UNAVAILABLE);
     }
 }
 

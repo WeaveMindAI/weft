@@ -35,6 +35,10 @@ weft-providers = { workspace = true }
 http = "1"
 # TCP_USER_TIMEOUT on accepted live-caller sockets (`caller_conn::serve`).
 socket2 = { workspace = true }
+# The project's port, sent from one version's worker to the next one's
+# (`front_port`), and the machine's memory on a Mac
+# (`door::permits::machine_memory`), where there is no `/proc`.
+libc = "0.2"
 # Stream adapters for put_from_url (TryStreamExt on the reqwest body),
 # and FutureExt::catch_unwind for the stress_test! macro in tests.
 futures = { workspace = true }
@@ -68,11 +72,6 @@ pprof = { workspace = true }
 inferno = { workspace = true }
 weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 
-# The reading of the machine's memory on a Mac
-# (`door::permits::machine_memory`), where there is no `/proc`.
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
-
 [features]
 # The node-test rig + runner (`test_rig`, `test_runner`): enabled only
 # by the emitted per-package test crate, so a worker binary carries
@@ -81,8 +80,6 @@ node-tests = ["dep:clap", "dep:tracing-subscriber"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# The limit on open files, and the stop signal, in tests.
-libc = "0.2"
 # `start_paused` for the bounded-drain test: the paused clock fires the
 # drain window the instant the silent peer yields no progress.
 tokio = { workspace = true, features = ["test-util"] }

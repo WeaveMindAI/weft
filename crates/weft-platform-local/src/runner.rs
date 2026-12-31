@@ -19,14 +19,22 @@
 //! port before it became the front keeps that worker, which finishes what
 //! it runs and goes once idle, while the front starts beside it.
 //!
-//! Only one process can hold a port, so a front starts without it and
-//! takes it once it serves. When another version becomes the front
-//! (`Runner::front`), the order is: the new version's worker is up first,
-//! then the old front is told to give the port up (it closes that listener
-//! at once and keeps its runs and the calls it already holds), then the
-//! new one takes it. If the new one cannot, the port goes back to the old
-//! one, which still serves. A version made the front again while its old
-//! worker still runs has that worker take the port back.
+//! A front starts without the project's port and takes it once it serves.
+//! When another version becomes the front (`Runner::front`), the order is:
+//! the new version's worker is up first, then the old front hands it the
+//! port's listening socket itself ([`Workers::pass_port`]). The port is
+//! never closed on the way, so none of the project's callers is refused,
+//! and the old front keeps its runs and the calls it already holds. If the
+//! new one goes away before it has the port, the old one never stopped
+//! serving on it. Weft holds no socket itself: a port is open only while a
+//! worker accepts on it, whichever life of the runtime started that worker.
+//!
+//! A front that cannot hand its port over (one an older weft built, one
+//! with no file left to open, one listening on another address than the
+//! install's now) closes it instead, and the new one opens it: callers are
+//! refused for the instant between the two. If the new one cannot, the port
+//! goes back to the old one. A version made the front again while its old
+//! worker still runs has that worker take the port back, the same two ways.
 //!
 //! Every worker listens on a loopback port of its own, where weft reaches
 //! it, the front included. Weft's own
@@ -46,9 +54,11 @@
 //! A restart of the runtime leaves its workers running to finish their
 //! runs. The workers each life starts are written down
 //! (`registry`, `<install dir>/workers/running.json`), so the next life
-//! asks the front among them for the project's port, tells them all to
+//! has the front among them hand the project's port over, tells them all to
 //! stop (which hands back the runs that can pause and lets the others
-//! finish), and forgets them once they are gone.
+//! finish), and forgets them once they are gone. The one with the port is
+//! told last, once the port is with this life's front
+//! ([`Workers::still_answers`]).
 //!
 //! A worker is written down before it starts, under the name its lease
 //! will be under, and its process is added the moment it is there. It
@@ -98,7 +108,7 @@ use weft_process::identity::{mint_replica_id, Principal};
 use tokio::time::Instant;
 use weft_core::projects::StuckWorker;
 use weft_platform_traits::{HeldWorkers, Patience, PortTaken, ProjectFolders, Runner, WorkerEndpoint, WorkerSettings, WorkerTarget, WorkerWontStart};
-use weft_process::ask::{mint_key, Answer, Ask, NotTaken};
+use weft_process::ask::{meeting_at, mint_key, Answer, Ask, NotTaken};
 use weft_process::{worker, Clock, WORKER_PORT_TAKEN_EXIT, WORKER_PORT_TAKEN_LINE};
 
 use crate::identity::LocalIdentity;
@@ -114,6 +124,12 @@ const START_DEADLINE: Duration = Duration::from_secs(120);
 
 /// How long between two questions to a worker that is starting.
 const ASK_AGAIN: Duration = Duration::from_millis(100);
+
+/// How long this life's sweep leaves a front an earlier life started its
+/// port, for this life's own to come up and be handed it. Past it, the
+/// project has no front any more, or none that starts, and the old one is
+/// told to stop like the others.
+const HANDED_WITHIN: Duration = START_DEADLINE;
 
 /// How long a worker a weft from before workers gave their port up started
 /// gets to exit before it is killed ([`Workers::port_off`]).
@@ -228,6 +244,8 @@ struct Workers {
     /// never taken for one of this life's (nor replaced by name while it
     /// finishes its runs).
     life: String,
+    /// When this life began.
+    began: std::time::Instant,
     /// Each project's front: what runs on its port.
     fronts: parking_lot::Mutex<HashMap<uuid::Uuid, Front>>,
     /// The slot of the worker each project's calls go to now
@@ -253,6 +271,16 @@ enum Took {
     Yes,
     /// Another program holds it.
     HeldElsewhere,
+}
+
+/// What came of having a worker hand the project's port to another.
+#[derive(Debug, PartialEq, Eq)]
+enum Handed {
+    Over,
+    /// It has no port to hand over: it handed it over already, or closed it.
+    NothingHeld,
+    /// It has it, or may, and it did not go over, for this reason.
+    Not(String),
 }
 
 /// Why a project's port did not move to its new version.
@@ -311,6 +339,7 @@ impl LocalRunner {
             gates: tokio::sync::Mutex::default(),
             handovers: tokio::sync::Mutex::default(),
             life: random_hex(4),
+            began: now,
             fronts: parking_lot::Mutex::default(),
             current: parking_lot::Mutex::default(),
         };
@@ -973,6 +1002,9 @@ impl Workers {
             }
             State::Draining => {
                 self.settle(worker, State::Draining).await?;
+                if self.still_answers(worker) {
+                    return Ok(());
+                }
                 match worker.stopping.load(Ordering::SeqCst) {
                     true => Ok(()),
                     false => self.tell_to_stop(worker),
@@ -980,6 +1012,14 @@ impl Workers {
             }
             state => self.settle(worker, state).await.map(|_| ()),
         }
+    }
+
+    /// Whether `worker`, a front an earlier life started, still answers its
+    /// project's callers until this life's front has the port, which it
+    /// hands over ([`Self::pass_port`]): told to stop, it would close it.
+    /// No longer than [`HANDED_WITHIN`].
+    fn still_answers(&self, worker: &Worker) -> bool {
+        worker.here.is_none() && worker.holds_port() && self.clock.now().saturating_duration_since(self.began) < HANDED_WITHIN
     }
 
     /// Tell `worker`, which serves and drives nothing, to stop if it is
@@ -1009,6 +1049,65 @@ impl Workers {
             true => Ok(()),
             false => self.clear(worker).await,
         }
+    }
+
+    /// Have `holder`, which may hold the project's port, hand it to `new`;
+    /// whether `new` has it. When it does not, it holds nothing, and the
+    /// port moves the other way ([`Self::port_off`], then
+    /// [`Self::take_port`]). An error is `new` giving no word: it may have
+    /// the port all the same. Called with `holder`'s gate held.
+    async fn pass_port(self: &Arc<Self>, holder: &Arc<Worker>, new: &Arc<Worker>) -> anyhow::Result<bool> {
+        // One that cannot be asked, or is gone: `port_off` sees to it.
+        if holder.entry.address.is_none() || !self.runs(holder).await.unwrap_or(false) {
+            return Ok(false);
+        }
+        let at = uuid::Uuid::new_v4();
+        let handed = self.hand_over(holder, new, at).await;
+        // `holder` removes it itself, unless it was killed meanwhile.
+        let meeting = meeting_at(at);
+        match tokio::fs::remove_file(&meeting).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(target: "weft_platform_local::runner", path = %meeting.display(), error = %e, "could not remove the file a port was handed over at");
+            }
+            _ => {}
+        }
+        match handed? {
+            Handed::Over => Ok(true),
+            Handed::NothingHeld => Ok(false),
+            Handed::Not(why) => {
+                tracing::warn!(
+                    target: "weft_platform_local::runner",
+                    from = %holder.entry.name, to = %new.entry.name, %why,
+                    "the project's port could not be handed over; it is closed and opened again instead, which refuses the callers of that instant"
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    /// The questions of [`Self::pass_port`], the port offered as `at`.
+    async fn hand_over(self: &Arc<Self>, holder: &Arc<Worker>, new: &Arc<Worker>, at: uuid::Uuid) -> anyhow::Result<Handed> {
+        let not_taken = |answer: Answer| match answer.not_taken {
+            Some(NotTaken::Failed(why)) => why,
+            Some(NotTaken::HeldElsewhere) => "another program holds it".to_string(),
+            None => "it closed it again at once; its log says why".to_string(),
+        };
+        let why = match self.hear(holder, Ask::OfferPort(at)).await {
+            Err(none) => format!("the version before gave no word: {none}"),
+            Ok(answer) if !answer.holds_port => return Ok(Handed::NothingHeld),
+            Ok(answer) if answer.not_taken.is_some() => format!("the version before: {}", not_taken(answer)),
+            Ok(_) => match self.hear(new, Ask::ReceivePort(at)).await {
+                Ok(answer) if answer.holds_port => return Ok(Handed::Over),
+                Ok(answer) => format!("the new version: {}", not_taken(answer)),
+                // Heard once it answers this, it holds nothing: what it is
+                // told comes to it in order.
+                Err(none) => match self.hear(new, Ask::GiveUpPort).await {
+                    Ok(_) => format!("the new version gave no word: {none}"),
+                    Err(_) => anyhow::bail!("no word from the worker (pid {}) told to take the project's port over: {none}", new.pid),
+                },
+            },
+        };
+        Ok(Handed::Not(why))
     }
 
     /// The project's port off `worker`, which may hold it; whether it is,
@@ -1044,8 +1143,8 @@ impl Workers {
     /// Make `target` the project's front on `port`. The order of a
     /// handover: the new version's worker is up first, then the port moves
     /// to it, and it goes back to the worker that had it when the new one
-    /// cannot take it. The project's callers are refused only for the
-    /// instant between the two.
+    /// cannot take it. The project's callers notice nothing, unless the port
+    /// could not be handed over ([`Self::pass_port`]).
     async fn front(self: &Arc<Self>, target: &WorkerTarget, port: u16) -> anyhow::Result<()> {
         let slot = self.name_of(target, Some(port));
         let _handover = self.handover_of(target.project).await;
@@ -1118,7 +1217,19 @@ impl Workers {
     async fn move_port(self: &Arc<Self>, project: uuid::Uuid, port: u16, new: &Arc<Worker>, holders: &[Arc<Worker>]) -> Result<(), NotMoved> {
         // The ones the port may still be with.
         let mut kept: Vec<Arc<Worker>> = Vec::new();
+        let mut handed = None;
         for holder in holders.iter().filter(|w| w.may_hold_port()) {
+            match self.pass_port(holder, new).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    handed = Some(Ok(Took::Yes));
+                    break;
+                }
+                Err(no_word) => {
+                    handed = Some(Err(no_word));
+                    break;
+                }
+            }
             let off = self.port_off(holder).await.unwrap_or_else(|e| {
                 tracing::warn!(target: "weft_platform_local::runner", worker = %holder.entry.name, error = %format!("{e:#}"), "could not take the project's port off a worker");
                 false
@@ -1127,7 +1238,10 @@ impl Workers {
                 kept.push(holder.clone());
             }
         }
-        let took = self.take_port(new).await;
+        let took = match handed {
+            Some(handed) => handed,
+            None => self.take_port(new).await,
+        };
         if !matches!(took, Ok(Took::Yes)) {
             return Err(self.port_stays(project, port, new, holders, &kept, took).await);
         }
@@ -1144,6 +1258,14 @@ impl Workers {
                 worker = %holder.entry.name, port,
                 "the project's port moved to its new version; the worker that held it keeps its runs and goes once idle"
             );
+            // An earlier life's: no call of this one ever goes to it. The
+            // callers it had taken on the port still get their run there
+            // before it stops (`weft_engine::front_port`).
+            if holder.here.is_none() && !holder.ended() && !holder.stopping.load(Ordering::SeqCst) {
+                if let Err(e) = self.tell_to_stop(holder) {
+                    tracing::warn!(target: "weft_platform_local::runner", worker = %holder.entry.name, error = %format!("{e:#}"), "could not tell a worker an earlier life started to stop; the next sweep tries again");
+                }
+            }
         }
         Ok(())
     }
@@ -1178,7 +1300,7 @@ impl Workers {
             );
             return NotMoved { why, kept_by: Some(busy.clone()) };
         }
-        for old in holders.iter().filter(|old| !old.leaving() && !old.ended()) {
+        for old in holders.iter().filter(|old| !old.stopping.load(Ordering::SeqCst) && !old.ended()) {
             if matches!(self.take_port(old).await, Ok(Took::Yes)) {
                 let why = match took {
                     Err(e) => format!("{e:#}"),
@@ -1191,6 +1313,11 @@ impl Workers {
             }
         }
         match took {
+            // It may have the port, or open it any moment: heard again once
+            // it answers, or is killed as hung.
+            Err(e) if new.may_hold_port() => {
+                NotMoved { why: e.context(format!("project {project}'s port {port} may be with a new version that does not answer; {again}")), kept_by: Some(new.clone()) }
+            }
             Err(e) => said(e.context(format!("project {project}'s port {port} is with no version of it now; {again}"))),
             // Nothing of weft's holds it: another program does.
             Ok(_) => {
@@ -1756,6 +1883,7 @@ mod tests {
         let address = r.front(&next, Some(port)).await.unwrap();
         assert_eq!(address, weft_core::projects::ProjectAddress::Serving { url: format!("http://127.0.0.1:{port}") });
         let new = m.processes.pids()[1];
+        assert_eq!(m.processes.closed_the_port(), 0, "it was handed over, never closed");
         assert!(m.processes.signals().is_empty() && m.processes.is_alive(old), "the old front is not stopped");
         assert!(!m.processes.holds_port(old) && m.processes.holds_port(new), "the port moved");
         let spawns = m.processes.spawns();
@@ -1789,6 +1917,7 @@ mod tests {
         let new = m.processes.pids()[1];
         assert!(m.processes.holds_port(new) && !m.processes.holds_port(old), "the new version holds the port now");
         assert!(m.processes.signals().is_empty() && m.processes.is_alive(old), "nothing is stopped while a call is on it");
+        assert_eq!(m.processes.offered_and_left(), (1, 0), "the file it was handed over at is gone");
 
         m.clock.advance(Duration::from_secs(600));
         r.sweep_idle().await.unwrap();
@@ -1797,6 +1926,64 @@ mod tests {
         m.clock.advance(Duration::from_secs(301));
         r.sweep_idle().await.unwrap();
         assert_eq!(m.signalled(Signal::Term), vec![old], "idle now, the old front goes");
+    }
+
+    /// A front built by an older weft, or that cannot open the file the
+    /// port is handed over at, does not hand it over: it gives it up, and
+    /// the new one takes it, in the same handover.
+    #[tokio::test(start_paused = true)]
+    async fn a_front_that_cannot_hand_its_port_over_gives_it_up() {
+        for silent in [true, false] {
+            let m = Machine::new();
+            let port = m.processes.free_port().unwrap();
+            let r = m.runner();
+            r.front(&target(0), Some(port)).await.unwrap();
+            let old = m.processes.pids()[0];
+            m.processes.hands_nothing_over(old, silent);
+            let mut next = target(0);
+            next.image = "weft-worker:def".into();
+            r.front(&next, Some(port)).await.unwrap();
+            let new = m.processes.pids()[1];
+            assert_eq!(m.processes.closed_the_port(), 1);
+            assert!(m.processes.holds_port(new) && !m.processes.holds_port(old));
+            assert!(m.processes.signals().is_empty() && m.processes.is_alive(old), "the old one keeps its runs");
+        }
+    }
+
+    /// A worker that handed its port over already has none to pass: said as
+    /// that, never as a port that has to be closed and opened again.
+    #[tokio::test]
+    async fn a_worker_without_the_port_has_nothing_to_hand_over() {
+        let m = Machine::new();
+        let port = m.processes.free_port().unwrap();
+        let r = m.runner();
+        r.front(&target(0), Some(port)).await.unwrap();
+        let mut next = target(0);
+        next.image = "weft-worker:def".into();
+        r.front(&next, Some(port)).await.unwrap();
+        let worker = |pid| r.workers.known.lock().iter().find(|worker| worker.pid == pid).cloned().unwrap();
+        let (old, new) = (worker(m.processes.pids()[0]), worker(m.processes.pids()[1]));
+        assert_eq!(r.workers.hand_over(&old, &new, uuid::Uuid::new_v4()).await.unwrap(), Handed::NothingHeld);
+        assert!(m.processes.holds_port(new.pid));
+    }
+
+    /// The new version dies as the port is handed to it: the old front
+    /// never stopped serving, and says so.
+    #[tokio::test]
+    async fn a_new_version_that_dies_at_the_handover_leaves_the_port_open() {
+        let m = Machine::new();
+        let port = m.processes.free_port().unwrap();
+        let r = m.runner();
+        r.front(&target(0), Some(port)).await.unwrap();
+        let old = m.processes.pids()[0];
+        m.processes.dies_when_offered_the_port(old + 1);
+        let mut next = target(0);
+        next.image = "weft-worker:def".into();
+        r.front(&next, Some(port)).await.expect_err("the new version is gone");
+        assert!(m.processes.holds_port(old) && !m.processes.is_alive(old + 1));
+        assert_eq!(m.processes.closed_the_port(), 0, "and it was open all along");
+        assert_eq!(m.processes.offered_and_left(), (1, 0), "the file it was offered at is gone all the same");
+        assert_eq!(r.workers.front_port(&target(0)), Some(port), "the version before is still the front");
     }
 
     /// An old front that serves and does not give the port up keeps it,
@@ -2650,8 +2837,30 @@ mod tests {
         r.front(&target(0), Some(port)).await.unwrap();
         let new = m.processes.pids()[1];
         assert!(m.processes.holds_port(new) && !m.processes.holds_port(old), "the port moved to this life's front");
+        assert_eq!(m.processes.closed_the_port(), 0, "though the runtime that opened it is gone");
         assert_eq!(m.processes.signals(), vec![(old, Signal::Term)], "told to stop, never killed");
         assert!(m.processes.is_alive(old), "it finishes what it runs");
+    }
+
+    /// A sweep that comes before this life's front is up leaves the front
+    /// the earlier life started its port, so the project goes on answering.
+    /// With nobody to hand it to, that front is told to stop all the same.
+    #[tokio::test]
+    async fn a_front_an_earlier_life_left_answers_until_this_lifes_is_up() {
+        let m = Machine::new();
+        let port = m.processes.free_port().unwrap();
+        let earlier_life = m.runner();
+        earlier_life.front(&target(0), Some(port)).await.unwrap();
+        let old = m.processes.pids()[0];
+        drop(earlier_life);
+
+        let r = m.runner();
+        m.clock.advance(HANDED_WITHIN - Duration::from_secs(1));
+        r.sweep_idle().await.unwrap();
+        assert!(m.processes.signals().is_empty() && m.processes.holds_port(old), "its callers are answered");
+        m.clock.advance(Duration::from_secs(1));
+        r.sweep_idle().await.unwrap();
+        assert_eq!(m.signalled(Signal::Term), vec![old]);
     }
 
     /// A worker an earlier life left that a weft from before workers gave

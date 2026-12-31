@@ -319,6 +319,22 @@ it until its `metadata.json` says you took care of that. Say it with one line in
   ```
 
   The words finish the sentence "this try had already ...".
+
+  If your library can tell you the work was turned away and nothing was done (a
+  mail server's "try again later", a deadlock the database undid), hand the work
+  to `ctx.do_outside` instead, and return that failure with
+  `weft::error::temporary`. The node can then be tried again after it, and still
+  never after the work went through:
+
+  ```rust
+  ctx.do_outside("sent the mail", async {
+      connection.send(&mail).await.map_err(|e| match e.is_transient() {
+          true => weft::error::temporary(format!("the mail server is busy: {e}")),
+          false => weft::node_error(format!("sending the mail: {e}")),
+      })
+  })
+  .await?;
+  ```
 - `"safeToRepeat": true` when doing the node's work twice changes nothing.
 
 The compiler reads your dependencies, not your code. If your body reaches

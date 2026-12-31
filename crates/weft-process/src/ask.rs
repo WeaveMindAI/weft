@@ -1,12 +1,12 @@
 //! What a local install asks its workers, and what they answer.
 //!
 //! A worker on a person's machine is a plain process with no platform
-//! watching it, so weft asks it itself: how it is, and to give the
-//! project's port up or take it. One question is one datagram on the
-//! loopback address in `worker::ASK_LISTEN_ENV`, and so is its answer. A
-//! datagram needs no connection, so a worker that has no file left to open
-//! answers like any other, and so it does when the runtime that asks is not
-//! the one that started it.
+//! watching it, so weft asks it itself: how it is, and to hand the
+//! project's port to its new version, give it up or take it. One question
+//! is one datagram on the loopback address in `worker::ASK_LISTEN_ENV`, and
+//! so is its answer. A datagram needs no connection, so a worker that has no
+//! file left to open answers like any other, and so it does when the runtime
+//! that asks is not the one that started it.
 //!
 //! Both are signed with the worker's own key ([`mint_key`]), made with its
 //! name before it starts, and the key itself is never sent. So a question
@@ -14,6 +14,8 @@
 //! worker gave it, and a program that took the port learns nothing. A
 //! question also stops counting after [`QUESTION_HOLDS_SECS`]: one a worker
 //! reads long after weft gave up on it changes nothing.
+
+use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use weft_core::signed_token::{self, SignedClaims};
@@ -36,9 +38,16 @@ pub enum Ask {
     /// Stop accepting on the project's port, so another can take it.
     GiveUpPort,
     TakePort,
+    /// Offer the project's port to the version told to receive it under the
+    /// same id, and go on accepting there until that one does. Answered once
+    /// the other can come for it.
+    OfferPort(uuid::Uuid),
+    /// Receive the project's port from the version that offers it.
+    ReceivePort(uuid::Uuid),
 }
 
-/// Why a worker told to take the project's port does not hold it.
+/// Why a worker told to take the project's port, to receive it or to offer
+/// it did not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotTaken {
@@ -65,7 +74,8 @@ pub struct Answer {
     /// For how long, in seconds, no thread its nodes run on was free: 0
     /// when one was since weft last asked.
     pub threads_held_secs: u64,
-    /// Told to take the project's port, why it did not.
+    /// Told to take the project's port, to receive it or to offer it, why it
+    /// did not.
     pub not_taken: Option<NotTaken>,
 }
 
@@ -93,6 +103,15 @@ impl SignedClaims for Answered {
     fn exp(&self) -> i64 {
         self.exp
     }
+}
+
+/// Where the port offered as `at` ([`Ask::OfferPort`]) is handed over: a
+/// socket file, in the folder every program of the machine has, since the
+/// name of a socket file may be no longer than about 100 bytes and an
+/// install's folder can be. The worker that offers makes it and removes
+/// it; weft, which chose `at`, removes what one killed meanwhile left.
+pub fn meeting_at(at: uuid::Uuid) -> PathBuf {
+    Path::new("/tmp").join(format!("weft-port-{}.sock", at.simple()))
 }
 
 /// A key for one worker.

@@ -130,7 +130,7 @@ async fn unless_removing(state: &DispatcherState, project_id: uuid::Uuid) -> Res
         .projects
         .get(project_id)
         .await
-        .map_err(failed("project"))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the project", e))?
         .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?
         .unless_removing()
         .map(drop)
@@ -149,9 +149,9 @@ pub(crate) async fn start(state: &DispatcherState, actor: &Actor, project_id: uu
     let asked = owners.len();
     let registered = crate::api::project::registered_program(state, project_id).await?;
     let mut refused: Vec<(Option<InstanceId>, Refused)> = Vec::new();
-    // Whether an owner's start went ahead: then the answer is no longer
-    // one nothing of the request ran.
-    let mut any_started = false;
+    // Whether an owner's start began, however it ended: then the answer is
+    // no longer one nothing of the request ran.
+    let mut any_began = false;
     for instance in owners {
         let Some(nodes) = machinery::owner_nodes(&registered.program, &request.instances, &request.nodes, instance.as_ref()) else { continue };
         let started: Result<(), Refused> = async {
@@ -159,24 +159,32 @@ pub(crate) async fn start(state: &DispatcherState, actor: &Actor, project_id: uu
                 .await
                 .map_err(|e| e.into_parts())?;
             if let Some(begun) = begun {
+                any_began = true;
                 machinery::finish_sync(state, begun).await?;
             }
             Ok(())
         }
         .await;
-        match started {
-            Ok(()) => any_started = true,
-            Err(e) => refused.push((instance, e)),
+        if let Err(e) = started {
+            refused.push((instance, e));
         }
     }
-    if asked == 1 {
-        if let Some((_, e)) = refused.pop() {
-            return Err(e);
-        }
+    if let Some(refused) = not_started(refused, asked, any_began) {
+        return Err(refused);
     }
-    let answer = |e: Refused| if any_started { crate::api::after_writes(e) } else { e };
-    if let Some((_, (status, _))) = refused.first() {
-        let status = *status;
+    infra_status(state, project_id).await.map_err(|e| if any_began { crate::api::after_writes(e) } else { e })
+}
+
+/// What [`start`] answers for the owners `refused`, of the `asked` it was
+/// asked for: the refusal itself when it was asked for one, each owner's
+/// otherwise; `None` when every one started. Never a `503` once a start
+/// began (`any_began`): sent again, the request would start it again.
+fn not_started(mut refused: Vec<(Option<InstanceId>, Refused)>, asked: usize, any_began: bool) -> Option<Refused> {
+    let (_, (status, _)) = refused.first()?;
+    let status = *status;
+    let answer = if asked == 1 {
+        refused.swap_remove(0).1
+    } else {
         let lines: Vec<String> = refused
             .into_iter()
             .map(|(instance, (_, message))| match instance {
@@ -184,9 +192,9 @@ pub(crate) async fn start(state: &DispatcherState, actor: &Actor, project_id: uu
                 None => format!("the program's own infra: {message}"),
             })
             .collect();
-        return Err(answer((status, format!("some copies did not start:\n  {}", lines.join("\n  ")))));
-    }
-    infra_status(state, project_id).await.map_err(answer)
+        (status, format!("some copies did not start:\n  {}", lines.join("\n  ")))
+    };
+    Some(if any_began { crate::api::after_writes(answer) } else { answer })
 }
 
 /// A program's start of one copy, returning once the start is queued (its
@@ -210,7 +218,9 @@ async fn request_start(
     // the program, naming the fix.
     let registered = crate::api::project::registered_program(state, project_id).await?;
     machinery::resolve_infra_nodes(&registered.program, &[node.to_string()], instance)?;
-    let copies = infra_node::observe(&state.pg_pool, project_id, &registered.program).await.map_err(failed("infra copies"))?;
+    let copies = infra_node::observe(&state.pg_pool, project_id, &registered.program)
+        .await
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra copies", e))?;
     match copies.status_of(node, instance) {
         Some(InfraNodeStatus::Running) => return Ok(InfraStartAnswer::AlreadyRunning),
         Some(InfraNodeStatus::Provisioning) => return Ok(InfraStartAnswer::AlreadyStarting),
@@ -282,9 +292,10 @@ pub(crate) async fn upgrade(
     // The program is read once, here, and every check below reads it.
     let loaded = crate::api::project::registered_program(state, project_id).await?;
     let registered = &*loaded.program;
-    let binary_hash = state.projects.running_binary_hash(project_id).await.map_err(failed("running hashes"))?;
+    let unread = crate::api::unavailable_or_internal;
+    let binary_hash = state.projects.running_binary_hash(project_id).await.map_err(|e| unread("read the running build", e))?;
     let desired = crate::api::project::Desired::registered(state, project_id, &loaded, binary_hash.as_deref()).await?;
-    let observed = infra_node::observe(&state.pg_pool, project_id, registered).await.map_err(failed("infra copies"))?;
+    let observed = infra_node::observe(&state.pg_pool, project_id, registered).await.map_err(|e| unread("read the infra copies", e))?;
     let mut behind_by_owner = Vec::new();
     for instance in machinery::copy_owners(state, project_id, &sync.instances, false).await? {
         let Some(nodes) = machinery::owner_nodes(registered, &sync.instances, &sync.nodes, instance.as_ref()) else { continue };
@@ -304,7 +315,7 @@ pub(crate) async fn upgrade(
             .map_err(|e| e.into_parts())?;
         if let Some(command_id) = infra_lifecycle_command::upgrade_in_flight(&state.pg_pool, project_id, instance.as_ref().map(|m| m.as_str()))
             .await
-            .map_err(failed("upgrades in flight"))?
+            .map_err(|e| unread("read the upgrades under way", e))?
         {
             return Err(infra_lifecycle_command::upgrade_in_flight_refusal(command_id));
         }
@@ -403,7 +414,9 @@ pub(crate) async fn take_down_copies(
     unless_removing(state, project_id).await?;
     let registered = crate::api::project::registered_program(state, project_id).await?;
     let project = &*registered.program;
-    let (observed, pending) = infra_node::observe_with(&state.pg_pool, project_id, project).await.map_err(failed("infra copies"))?;
+    let (observed, pending) = infra_node::observe_with(&state.pg_pool, project_id, project)
+        .await
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra copies", e))?;
     // Every owner is checked before the first one's triggers come down, so
     // a refusal leaves everything as it was.
     let mut planned = Vec::new();
@@ -452,8 +465,15 @@ pub(crate) async fn take_down_copies(
     }
     let stops_asker = asker_reaches(state, actor, project_id, planned.iter().map(|(plan, _)| &plan.reach), stop_self).await?;
     let mut taken = crate::take_down::Taken::default();
+    // A start called off above, or an owner's copies already taken down,
+    // is a part of the request that went through.
+    let mut went_through = planned.iter().any(|(_, starts)| !starts.is_empty());
     for (plan, _) in planned {
-        taken.add(machinery::take_planned_copies_down(state, project_id, plan, teardown, &take_down, actor.take_down_asker(project_id)).await?);
+        let down = machinery::take_planned_copies_down(state, project_id, plan, teardown, &take_down, actor.take_down_asker(project_id))
+            .await
+            .map_err(|e| if went_through { crate::api::after_writes(e) } else { e })?;
+        taken.add(down);
+        went_through = true;
     }
     stop_asker(state, actor, stops_asker).await?;
     if actor.run().is_some() {
@@ -774,7 +794,7 @@ async fn begin_rebake(state: &DispatcherState, actor: &Actor, project_id: uuid::
             .map(|started| started.map_or(Rebaking::NothingToSetUp, Rebaking::Started)))
     })
     .await
-    .map_err(|e| crate::lease::lock_answer("project transition lock", e))?;
+    .map_err(|e| crate::api::unwritten_or_internal("take the project's lock", e))?;
     next
 }
 
@@ -799,6 +819,22 @@ async fn setup(state: &DispatcherState, actor: &Actor, project_id: uuid::Uuid, r
 mod tests {
     use super::*;
     use weft_core::take_down::Running;
+
+    /// A start of several owners the database did not take is asked again
+    /// only while none of them began: sent again after that, it would start
+    /// the ones that did a second time.
+    #[test]
+    fn a_start_of_several_owners_is_asked_again_only_while_none_began() {
+        let ada = || InstanceId::new("ada").unwrap();
+        let busy = || (StatusCode::SERVICE_UNAVAILABLE, "its database is too busy".to_string());
+        let status = |asked: usize, any_began: bool| not_started(vec![(Some(ada()), busy())], asked, any_began).unwrap().0;
+        assert_eq!(status(2, false), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status(2, true), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status(1, true), StatusCode::INTERNAL_SERVER_ERROR);
+        let (_, said) = not_started(vec![(None, busy()), (Some(ada()), busy())], 2, true).unwrap();
+        assert!(said.contains("the program's own infra: its database is too busy") && said.contains("instance 'ada'"), "{said}");
+        assert!(not_started(Vec::new(), 2, true).is_none());
+    }
 
     fn door_row(node_id: &str, instance: Option<&str>, status: InfraNodeStatus, doors: &[(&str, &str)]) -> InfraNodeRow {
         InfraNodeRow {

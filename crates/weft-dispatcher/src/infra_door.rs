@@ -48,7 +48,7 @@ pub async fn forward(State(state): State<DispatcherState>, request: Request) -> 
     };
     let rows = match crate::infra_node::list_for_project(&state.pg_pool, project).await {
         Ok(rows) => rows,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("read the project's infra: {e:#}")).into_response(),
+        Err(e) => return crate::api::unavailable_or_internal("read the project's infra", e).into_response(),
     };
     let Some(row) = rows.iter().find(|r| r.copy_id == copy_id) else {
         return (StatusCode::NOT_FOUND, "no infra endpoint at this path").into_response();
