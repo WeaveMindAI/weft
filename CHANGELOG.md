@@ -4,6 +4,24 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What you need to do:**
+
+**If a project uses WhatsApp, update its bridge: this fixes security holes.** The
+library the bridge speaks to WhatsApp with had several, among them one that let
+a crafted message crash the bridge. In the project's folder, run `weft catalog
+update`, `weft resync` and then `weft infra upgrade`. The upgrade restarts the
+bridge on its new image and keeps its disk. If the bridge is stopped, run `weft
+infra start` instead of the upgrade.
+
+**What is new:**
+
+**The WhatsApp bridge no longer answers with an empty message.** When a phone
+could not read a message and asked for it again, the bridge could send an empty
+one in its place. It now sends the message itself if it sent it lately, and
+nothing otherwise.
+
 ## 2026-12-30 (0.2.302)
 
 **What you need to do:**

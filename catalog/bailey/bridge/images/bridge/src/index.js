@@ -138,6 +138,7 @@ app.get('/media/:messageId', async (req, res) => {
     const { downloadMediaMessage } = await import('baileys');
     stream = await downloadMediaMessage(msg, 'stream', {}, {
       reuploadRequest: sock.updateMediaMessage,
+      logger: bridge.logger,
     });
   } catch (err) {
     // The id comes from the URL, so it goes in as an argument, never

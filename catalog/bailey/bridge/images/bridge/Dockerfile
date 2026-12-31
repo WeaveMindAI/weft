@@ -1,13 +1,12 @@
-FROM node:24-alpine
+FROM node:26-alpine
 
-RUN apk add --no-cache git
-# Node 24 = active LTS in 2026 (Node 22 enters EOL April 2027).
-# Baileys requires Node >= 20 so 24 is well within range. pnpm 11
-# requires Node >= 22.
+# Node 26 = active LTS since October 2026. Baileys requires Node >= 20,
+# pnpm 11 requires Node >= 22. pnpm comes from npm: Node ships no
+# corepack since 25.
 # Both versions pinned: `pnpm@latest` in a Dockerfile is a build-
 # reproducibility bug regardless of which version it points at
 # right now.
-RUN corepack enable && corepack prepare pnpm@11.29.1 --activate
+RUN npm install --global pnpm@11.29.1
 
 WORKDIR /app
 

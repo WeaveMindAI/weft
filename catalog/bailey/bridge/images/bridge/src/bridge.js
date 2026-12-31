@@ -11,6 +11,7 @@ import {
   DisconnectReason,
   proto,
 } from 'baileys';
+import { authKeys, isDamagedFile } from './auth-keys.js';
 import { extractTextContent, mediaFacts, ownsFile, toNumber } from './message-store.js';
 
 // Resolve enum values once at module load. If Baileys ever
@@ -40,7 +41,6 @@ if (HISTORY_SYNC_ON_DEMAND === undefined) {
  *   - auth: { creds, keys: makeCacheableSignalKeyStore(state.keys, logger) }
  *   - version: fetchLatestBaileysVersion() (current WA Web protocol)
  *   - msgRetryCounterCache for unacked-message retransmits
- *   - getMessage callback (placeholder; required for retransmit logic)
  *   - sock.ev.process(events => ...) batched event handler
  */
 export async function createBridge(authDir, eventHub, messageStore) {
@@ -97,8 +97,22 @@ export async function createBridge(authDir, eventHub, messageStore) {
     }
   }
 
+  // A pairing whose main file does not read (a write cut half way by a
+  // stop) cannot sign in any more. It is dropped, and the dial goes on to
+  // a new QR code on `/live`, rather than failing at every start.
+  async function readPairing() {
+    try {
+      return await useMultiFileAuthState(authDir);
+    } catch (err) {
+      if (!isDamagedFile(err)) throw err;
+      console.error(`[bridge] ${err.message}; the pairing is lost, scan the new QR code to pair the phone again`);
+      forgetPairing();
+      return await useMultiFileAuthState(authDir);
+    }
+  }
+
   async function connectInner() {
-    const { state: authState, saveCreds } = await useMultiFileAuthState(authDir);
+    const { state: authState, saveCreds } = await readPairing();
 
     // The version Baileys ships in package.json gets 405'd against the
     // live WhatsApp gateway whenever WA rotates protocol. The
@@ -121,12 +135,15 @@ export async function createBridge(authDir, eventHub, messageStore) {
       // round-trip hits the filesystem. Official example does this.
       auth: {
         creds: authState.creds,
-        keys: makeCacheableSignalKeyStore(authState.keys, logger),
+        keys: makeCacheableSignalKeyStore(authKeys(authState.keys), logger),
       },
       msgRetryCounterCache,
       generateHighQualityLinkPreview: true,
       markOnlineOnConnect: false,
-      getMessage,
+      // No `getMessage`: when a phone asks for a message again, Baileys
+      // answers from the ones it sent lately, and says nothing for an
+      // older one. Anything we answered here would reach that phone in
+      // place of the real message.
     });
 
     sock.ev.on('creds.update', saveCreds);
@@ -353,15 +370,6 @@ export async function createBridge(authDir, eventHub, messageStore) {
     messageStore.markHistoryReady();
   }
 
-  // Required by Baileys for transparent retransmit of messages we
-  // previously sent that didn't reach the recipient. We don't keep
-  // our outbound bodies in memory long enough to replay them, so
-  // return a placeholder; WA will treat it as a stub. Per Baileys
-  // example.ts, this is acceptable for non-critical receipts.
-  async function getMessage(_key) {
-    return proto.Message.create({ conversation: '' });
-  }
-
   // Dial WhatsApp in the background rather than making the caller wait
   // for it. A connect can sit unfinished for a long time (an unpaired
   // bridge waits for somebody to scan its QR code), and `/live` is what
@@ -388,6 +396,7 @@ export async function createBridge(authDir, eventHub, messageStore) {
     getSocket() {
       return sock;
     },
+    logger,
     isConnected() {
       return state.status === 'connected';
     },
