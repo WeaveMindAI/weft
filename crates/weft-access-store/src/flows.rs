@@ -32,6 +32,12 @@ use crate::{door_of, door_str, owner_of, owner_str, scopes_of, AccessError};
 /// enough that an abandoned row cannot be replayed much later.
 const CONNECT_TTL: chrono::Duration = chrono::Duration::minutes(15);
 
+/// How long a browser flow's outcome can be read again once it was read
+/// ([`read_connect_result`]): long enough for a client whose answer was
+/// lost to ask again, and short, since whoever holds the flow's state (it
+/// is in the addresses the browser went through) can read it.
+const READ_AGAIN_WITHIN: chrono::Duration = chrono::Duration::minutes(2);
+
 // ---------- Grants: list / delete ----------
 
 /// Whose connections a list or a forget is about: the author's own (the
@@ -180,12 +186,33 @@ pub async fn own_sign_in_services(pool: &Pool, tenant: &str) -> anyhow::Result<V
 
 /// The `WITH` clause that deletes `table`'s rows past their life (made
 /// before the bind `cutoff_param`, [`CONNECT_TTL`] ago) in the statement
-/// that adds one to it: an abandoned consent, picker or unpolled result
-/// goes when the next one of its kind is made, with no timer looking for
-/// it, and a read that finds one past its life deletes it. Named
+/// that adds one to it: an abandoned consent or picker, or an outcome (read
+/// or not) nobody may read any more, goes when the next one of its kind is
+/// made, with no timer looking for it, and a read that finds one past its
+/// life deletes it. Named
 /// `pruned`, for a statement that adds clauses of its own after it.
 pub(crate) fn pruning(table: &str, cutoff_param: &str) -> String {
     format!("WITH pruned AS (DELETE FROM {table} WHERE created_at < {cutoff_param})")
+}
+
+/// Delete the connections `which` (SQL over `params`) picks, with the
+/// outcomes of the sign-ins that made them ([`read_connect_result`]): an
+/// outcome holds the account's name. It is found by the connection's id in
+/// its text, a uuid found nowhere else in it. How many connections went.
+// SYNC: an outcome is found by the id in its text <-> crates/weft-access-store/src/lib.rs EXCLUSIVE_FOLD
+pub(crate) async fn delete_connections(db: &impl Client, which: &str, params: &[db::Param<'_>]) -> anyhow::Result<u64> {
+    let gone: i64 = db
+        .scalar(
+            &format!(
+                "WITH gone AS (DELETE FROM access_grant WHERE {which} RETURNING id, tenant_id),
+                      outcomes AS (DELETE FROM access_connect_result r USING gone g
+                                    WHERE r.tenant_id = g.tenant_id AND strpos(r.result_json, g.id::text) > 0)
+                 SELECT COUNT(*) FROM gone"
+            ),
+            params,
+        )
+        .await?;
+    Ok(u64::try_from(gone)?)
 }
 
 /// Forget one connection of `owner`'s. An instance forgets only its
@@ -199,12 +226,12 @@ pub async fn delete_grant(
     owner: GrantOwnerScope<'_>,
 ) -> anyhow::Result<()> {
     let (scope_project, scope_instance) = owner.columns();
-    let done = pool
-        .execute(
-            &format!("DELETE FROM access_grant WHERE tenant_id = $1 AND id = $2 AND {}", owner_scope_sql("$3", "$4")),
-            &[&tenant, &id, &scope_project, &scope_instance],
-        )
-        .await?;
+    let done = delete_connections(
+        pool,
+        &format!("tenant_id = $1 AND id = $2 AND {}", owner_scope_sql("$3", "$4")),
+        &[&tenant, &id, &scope_project, &scope_instance],
+    )
+    .await?;
     if done == 0 {
         return Err(AccessError::NotFound.into());
     }
@@ -1402,16 +1429,19 @@ pub async fn complete_oauth(
     outcome
 }
 
-/// The editor's poll: consume the parked outcome for `state`, walled
+/// The editor's poll: read the parked outcome for `state`, walled
 /// to the polling tenant. `None` = the flow is live and has not landed
 /// yet (a consent or a chooser still open, or a callback mid-exchange).
-/// A state with nothing live under it (never started, already taken,
+/// Asked again it answers the same, so a poll whose answer was lost loses
+/// nothing; [`READ_AGAIN_WITHIN`] after the first read the outcome is over,
+/// however often it was read since.
+/// A state with nothing live under it (never started, read that long ago,
 /// or past its time) is `AccessError::Gone`: nothing will ever land,
 /// so the poll must stop. The returned JSON is a consent's
 /// `{"grant": {...}}` or a chooser's `{"picked": ..}`, or
 /// `{"error": "..."}`.
 // SYNC: the consent outcome it returns <-> packages/weft-connect/src/core/wire.ts ConsentOutcome, crates/weft-cli/src/commands/connect.rs ConnectOutcome
-pub async fn take_connect_result(
+pub async fn read_connect_result(
     pool: &Pool,
     tenant: &str,
     state: &str,
@@ -1419,10 +1449,10 @@ pub async fn take_connect_result(
     let cutoff = chrono::Utc::now() - CONNECT_TTL;
     let row: Option<JsonText<Value>> = pool
         .scalar_opt(
-            "DELETE FROM access_connect_result
+            "UPDATE access_connect_result SET created_at = LEAST(created_at, $4)
              WHERE state = $1 AND tenant_id = $2 AND result_json <> 'null' AND created_at >= $3
              RETURNING result_json",
-            &[&state, &tenant, &cutoff],
+            &[&state, &tenant, &cutoff, &(cutoff + READ_AGAIN_WITHIN)],
         )
         .await?;
     if let Some(JsonText(outcome)) = row {
@@ -2510,7 +2540,7 @@ pub async fn forget_project_access(db: &impl Client, project_id: uuid::Uuid) -> 
     for table in ["install_pick", "install_service_pick"] {
         db.execute(&format!("DELETE FROM {table} WHERE project_id = $1"), &[&project_id]).await?;
     }
-    db.execute("DELETE FROM access_grant WHERE project_id = $1 AND instance_id IS NOT NULL", &[&project_id]).await?;
+    delete_connections(db, "project_id = $1 AND instance_id IS NOT NULL", &[&project_id]).await?;
     Ok(())
 }
 
@@ -2523,12 +2553,7 @@ pub async fn forget_instance_grants(
     project_id: uuid::Uuid,
     instance: &weft_core::instance::InstanceId,
 ) -> anyhow::Result<u64> {
-    Ok(pool
-        .execute(
-            "DELETE FROM access_grant WHERE tenant_id = $1 AND project_id = $2 AND instance_id = $3",
-            &[&tenant, &project_id, &instance.as_str()],
-        )
-        .await?)
+    delete_connections(pool, "tenant_id = $1 AND project_id = $2 AND instance_id = $3", &[&tenant, &project_id, &instance.as_str()]).await
 }
 
 #[cfg(test)]

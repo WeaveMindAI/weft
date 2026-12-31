@@ -73,6 +73,7 @@
     }
   ],
   "features": {
+    "declaresOutsideWork": true,
     "canAddInputPorts": true,
     "addedPortsAreDataKeys": true,
     "journalSettings": true

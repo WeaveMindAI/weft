@@ -1815,6 +1815,9 @@ async fn handle_connect(
     request: axum::extract::Request,
 ) -> Response {
     let socket = request.extensions().get::<axum::extract::ConnectInfo<CallerSocket>>().map(|info| info.0.clone());
+    // Held until the run is born, or the call turned away: a front told to
+    // stop waits for it (`crate::front_port`).
+    let arriving = request.extensions().get::<crate::front_port::Arrival>().map(crate::front_port::Arrival::call);
     let (mut parts, body) = request.into_parts();
     let relayed = match relayed_by_weft(&state.weft_hop, &mut parts.headers) {
         Ok(relayed) => relayed,
@@ -1865,6 +1868,7 @@ async fn handle_connect(
         Ok(born) => born,
         Err(answer) => return answer,
     };
+    drop(arriving);
     // The route is known now, so its own answer to "how long may this
     // caller's machine go silent" replaces the floor put on at accept.
     if let Some(socket) = &socket {

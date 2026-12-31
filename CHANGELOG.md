@@ -4,6 +4,65 @@ What changed between versions of weft that you need to know about when you
 update. To update, run `weft maintenance on`, pull and run `./setup.sh` again,
 then run `weft maintenance off`.
 
+## Unreleased
+
+**What you need to do:**
+
+**If weft refuses your project over `[build.worker] distro`, it contradicts the
+base image's tag.** It used to be accepted without a word. The message says what
+to change: delete `distro`, or change `base_image`, or name the image by its
+digest alone.
+
+**The first build after the update takes longer**, because workers are compiled
+again once.
+
+**What is new:**
+
+**A project with many node packages that do not compile builds.** It used to fail
+with "the record of the packages left out does not fit". Every package left out
+is named, with why.
+
+**Two builds that need the same worker program compile it once.** The second says
+it is waiting for the first, in its own build log.
+
+**Building a project no longer prints `unused dependency` warnings** about code
+weft wrote.
+
+**A full disk says so.** When the file store of your machine or the disk of the
+install's database is full, the run's error says it and how to make room. When
+the file store cannot open more room, `weft status` says so; files that fit in
+what is already open still go in.
+
+**`weft maintenance on` waits for the builds under way**, and an update is refused
+while one is going. `weft cancel-build` ends one. When the maintenance is lifted,
+a version that was waiting for its build is no longer replaced by the older one.
+
+**When the install's database is too busy or does not answer, the message says
+which**, and a command asks again where nothing had been done yet.
+
+**`_retry` works on the Postgres and email nodes.** It runs the node again only
+when the failure left nothing done. If a node of yours calls a library weft does
+not see, `ctx.do_outside` gives it the same.
+
+**GoogleSheetsRead without a connected account fails when Google stops sending
+the sheet part way.** It used to pass on the rows that had arrived. A cut that
+falls exactly at the end of a row cannot be seen: connect an account if a
+missing row would matter.
+
+**A new version takes over without refusing, cutting off or delaying a caller**,
+on a Mac too. When the port cannot be handed over, because the old worker was
+built by an older weft for example, a call that arrives at that instant can still
+be refused.
+
+**Removing a project during a maintenance no longer holds up the lift.**
+
+**Connecting an account goes on when weft loses its database for a moment** while
+you are on the provider's page. If your site has its own copy of the connect
+library, run `weft connect-lib` again to get this there.
+
+**Forgetting a connection or removing a project also removes the account name**
+its last sign-in had left in the database.
+
 ## 2026-12-30 (0.2.302)
 
 **What you need to do:**

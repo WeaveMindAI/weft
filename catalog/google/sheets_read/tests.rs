@@ -34,6 +34,9 @@ pub fn tests() -> Vec<NodeTest> {
             assert_eq!(r[1]["c2"], "4", "an extra cell keeps a positional key");
             Ok(())
         }),
+        NodeTest::basic("an_export_cut_part_way_is_refused", cut_exports),
+        NodeTest::basic("a_whole_export_is_never_refused", whole_exports),
+        NodeTest::fake("a_cut_answer_fails_signed_in_or_not", cut_answers),
         NodeTest::fake("signed_in_read_emits_header_keyed_rows", signed_in_read),
         NodeTest::fake("a_tab_comes_a_page_at_a_time", paged_read),
         NodeTest::fake("a_page_stops_early_at_what_a_wire_carries", heavy_rows_read),
@@ -46,7 +49,59 @@ pub fn tests() -> Vec<NodeTest> {
 }
 
 fn rows(csv: &str, has_header: bool) -> WeftResult<Value> {
-    Ok(rows_from_cells(parse_csv_cells(csv)?, has_header))
+    Ok(rows_from_cells(parse_csv_cells(csv.to_string())?, has_header))
+}
+
+/// Cut inside a quoted cell (its commas and line breaks included), or
+/// before the last row has all its cells.
+fn cut_exports() -> WeftResult<()> {
+    for (cut, why) in [
+        ("name,note\r\nada,\"likes, ma", "in the middle of a cell"),
+        ("name,note\r\nada,\"line one\r\nline two\r\n", "in the middle of a cell"),
+        ("name,age,city\r\nada,36,london\r\ngrace,4", "2 of the tab's 3 cells"),
+        ("name,age\r\nada,36\r\ngr", "1 of the tab's 2 cells"),
+    ] {
+        let failed = rows(cut, true).expect_err(cut);
+        assert!(failed.to_string().contains(why), "{cut:?}: {failed}");
+        assert!(failed.temporary().is_some(), "a program's _retry may read it again: {failed:?}");
+    }
+    Ok(())
+}
+
+/// What Google sends for whole tabs: rows as wide as the tab with their
+/// empty cells written out, the last one too, no line end after it, and
+/// quotes around a cell that holds a comma, a quote or a line break.
+fn whole_exports() -> WeftResult<()> {
+    for (whole, count) in [
+        ("", 0),
+        ("name", 1),
+        ("name\r\nada", 2),
+        ("name,age,city\r\nada,36,\r\nThis,,\r\n,\"off, now\",", 4),
+        ("name,note\r\nada,\"said \"\"hi\"\"\"", 2),
+        ("name,note\r\nada,\"line one\nline two\"", 2),
+        ("name,size\r\npipe,5\" wide", 2),
+    ] {
+        assert_eq!(parse_csv_cells(whole.to_string())?.len(), count, "{whole:?}");
+    }
+    Ok(())
+}
+
+/// The run fails and emits nothing on either road: the export by its
+/// shape, the Sheets API's answer because cut JSON does not read.
+async fn cut_answers(rig: FakeRig) -> WeftResult<()> {
+    rig.respond_raw("GET", "/spreadsheets/d/sheet-1/export?format=csv", 200, "text/csv; charset=utf-8", "name,age\r\nada,36\r\ngrace");
+    let failed = rig.run(&GoogleSheetsReadNode, json!({ "spreadsheet": "sheet-1" })).await.result.expect_err("a cut export");
+    assert!(failed.to_string().contains("stopped sending the sheet part way"), "{failed}");
+
+    rig.respond(
+        "GET",
+        "/v4/spreadsheets/sheet-1?fields=sheets.properties",
+        json!({ "sheets": [{ "properties": { "sheetId": 0, "title": "People" } }] }),
+    );
+    rig.respond_raw("GET", "/v4/spreadsheets/sheet-1/values/%27People%27", 200, "application/json", r#"{"values":[["name"],["ada"]"#);
+    let signed_in = json!({ "account": rig.access("google"), "spreadsheet": "sheet-1" });
+    assert!(rig.run(&GoogleSheetsReadNode, signed_in).await.result.is_err(), "a cut Sheets API answer");
+    Ok(())
 }
 
 async fn signed_in_read(rig: FakeRig) -> WeftResult<()> {

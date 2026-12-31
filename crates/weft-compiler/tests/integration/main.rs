@@ -1,7 +1,12 @@
 //! Every integration test of this crate, in one binary: each module was
 //! once a test file of its own, and one binary links the dependency tree
-//! once instead of once per file. nextest still runs each test in its own
-//! process.
+//! once instead of once per file.
+//!
+//! `scripts/run-compiler-tests.sh` (CI and `scripts/check-change.sh`) runs
+//! them all as threads of one process, so the standard library's catalog is
+//! read once for them all (`rig::stdlib`). A test here therefore changes
+//! nothing the process shares: no environment variable, no current folder,
+//! no process-wide registry.
 
 mod access_types;
 mod broken_parts;

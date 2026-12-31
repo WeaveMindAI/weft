@@ -57,7 +57,7 @@ pub use needs::MachineNeeds;
 pub use news::{Listening, MayMiss, News, NewsHeard, NewsKind, RunNews};
 pub use object_store::{
     object_store_for, CopyProgress, GetLink, ObjectEntry, ObjectStore, ObjectStoreConfig, PresignAudience,
-    S3ObjectStore, SharedObjectStore, Unfollowed,
+    S3ObjectStore, SharedObjectStore, StoreFull, StoreSpace, Unfollowed,
 };
 pub use roles::{Placement, RoleAddresses, RolePlacement, Vantage};
 pub use runner::{event_waits_on, taken, HandOverNotTaken, HeldWorkers, NotTaken, Patience, PortTaken, ProjectFolders, Runner, WorkerCall, WorkerEndpoint, WorkerStarting, WorkerTarget, WorkerWontStart};

@@ -1174,8 +1174,15 @@ Three things are yours:
   happen twice, a `POST` included. If your whole body is safe to repeat, set
   `features.safeToRepeat`. If one step is not, put that step in `state.once`: the
   next try finds its result and carries on after it. A library that reaches
-  outside where weft cannot see needs `features.declaresOutsideWork` and
-  `ctx.done_outside(..)`.
+  outside where weft cannot see needs `features.declaresOutsideWork`, or the
+  compiler refuses `_retry` on your node. Then say what it does:
+  `ctx.done_outside("sent the mail")?` right before doing it, after which no
+  try follows. When the library can tell you the work was turned away and
+  nothing was done, wrap the work instead:
+  `ctx.do_outside("sent the mail", async { .. }).await?`, returning that one
+  failure as `weft::error::temporary("why")`. The node is then tried again after
+  a refusal, and never after the work went through. The Postgres nodes and
+  `SendEmail` do this, so they take `_retry`.
 
 For the full table of what counts, go and read
 https://weavemindai.github.io/weft/nodes/values-and-emission.html#failures-that-may-pass.

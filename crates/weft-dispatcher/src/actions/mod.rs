@@ -186,7 +186,7 @@ where
     // stays a CONFLICT instead of collapsing to a 500.
     crate::lease::with_project_transition_lock(&state.lock_pool, project, || async move { Ok(body().await) })
         .await
-        .map_err(|e| crate::lease::lock_answer("tree lock", e))?
+        .map_err(|e| crate::api::unwritten_or_internal("take the project's lock", e))?
 }
 
 pub(crate) fn internal(what: &str, e: impl std::fmt::Display) -> Refused {

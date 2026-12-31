@@ -210,6 +210,16 @@ export async function readValues(runId: string, request: ValuesRequest): Promise
   return { values: reply.values };
 }
 
+/// An access-store route's refusal, with the HTTP status it answered and
+/// whether the install itself did (`undefined` when no answer came).
+// SYNC: status, fromInstall <-> packages/weft-connect/src/core/consent.ts (polled)
+class AccessRefused extends Error {
+  constructor(message: string, readonly status: number | undefined, readonly fromInstall: boolean | undefined) {
+    super(message);
+    this.name = 'AccessRefused';
+  }
+}
+
 /// Drive one access-store verb through the host: `method` + the route
 /// under `/access/` (e.g. `connect/begin`, `grants?service=slack`).
 /// The host stamps the active project into POST bodies. Resolves to
@@ -228,7 +238,7 @@ export async function accessCall<T = unknown>(
     path,
     body,
   }));
-  if (reply.error !== undefined) throw new Error(reply.error);
+  if (reply.error !== undefined) throw new AccessRefused(reply.error, reply.status, reply.fromInstall);
   return reply.result as T;
 }
 

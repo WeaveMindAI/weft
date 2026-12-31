@@ -13,6 +13,7 @@
 //! it by asking the broker to delete the run's files.
 
 use anyhow::{Context, Result};
+use weft_platform_traits::StoreFull;
 use weft_task_store::db::Client as _;
 use weft_task_store::drain::DrainStep;
 
@@ -188,6 +189,10 @@ async fn check(resp: reqwest::Response, what: &str) -> Result<reqwest::Response>
     if weft_broker_client::client::answered_busy(status, body.as_bytes()) {
         return Err(anyhow::Error::new(StorageBusy).context(format!("broker storage {what} returned {status}: {body}")));
     }
+    // A full disk: the broker's own words, which only the person ends.
+    if status == StatusCode::INSUFFICIENT_STORAGE {
+        return Err(anyhow::Error::new(StoreFull(body)).context(format!("broker storage {what} returned {status}")));
+    }
     if matches!(status, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT) {
         return Err(anyhow::Error::new(StorageUnavailable).context(format!("broker storage {what} returned {status}: {body}")));
     }
@@ -251,6 +256,21 @@ pub async fn file_meta(state: &DispatcherState, key: &str) -> Result<StoredFileM
         .await
         .context("read stored file metadata")?;
     check(response, "file metadata").await?.json().await.context("parse stored file metadata")
+}
+
+/// Why the bucket has no room left, once it failed to take a part.
+async fn why_full(state: &DispatcherState) -> Result<Option<String>> {
+    let response = state
+        .broker
+        .request(reqwest::Method::GET, "/v1/storage/admin/why-full")
+        .await?
+        .timeout(BROKER_STORAGE_CALL_TIMEOUT)
+        .send()
+        .await
+        .context("ask why the file store has no room")?;
+    let answer: weft_core::storage::WhyFullResponse =
+        check(response, "why-full").await?.json().await.context("parse why the file store has no room")?;
+    Ok(answer.why)
 }
 
 /// List one tenant's runtime files (the `weft files ls` surface).
@@ -647,6 +667,18 @@ impl weft_assets::upload::UploadPlane for InstallUploads<'_> {
 
     fn interrupted(&self, error: &anyhow::Error) -> bool {
         storage_unreachable(error) || storage_busy(error)
+    }
+
+    /// Only a failure of the bucket's own (a 5xx) is one its room
+    /// explains.
+    async fn why_part_refused(&self, status: u16) -> Option<String> {
+        if status < 500 {
+            return None;
+        }
+        why_full(self.state).await.unwrap_or_else(|e| {
+            tracing::warn!(target: "weft_dispatcher::storage", "the bucket failed to take a part, and could not be asked how much room it has: {e:#}");
+            None
+        })
     }
 }
 

@@ -184,6 +184,13 @@ async fn waiting_of(conn: &impl Client, project: uuid::Uuid) -> Result<Option<(u
     .transpose()
 }
 
+/// The version build `project` waits on, if one does.
+pub async fn waiting_id(db: &impl Client, project: uuid::Uuid) -> Result<Option<uuid::Uuid>> {
+    db.scalar_opt("SELECT id FROM version_build WHERE project_id = $1 AND state = 'waiting'", &[&project])
+        .await
+        .context("read whether a version of the project waits")
+}
+
 /// The ask of what `project` runs; 0 before its first registration, and
 /// for a project removed meanwhile, which has nothing registered.
 async fn registered_ask(conn: &impl Client, project: uuid::Uuid) -> Result<i64> {
@@ -762,19 +769,18 @@ async fn advance_one(pool: &Pool, projects: &dyn ProjectStoreOps, row: WaitingRo
 }
 
 /// Wait until version build `id` of `project` ends, and answer how it
-/// stands then. Heard as it ends ([`VERSION_BUILD_ENDED_CHANNEL`]), and
-/// read again whenever the watch may have missed something; never on a
-/// clock. No deadline: its images build for as long as they take, and
-/// `weft cancel-build` ends it.
-pub async fn wait_ended(state: &DispatcherState, project: uuid::Uuid, id: uuid::Uuid) -> Result<VersionBuildState> {
+/// stands then; `None` when it is gone (its project was removed, which
+/// ends it first: [`forget_project`]). Heard as it ends
+/// ([`VERSION_BUILD_ENDED_CHANNEL`]), and read again whenever the watch may
+/// have missed something; never on a clock. No deadline: its images build
+/// for as long as they take, and `weft cancel-build` ends it.
+pub async fn wait_ended(state: &DispatcherState, project: uuid::Uuid, id: uuid::Uuid) -> Result<Option<VersionBuildState>> {
     // Subscribed before the first read, so an end between the two is heard.
     let mut heard = state.signals.subscribe();
     let payload = id.to_string();
     loop {
-        let now = self::state(&state.pg_pool, project, id)
-            .await?
-            .ok_or_else(|| anyhow!("version build {id} of project {project} is gone"))?;
-        if now.state != VersionBuildStatus::Waiting {
+        let now = self::state(&state.pg_pool, project, id).await?;
+        if now.as_ref().is_none_or(|now| now.state != VersionBuildStatus::Waiting) {
             return Ok(now);
         }
         loop {
@@ -787,16 +793,20 @@ pub async fn wait_ended(state: &DispatcherState, project: uuid::Uuid, id: uuid::
     }
 }
 
-/// Forget every version build of a removed project, letting go of a
-/// waiting one's claim with it.
+/// Forget every version build of a removed project. A waiting one ends
+/// first, in the same transaction, which lets go of its claim and tells
+/// whoever waits for it ([`wait_ended`]).
 pub async fn forget_project(pool: &Pool, project: uuid::Uuid) -> Result<()> {
-    pool.execute(
-        "WITH gone AS (DELETE FROM version_build WHERE project_id = $1 RETURNING id) \
-         DELETE FROM image_claim WHERE claim_id IN (SELECT id FROM gone)",
-        &[&project],
-    )
-    .await
-    .context("forget the removed project's version builds")?;
+    let mut conn = pool.get().await.context("begin forgetting the removed project's version builds")?;
+    let tx = conn.transaction().await.context("begin forgetting the removed project's version builds")?;
+    lock_versions(&tx, project).await?;
+    if let Some(waiting) = waiting_id(&tx, project).await? {
+        end(&tx, waiting, VersionBuildStatus::Cancelled, Some("the project was removed"), None, crate::lease::now_unix()).await?;
+    }
+    tx.execute("DELETE FROM version_build WHERE project_id = $1", &[&project])
+        .await
+        .context("forget the removed project's version builds")?;
+    tx.commit().await.context("commit forgetting the removed project's version builds")?;
     Ok(())
 }
 

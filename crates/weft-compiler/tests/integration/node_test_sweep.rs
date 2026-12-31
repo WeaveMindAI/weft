@@ -269,6 +269,7 @@ fn every_cargo_configuration_file_the_build_reads_is_counted() {
     }
 }
 
+// SYNC: this test's name <-> scripts/run-compiler-tests.sh, scripts/check-change.sh, .github/workflows/ci.yml
 #[test]
 fn every_stdlib_node_test_passes() {
     let catalog = stdlib();

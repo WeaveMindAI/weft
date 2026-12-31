@@ -79,6 +79,28 @@ fn missed(token: &str) -> Vec<String> {
 /// from the version the row is at). A signal given up on is kept in
 /// `given_up` with why.
 async fn spawn_broker(rows: Rows, given_up: GivenUp) -> String {
+    spawn_broker_writing(rows, given_up, PlaceWrites::all_through()).await
+}
+
+/// The writes of a signal's place the broker is asked for: a test counts
+/// them and decides when each goes through.
+struct PlaceWrites {
+    asked: std::sync::atomic::AtomicUsize,
+    through: tokio::sync::Semaphore,
+}
+
+impl PlaceWrites {
+    fn all_through() -> Arc<Self> {
+        Arc::new(Self { asked: Default::default(), through: tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS) })
+    }
+
+    fn held() -> Arc<Self> {
+        Arc::new(Self { asked: Default::default(), through: tokio::sync::Semaphore::new(0) })
+    }
+}
+
+/// [`spawn_broker`], a place written only as `writes` lets it through.
+async fn spawn_broker_writing(rows: Rows, given_up: GivenUp, writes: Arc<PlaceWrites>) -> String {
     use axum::routing::post;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -99,7 +121,10 @@ async fn spawn_broker(rows: Rows, given_up: GivenUp) -> String {
             "/v1/signal/write_kind_state",
             post(move |axum::Json(req): axum::Json<Value>| {
                 let rows = rows.clone();
+                let writes = writes.clone();
                 async move {
+                    writes.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    writes.through.acquire().await.unwrap().forget();
                     let mut all = rows.lock().unwrap();
                     let Some(row) = all.get_mut(req["token"].as_str().unwrap()) else {
                         return axum::Json(json!({ "written": false }));
@@ -471,6 +496,31 @@ async fn an_item_with_no_room_is_asked_for_again_once_there_is_room() {
     wait_until(|| row()["kind_state"]["last"] == 6, "the place after them").await;
     assert_eq!(*source.connections.lock().unwrap(), 1, "on the connection it held all along");
     assert!(!room.waits());
+}
+
+/// Once an item found room, its source waits for none: that is said
+/// before the place is written, so whoever reads the place past the item
+/// (or tells the waiting tasks there is room) never finds the task still
+/// waiting for the room it was given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_item_that_found_room_leaves_nothing_waiting_before_its_place_is_written() {
+    let source = spawn_source("7", &[1, 2, 3, 4]).await;
+    let rows: Rows = Arc::default();
+    let doors = Arc::new(FakeDoors::default());
+    let writes = PlaceWrites::held();
+    let state = listener_state(spawn_broker_writing(rows.clone(), GivenUp::default(), writes.clone()).await, doors.clone());
+    let token = format!("sig-{}", uuid::Uuid::new_v4().simple());
+    let kind = numbered_stream(&source.address);
+    rows.lock().unwrap().insert(token.clone(), row_of(&token, &kind, json!({ "numbering": "7", "last": 3 }), 4));
+    let row = || rows.lock().unwrap()[&token].clone();
+
+    bring_up(&state, serde_json::from_value(row()).unwrap(), StartMode::Restore).await.expect("the stream comes up");
+    wait_until(|| writes.asked.load(std::sync::atomic::Ordering::SeqCst) == 1, "the place's write, held").await;
+    assert_eq!((doors.numbers(), row()["kind_state"]["last"].clone()), (vec![4], json!(3)), "the item is taken, its place not written yet");
+    assert!(!state.registry.get(&token).expect("held here").room.waits(), "the item found room, so nothing waits for any");
+
+    writes.through.add_permits(1);
+    wait_until(|| row()["kind_state"]["last"] == 4, "the place after the item").await;
 }
 
 /// An item that has to wait while its trigger's queue is full is not

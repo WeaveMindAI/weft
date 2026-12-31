@@ -71,5 +71,8 @@
       "type": "Access[anthropic]",
       "description": "Wire into Anthropic Model nodes' `access` input."
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

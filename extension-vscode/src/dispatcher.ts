@@ -12,7 +12,7 @@ export interface SseSubscription {
 /** The answer a stream's open got instead of the stream: its status, and
  *  whether the install gave it itself or the platform or gateway in front
  *  of it did. */
-// SYNC: INSTALL_ANSWER_HEADER <-> crates/weft-core/src/install.rs INSTALL_ANSWER_HEADER
+// SYNC: INSTALL_ANSWER_HEADER <-> crates/weft-core/src/install.rs INSTALL_ANSWER_HEADER, packages/weft-connect/src/core/transport.ts INSTALL_ANSWER_HEADER
 export const INSTALL_ANSWER_HEADER = 'x-weft-install';
 
 export class SseRefused extends Error {
@@ -100,10 +100,12 @@ function subscribeSse(
 /// deactivate"). The message surfaces the body when present so the
 /// user sees the reason, not just "POST /path: 409".
 export class HttpError extends Error {
+  /** `fromInstall`: the install itself answered (`INSTALL_ANSWER_HEADER`). */
   constructor(
     public readonly method: string,
     public readonly path: string,
     public readonly status: number,
+    public readonly fromInstall: boolean,
     public readonly body?: string,
   ) {
     const reason = body && body.trim() ? body.trim() : `${status}`;
@@ -117,7 +119,7 @@ export class HttpError extends Error {
 /// reason identically.
 async function httpError(method: string, path: string, res: Response): Promise<HttpError> {
   const body = await res.text().catch(() => '');
-  return new HttpError(method, path, res.status, body);
+  return new HttpError(method, path, res.status, res.headers.has(INSTALL_ANSWER_HEADER), body);
 }
 
 // TODO(weft): the generic get<T>/post<T> surface lets callers

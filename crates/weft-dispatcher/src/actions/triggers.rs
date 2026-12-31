@@ -126,10 +126,16 @@ pub(crate) async fn begin_activate(
     request: ActivateRequest,
 ) -> Result<ActivateStarted, Refused> {
     actor.may_act_on(state, id).await?;
-    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("start the activation: {e:#}"));
-    let tenant = state.projects.tenant_for(id).await.map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
+    let tenant = state
+        .projects
+        .tenant_for(id)
+        .await
+        .map_err(|e| crate::api::unavailable_or_internal("read who owns the project", e))?
+        .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
     let payload = crate::task_kinds::activate::ActivatePayload { request, asker: crate::task_kinds::activate::TaskAsker::Outside };
-    let task = weft_task_store::tasks::enqueue(&state.pg_pool, crate::task_kinds::activate::task(&tenant, id, &payload)).await.map_err(internal)?;
+    let task = weft_task_store::tasks::enqueue(&state.pg_pool, crate::task_kinds::activate::task(&tenant, id, &payload))
+        .await
+        .map_err(|e| crate::api::unwritten_or_internal("start the activation", e))?;
     Ok(ActivateStarted { task })
 }
 
@@ -219,7 +225,7 @@ pub(crate) async fn deactivate(
         }
         false => None,
     };
-    let instances_still_on = instances_with_triggers_on(state, id).await?;
+    let instances_still_on = instances_with_triggers_on(state, id).await.map_err(crate::api::after_writes)?;
     Ok(Deactivated { answer: DeactivateResponse { report: taken.report(take_down), instances_still_on, waiting }, stops_asker })
 }
 
@@ -451,7 +457,7 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
         .projects
         .tenant_for(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("project: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read who owns the project", e))?
         .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
     require_registered_build(state, id, &request.build).await?;
     let bring_back = || async {
@@ -471,7 +477,7 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
         .activations
         .list(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("activations: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the project's triggers", e))?;
     // Every instance with a trigger on is what `--all-instances` (and
     // `--all`, beside the shared ones) reaches here: an instance with none
     // on has nothing to refresh.
@@ -486,7 +492,7 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
         .map_or(Ok(Vec::new()), |scope| scope.resolve(registered, &on))
         .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
     let removed = removed_to_take_down(state, id, &gone, &take_down).await?;
-    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("running hashes: {e:#}"));
+    let internal = |e: anyhow::Error| crate::api::unavailable_or_internal("read the running build", e);
     let binary_hash = state.projects.running_binary_hash(id).await.map_err(internal)?;
     let desired = Desired::registered(state, id, &loaded, binary_hash.as_deref()).await?;
     let row = |key: &weft_core::activation::ActivationKey| activations.iter().find(|a| &a.key == key);
@@ -632,7 +638,10 @@ pub(crate) async fn resync(state: &DispatcherState, actor: &Actor, id: uuid::Uui
         if let Some(why) = held.refusal() {
             return Err((StatusCode::CONFLICT, format!("cannot resync now: {why}{back}")));
         }
-        require_registered_build(state, id, &plan.build).await.map_err(|(status, why)| (status, format!("{why}{back}")))?;
+        require_registered_build(state, id, &plan.build).await.map_err(|refused| {
+            let (status, why) = crate::api::after_writes(refused);
+            (status, format!("{why}{back}"))
+        })?;
         return Err((
             StatusCode::CONFLICT,
             format!("cannot resync now: a trigger of the project is being switched on; try again once it has landed{back}"),
@@ -683,12 +692,11 @@ async fn removed_to_take_down(
     if gone.is_empty() {
         return Ok(Vec::new());
     }
-    let still = StillThere::read(state, id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("held work: {e:#}")))?;
+    let unread = |e: anyhow::Error| crate::api::unavailable_or_internal("read the work the triggers hold", e);
+    let still = StillThere::read(state, id).await.map_err(unread)?;
     if take_down.held == weft_core::take_down::Held::Keep {
         let gone: Vec<weft_core::activation::ActivationKey> = gone.iter().map(|a| a.key.clone()).collect();
-        let holding = crate::api::project::holding(state, id, &gone)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("held work: {e:#}")))?;
+        let holding = crate::api::project::holding(state, id, &gone).await.map_err(unread)?;
         if !holding.is_empty() {
             return Err((StatusCode::CONFLICT, removed_holds_work(&holding)));
         }
@@ -829,18 +837,22 @@ pub(crate) async fn resume_resync(state: &DispatcherState, actor: &Actor, id: uu
     actor.may_act_on(state, id).await?;
     refuse_own_resync(actor, id)?;
     crate::maintenance::refuse_while_on(&state.pg_pool).await?;
-    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("take the resync up again: {e:#}"));
-    let tenant = state.projects.tenant_for(id).await.map_err(internal)?.ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
+    let tenant = state
+        .projects
+        .tenant_for(id)
+        .await
+        .map_err(|e| crate::api::unavailable_or_internal("read who owns the project", e))?
+        .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
     // One its build cannot run would fail the same way: a resume keeps
     // that build.
-    let held = state.projects.resync(id).await.map_err(internal)?;
+    let held = state.projects.resync(id).await.map_err(|e| crate::api::unavailable_or_internal("read the project's resync", e))?;
     if let Some(stopped) = held.as_ref().and_then(|held| held.plan.stopped.as_ref()).filter(|stopped| stopped.build_cannot_run) {
         return Err((
             StatusCode::CONFLICT,
             format!("this resync stopped because its build cannot run the triggers it brings back:\n{}\n{}", stopped.error, crate::task_kinds::resync::BUILD_CANNOT_RUN_NEXT),
         ));
     }
-    let Some(task) = state.projects.resume_resync(id, &tenant).await.map_err(internal)? else {
+    let Some(task) = state.projects.resume_resync(id, &tenant).await.map_err(|e| crate::api::unwritten_or_internal("take the resync up again", e))? else {
         return Err((
             StatusCode::CONFLICT,
             "this project holds no resync to take up again: it finished, or was given up with `weft cancel-activate`; \

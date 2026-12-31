@@ -44,7 +44,7 @@ use serde_json::Value;
 
 use weft::{Access, RunContext, Node, NodeManifest, NodeOutput, WeftResult};
 
-use super::postgres::{Answered, connect, plan, plan_files, ports_read, Commits, Placed, Plan, Statement, WrittenBy};
+use super::postgres::{Answered, connect, plan, plan_files, ports_read, Commits, Placed, Plan, Statement, WrittenBy, RAN_THE_SQL};
 
 #[derive(NodeManifest)]
 pub struct PostgresExecuteQueryNode;
@@ -101,12 +101,14 @@ impl Node for PostgresExecuteQueryNode {
         let mut client = connect(&ctx, &account).await?;
         client.answer_on_rows(&ctx);
         let answered = match plan {
-            Plan::Query { sql, names } => client.query_json(&sql, &names, &bind(&names), WrittenBy::Author).await?,
-            Plan::Script { head, last } => client.script_json(&head, &last).await?,
+            Plan::Query { sql, names } => {
+                ctx.do_outside(RAN_THE_SQL, client.query_json(&sql, &names, &bind(&names), WrittenBy::Author)).await?
+            }
+            Plan::Script { head, last } => ctx.do_outside(RAN_THE_SQL, client.script_json(&head, &last)).await?,
             Plan::Steps(steps) => {
                 let bound: Vec<(Statement, Vec<Value>)> =
                     steps.into_iter().map(|s| { let v = bind(&s.names); (s, v) }).collect();
-                client.steps_json(&bound).await?
+                ctx.do_outside(RAN_THE_SQL, client.steps_json(&bound)).await?
             }
         };
         emit(&ctx, answered).await
@@ -151,7 +153,7 @@ async fn run_files(ctx: &RunContext, account: &Access, files: &[String]) -> Weft
         .collect();
     let mut client = connect(ctx, account).await?;
     client.answer_on_rows(ctx);
-    let answered = client.placed_json(&bound, commits).await?;
+    let answered = ctx.do_outside(RAN_THE_SQL, client.placed_json(&bound, commits)).await?;
     emit(ctx, answered).await
 }
 

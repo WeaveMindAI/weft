@@ -9,7 +9,7 @@ use weft_core::program::{ConnectionsForgotten, InstanceHoldings, InstanceTrigger
 use weft_task_store::db::Client as _;
 
 use super::{answered, Actor, Refused};
-use crate::api::access_store_error;
+use crate::api::{access_store_error, access_store_unwritten, SAFE_AGAIN};
 use crate::state::DispatcherState;
 
 /// This area's actions ([`super::names`]).
@@ -50,7 +50,7 @@ pub(crate) async fn program_call(
         InstanceCall::ConnectionsForget { instance } => {
             let forgotten = weft_access_store::forget_instance_grants(&state.pg_pool, tenant.as_str(), project_id, instance)
                 .await
-                .map_err(access_store_error)?;
+                .map_err(|e| access_store_unwritten("forget the instance's connections", SAFE_AGAIN, e))?;
             answered(&ConnectionsForgotten { forgotten })
         }
         InstanceCall::ValuesGet { instance } => {
@@ -68,7 +68,7 @@ pub(crate) async fn program_call(
         InstanceCall::TokensRevoke { instance, id } => {
             let revoked = weft_access_store::instance_tokens::revoke(&state.pg_pool, tenant.as_str(), project_id, instance, *id)
                 .await
-                .map_err(access_store_error)?;
+                .map_err(|e| access_store_unwritten("revoke the instance's tokens", SAFE_AGAIN, e))?;
             answered(&TokensRevoked { revoked })
         }
     }

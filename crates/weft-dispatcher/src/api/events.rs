@@ -78,7 +78,7 @@ pub async fn display_stream(
     let run = match query.get("run").filter(|run| !run.is_empty()) {
         Some(run) => {
             let run: weft_core::RunId = run.parse().map_err(|_| (StatusCode::BAD_REQUEST, format!("run={run} is not a run id")))?;
-            let owner = state.runs.run_owner(run).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("the run's row: {e:#}")))?;
+            let owner = state.runs.run_owner(run).await.map_err(|e| crate::api::unavailable_or_internal("read who owns the run", e))?;
             if owner.is_none_or(|owner| owner.project_id != project) {
                 return Err((StatusCode::NOT_FOUND, format!("there is no run {run} in this project")));
             }

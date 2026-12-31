@@ -138,7 +138,9 @@ pub trait Place: Send {
     fn connected<'a>(&'a mut self, numbering: &'a str, next: u64) -> BoxFuture<'a, Result<u64, PlaceEnd>>;
     /// Some of the items an ask found after the number last answered,
     /// ascending and in order, lot after lot. Answers the number to ask
-    /// after next.
+    /// after next. The keeper is the one that offers, so it is the one
+    /// that says when an offer begins and when it found room
+    /// (`crate::registry::RoomWait`), before it writes the place.
     fn found<'a>(&'a mut self, numbers: Vec<u64>) -> BoxFuture<'a, Result<Found, PlaceEnd>>;
 }
 
@@ -321,11 +323,8 @@ impl Placing {
 
     /// Hand the keeper the next lot of pending items, then ask again if
     /// that was the last of them and something was announced meanwhile.
-    async fn hand_on(&mut self, place: &PlanPlace, pipe: &mut Box<dyn Pipe>, keeper: &mut dyn Place, room: &crate::registry::RoomWait) -> Result<(), CycleEnd> {
+    async fn hand_on(&mut self, place: &PlanPlace, pipe: &mut Box<dyn Pipe>, keeper: &mut dyn Place) -> Result<(), CycleEnd> {
         let lot: Vec<u64> = self.pending.drain(..self.pending.len().min(HAND_ON_AT_ONCE)).collect();
-        // Said before the offer: room made while it is under way is then
-        // heard once it comes back refused.
-        room.offering();
         let found = keeper.found(lot).await?;
         self.after = found.after;
         if !found.room {
@@ -335,7 +334,6 @@ impl Placing {
             self.owed = false;
             return Ok(());
         }
-        room.asked();
         match self.pending.is_empty() && self.owed {
             true => self.ask(place, pipe).await,
             false => Ok(()),
@@ -559,7 +557,7 @@ async fn run_cycle(
             // Nothing to read right now: the next lot of pending items.
             _ = std::future::ready(()), if handing => {
                 let (Some(place), Some(keeper)) = (&plan.place, keeper.as_deref_mut()) else { continue };
-                if let Err(end) = placing.hand_on(place, pipe, keeper, room).await {
+                if let Err(end) = placing.hand_on(place, pipe, keeper).await {
                     return place_ended(end, target);
                 }
             }

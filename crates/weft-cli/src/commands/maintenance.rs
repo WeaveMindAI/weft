@@ -3,8 +3,8 @@
 //! (`weft_core::maintenance`).
 //!
 //! `on` takes down every trigger that is on and stops every infra copy that
-//! runs, then (under `--running wait`, the default) waits until the runs
-//! going have finished and the copies are stopped. `off` builds each of
+//! runs, then waits until the runs and builds going have ended and the
+//! copies are stopped. `off` builds each of
 //! those projects again on this weft, starts those copies on that build,
 //! then brings those triggers back, followed to its end.
 //! `check` is what `./setup.sh` and the GCP install workflow run before
@@ -123,33 +123,34 @@ async fn on(ctx: &Ctx, running: Option<Running>) -> anyhow::Result<()> {
             }
         }
     }
-    // What goes down on its own (a run finishing, a copy stopping) is
-    // waited for, however long it takes: the update needs it over.
-    // Ctrl+C stops the waiting, never what it waits for.
-    if request.running() == Running::Wait {
-        let spinner = (!ctx.json()).then(crate::spinner::Spinner::start);
-        let since = crate::progress::now_unix() as i64;
-        let mut said = false;
-        loop {
-            let state = read_state(&client).await?;
-            if !state.going.still_going_down() {
-                break;
-            }
-            if !said {
-                let cancel = if state.going.runs > 0 {
-                    format!("; `{}` cancels the runs", ctx.weft("maintenance on --running cancel"))
-                } else {
-                    String::new()
-                };
-                eprintln!("waiting for what is still going down (Ctrl+C stops waiting{cancel})");
-                said = true;
-            }
-            if let Some(spinner) = &spinner {
-                spinner.show_one(format!("still going down: {}", state.going.words()), since);
-            }
-            tokio::time::sleep(LOOK_EVERY).await;
+    // What ends on its own (a run finishing or being cancelled, a build, a
+    // copy stopping) is waited for, however long it takes: the update
+    // needs it over. Ctrl+C stops the waiting, never what it waits for.
+    let spinner = (!ctx.json()).then(crate::spinner::Spinner::start);
+    let since = crate::progress::now_unix() as i64;
+    let mut said = false;
+    loop {
+        let state = read_state(&client).await?;
+        if !state.going.still_going_down() {
+            break;
         }
+        if !said {
+            let mut ways = String::new();
+            if state.going.runs > 0 && request.running() == Running::Wait {
+                ways.push_str(&format!("; `{}` cancels the runs", ctx.weft("maintenance on --running cancel")));
+            }
+            if state.going.builds > 0 {
+                ways.push_str(&format!("; `{}`, run in a project's folder, cancels its build", ctx.weft("cancel-build")));
+            }
+            eprintln!("waiting for what is still ending (Ctrl+C stops waiting{ways})");
+            said = true;
+        }
+        if let Some(spinner) = &spinner {
+            spinner.show_one(format!("still going: {}", state.going.words()), since);
+        }
+        tokio::time::sleep(LOOK_EVERY).await;
     }
+    drop(spinner);
     ctx.json_out(&answer)?;
     check_left(ctx, &answer)?;
     if !ctx.json() {

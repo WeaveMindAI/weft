@@ -20,12 +20,14 @@
 //!   POST   /v1/storage/copy              a copy into a scope, inside the bucket
 //!   POST   /v1/storage/upload-slot       a slot a page uploads one file through
 //!   POST   /v1/storage/upload/claim      the file a slot uploaded, for this run
+//!   GET    /v1/storage/why-full          why the bucket has no room, once it refused a part
 //!
 //! Control-plane admin path (bearer = the dispatcher's SA -> ControlPlane;
 //! the CLI `weft files` verbs proxy through the dispatcher to here):
 //!   POST   /v1/storage/admin/tenant-list    one tenant's files
 //!   POST   /v1/storage/admin/tenant-usage   one tenant's (count, bytes)
 //!   POST   /v1/storage/admin/retry-removals try once the removals the bucket refused
+//!   GET    /v1/storage/admin/why-full       the worker route's answer, for the dispatcher's own uploads
 //!   DELETE /v1/storage/admin/files/{*key}   delete one file
 //!   POST   /v1/storage/admin/link           a download link, for a person, weft or the outside
 //!   POST   /v1/storage/admin/wipe-prefix    a removed project's files, `weft files rm --prefix`
@@ -62,7 +64,7 @@ use weft_core::storage::{
     PresignResult, RunFilesRequest, RunFilesResponse, StorageScope, StoredFile, StoredFileMeta, Tenanted,
     TenantScopeRequest, TenantUsage, UploadAbortRequest, UploadBeginRequest, UploadBeginResponse,
     PartSender, UploadCompleteRequest, UploadPartsRequest, UploadPartsResponse, UploadResumeRequest,
-    UploadResumeResponse, WipePrefixRequest, WipePrefixResponse,
+    UploadResumeResponse, WhyFullResponse, WipePrefixRequest, WipePrefixResponse,
 };
 use weft_platform_traits::PresignAudience;
 use weft_task_store::db::Client as _;
@@ -136,6 +138,7 @@ pub fn router() -> Router<Arc<BrokerState>> {
         .route("/v1/storage/copy", post(copy_file))
         .route("/v1/storage/upload-slot", post(upload_slot))
         .route("/v1/storage/upload/claim", post(claim_upload))
+        .route("/v1/storage/why-full", get(why_full))
         // A page's upload through a slot, passed on by the dispatcher's
         // `/files/upload/...` door: the four-step upload, held to the slot.
         .route("/v1/storage/slot/check", post(slot_check))
@@ -161,6 +164,7 @@ pub fn router() -> Router<Arc<BrokerState>> {
         .route("/v1/storage/admin/asset-references", post(admin_asset_references))
         .route("/v1/storage/admin/tenant-usage", post(admin_tenant_usage))
         .route("/v1/storage/admin/retry-removals", post(admin_retry_removals))
+        .route("/v1/storage/admin/why-full", get(admin_why_full))
         .route("/v1/storage/admin/files/{*key}", delete(admin_delete_file))
         .route("/v1/storage/admin/meta/{*key}", get(admin_meta))
         .route("/v1/storage/admin/install-cli/{tree}", get(admin_install_cli))
@@ -469,6 +473,20 @@ async fn upload_abort(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+
+/// `GET /v1/storage/why-full`: whether the bucket has room left, for a
+/// worker whose part the bucket itself failed to take: the bucket answers
+/// the presigned PUT with a bare status, and the worker can ask nothing
+/// else.
+async fn why_full(State(state): State<Arc<BrokerState>>, headers: HeaderMap) -> Result<Json<WhyFullResponse>, ApiError> {
+    worker_caller(&state, &headers).await?;
+    bucket_why_full(&state).await
+}
+
+async fn bucket_why_full(state: &BrokerState) -> Result<Json<WhyFullResponse>, ApiError> {
+    let why = state.object_store.why_full().await.map_err(|e| map_err(RuntimeStoreError::Other(e)))?;
+    Ok(Json(WhyFullResponse { why }))
+}
 
 /// `GET /v1/storage/download-url/{key}`: return the file's metadata plus a
 /// presigned GET URL so the worker reads bytes DIRECTLY from the bucket. Counts as
@@ -1276,6 +1294,13 @@ async fn admin_retry_removals(
     control_plane(&state, &headers).await?;
     let retry = state.runtime_store.retry_marked_removals(&req.tenant).await.map_err(map_err)?;
     Ok(Json(weft_core::storage::RemovalsRetried { removed: retry.removed, left: retry.left, refused: retry.refused }))
+}
+
+/// `GET /v1/storage/admin/why-full`: [`why_full`], for the parts the
+/// dispatcher uploads itself.
+async fn admin_why_full(State(state): State<Arc<BrokerState>>, headers: HeaderMap) -> Result<Json<WhyFullResponse>, ApiError> {
+    control_plane(&state, &headers).await?;
+    bucket_why_full(&state).await
 }
 
 async fn admin_delete_file(

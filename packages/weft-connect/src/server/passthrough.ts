@@ -20,6 +20,7 @@
 // tell a site's admin from its visitors.
 
 import { PLAIN_FAILURE } from '../core/failure';
+import { INSTALL_ANSWER_HEADER } from '../core/transport';
 import { COMPLETING_HEADER } from '../core/upload';
 import { trimTrailingSlashes } from '../core/url';
 
@@ -92,7 +93,7 @@ export interface PlainFailure {
 // answered, and what a stored file's read needs: which bytes of it came,
 // that ranges may be asked, its version (`etag` is also how an uploaded
 // part is reported done), and that a browser never guesses another type
-// for it (`x-content-type-options`).
+// for it (`x-content-type-options`), and that weft itself answered.
 const PASSED_RESPONSE_HEADERS = [
 	'content-type',
 	'content-length',
@@ -106,6 +107,7 @@ const PASSED_RESPONSE_HEADERS = [
 	'last-modified',
 	'x-content-type-options',
 	COMPLETING_HEADER,
+	INSTALL_ANSWER_HEADER,
 ];
 
 // The headers that tell the dispatcher which address the BROWSER used, so a

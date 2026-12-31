@@ -123,7 +123,7 @@ pub async fn list_displays(
         .projects
         .list(&token.tenant_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("list projects: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the projects", e))?;
     let mut out = Vec::new();
     for summary in summaries {
         if !token.covers_project(&summary.id) {
@@ -132,7 +132,7 @@ pub async fn list_displays(
         let Some(crate::state::Registered { program: project, .. }) = state
             .registered(summary.id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("project: {e:#}")))?
+            .map_err(|e| crate::api::unavailable_or_internal("read the project's program", e))?
         else {
             // Listed a moment ago, gone now (a wipe raced this read).
             continue;
@@ -150,7 +150,7 @@ pub async fn list_displays(
                     let copy = weft_core::instance::copy_owner(*per_instance, token.instance.as_ref());
                     let row = crate::infra_node::get(&state.pg_pool, summary.id, address, copy)
                         .await
-                        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("infra_node lookup: {e}")))?;
+                        .map_err(|e| crate::api::unavailable_or_internal("read the infra copy", e))?;
                     Some(copy_status(row.as_ref()))
                 }
                 DisplayKind::Trigger => None,
@@ -411,7 +411,7 @@ pub(crate) async fn canonical_display_grants(
             .projects
             .tenant_for(project_id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("tenant: {e}")))?
+            .map_err(|e| crate::api::unavailable_or_internal("read who owns the project", e))?
             .as_deref()
             != Some(tenant)
         {
@@ -420,7 +420,7 @@ pub(crate) async fn canonical_display_grants(
         let project = state
             .registered(project_id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("project: {e:#}")))?
+            .map_err(|e| crate::api::unavailable_or_internal("read the project's program", e))?
             .map(|registered| registered.program)
             .ok_or((
                 StatusCode::CONFLICT,
@@ -548,14 +548,14 @@ async fn resolve(
         .projects
         .tenant_for(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("tenant: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read who owns the project", e))?;
     if owner.as_deref() != Some(token.tenant_id.as_str()) {
         return Err(not_found());
     }
     let project = state
         .registered(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("project: {e:#}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the project's program", e))?
         .map(|registered| registered.program)
         .ok_or_else(not_found)?;
     let (_, per_instance, kind) = display_for_token(&token, &id, &project, address).ok_or_else(not_found)?;

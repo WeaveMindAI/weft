@@ -2254,7 +2254,7 @@ impl Connecting<'_> {
 /// The same route also answers a chooser's `{"picked": ..}`, but only
 /// under a state `begin_picker` minted; this poll's state comes from
 /// the sign-in begin, so that shape never reaches it.
-// SYNC: ConnectOutcome <-> crates/weft-access-store/src/flows.rs complete_oauth, take_connect_result (the parked result_json), packages/weft-connect/src/core/wire.ts ConsentOutcome
+// SYNC: ConnectOutcome <-> crates/weft-access-store/src/flows.rs complete_oauth, read_connect_result (the parked result_json), packages/weft-connect/src/core/wire.ts ConsentOutcome
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum ConnectOutcome {

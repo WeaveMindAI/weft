@@ -215,12 +215,6 @@ Still open on the retry itself:
 - A run that keeps no record (`recorded: false`) does not retry: a try
   starts again from the record. Retrying it would need the failed try's
   saved state and waits kept in memory instead.
-- A node that maps its service's errors itself (a database driver's
-  codes) has to mark the ones that may pass (`weft::error::temporary`),
-  and say what its own library did (`ctx.done_outside`, with
-  `features.declaresOutsideWork`). The catalog's database and mail nodes
-  do neither yet, so the compiler refuses `_retry` on them, and no node
-  sets `features.safeToRepeat`.
 - `_retry` is written, never wired, and has no "retry on these errors
   only" filter.
 

@@ -74,5 +74,8 @@
       "type": "Access[openrouter]",
       "description": "Wire into OpenRouter Model nodes' `access` input."
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

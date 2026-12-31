@@ -118,10 +118,15 @@ jobs:
       # Under cargo-nextest, as developers run it: each test in its own
       # process, which tests that set the process's env vars rely on.
       - run: curl -LsSf "https://get.nexte.st/${NEXTEST_VERSION}/linux" | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
-      # Everything but the node test sweep, which is a build of a second
-      # workspace inside one test: the `sweep` job runs it beside this one.
-      # SYNC: the sweep's name <-> the sweep job below, crates/weft-compiler/tests/integration/node_test_sweep.rs
-      - run: cargo nextest run --workspace --locked -E 'not test(=node_test_sweep::every_stdlib_node_test_passes)'
+      # The compiler's integration tests run after them, in one process that
+      # reads the standard library once for them all. The node test sweep is
+      # one of those, and a build of a second workspace inside one test: the
+      # `sweep` job runs it beside this one.
+      # SYNC: the binary's name <-> scripts/run-compiler-tests.sh, scripts/check-change.sh
+      - run: cargo nextest run --workspace --locked -E 'not binary_id(weft-compiler::integration)'
+      # Also when a test above failed, so one run shows every failure.
+      - if: ${{ !cancelled() }}
+        run: scripts/run-compiler-tests.sh
 
   # The node test sweep: every standard-library package's test binary,
   # built (a second workspace, into the same target dir) and run. On its
@@ -129,9 +134,11 @@ jobs:
   # tests, and they no longer wait for it.
   #
   # This is the job that saves the cache, on main (release.yml's call of
-  # this file, and the nightly run): it builds what the tests job builds
-  # and the packages' dependencies on top, so its copy serves every job.
-  # A PR reads main's copy and leaves nothing behind, and release.yml's
+  # this file, and the nightly run): it builds what the tests job builds,
+  # so its copy serves every job. The cache action keeps only what the
+  # workspace's own `cargo metadata` names, never weft's crates nor the few
+  # crates only a node package uses (lettre, async-imap, csv...): every run
+  # compiles those again. A PR reads main's copy and leaves nothing behind, and release.yml's
   # prune-caches keeps one copy per cache. It saves even when the sweep
   # fails: the compiled build is just as good, and without it every run
   # after a red main starts from nothing again.
@@ -150,6 +157,7 @@ jobs:
       - run: curl -LsSf "https://get.nexte.st/${NEXTEST_VERSION}/linux" | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
       # nextest fails a run that matched no test, so a renamed sweep is a
       # red job, never a green one that ran nothing.
+      # SYNC: the sweep's name <-> scripts/run-compiler-tests.sh, scripts/check-change.sh, crates/weft-compiler/tests/integration/node_test_sweep.rs
       - run: cargo nextest run --workspace --locked -E 'test(=node_test_sweep::every_stdlib_node_test_passes)'
 
   doc:

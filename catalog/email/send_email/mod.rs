@@ -7,8 +7,10 @@
 //! A mail is never sent twice. A borrowed connection that sat in the pool
 //! is asked whether it is still there (`NOOP`) before the message goes
 //! out, so one the server closed meanwhile is replaced while nothing has
-//! been handed over yet. Once the handing over has begun, a failure fails
-//! the run: nothing here hands a message over a second time.
+//! been handed over yet. Once the handing over has begun, nothing here
+//! hands the message over a second time. A program's `_retry` runs the node
+//! again only when the mail was never handed over, or the server turned it
+//! away for now (a 4xx answer).
 
 use std::time::Duration;
 
@@ -20,7 +22,7 @@ use lettre::transport::smtp::extension::ClientId;
 use lettre::Message;
 
 use weft::node::NodeOutput;
-use weft::{Access, RunContext, Node, NodeManifest, WeftError, WeftResult};
+use weft::{Access, RunContext, Node, NodeErrExt, NodeManifest, WeftError, WeftResult};
 
 use super::mailbox::Smtp;
 
@@ -44,7 +46,7 @@ impl Node for SendEmailNode {
             let conn = &conn;
             // The connection checks where its server is before lettre
             // dials it, so lettre is handed the checked addresses.
-            async move { open(&conn.addresses(&host, port).await?, &host, port).await.map_err(WeftError::NodeFailed) }
+            async move { open(&conn.addresses(&host, port).await?, &host, port).await }
         })
         .await
     }
@@ -108,11 +110,15 @@ where
         }
         borrowed.discard();
     };
-    // Once, whatever comes back: a failure here is never a reason to hand
-    // the message over again.
-    if let Err(e) = ctx.cancellation().race(borrowed.connection.send(email.envelope(), &email.formatted())).await? {
+    // Once, whatever comes back.
+    let sent = ctx
+        .do_outside("sent the mail", async {
+            ctx.cancellation().race(borrowed.connection.send(email.envelope(), &email.formatted())).await?.map_err(|e| not_sent(&e))
+        })
+        .await;
+    if let Err(e) = sent {
         borrowed.discard();
-        return Err(WeftError::NodeFailed(not_sent(&e)));
+        return Err(e);
     }
     // Back to the pool before the pulse, so the next send of this worker
     // does not wait on whatever the pulse waits on.
@@ -164,7 +170,7 @@ where
         let signing_in = async {
             let mut connection = dial(server.host.clone(), server.port).await?;
             let credentials = Credentials::new(server.user.clone(), server.password.clone());
-            connection.auth(DEFAULT_MECHANISMS, &credentials).await.map_err(|e| WeftError::NodeFailed(format!("the SMTP server refused the sign-in: {e}")))?;
+            connection.auth(DEFAULT_MECHANISMS, &credentials).await.map_err(|e| before_the_mail("the SMTP server refused the sign-in", &e))?;
             Ok::<_, WeftError>(connection)
         };
         let connection = ctx.cancellation().race(signing_in).await??;
@@ -183,30 +189,47 @@ where
 /// Every other port (587 submission, 25 relay, 2525 and other custom ones)
 /// opens in plain text and upgrades with STARTTLS, which is required, so
 /// the session is never left unencrypted.
-async fn open(at: &[std::net::SocketAddr], host: &str, port: u16) -> Result<AsyncSmtpConnection, String> {
-    let tls = TlsParameters::new(host.into()).map_err(|e| format!("the SMTP server address is unusable: {e}"))?;
+async fn open(at: &[std::net::SocketAddr], host: &str, port: u16) -> WeftResult<AsyncSmtpConnection> {
+    let tls = TlsParameters::new(host.into()).node_err("the SMTP server address is unusable")?;
     let hello = ClientId::default();
-    let no_dial = |e| format!("connecting to the SMTP server: {e}");
+    let no_dial = |e| before_the_mail("connecting to the SMTP server", &e);
     if port == IMPLICIT_TLS_PORT {
         return AsyncSmtpConnection::connect_tokio1(at, Some(DIAL_WITHIN), &hello, Some(tls), None).await.map_err(no_dial);
     }
     let mut connection = AsyncSmtpConnection::connect_tokio1(at, Some(DIAL_WITHIN), &hello, None, None).await.map_err(no_dial)?;
-    connection.starttls(tls, &hello).await.map_err(|e| format!("the SMTP server did not encrypt the connection (STARTTLS): {e}"))?;
+    connection
+        .starttls(tls, &hello)
+        .await
+        .map_err(|e| before_the_mail("the SMTP server did not encrypt the connection (STARTTLS)", &e))?;
     Ok(connection)
+}
+
+/// A failure met before the mail was handed over, so nothing was sent. One
+/// the server gave for good (a wrong password), or that weft's side made,
+/// is final; the rest may pass (a 4xx answer, a connection that broke).
+fn before_the_mail(doing: &str, e: &lettre::transport::smtp::Error) -> WeftError {
+    let said = format!("{doing}: {e}");
+    match e.is_permanent() || e.is_client() || e.is_tls() {
+        true => WeftError::NodeFailed(said),
+        false => weft::error::temporary(said),
+    }
 }
 
 /// Why a run fails on a message the server did not take, said so that the
 /// person knows whether it may have gone out anyway.
-fn not_sent(e: &lettre::transport::smtp::Error) -> String {
-    // The server's own no (a 4xx or 5xx answer), or a message that never
-    // left: it was not sent.
-    if e.is_permanent() || e.is_transient() || e.is_client() {
-        return format!("the SMTP server refused the send: {e}");
+fn not_sent(e: &lettre::transport::smtp::Error) -> WeftError {
+    // The server's own no, or a message that never left: it was not sent.
+    let refused = format!("the SMTP server refused the send: {e}");
+    if e.is_transient() {
+        return weft::error::temporary(refused);
     }
-    format!(
+    if e.is_permanent() || e.is_client() {
+        return WeftError::NodeFailed(refused);
+    }
+    weft::retry::Temporary::maybe_done().failure(format!(
         "the connection to the SMTP server failed while the mail was being handed over ({e}), so weft cannot tell whether it was \
          sent. It is not sent again: look in the mailbox's sent mail, or ask the recipient, before running this again"
-    )
+    ))
 }
 
 /// The SMTP port that speaks TLS from the first byte (RFC 8314).

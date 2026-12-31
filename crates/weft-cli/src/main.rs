@@ -1801,9 +1801,9 @@ enum MaintenanceAction {
     /// brings back, and what is on right now.
     Status,
     /// Take down every trigger that is on and stop every infra copy that
-    /// runs (every unit of it; disks are kept), then wait until what is
-    /// still going down has, however long that takes. Nothing is turned on
-    /// until `off`.
+    /// runs (every unit of it; disks are kept), then wait until the copies
+    /// are stopped and the runs and builds going have ended, however long
+    /// that takes. Nothing is turned on until `off`.
     On {
         /// What happens to the runs going now: they finish, and this waits
         /// for them (wait, the default), or they are cancelled (cancel).
@@ -1813,11 +1813,11 @@ enum MaintenanceAction {
     /// Build every project `on` took something down in again on this
     /// weft, start the infra copies `on` stopped on that build, wait until
     /// they run, then bring back the triggers `on` took down on it. What
-    /// does not come back stays recorded, the install stays in maintenance,
-    /// and `off` again tries it again.
+    /// does not come back stays recorded and the maintenance ends anyway:
+    /// its project's next `weft resync` brings it back.
     Off,
-    /// Fail while something is on (a trigger, an infra copy, a run going):
-    /// what `./setup.sh` and the cloud install run before they replace
+    /// Fail while something is on (a trigger, an infra copy, a run or a
+    /// build going): what `./setup.sh` and the cloud install run before they replace
     /// anything. An install that is not set up or not running passes.
     Check {
         /// Read the operator key from stdin rather than from the keys

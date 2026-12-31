@@ -16,8 +16,8 @@ use weft_core::node::MetadataCatalog;
 use weft_core::ProjectDefinition;
 
 /// The standard library's catalog, read from disk once per test process
-/// (so once per test under nextest), however many times a test asks: one
-/// read walks and parses every node of the library.
+/// however many tests ask: one read walks and parses every node of the
+/// library (which is why they share a process, see this binary's `main.rs`).
 pub fn stdlib() -> &'static FsCatalog {
     static STDLIB: LazyLock<FsCatalog> =
         LazyLock::new(|| FsCatalog::discover(&stdlib_root().expect("stdlib root")).expect("stdlib catalog"));

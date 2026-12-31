@@ -29,7 +29,7 @@ use weft::bus::BusOptions;
 use weft::context::PendingBus;
 use weft::{Access, RunContext, Node, NodeErrExt, NodeManifest, WeftResult};
 
-use super::postgres::{connect_alone, connect_listening, plan, query_json, Keep, ListenEvent, Plan, WrittenBy};
+use super::postgres::{connect_alone, connect_listening, plan, query_json, Keep, ListenEvent, Plan, WrittenBy, RAN_THE_SQL};
 
 #[derive(NodeManifest)]
 pub struct PostgresWatchQueryNode;
@@ -91,10 +91,18 @@ impl Node for PostgresWatchQueryNode {
         let mut rows_bus = read_bus(&ctx, "rows")?;
         let mut row_bus = read_bus(&ctx, "row")?;
         let cancel = ctx.cancellation();
+        let keep = Keep::OneWire;
         let mut last_rows: Option<Vec<Value>> = None;
         let mut last_row: Option<Value> = None;
         loop {
-            let answered = query_json(&mut client, &sql, &names, &values, WrittenBy::Author, &Keep::OneWire).await?;
+            // The statement may write (an `INSERT .. RETURNING` is one),
+            // so a run of it is said for a program's `_retry`. The first
+            // says it for all: the ones after it leave nothing to add.
+            let asked = query_json(&mut client, &sql, &names, &values, WrittenBy::Author, &keep);
+            let answered = match last_rows {
+                None => ctx.do_outside(RAN_THE_SQL, asked).await?,
+                Some(_) => asked.await?,
+            };
             // Only the rows that fit a wire were kept, and a watch
             // that sent some of a result would report changes that
             // never happened.

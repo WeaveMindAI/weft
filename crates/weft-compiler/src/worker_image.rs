@@ -696,6 +696,42 @@ pub fn base_image_of(build: &WorkerBuildSection) -> BuildResult<BaseImage> {
     })
 }
 
+/// The images whose tag is the release itself, by their repository's name:
+/// Docker Hub's own, or a copy of one in another registry. A project's own
+/// image (`acme/debian-tools:12`) numbers its tags as it likes.
+const TAGGED_BY_RELEASE: [&str; 10] =
+    ["debian", "ubuntu", "alpine", "rockylinux", "almalinux", "centos", "fedora", "amazonlinux", "oraclelinux", "python"];
+
+/// Refuse a `[build.worker] distro` that contradicts the image's own tag
+/// (`debian:bookworm-slim` said to be `debian_13`): the needs of one release
+/// would be installed on another, and a `distro` of the builder base's
+/// release would compile the worker against a newer glibc than the image
+/// has, which fails only when the worker starts. A tag that is not a
+/// release (`latest`, a digest, a project's own image) leaves the word to
+/// `distro`, and so does a Dockerfile template of the project's own, which
+/// decides what the worker is built on. Checked when the project loads.
+pub fn check_distro_agrees(build: &WorkerBuildSection) -> Result<(), String> {
+    let (Some(distro), None) = (&build.distro, &build.dockerfile_template) else { return Ok(()) };
+    let raw = build.base_image.as_deref().unwrap_or(DEFAULT_BASE_IMAGE);
+    let image = ImageName::of(raw);
+    if !TAGGED_BY_RELEASE.contains(&image.repository.as_str()) {
+        return Ok(());
+    }
+    let tagged = parse_base_image(raw).map(|base| base.distro_key).unwrap_or_default();
+    if tagged.is_empty() || tagged == *distro {
+        return Ok(());
+    }
+    let which = match build.base_image {
+        Some(_) => format!("base_image = \"{raw}\""),
+        None => format!("the base image weft uses when you name none, {raw},"),
+    };
+    Err(format!(
+        "[build.worker] distro says the worker's base image is {distro}, and {which} is {tagged} by its tag. If you want {distro}, \
+         set base_image to an image of that release; if you want this image, delete the distro line, since weft reads the release \
+         from the tag. If the tag is wrong about the image, name the image by its digest alone (<image>@sha256:...) and distro decides"
+    ))
+}
+
 /// The Debian release a tag names, by codename or number; `None` for one
 /// that names none.
 fn debian_tag_to_version(tag: &str) -> Option<&'static str> {
@@ -1268,9 +1304,35 @@ mod tests {
             assert_eq!(packages(&build(unknown, Some("debian_13")), &by_release).unwrap(), ["libvips42t64"], "{unknown}");
         }
         // A release the tag names needs nothing declared, and a declared
-        // one wins over it.
+        // one decides for an image whose tag is no release of its own.
         assert_eq!(packages(&build("debian:bookworm-slim", None), &by_release).unwrap(), ["libvips42"]);
-        assert_eq!(packages(&build("debian:bookworm-slim", Some("debian_13")), &by_release).unwrap(), ["libvips42t64"]);
+        assert_eq!(packages(&build("acme/debian-tools:12", Some("debian_13")), &by_release).unwrap(), ["libvips42t64"]);
+    }
+
+    /// A declared release that contradicts the image's own tag is refused,
+    /// naming both and each way out; a tag that is no release, a project's
+    /// own image and a project's own Dockerfile leave the word to `distro`.
+    #[test]
+    fn a_distro_that_contradicts_the_tag_is_refused() {
+        let build = |base: Option<&str>, template: Option<&str>| WorkerBuildSection {
+            base_image: base.map(str::to_string),
+            dockerfile_template: template.map(str::to_string),
+            package_manager: None,
+            distro: Some("debian_12".into()),
+        };
+        for contradicted in ["debian:trixie-slim", "mirror.example.com:5000/library/debian:13", "python:3.13-slim-trixie", "ubuntu:24.04", "debian:trixie@sha256:12ab"] {
+            let err = check_distro_agrees(&build(Some(contradicted), None)).unwrap_err();
+            for named in ["[build.worker] distro", "debian_12", contradicted, "delete the distro line", "@sha256:"] {
+                assert!(err.contains(named), "{contradicted}: no {named:?} in: {err}");
+            }
+        }
+        let default = check_distro_agrees(&build(None, None)).unwrap_err();
+        assert!(default.contains(DEFAULT_BASE_IMAGE) && default.contains("debian_13"), "{default}");
+
+        for agreed in ["debian:bookworm-slim", "debian:12", "debian:latest", "debian@sha256:12ab", "acme/debian-tools:13", "acme/base:7"] {
+            assert_eq!(check_distro_agrees(&build(Some(agreed), None)), Ok(()), "{agreed}");
+        }
+        assert_eq!(check_distro_agrees(&build(None, Some("worker.Dockerfile"))), Ok(()), "the template says what the image is");
     }
 
     #[test]

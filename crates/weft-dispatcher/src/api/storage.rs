@@ -79,7 +79,9 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 /// have done part of its work, so a caller shows the answer and the
 /// person asks again once storage is back. The broker turning the call
 /// away busy, with nothing of it run (`crate::storage::StorageBusy`), is
-/// the install's own 503, which the caller sends again as it is. A
+/// the install's own 503, which the caller sends again as it is. A full
+/// disk ([`weft_platform_traits::StoreFull`]) is a 507 in the broker's own
+/// words, which say how to make room. A
 /// caller that wrote something before its storage call failed answers
 /// through `crate::api::after_writes`, so that 503 never says nothing
 /// ran when something did. Everything else is a 500.
@@ -90,6 +92,10 @@ pub(crate) fn storage_err(e: anyhow::Error) -> ApiError {
     }
     if crate::storage::storage_busy(&e) {
         return (StatusCode::SERVICE_UNAVAILABLE, "the install's storage is too busy to take this call right now; try again shortly".to_string()).into();
+    }
+    if let Some(full) = e.downcast_ref::<weft_platform_traits::StoreFull>() {
+        tracing::error!(target: "weft_dispatcher::storage", error = %format!("{e:#}"), "storage has no room left");
+        return (StatusCode::INSUFFICIENT_STORAGE, full.to_string()).into();
     }
     if crate::storage::storage_unreachable(&e) {
         tracing::warn!(target: "weft_dispatcher::storage", error = %format!("{e:#}"), "storage is out of reach");
@@ -409,6 +415,10 @@ mod tests {
         // is back, never the 503 a caller waits out on its own.
         let down = anyhow::Error::new(crate::storage::StorageUnavailable).context("broker storage wipe returned 503");
         assert_eq!(storage_err(down).status, StatusCode::BAD_GATEWAY);
+        // A full disk is said in the broker's own words.
+        let full = anyhow::Error::new(weft_platform_traits::StoreFull("no room left".into())).context("broker storage copy returned 507");
+        let ApiError { status, message, .. } = storage_err(full);
+        assert_eq!((status, message.as_str()), (StatusCode::INSUFFICIENT_STORAGE, "no room left"));
         // The broker turning the call away busy, nothing of it run, is the
         // install's own 503, which the CLI waits out.
         let busy = anyhow::Error::new(crate::storage::StorageBusy).context("broker storage wipe returned 503");

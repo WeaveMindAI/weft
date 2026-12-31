@@ -2935,8 +2935,10 @@ export type HostMessage =
   | ({ kind: 'valuesRead'; requestId: number } & (ValuesAnswer | { error: string }))
   /// Reply to `accessCall`, correlated by requestId. `result` is the
   /// dispatcher route's JSON response on success; `error` the failure
-  /// reason. Summaries only: no stored value ever rides this channel.
-  | { kind: 'accessResult'; requestId: number; result?: unknown; error?: string }
+  /// reason, with the HTTP `status` of the refusal and whether the install
+  /// itself answered it (`fromInstall`), when an answer came. Summaries
+  /// only: no stored value ever rides this channel.
+  | { kind: 'accessResult'; requestId: number; result?: unknown; error?: string; status?: number; fromInstall?: boolean }
   /// Reply to `picksCall`, correlated by requestId: the install's picks
   /// (`GET`) or what the change re-armed (`PUT`), or the failure reason.
   | { kind: 'picksResult'; requestId: number; result?: unknown; error?: string }

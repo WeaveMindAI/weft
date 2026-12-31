@@ -329,9 +329,7 @@ pub(crate) async fn coherent_definition(
         .projects
         .running_program(id)
         .await
-        .map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("running program identity: {e}"))
-        })?
+        .map_err(|e| crate::api::unavailable_or_internal("read the running build", e))?
         .ok_or_else(|| {
             (
                 StatusCode::PRECONDITION_FAILED,
@@ -345,7 +343,7 @@ pub(crate) async fn coherent_definition(
     let project = state
         .program(id, hash)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("recorded definition {hash}: {e:#}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the running build's program", e))?
         .ok_or_else(|| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -541,7 +539,7 @@ pub(crate) async fn start_queued_run_with(
         .tenant_router
         .tenant_for_project(birth.project_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read who owns the project", e))?;
     let run_id = birth.run_id;
     let keep_for = birth.settings.kept_for(defaults.keep_for());
     let program = birth.program;
@@ -564,7 +562,7 @@ pub(crate) async fn start_queued_run_with(
         .runs
         .queue_run(queued, queue_as.for_activation)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("start run: {e:#}")))?;
+        .map_err(|e| crate::api::unwritten_or_internal("start the run", e))?;
     if !inserted {
         return Err((StatusCode::CONFLICT, format!("run {run_id} was started already")));
     }
@@ -642,7 +640,7 @@ pub(crate) async fn missing_infra_nodes(
         .infra_status
         .load_fresh(project_id, || crate::infra_node::statuses(&state.pg_pool, project_id))
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("infra_node: {e:#}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra copies", e))?;
     Ok(missing_of(&fresh))
 }
 
@@ -665,7 +663,7 @@ pub(crate) async fn saved_for_run(
         .infra_status
         .get_or_load(project_id, || crate::infra_node::statuses(&state.pg_pool, project_id))
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("infra_node: {e:#}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra copies", e))?;
     let up: Vec<weft_core::infra::run_gate::InfraCopyUp> = copies.iter().map(crate::infra_node::CopyStatus::up).collect();
     Ok(weft_core::infra::bake::saved_for_run(project, &up, instance))
 }
@@ -1016,7 +1014,7 @@ pub(crate) async fn limited_entries(state: &DispatcherState, project_id: uuid::U
 pub(crate) async fn unanswered_for(state: &DispatcherState, project_id: uuid::Uuid) -> Result<Vec<weft_core::projects::Unanswered>, (StatusCode, String)> {
     let failing = weft_task_store::unanswered::failing_for(&state.pg_pool, project_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("work that keeps failing: {e:#}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the work that keeps failing", e))?;
     let given_up = given_up_resync_left_down(state, project_id).await?;
     Ok(failing
         .into_iter()
@@ -1216,7 +1214,7 @@ impl Desired {
                     .projects
                     .infra_places(id, hash)
                     .await
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("the build's infra places: {e:#}")))?
+                    .map_err(|e| crate::api::unavailable_or_internal("read the build's infra places", e))?
                     .into_iter()
                     .map(|(place, hash)| (place, Some(hash)))
                     .collect(),
@@ -1311,7 +1309,7 @@ pub(crate) async fn registered_program(state: &DispatcherState, id: uuid::Uuid) 
     state
         .registered(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("project: {e:#}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the project's program", e))?
         .ok_or((StatusCode::NOT_FOUND, "project not found".into()))
 }
 
@@ -1327,7 +1325,7 @@ pub(crate) fn as_registered(
 
 /// A failure to read a version's trigger cuts, as an answer.
 pub(crate) fn cuts_refused(e: anyhow::Error) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, format!("the build's trigger cuts: {e:#}"))
+    crate::api::unavailable_or_internal("read the build's trigger cuts", e)
 }
 
 /// What each activation's door and queue did with what arrived, by
@@ -1661,7 +1659,7 @@ pub(crate) async fn gather_action_snapshot(
         .activations
         .list(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("activations: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the project's triggers", e))?;
     let lifecycle = crate::activation_store::aggregate(
         activations.iter().filter(|a| a.key.owner == weft_core::instance::Owner::Shared).map(|a| &a.lifecycle),
     );
@@ -1674,21 +1672,21 @@ pub(crate) async fn gather_action_snapshot(
         .projects
         .transition(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("transition: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read whether the project is changing", e))?
         .ok_or((StatusCode::NOT_FOUND, "project not found".into()))?;
     let resync = match transition {
         crate::project_store::ProjectTransition::Resyncing => state
             .projects
             .resync(id)
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("the project's resync: {e:#}")))?,
+            .map_err(|e| crate::api::unavailable_or_internal("read the project's resync", e))?,
         _ => None,
     };
     // Every copy as every reader shows it: a start, stop or terminate
     // under way reads as such before the supervisor reaches the row.
     let observed = crate::infra_node::observe(&state.pg_pool, id, project)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("infra copies: {e:#}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra copies", e))?;
     let infra_rows = &observed.rows;
 
     let InfraStanding { source_infra, has_infra, orphaned_infra, infra_rollup } = infra_standing(project, &observed);
@@ -1715,12 +1713,10 @@ pub(crate) async fn gather_action_snapshot(
     // stop still draining; a provisioning run before any row flips).
     let infra_busy = crate::infra_lifecycle_command::any_in_flight(&state.pg_pool, id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("commands in flight: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the infra changes under way", e))?
         || infra_setup_in_flight(state, id, Some(None))
             .await
-            .map_err(|e| {
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("infra_setup_in_flight: {e}"))
-            })?;
+            .map_err(|e| crate::api::unavailable_or_internal("read the infra setups under way", e))?;
     Ok(ActionSnapshot {
         lifecycle,
         activations,
@@ -1863,10 +1859,10 @@ pub(crate) async fn require_action(
         .projects
         .get(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("get project: {e}")))?
+        .map_err(|e| crate::api::unavailable_or_internal("read the project", e))?
         .ok_or((StatusCode::NOT_FOUND, "project not found".into()))?
         .unless_removing()?;
-    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("running hashes: {e:#}"));
+    let internal = |e: anyhow::Error| crate::api::unavailable_or_internal("read the running build", e);
     let binary_hash = state.projects.running_binary_hash(id).await.map_err(internal)?;
     let desired = Desired::registered(state, id, registered, binary_hash.as_deref()).await?;
     let snapshot = gather_action_snapshot(state, id, &registered.program, &desired).await?;
@@ -3055,9 +3051,78 @@ impl ActivateError {
     }
 }
 
+/// A step that answered a `503` was one the database did not take, nothing
+/// of it ran (`weft_core::install::asks_again`), as a resync's step reads
+/// it (`crate::task_kinds::resync::Halt`): whoever waits on the database
+/// (a resync, a re-arm) waits on it too.
 impl From<(StatusCode, String)> for ActivateError {
     fn from((code, message): (StatusCode, String)) -> Self {
-        ActivateError::Failed(code, message)
+        match code {
+            StatusCode::SERVICE_UNAVAILABLE => ActivateError::Database(message),
+            code => ActivateError::Failed(code, message),
+        }
+    }
+}
+
+impl ActivateError {
+    /// This failure, once triggers the activation names are on: a step the
+    /// database did not take is no longer one to send again as it is
+    /// (`crate::api::after_writes`). A refused claim is kept as it is.
+    fn with_some_on(self) -> Self {
+        match self {
+            refused @ ActivateError::Refused(_) => refused,
+            error => {
+                let (code, message) = crate::api::after_writes(error.into());
+                ActivateError::Failed(code, message)
+            }
+        }
+    }
+
+    /// This failure of one owner's activation, naming the owners `on`,
+    /// turned on before it: they stay on, so the failure is read as what it
+    /// is.
+    fn beside(self, on: &[weft_core::activation::OwnerTriggers]) -> Self {
+        if on.is_empty() {
+            return self;
+        }
+        match self.with_some_on() {
+            ActivateError::Failed(code, message) => {
+                let on: Vec<String> = on.iter().map(|owned| weft_core::deactivation::whose_triggers(&owned.owner)).collect();
+                ActivateError::Failed(code, format!("{message} ({} are on; this one is not)", on.join(", ")))
+            }
+            refused => refused,
+        }
+    }
+}
+
+#[cfg(test)]
+mod activate_error_tests {
+    use super::*;
+
+    fn busy() -> ActivateError {
+        ActivateError::from((StatusCode::SERVICE_UNAVAILABLE, "its database is too busy".to_string()))
+    }
+
+    /// A step that answered a 503 waits on the database, as any wait of an
+    /// activation on it does; any other answer keeps its status.
+    #[test]
+    fn a_step_that_answered_503_waits_on_the_database() {
+        assert!(matches!(busy(), ActivateError::Database(why) if why == "its database is too busy"));
+        let refused = ActivateError::from((StatusCode::PRECONDITION_FAILED, "no build".to_string()));
+        assert!(matches!(refused, ActivateError::Failed(StatusCode::PRECONDITION_FAILED, why) if why == "no build"));
+    }
+
+    /// An activation of several owners is asked again only while none of
+    /// them is on: after one is, it fails, naming the ones that are.
+    #[test]
+    fn an_activation_with_an_owner_on_is_never_a_503() {
+        assert!(matches!(busy().beside(&[]), ActivateError::Database(_)));
+        let on = [weft_core::activation::OwnerTriggers { owner: weft_core::instance::Owner::Shared, triggers: vec!["door".into()] }];
+        let ActivateError::Failed(status, why) = busy().beside(&on) else { panic!("a failure") };
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(why.contains("its database is too busy") && why.contains("this one is not"), "{why}");
+        let claimed = ActivateError::Refused(crate::activation_store::ClaimRefused::Claimed);
+        assert!(matches!(claimed.beside(&on), ActivateError::Refused(_)));
     }
 }
 
@@ -3093,7 +3158,7 @@ pub(crate) async fn require_registered_build(
     id: uuid::Uuid,
     named: &weft_core::builds::BuildHashes,
 ) -> Result<(), (StatusCode, String)> {
-    let internal = |e: anyhow::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("running hashes: {e}"));
+    let internal = |e: anyhow::Error| crate::api::unavailable_or_internal("read the running build", e);
     let running = (
         state.projects.running_binary_hash(id).await.map_err(internal)?,
         state.projects.running_definition_hash(id).await.map_err(internal)?,
@@ -3269,8 +3334,10 @@ pub(crate) async fn activate_with(
         if outside {
             let deaf = crate::reaper::tell_the_listener_of(state, id).await.map_err(|e| ActivateError::failed("tell the listener", e))?;
             if !deaf.is_empty() {
+                // The listener's answer, not the database's: said now,
+                // rather than asked again for as long as it fails.
                 return Err(ActivateError::Failed(
-                    StatusCode::SERVICE_UNAVAILABLE,
+                    StatusCode::BAD_GATEWAY,
                     format!(
                         "every trigger it names is on already, but weft's listener could not be told how some of the project's \
                          triggers stand, so one that is on may not be listening: {}. Run `weft activate` again once the listener \
@@ -3342,15 +3409,7 @@ pub(crate) async fn activate_with(
                 activate_owner(state, id, &unit.keys, held, &project, &program, rearm, claimant, &claim, unit.how).await
             }
         }
-        .map_err(|error| match error {
-            // Owners turned on before this one stay on: name them, so the
-            // failure is read as what it is.
-            ActivateError::Failed(code, message) if !answer.turned_on.is_empty() => {
-                let on: Vec<String> = answer.turned_on.iter().map(|owned| weft_core::deactivation::whose_triggers(&owned.owner)).collect();
-                ActivateError::Failed(code, format!("{message} ({} are on; this one is not)", on.join(", ")))
-            }
-            error => error,
-        })?;
+        .map_err(|error| error.beside(&answer.turned_on))?;
         released += owned.held;
         answer.urls.extend(owned.urls);
         answer.turned_on.push(weft_core::activation::OwnerTriggers { owner: unit.owner, triggers: unit.keys.iter().map(|k| k.trigger.clone()).collect() });
@@ -3692,8 +3751,8 @@ async fn activate_owner(
 /// was run again (`Unit::Landed`): what they still hold is released (it
 /// was not, or not all of it, the first time), and their addresses said.
 async fn land_turned_on(state: &DispatcherState, id: uuid::Uuid, keys: &[weft_core::activation::ActivationKey]) -> Result<OwnerActivated, ActivateError> {
-    let held = crate::store::postgres::held_on(&state.pg_pool, id, keys).await.map_err(|e| ActivateError::failed("held work", e))?;
-    let urls = collect_listener_urls(state, id, keys).await.map_err(|e| ActivateError::failed("collect_listener_urls", e))?;
+    let held = crate::store::postgres::held_on(&state.pg_pool, id, keys).await.map_err(|e| ActivateError::failed("held work", e).with_some_on())?;
+    let urls = collect_listener_urls(state, id, keys).await.map_err(|e| ActivateError::failed("collect_listener_urls", e).with_some_on())?;
     release_landed(state, id, keys, &urls).await;
     Ok(OwnerActivated { urls, held })
 }
@@ -3918,7 +3977,7 @@ pub(crate) async fn instances_with_triggers_on(
         .activations
         .list(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("activations: {e}")))?;
+        .map_err(|e| crate::api::unavailable_or_internal("read the project's triggers", e))?;
     Ok(instances_on(&rows))
 }
 
@@ -3983,17 +4042,24 @@ pub(crate) async fn deactivate_scope(
         .activations
         .list(id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("activations: {e}")))?;
-    let dated_failed = |e: anyhow::Error| crate::api::unavailable_or_internal("read or drop the dated events", e);
+        .map_err(|e| crate::api::unavailable_or_internal("read the project's triggers", e))?;
     let no_row: Vec<weft_core::activation::ActivationKey> = crate::sent_events::keys_of(&state.pg_pool, id)
         .await
-        .map_err(dated_failed)?
+        .map_err(|e| crate::api::unavailable_or_internal("read the dated events", e))?
         .into_iter()
         .filter(|key| scope.admits(key) && !rows.iter().any(|a| &a.key == key))
         .collect();
     let keys = keys_to_take_down(&rows, scope, &no_row)?;
     if take_down.held == weft_core::take_down::Held::Drop && !no_row.is_empty() {
-        crate::sent_events::drop_dated(&state.pg_pool, id, &no_row).await.map_err(dated_failed)?;
+        let dropped: anyhow::Result<()> = async {
+            let mut conn = state.pg_pool.get().await?;
+            let tx = conn.transaction().await?;
+            crate::sent_events::drop_dated(&tx, id, &no_row).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        dropped.map_err(|e| crate::api::unwritten_or_internal("drop the dated events", e))?;
     }
     match crate::take_down::take_down(state, id, &crate::take_down::TakeDownTarget::Activations(keys), take_down, crate::take_down::DownCause::Person, asker).await? {
         crate::take_down::TakenDown::Done(taken) => Ok(Some(taken)),

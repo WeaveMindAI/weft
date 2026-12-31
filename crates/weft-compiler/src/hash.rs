@@ -345,10 +345,11 @@ mod fs_hashes {
         // renders (`render_package_cargo_toml`, `render_package_lib_rs`).
         // A worker is named by this hash, so without the bump one built by
         // the old generator keeps being reused.
-        // v5: a worker compiled on the machine leaves out what only an
-        // image is built with (v4: every package is named by its package
-        // name, never its path).
-        hasher.update(b"weft-binary-v5\n");
+        // v6: the generated crates carry their own lints (v5: a worker
+        // compiled on the machine leaves out what only an image is built
+        // with; v4: every package is named by its package name, never its
+        // path).
+        hasher.update(b"weft-binary-v6\n");
         if in_image(packaging) {
             hash_image_recipe(&mut hasher, worker, project_root, fingerprints)?;
         }

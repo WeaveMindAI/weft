@@ -417,6 +417,18 @@ pub mod fake {
         /// Told of every spawn, and of every signal.
         pub spawned: tokio::sync::Notify,
         pub signalled: tokio::sync::Notify,
+        /// The fronts that offer the project's port, by the offer's id.
+        offers: Arc<Mutex<HashMap<uuid::Uuid, Arc<FakeFront>>>>,
+        /// Every offer ever made. The file it is made at stays, as when the
+        /// worker that made it is killed.
+        offered: Arc<Mutex<Vec<uuid::Uuid>>>,
+        /// How many times a front closed the project's port.
+        closed: Arc<std::sync::atomic::AtomicUsize>,
+        /// Pids that never offer the port, and whether they leave the
+        /// question unanswered.
+        hands_nothing_over: Mutex<HashMap<u32, bool>>,
+        /// Pids that die when told to receive the port.
+        dies_when_offered: Mutex<HashSet<u32>>,
         /// Whether the next front started can never take the project's
         /// port.
         next_front_takes_nothing: std::sync::atomic::AtomicBool,
@@ -456,6 +468,11 @@ pub mod fake {
                 lingering: Mutex::default(),
                 spawned: Default::default(),
                 signalled: Default::default(),
+                offers: Arc::default(),
+                offered: Arc::default(),
+                closed: Arc::default(),
+                hands_nothing_over: Mutex::default(),
+                dies_when_offered: Mutex::default(),
                 next_front_takes_nothing: Default::default(),
                 driving: Default::default(),
                 questions: Default::default(),
@@ -484,6 +501,13 @@ pub mod fake {
         /// program.
         pub fn stand_in_on(&self, port: u16) {
             self.stand_ins.lock().insert(port);
+        }
+
+        /// How many times the project's port was offered, and at how many of
+        /// those the file it was offered at is still there.
+        pub fn offered_and_left(&self) -> (usize, usize) {
+            let offered = self.offered.lock();
+            (offered.len(), offered.iter().filter(|at| weft_process::ask::meeting_at(**at).exists()).count())
         }
 
         /// `pid` ignores being told to stop.
@@ -544,6 +568,24 @@ pub mod fake {
             if let Some(front) = self.fronts.lock().get(&pid) {
                 front.gives_up.store(false, std::sync::atomic::Ordering::SeqCst);
             }
+        }
+
+        /// `pid`, a front, never hands its port over: it answers nothing to
+        /// it when `silent`, the way a program an older weft built does,
+        /// and says it cannot otherwise.
+        pub fn hands_nothing_over(&self, pid: u32, silent: bool) {
+            self.hands_nothing_over.lock().insert(pid, silent);
+        }
+
+        /// `pid` dies the moment it is told to receive the port.
+        pub fn dies_when_offered_the_port(&self, pid: u32) {
+            self.dies_when_offered.lock().insert(pid);
+        }
+
+        /// How many times a front closed the project's port, however it
+        /// did.
+        pub fn closed_the_port(&self) -> usize {
+            self.closed.load(std::sync::atomic::Ordering::SeqCst)
         }
 
         /// `pid` goes on listening and answers nothing from now on, the
@@ -622,14 +664,43 @@ pub mod fake {
             let there = self.asked_at.lock().get(address).cloned();
             let (pid, its_key) = there.filter(|(pid, _)| self.servers.lock().contains_key(pid) && !self.waiting.lock().contains(pid)).ok_or(NoReply::Refused)?;
             let front = self.fronts.lock().get(&pid).cloned();
+            if matches!(ask, Ask::ReceivePort(_)) && self.dies_when_offered.lock().contains(&pid) {
+                self.end(pid);
+                return Err(NoReply::Refused);
+            }
+            if matches!(ask, Ask::OfferPort(_)) {
+                let hands_nothing_over = self.hands_nothing_over.lock().get(&pid).copied();
+                match hands_nothing_over {
+                    Some(true) => return answer_in_time(std::future::pending()).await,
+                    Some(false) => return Ok(self.answer_of(pid, Some(NotTaken::failed("no file left to open")))),
+                    None => {}
+                }
+            }
+            let (offers, offered) = (self.offers.clone(), self.offered.clone());
             let order = move || match (ask, &front) {
                 (Ask::HowAreYou, _) | (Ask::GiveUpPort, None) => None,
                 (Ask::GiveUpPort, Some(front)) => {
                     front.release();
                     None
                 }
-                (Ask::TakePort, None) => Some(NotTaken::failed("no front")),
+                (Ask::TakePort | Ask::OfferPort(_) | Ask::ReceivePort(_), None) => Some(NotTaken::failed("no front")),
                 (Ask::TakePort, Some(front)) => front.take(),
+                (Ask::OfferPort(at), Some(front)) => {
+                    if !front.offers() {
+                        return Some(NotTaken::failed("it does not hold the project's port"));
+                    }
+                    std::fs::write(weft_process::ask::meeting_at(at), "").unwrap();
+                    offered.lock().push(at);
+                    offers.lock().insert(at, front.clone());
+                    None
+                }
+                (Ask::ReceivePort(at), Some(front)) => {
+                    let offer = offers.lock().remove(&at);
+                    match offer {
+                        Some(old) => front.receive(&old),
+                        None => Some(NotTaken::failed("nobody offers the project's port")),
+                    }
+                }
             };
             if ask != Ask::HowAreYou && self.late.lock().remove(&pid) {
                 let silent = self.silent.clone();
@@ -654,6 +725,16 @@ pub mod fake {
         }
     }
 
+    /// No test leaves a file behind: an offer made late, after weft gave up
+    /// on it, still has its own, which a real worker removes itself.
+    impl Drop for FakeProcesses {
+        fn drop(&mut self) {
+            for at in self.offered.lock().iter() {
+                let _ = std::fs::remove_file(weft_process::ask::meeting_at(*at));
+            }
+        }
+    }
+
     type Reserved = Arc<Mutex<HashMap<u16, std::net::TcpListener>>>;
 
     /// The project's port of a fake front: not held as it starts, held
@@ -664,6 +745,8 @@ pub mod fake {
         listening: Mutex<Option<std::net::TcpListener>>,
         /// Where the port is taken from, and goes back to when closed.
         reserved: Reserved,
+        /// Counts the times it was closed.
+        closed: Arc<std::sync::atomic::AtomicUsize>,
         gives_up: std::sync::atomic::AtomicBool,
         takes: bool,
     }
@@ -671,8 +754,25 @@ pub mod fake {
     impl FakeFront {
         fn close(&self) {
             if let Some(listener) = self.listening.lock().take() {
+                self.closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.reserved.lock().insert(self.addr.port(), listener);
             }
+        }
+
+        /// Whether it has the port to hand over, and does.
+        fn offers(&self) -> bool {
+            self.gives_up.load(std::sync::atomic::Ordering::SeqCst) && self.listening.lock().is_some()
+        }
+
+        /// Take the port `old` hands over, still open.
+        fn receive(&self, old: &FakeFront) -> Option<NotTaken> {
+            if !self.takes {
+                return Some(NotTaken::failed("it takes nothing"));
+            }
+            let listener = old.listening.lock().take();
+            let received = listener.is_some();
+            *self.listening.lock() = listener;
+            (!received).then(|| NotTaken::failed("the project's port did not come"))
         }
 
         fn release(&self) {
@@ -733,6 +833,7 @@ pub mod fake {
                                 addr,
                                 listening: Mutex::new(None),
                                 reserved: self.reserved.clone(),
+                                closed: self.closed.clone(),
                                 gives_up: std::sync::atomic::AtomicBool::new(true),
                                 takes: !self.next_front_takes_nothing.swap(false, std::sync::atomic::Ordering::SeqCst),
                             }))

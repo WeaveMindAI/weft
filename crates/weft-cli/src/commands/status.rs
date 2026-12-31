@@ -145,8 +145,9 @@ pub async fn run(ctx: Ctx) -> Result<()> {
     }
 
     println!("project: {} ({project_id})", data.name);
-    let (maintenance, address, database) = tokio::join!(maintenance_line(&ctx), address_line(&ctx), database_line(&ctx));
-    for line in [maintenance, address, database].into_iter().flatten() {
+    let (maintenance, address, database, storage) =
+        tokio::join!(maintenance_line(&ctx), address_line(&ctx), database_line(&ctx), storage_line(&ctx));
+    for line in [maintenance, address, database, storage].into_iter().flatten() {
         println!("  {line}");
     }
     // Half taken down: what follows is what is left.
@@ -362,6 +363,28 @@ async fn database_line(ctx: &Ctx) -> Option<String> {
         Ok(load) => held_back_words(&load),
         Err(e) => {
             eprintln!("warning: could not read whether the install's database held it back ({e:#})");
+            None
+        }
+    }
+}
+
+/// The line `weft status` adds when this machine's file store cannot open
+/// more room, asked of the store itself; `None` while it can, or when the
+/// install is not on this machine (a cloud bucket has no size of its own).
+/// A bucket that still has room in the volumes it holds goes on taking
+/// files, so the line never says the store is full.
+/// One that could not be asked is said on stderr.
+async fn storage_line(ctx: &Ctx) -> Option<String> {
+    let asked = async {
+        if !crate::client::is_loopback_address(ctx.client()?.base_url()) {
+            return Ok(None);
+        }
+        weft_platform_local::object_store::why_full(&weft_platform_local::DockerCli).await
+    };
+    match asked.await {
+        Ok(why) => why.map(|why| format!("storage: cannot open more room (files that fit in what is already open still go in): {why}")),
+        Err(e) => {
+            eprintln!("warning: could not read whether this machine's file store has room left ({e:#})");
             None
         }
     }

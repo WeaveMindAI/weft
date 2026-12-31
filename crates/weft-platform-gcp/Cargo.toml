@@ -40,4 +40,5 @@ weft-workspace-hack = { version = "0.1", path = "../weft-workspace-hack" }
 workspace = true
 
 [dev-dependencies]
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util", "net", "io-util"] }

@@ -263,7 +263,7 @@ export interface StartedConsent {
 
 /** A consent's outcome once it landed (`null` while still pending; the
  *  poll answers 410 once nothing is live under the state). */
-// SYNC: ConsentOutcome <-> crates/weft-access-store/src/flows.rs complete_oauth, take_connect_result (the parked result_json), crates/weft-cli/src/commands/connect.rs ConnectOutcome
+// SYNC: ConsentOutcome <-> crates/weft-access-store/src/flows.rs complete_oauth, read_connect_result (the parked result_json), crates/weft-cli/src/commands/connect.rs ConnectOutcome
 export type ConsentOutcome = { grant?: GrantSummary; error?: string } | null;
 
 // The ways a `remote_select` field can be filled, in preference order.

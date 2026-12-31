@@ -90,7 +90,7 @@ impl KindHandler for StreamListenHandler {
         let keeper = cfg
             .place
             .is_some()
-            .then(|| Box::new(Keeper { fire: ctx.fire.clone(), seq: stored.seq, kept: None }) as Box<dyn stream_engine::Place>);
+            .then(|| Box::new(Keeper { fire: ctx.fire.clone(), room: ctx.room.clone(), seq: stored.seq, kept: None }) as Box<dyn stream_engine::Place>);
         let spec = spec.clone();
         let fire = ctx.fire.clone();
         let prepare_ctx = ctx.clone();
@@ -330,6 +330,8 @@ fn item_payload(numbering: &str, number: u64) -> Value {
 /// items (`crate::stream_engine::Place`).
 struct Keeper {
     fire: FireContext,
+    /// Where it says that it offers items, and that they found room.
+    room: std::sync::Arc<crate::registry::RoomWait>,
     /// The version of the row this task writes the next one from.
     seq: i64,
     kept: Option<Kept>,
@@ -406,6 +408,9 @@ impl stream_engine::Place for Keeper {
             let before = kept.last;
             let mut ended = None;
             let mut room = true;
+            // Said before the offers: room made while they are under way
+            // is then heard once one comes back refused.
+            self.room.offering();
             for number in numbers {
                 let name = item_name(&kept.numbering, number);
                 match self.fire.fire_as(item_payload(&kept.numbering, number), "stream_listen", &name).await {
@@ -431,6 +436,11 @@ impl stream_engine::Place for Keeper {
                         break;
                     }
                 }
+            }
+            // Said before the place is written: the offers are over, and
+            // whoever reads the place past them finds nothing waiting.
+            if room && ended.is_none() {
+                self.room.asked();
             }
             // Written after this lot's fires, and before a reconnect: a
             // stop in between offers them again, under the same names.

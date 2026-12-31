@@ -25,6 +25,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("runs_of_a_worker_share_one_signed_in_connection", runs_share_a_connection),
         NodeTest::fake("a_connection_closed_while_idle_is_found_out_before_the_mail_is_handed_over", finds_a_closed_connection_first),
         NodeTest::fake("a_send_whose_outcome_is_unknown_fails_and_is_never_made_again", never_sends_twice),
+        NodeTest::fake("only_a_mail_that_was_not_sent_may_be_tried_again", tried_again),
         NodeTest::live("one_real_send_to_self", "email", live_send).with_fixture(fixture_spec(
             "EMAIL_TO",
             "Recipient address",
@@ -150,6 +151,8 @@ enum Having {
     TakenThenGone,
     /// Closes the connection without saying whether it took it.
     Silent,
+    /// Turns it away for now.
+    TurnedAway,
 }
 
 /// SendEmail as it runs, with every connection it opens going to a
@@ -224,6 +227,7 @@ async fn smtp_server(pipe: tokio::net::TcpStream, having: Having, heard: Arc<Mut
                 match having {
                     Having::Silent => return,
                     Having::Taken => say("250 2.0.0 queued").await,
+                    Having::TurnedAway => say("451 4.3.0 try again later").await,
                     Having::TakenThenGone => {
                         let _ = say("250 2.0.0 queued").await;
                         return;
@@ -292,6 +296,34 @@ async fn finds_a_closed_connection_first(rig: FakeRig) -> WeftResult<()> {
     server.send(&rig).await.ok()?;
     assert_eq!(server.connections(), 2, "the closed one was let go, and a new one signed in");
     assert_eq!(server.messages(), 2, "each mail handed over once");
+    Ok(())
+}
+
+/// What a program's `_retry` is told: a server nobody could sign in to
+/// and one that turned the mail away for now sent nothing; one that went
+/// away with the mail in hand may have sent it, and one that took it did.
+async fn tried_again(rig: FakeRig) -> WeftResult<()> {
+    let refused = |failed: &WeftError| failed.temporary().is_some_and(weft::retry::Temporary::is_refusal);
+    rig.with_retry();
+    unreachable_server(&rig);
+    let failed = rig.run(&SendEmailNode, send_inputs(&rig, "someone@example.com")).await.result.expect_err("nobody answers");
+    assert!(refused(&failed) && rig.would_repeat().is_none(), "{failed:?}");
+
+    connection(&rig);
+    // Each on a port of its own, so no run is handed another's connection.
+    rig.connection_value("email", "smtpPort", "587");
+    let failed = Scripted::start(Having::TurnedAway).await.send(&rig).await.result.expect_err("turned away");
+    assert!(refused(&failed) && failed.to_string().contains("try again later"), "{failed:?}");
+    assert_eq!(rig.would_repeat(), None);
+
+    rig.connection_value("email", "smtpPort", "588");
+    let failed = Scripted::start(Having::Silent).await.send(&rig).await.result.expect_err("no answer");
+    assert!(failed.temporary().is_some_and(|fact| !fact.is_refusal()), "{failed:?}");
+    assert!(rig.would_repeat().is_some_and(|did| did.starts_with("sent the mail, and it failed")));
+
+    rig.connection_value("email", "smtpPort", "589");
+    Scripted::start(Having::Taken).await.send(&rig).await.ok()?;
+    assert_eq!(rig.would_repeat().as_deref(), Some("sent the mail"));
     Ok(())
 }
 

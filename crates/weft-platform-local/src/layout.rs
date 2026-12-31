@@ -111,6 +111,15 @@ impl MachineLayout {
         self.locks().join("seed.lock")
     }
 
+    /// The lock of the program compiled into `dir` (`images::Program::dir`):
+    /// held by the one build compiling it (`lanes::ProgramTurn`), and gone
+    /// once that build ended. Named by the last two names of `dir`, which
+    /// tell a worker from a test server of the same hash.
+    pub fn program_lock(&self, dir: &Path) -> PathBuf {
+        let name = |path: Option<&Path>| path.and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.locks().join("programs").join(format!("{}-{}.lock", name(dir.parent()), name(Some(dir))))
+    }
+
     fn locks(&self) -> PathBuf {
         self.root.join("compile-lanes")
     }
@@ -229,6 +238,8 @@ mod tests {
         assert_eq!(m.host_packaging(), weft_core::builds::WorkerPackaging::Host { shared_crates: m.shared_crates() });
         assert_eq!(m.lane_lock(2), Path::new("/d/compile-lanes/2.lock"));
         assert_eq!(m.seed_lock(), Path::new("/d/compile-lanes/seed.lock"));
+        assert_eq!(m.program_lock(&m.workers().join("abc")), Path::new("/d/compile-lanes/programs/workers-abc.lock"));
+        assert_eq!(m.program_lock(&m.node_test_servers().join("abc")), Path::new("/d/compile-lanes/programs/node-tests-abc.lock"));
         assert_eq!(m.shared_crates(), Path::new("/d/worker-crates"));
         assert_eq!(node_test_servers_in(&m.workers()), m.node_test_servers());
     }

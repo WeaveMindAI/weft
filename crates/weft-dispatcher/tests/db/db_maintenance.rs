@@ -124,6 +124,25 @@ async fn a_stop_not_yet_carried_out_counts_as_going_down(pool: Pool) {
     assert!(now.still_going_down());
 }
 
+/// A build under way holds an update, through its cancel too: a local one
+/// would end with the runtime, and one waiting on its images would
+/// register on the new weft what the old one compiled.
+#[weft_db_macros::test]
+async fn a_build_under_way_is_waited_for_before_an_update(pool: Pool) {
+    let (_, id) = setup(&pool).await;
+    let projects: weft_dispatcher::ProjectStore = std::sync::Arc::new(weft_dispatcher::PostgresProjectStore::new(pool.clone()));
+    assert!(going(&pool).await.is_quiet());
+
+    assert!(projects.try_begin_building(id, 0).await.unwrap(), "nothing else is under way");
+    let now = going(&pool).await;
+    assert_eq!((now.builds, now.still_going_down()), (1, true), "{now:?}");
+    let refused = weft_core::maintenance::MaintenanceState { since_unix: Some(1), going: now, ..Default::default() };
+    assert!(weft_core::maintenance::update_refusal(&refused, |verb| format!("weft {verb}"), "./setup.sh").is_some());
+
+    assert!(projects.request_cancel_build(id).await.unwrap());
+    assert_eq!(going(&pool).await.builds, 1, "until its cancel is over");
+}
+
 /// A person taking a marked trigger down during the maintenance clears its
 /// mark: it stays off after the lift, and the maintenance can end without
 /// it.
@@ -297,9 +316,12 @@ async fn the_lift_rebuilds_from_the_version_the_running_build_came_from(pool: Po
         VersionBuild::Waiting(underway) => underway,
         VersionBuild::Ready { .. } => panic!("the worker image was missing: its build waits"),
     };
+    // What a lift finds and waits for, before it builds the project again.
+    assert_eq!(waiting::waiting_id(&pool, id).await.unwrap(), Some(underway.build));
     fake.set_poll_result(&underway.images[0].name, BuildStatus::Succeeded { result: None });
     follow::look(&pool, fake.as_ref()).await.unwrap();
     let advanced = waiting::advance(&pool, projects.as_ref()).await.unwrap();
+    assert_eq!(waiting::waiting_id(&pool, id).await.unwrap(), None, "it registered");
     assert_eq!(advanced.registered.iter().map(|s| s.id).collect::<Vec<_>>(), [id], "{:?}", advanced.failed);
 
     let stored = projects.running_build(id).await.unwrap().expect("the registered build keeps its version");

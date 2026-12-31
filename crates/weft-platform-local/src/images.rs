@@ -247,13 +247,12 @@ impl LocalImageBuilder {
         // built, so another install letting go of its own meanwhile never
         // removes the folder under this build.
         hold.take().await?;
-        if out_dir.join(host_build::PROGRAM_FILE).is_file() {
-            let status = match tokio::fs::read(out_dir.join(host_build::LEFT_OUT_FILE)).await {
-                Ok(record) => BuildStatus::Succeeded { result: Some(record) },
-                Err(e) => BuildStatus::Failed {
-                    reason: format!("the program in {} has no record of what its build left out ({e}); remove the folder to build it again", out_dir.display()),
-                },
-            };
+        let there = match host_build::already_built(&out_dir).await {
+            Ok(None) => None,
+            Ok(Some(record)) => Some(BuildStatus::Succeeded { result: Some(record) }),
+            Err(e) => Some(BuildStatus::Failed { reason: format!("{e:#}") }),
+        };
+        if let Some(status) = there {
             self.builds.lock().insert(name.clone(), Build::Ended(status));
             return Ok(BuildHandle::named(name));
         }
@@ -270,9 +269,9 @@ impl LocalImageBuilder {
                 &machine,
                 host_build::CompileIn::Lane { lanes },
                 &req.context_dir,
-                out_dir,
+                host_build::Output { dir: out_dir, replace: false, whole: false },
                 &task_log,
-                || tracing::info!(target: "weft_platform_local::images", "every compile lane of this machine is busy; a build waits for one"),
+                |waiting| tracing::info!(target: "weft_platform_local::images", "a build waits: {waiting}"),
             )
             .await;
             // The context is read until the build ends, and with it goes
@@ -289,14 +288,9 @@ impl LocalImageBuilder {
             }
             let status = match built {
                 Ok(HostBuilt::Built(record)) => BuildStatus::Succeeded { result: Some(record) },
-                Ok(HostBuilt::Failed(why)) => {
+                Ok(HostBuilt::Failed(reason)) => {
                     let _ = task_hold.let_go().await;
-                    BuildStatus::Failed {
-                        reason: match tokio::fs::read_to_string(&task_log).await {
-                            Ok(text) => format!("{}\n{why}", tail(&text, FAILURE_LOG_LINES)),
-                            Err(e) => format!("{why}, and its log {} could not be read: {e}", task_log.display()),
-                        },
-                    }
+                    BuildStatus::Failed { reason }
                 }
                 Err(e) => {
                     let _ = task_hold.let_go().await;
@@ -351,7 +345,7 @@ impl LocalImageBuilder {
                 Ok(0) => BuildStatus::Succeeded { result: None },
                 Ok(_) => BuildStatus::Failed {
                     reason: match tokio::fs::read_to_string(&task_log).await {
-                        Ok(text) => tail(&text, FAILURE_LOG_LINES),
+                        Ok(text) => failure_tail(&text),
                         Err(e) => format!("docker build failed, and its log {} could not be read: {e}", task_log.display()),
                     },
                 },
@@ -729,9 +723,10 @@ fn build_args(req: &BuildRequest) -> Vec<String> {
     ]
 }
 
-fn tail(text: &str, lines: usize) -> String {
+/// The end of a failed build's log, as its reason shows it.
+pub(crate) fn failure_tail(text: &str) -> String {
     let all: Vec<&str> = text.lines().collect();
-    all[all.len().saturating_sub(lines)..].join("\n")
+    all[all.len().saturating_sub(FAILURE_LOG_LINES)..].join("\n")
 }
 
 #[async_trait]
@@ -1448,7 +1443,8 @@ mod tests {
         m.toolchain.makes(&isolate, req.context_dir.join("crate/left-out.json"), b"{}");
         m.toolchain.makes(&isolate, m.layout().seed_cache().join("release/weft-worker"), b"\x7fELF");
         let log = m.machine.path().join("seed.log");
-        let built = host_build::compile(&watching, &m.layout(), host_build::CompileIn::Seed, &req.context_dir, m.program_dir("abc"), &log, || {})
+        let out = host_build::Output { dir: m.program_dir("abc"), replace: false, whole: false };
+        let built = host_build::compile(&watching, &m.layout(), host_build::CompileIn::Seed, &req.context_dir, out, &log, |_| {})
             .await
             .unwrap();
         assert_eq!(built, HostBuilt::Built(b"{}".to_vec()));
@@ -1456,6 +1452,178 @@ mod tests {
         assert_eq!(seen.iter().map(|(p, _, _)| p.rsplit('/').next().unwrap()).collect::<Vec<_>>(), ["cargo", "weft-isolate"], "the seed copies nothing");
         assert!(seen.iter().all(|(_, lane, seed)| !lane && *seed), "{seen:?}");
         assert!(m.layout().seed_mark().is_file(), "a seed that left nothing out is whole");
+    }
+
+    /// A toolchain that says each command it starts and runs none until
+    /// `open` lets it.
+    struct Gated {
+        inner: Arc<FakeToolchain>,
+        started: tokio::sync::Notify,
+        open: tokio::sync::Semaphore,
+    }
+
+    impl Gated {
+        fn new(inner: Arc<FakeToolchain>) -> Arc<Self> {
+            Arc::new(Self { inner, started: Default::default(), open: tokio::sync::Semaphore::new(0) })
+        }
+    }
+
+    #[async_trait]
+    impl Toolchain for Gated {
+        async fn run(&self, cmd: &host_build::HostCommand, log: &std::path::Path) -> anyhow::Result<i32> {
+            self.started.notify_one();
+            let _passed = self.open.acquire().await?;
+            self.inner.run(cmd, log).await
+        }
+
+        async fn cargo(&self, dir: &std::path::Path) -> crate::toolchain_check::CargoAnswer {
+            self.inner.cargo(dir).await
+        }
+    }
+
+    fn compiles(m: &HostMachine) -> usize {
+        m.toolchain.calls.lock().iter().filter(|c| c.program.ends_with("weft-isolate")).count()
+    }
+
+    /// Two installs asking for one program at once compile it once: the
+    /// second, whose ask came while the first compiled, waits and takes it.
+    #[tokio::test]
+    async fn two_builds_of_one_program_at_once_compile_it_once() {
+        let m = HostMachine::new();
+        let gate = Gated::new(m.toolchain.clone());
+        let (one, two) = (m.builder_with("one", gate.clone()), m.builder_with("two", gate.clone()));
+        let first = one.start(m.request(&one, "abc", b"{}")).await.unwrap();
+        gate.started.notified().await;
+        let second = two.start(m.request(&two, "abc", b"{}")).await.unwrap();
+        says(second.log_url.as_ref().unwrap(), "is compiling the same program; waiting to use it").await;
+        assert_eq!(two.poll(&second).await.unwrap(), BuildStatus::Pending, "nothing is there to take yet");
+        gate.open.add_permits(1);
+        for (b, h) in [(&one, &first), (&two, &second)] {
+            assert_eq!(settled(b, h).await, BuildStatus::Succeeded { result: Some(b"{}".to_vec()) });
+        }
+        assert_eq!(compiles(&m), 1);
+        let log = std::fs::read_to_string(second.log_url.unwrap()).unwrap();
+        assert!(log.contains("another build on this machine compiled this program"), "{log}");
+    }
+
+    /// Wait until the build log at `log` says `words`; answers all it says.
+    async fn says(log: &str, words: &str) -> String {
+        let mut text = String::new();
+        for _ in 0..500 {
+            text = std::fs::read_to_string(log).unwrap_or_default();
+            if text.contains(words) {
+                return text;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{log} never said {words:?}: {text}");
+    }
+
+    /// Two builds of one install write one log: the one that waits adds
+    /// its wait to what the one compiling has written there.
+    #[tokio::test]
+    async fn a_waiting_build_keeps_what_the_other_wrote_in_their_log() {
+        let m = HostMachine::new();
+        let gate = Gated::new(m.toolchain.clone());
+        let (b, again) = (m.builder_with("one", gate.clone()), m.builder_with("one", gate.clone()));
+        let first = b.start(m.request(&b, "abc", b"{}")).await.unwrap();
+        gate.started.notified().await;
+        let log = first.log_url.clone().unwrap();
+        std::fs::write(&log, "Compiling some-node\n").unwrap();
+        let second = again.start(m.request(&again, "abc", b"{}")).await.unwrap();
+        assert_eq!(second.log_url.as_ref(), Some(&log));
+        let text = says(&log, "waiting to use it").await;
+        assert!(text.starts_with("Compiling some-node\n"), "{text}");
+        gate.open.add_permits(1);
+        for (b, h) in [(&b, &first), (&again, &second)] {
+            assert_eq!(settled(b, h).await, BuildStatus::Succeeded { result: Some(b"{}".to_vec()) });
+        }
+        says(&log, "nothing to compile").await;
+        assert!(std::fs::read_to_string(&log).unwrap().starts_with("ran "), "what the compile said is still there");
+    }
+
+    /// A build that waits for a lane, then for the seed its cold lane
+    /// starts from, says each in its log while it waits.
+    #[tokio::test]
+    async fn a_build_says_in_its_log_what_it_waits_for() {
+        let m = HostMachine::new();
+        let b = m.builder("one");
+        let lane = crate::lanes::Lane::try_take(&m.layout(), 0).unwrap().unwrap();
+        let seed = weft_core::file_lock::try_hold(&m.layout().seed_lock()).unwrap().unwrap();
+        let h = b.start(m.request(&b, "abc", b"{}")).await.unwrap();
+        let log = h.log_url.clone().unwrap();
+        says(&log, "every compile lane of this machine is busy").await;
+        drop(lane);
+        says(&log, "using the standard worker's compile cache").await;
+        drop(seed);
+        assert_eq!(settled(&b, &h).await, BuildStatus::Succeeded { result: Some(b"{}".to_vec()) });
+    }
+
+    /// A program that must hold every package is judged before it is put in
+    /// place: one that lacks some fails naming them, and nothing is there
+    /// for the build waiting behind it. One another build left there
+    /// lacking some is not taken for it, and stays for who can use it.
+    #[tokio::test]
+    async fn a_program_that_must_be_whole_and_is_not_is_never_put_in_place() {
+        let m = HostMachine::new();
+        let b = m.builder("one");
+        let left = weft_core::builds::LeftOut {
+            packages: vec![weft_core::builds::LeftOutPackage { package: "csv".into(), node_types: vec!["ReadCsv".into()], error: "no such method".into() }],
+        };
+        let record = serde_json::to_vec(&left).unwrap();
+        let (dir, log) = (m.program_dir("abc"), m.machine.path().join("whole.log"));
+        let program = dir.join(host_build::PROGRAM_FILE);
+        for (whole, there_after) in [(true, false), (false, true), (true, true)] {
+            let req = m.request(&b, "abc", &record);
+            let out = host_build::Output { dir: dir.clone(), replace: false, whole };
+            let lane = host_build::CompileIn::Lane { lanes: 1 };
+            let built = host_build::compile(m.toolchain.as_ref(), &m.layout(), lane, &req.context_dir, out, &log, |_| {}).await.unwrap();
+            match (whole, built) {
+                (true, HostBuilt::Failed(why)) => assert!(why.contains("package 'csv' didn't compile: no such method"), "{why}"),
+                (false, HostBuilt::Built(said)) => assert_eq!(said, record),
+                (_, other) => panic!("whole: {whole}: {other:?}"),
+            }
+            assert_eq!(program.is_file(), there_after, "whole: {whole}");
+        }
+        assert_eq!(compiles(&m), 3);
+        assert!(!host_build::is_there_whole(&dir).await.unwrap());
+    }
+
+    /// A build that waited on one that failed compiles for itself: there is
+    /// nothing to take.
+    #[tokio::test]
+    async fn a_build_behind_one_that_failed_compiles_its_own() {
+        let m = HostMachine::new();
+        let failing = Arc::new(FakeToolchain::default());
+        failing.fails("cargo");
+        let gate = Gated::new(failing);
+        let (one, two) = (m.builder_with("one", gate.clone()), m.builder("two"));
+        let first = one.start(m.request(&one, "abc", b"{}")).await.unwrap();
+        gate.started.notified().await;
+        let second = two.start(m.request(&two, "abc", b"{}")).await.unwrap();
+        gate.open.add_permits(1);
+        assert!(matches!(settled(&one, &first).await, BuildStatus::Failed { .. }));
+        assert_eq!(settled(&two, &second).await, BuildStatus::Succeeded { result: Some(b"{}".to_vec()) });
+        assert_eq!(compiles(&m), 1);
+    }
+
+    /// A build told to replace compiles over the program that is there;
+    /// one that is not takes it.
+    #[tokio::test]
+    async fn only_a_replacing_build_compiles_a_program_that_is_there() {
+        let m = HostMachine::new();
+        let b = m.builder("one");
+        let h = b.start(m.request(&b, "abc", b"{}")).await.unwrap();
+        settled(&b, &h).await;
+        let log = m.machine.path().join("again.log");
+        for (replace, ran) in [(false, 1), (true, 2)] {
+            let req = m.request(&b, "abc", b"{}");
+            let out = host_build::Output { dir: m.program_dir("abc"), replace, whole: false };
+            let lane = host_build::CompileIn::Lane { lanes: 1 };
+            let built = host_build::compile(m.toolchain.as_ref(), &m.layout(), lane, &req.context_dir, out, &log, |_| {}).await.unwrap();
+            assert_eq!(built, HostBuilt::Built(b"{}".to_vec()));
+            assert_eq!(compiles(&m), ran, "replace: {replace}");
+        }
     }
 
     /// A program one install built is taken by the next with nothing
@@ -1768,6 +1936,14 @@ mod tests {
         let BuildStatus::Failed { reason } = settled(&b, &h).await else { panic!("a failed cargo succeeded") };
         assert!(reason.contains("ran cargo") && reason.contains("exit code 1"), "{reason}");
         assert!(!m.program_dir("abc").exists());
+
+        // The compile itself answers the log's end, read while it has its
+        // turn: afterwards the next build may write that log fresh.
+        let (req, log) = (m.request(&b, "abc", b"{}"), m.machine.path().join("failed.log"));
+        let out = host_build::Output { dir: m.program_dir("abc"), replace: false, whole: false };
+        let built = host_build::compile(m.toolchain.as_ref(), &m.layout(), host_build::CompileIn::Lane { lanes: 1 }, &req.context_dir, out, &log, |_| {}).await;
+        let Ok(HostBuilt::Failed(why)) = built else { panic!("{built:?}") };
+        assert!(why.contains("ran cargo") && why.contains("exit code 1"), "{why}");
     }
 
     /// A worker is compiled here, never built as an image, only a worker

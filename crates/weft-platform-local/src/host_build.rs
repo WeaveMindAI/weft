@@ -220,20 +220,104 @@ pub enum CompileIn {
     Lane { lanes: u32 },
 }
 
+/// Where a build puts its program.
+#[derive(Debug, Clone)]
+pub struct Output {
+    /// The program's folder (`images::Program::dir`).
+    pub dir: PathBuf,
+    /// Compile it even when the folder already holds it, over it (`weft
+    /// daemon reconcile --rebuild`, the release's packed worker). Every
+    /// other build takes the one that is there.
+    pub replace: bool,
+    /// It may leave no package out: a build that does fails, and nothing of
+    /// it is put in the folder. For the standard worker, which every
+    /// install runs without reading what it lacks.
+    pub whole: bool,
+}
+
+/// What a build is waiting for before it compiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waiting {
+    /// Another build compiling the same program.
+    Program,
+    /// The seed, held by another build.
+    Seed,
+    /// A free lane, every one being held.
+    Lane,
+}
+
+impl std::fmt::Display for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Waiting::Program => "another build on this machine is compiling the same program; waiting to use it",
+            Waiting::Seed => "another build on this machine is using the standard worker's compile cache; waiting for it",
+            Waiting::Lane => "every compile lane of this machine is busy with other builds; waiting for one (WEFT_COMPILE_LANES sets how many)",
+        })
+    }
+}
+
+/// Add `line` to the build log `log`.
+fn add_to_log(log: &Path, line: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).map_err(|e| anyhow::anyhow!("open {}: {e}", log.display()))?;
+    writeln!(file, "{line}").map_err(|e| anyhow::anyhow!("write {}: {e}", log.display()))
+}
+
+/// Say that a build waits for `waiting`: in its log, where whoever follows
+/// the build reads, and to its caller. A line the log cannot take stops no
+/// build.
+fn say_wait(log: &Path, waiting: Waiting, on_wait: fn(Waiting)) {
+    if let Err(e) = add_to_log(log, &waiting.to_string()) {
+        tracing::warn!(target: "weft_platform_local::host_build", error = %format!("{e:#}"), "could not say in a build's log that it waits");
+    }
+    on_wait(waiting);
+}
+
+/// Whether the record `record` says its build left nothing out.
+fn left_nothing_out(record: &[u8]) -> anyhow::Result<bool> {
+    Ok(weft_core::builds::LeftOut::parse(record).map_err(anyhow::Error::msg)?.is_empty())
+}
+
+/// Whether the program in `dir` is there with every package in it
+/// ([`Output::whole`]).
+pub async fn is_there_whole(dir: &Path) -> anyhow::Result<bool> {
+    already_built(dir).await?.map_or(Ok(false), |record| left_nothing_out(&record))
+}
+
+/// The record of what its build left out of the program in `dir`, `None`
+/// when no program is there. A program without its record is an error: what
+/// it lacks would never be said.
+pub(crate) async fn already_built(dir: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    if !dir.join(PROGRAM_FILE).is_file() {
+        return Ok(None);
+    }
+    match tokio::fs::read(dir.join(LEFT_OUT_FILE)).await {
+        Ok(record) => Ok(Some(record)),
+        Err(e) => anyhow::bail!("the program in {} has no record of what its build left out ({e}); remove the folder to build it again", dir.display()),
+    }
+}
+
 /// Compile the host build staged in `context_dir` (its recipe is
-/// `HOST_RECIPE_FILE` there) into `out_dir`, in `cache`, with its output in
-/// `log` (written fresh). The lane or the seed's lock is held from before
-/// the seed copy until after the cache sweep, so no other build and no
-/// cleanup touches that cache meanwhile. `on_wait` is said once when every
-/// lane, or the seed, is held by another build.
+/// `HOST_RECIPE_FILE` there) into `out`, in `cache`, with its output in
+/// `log` (written fresh once the build has its turn: until then the log may
+/// be the one the build it waits for writes, when both are one install's).
+/// One build at a time compiles a program: whoever
+/// asks for it meanwhile (another install starting on the same weft, a
+/// project whose nodes are all the standard library's beside the standard
+/// worker's own compile) waits, then takes it, compiling nothing. A build
+/// that failed leaves nothing to take, and the next in line compiles. The
+/// lane or the seed's lock is held from before the seed copy until after
+/// the cache sweep, so no other build and no cleanup touches that cache
+/// meanwhile. Each thing the build has to wait for is said in its log and
+/// to `on_wait`.
 pub async fn compile(
     toolchain: &dyn Toolchain,
     machine: &MachineLayout,
     cache: CompileIn,
     context_dir: &Path,
-    out_dir: PathBuf,
+    out: Output,
     log: &Path,
-    on_wait: impl FnOnce() + Send + 'static,
+    on_wait: fn(Waiting),
 ) -> anyhow::Result<HostBuilt> {
     let recipe_path = context_dir.join(weft_core::builds::HOST_RECIPE_FILE);
     let recipe: HostRecipe = serde_json::from_slice(
@@ -252,18 +336,31 @@ pub async fn compile(
             set.collect::<Vec<_>>().join("; ")
         );
     }
-    let held = match cache {
-        CompileIn::Seed => Held::Seed { _lock: crate::lanes::hold(&machine.seed_lock(), on_wait).await? },
-        CompileIn::Lane { lanes } => Held::Lane(crate::lanes::Lane::take(machine, lanes, on_wait).await?),
-    };
     if let Some(dir) = log.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
     }
+    // Its turn first, then a cache: a build waiting for the same program
+    // keeps no lane from the others.
+    let _turn = crate::lanes::ProgramTurn::take(machine, &out.dir, || say_wait(log, Waiting::Program, on_wait)).await?;
+    if !out.replace {
+        if let Some(record) = already_built(&out.dir).await? {
+            if !out.whole || left_nothing_out(&record)? {
+                // Added, never written fresh: this may be the log of the
+                // build that compiled it, which its record sends people to.
+                add_to_log(log, &format!("another build on this machine compiled this program into {}; nothing to compile", out.dir.display()))?;
+                return Ok(HostBuilt::Built(record));
+            }
+        }
+    }
     tokio::fs::write(log, b"").await.map_err(|e| anyhow::anyhow!("write {}: {e}", log.display()))?;
-    let built = build(toolchain, machine, &held, HostBuild { recipe: &recipe, context_dir, out_dir, log }).await?;
+    let held = match cache {
+        CompileIn::Seed => Held::Seed { _lock: crate::lanes::hold(&machine.seed_lock(), || say_wait(log, Waiting::Seed, on_wait)).await? },
+        CompileIn::Lane { lanes } => Held::Lane(crate::lanes::Lane::take(machine, lanes, || say_wait(log, Waiting::Lane, on_wait)).await?),
+    };
+    let built = build(toolchain, machine, &held, HostBuild { recipe: &recipe, context_dir, out, log, on_wait }).await?;
     match (&held, &built) {
         (Held::Seed { .. }, HostBuilt::Built(record)) => {
-            if weft_core::builds::LeftOut::parse(record).is_ok_and(|record| record.is_empty()) {
+            if left_nothing_out(record)? {
                 mark_seed(machine)?;
             }
         }
@@ -291,7 +388,15 @@ pub async fn compile(
         }
         _ => {}
     }
-    Ok(built)
+    Ok(match built {
+        // Read before the turn is let go of: the next build of this program
+        // may write the same log fresh.
+        HostBuilt::Failed(why) => HostBuilt::Failed(match tokio::fs::read_to_string(log).await {
+            Ok(text) => format!("{}\n{why}", crate::images::failure_tail(&text)),
+            Err(e) => format!("{why}, and its log {} could not be read: {e}", log.display()),
+        }),
+        built => built,
+    })
 }
 
 /// Make the lane cache `lane` (held by the caller, just built in) the
@@ -492,9 +597,9 @@ struct HostBuild<'a> {
     recipe: &'a HostRecipe,
     /// The build's context folder: where cargo's messages are written.
     context_dir: &'a Path,
-    /// Where the program and its record land (`images::Program::dir`).
-    out_dir: PathBuf,
+    out: Output,
     log: &'a Path,
+    on_wait: fn(Waiting),
 }
 
 /// What a host build ended with.
@@ -502,13 +607,13 @@ struct HostBuild<'a> {
 pub enum HostBuilt {
     /// The record of what it left out, its bytes.
     Built(Vec<u8>),
-    /// A step failed; what the log said is the reason.
+    /// A step failed: the end of the log, then which step.
     Failed(String),
 }
 
 /// Run the build in the cache `held`: the seed into a cold lane, the
 /// helper, then the worker through it, then the program and its record
-/// into `out_dir`, then the cache sweep. The program is put in place last
+/// into its folder, then the cache sweep. The program is put in place last
 /// and by a rename, so a folder holding it always holds its record too.
 async fn build(toolchain: &dyn Toolchain, machine: &MachineLayout, held: &Held, b: HostBuild<'_>) -> anyhow::Result<HostBuilt> {
     let r = b.recipe;
@@ -522,10 +627,7 @@ async fn build(toolchain: &dyn Toolchain, machine: &MachineLayout, held: &Held, 
     if cargo == crate::toolchain_check::Cargo::Downloads {
         // Said in the build's log, where whoever waits on the build reads:
         // the first step below is rustup fetching the toolchain.
-        use std::io::Write as _;
-        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(b.log).map_err(|e| anyhow::anyhow!("open {}: {e}", b.log.display()))?;
-        writeln!(log, "Rust {channel} is not on this machine yet: rustup downloads it first, which takes a few minutes once")
-            .map_err(|e| anyhow::anyhow!("write {}: {e}", b.log.display()))?;
+        add_to_log(b.log, &format!("Rust {channel} is not on this machine yet: rustup downloads it first, which takes a few minutes once"))?;
     }
     let target_dir = held.target_dir(machine, r.cache_tag.as_deref());
     for crate_dir in [&r.crate_dir, &r.isolate_dir] {
@@ -535,7 +637,7 @@ async fn build(toolchain: &dyn Toolchain, machine: &MachineLayout, held: &Held, 
             .map_err(|e| anyhow::anyhow!("copy the seed lock {} to {}: {e}", r.seed_lock.display(), lock.display()))?;
     }
     if let Held::Lane(lane) = held {
-        seed(toolchain, machine, lane.number(), r.cache_tag.as_deref(), b.log).await?;
+        seed(toolchain, machine, lane.number(), r.cache_tag.as_deref(), &b).await?;
     }
     let messages = b.context_dir.join("cargo-messages.json");
     let target = target_dir.display().to_string();
@@ -576,11 +678,21 @@ async fn build(toolchain: &dyn Toolchain, machine: &MachineLayout, held: &Held, 
     let record = tokio::fs::read(&r.left_out_record)
         .await
         .map_err(|e| anyhow::anyhow!("the build ended without its record of what it left out at {}: {e}", r.left_out_record.display()))?;
+    // Judged before anything is put in place, and while the program's turn
+    // is held: no other build ever finds a program this one refuses.
+    if b.out.whole && !left_nothing_out(&record)? {
+        let left = weft_core::builds::LeftOut::parse(&record).map_err(anyhow::Error::msg)?;
+        let log = b.log.display().to_string();
+        return Ok(HostBuilt::Failed(format!(
+            "these packages do not compile, and it must hold every one, so it was not put in place:\n  {}",
+            left.packages.iter().map(|p| p.reason(Some(&log))).collect::<Vec<_>>().join("\n  ")
+        )));
+    }
     let used = used(&messages, &release, &machine.shared_crates()).await?;
     let used = serde_json::to_vec(&used).map_err(|e| anyhow::anyhow!("the record of what the build used: {e}"))?;
-    place_bytes(&b.out_dir, USED_FILE, &used).await?;
-    place(&b.out_dir, LEFT_OUT_FILE, &r.left_out_record).await?;
-    place(&b.out_dir, PROGRAM_FILE, &release.join(&r.binary_name)).await?;
+    place_bytes(&b.out.dir, USED_FILE, &used).await?;
+    place(&b.out.dir, LEFT_OUT_FILE, &r.left_out_record).await?;
+    place(&b.out.dir, PROGRAM_FILE, &release.join(&r.binary_name)).await?;
     // The sweep only bounds the cache: the build is done whatever it did.
     // It walks and deletes folders of a compile cache, so it runs off the
     // async threads, which the install's every other call is answered on.
@@ -637,14 +749,11 @@ fn sweep(machine: &MachineLayout, release: &Path) -> anyhow::Result<()> {
 /// alone (everything but the crates whose build scripts watch them, and
 /// what sits above those) is reused; under `RUSTFLAGS` or `CARGO_PROFILE_*`
 /// nothing is, and the sweep after the first build drops the copy.
-async fn seed(toolchain: &dyn Toolchain, machine: &MachineLayout, number: u32, cache_tag: Option<&str>, log: &Path) -> anyhow::Result<()> {
+async fn seed(toolchain: &dyn Toolchain, machine: &MachineLayout, number: u32, cache_tag: Option<&str>, b: &HostBuild<'_>) -> anyhow::Result<()> {
     if machine.lane_mark(number, cache_tag).exists() {
         return Ok(());
     }
-    let _seed_lock = crate::lanes::hold(&machine.seed_lock(), || {
-        tracing::info!(target: "weft_platform_local::host_build", "a build waits for the standard worker's compile to copy its cache")
-    })
-    .await?;
+    let _seed_lock = crate::lanes::hold(&machine.seed_lock(), || say_wait(b.log, Waiting::Seed, b.on_wait)).await?;
     if !machine.seed_mark().exists() {
         return Ok(());
     }
@@ -657,7 +766,7 @@ async fn seed(toolchain: &dyn Toolchain, machine: &MachineLayout, number: u32, c
         env: Vec::new(),
         stdout: None,
     };
-    let code = toolchain.run(&copy, log).await?;
+    let code = toolchain.run(&copy, b.log).await?;
     anyhow::ensure!(code == 0, "copy the compile cache's seed {} into {} failed with exit code {code}", seed.display(), target.display());
     mark_lane(machine, number, cache_tag)
 }
@@ -754,7 +863,8 @@ mod tests {
         };
         std::fs::write(ctx.join(weft_core::builds::HOST_RECIPE_FILE), serde_json::to_vec(&recipe).unwrap()).unwrap();
         let toolchain = fake::FakeToolchain::default();
-        let refused = compile(&toolchain, &machine, CompileIn::Seed, &ctx, dir.path().join("out"), &dir.path().join("build.log"), || {})
+        let out = Output { dir: dir.path().join("out"), replace: false, whole: false };
+        let refused = compile(&toolchain, &machine, CompileIn::Seed, &ctx, out, &dir.path().join("build.log"), |_| {})
             .await
             .unwrap_err()
             .to_string();
@@ -795,7 +905,8 @@ mod toolchain_tests {
             std::fs::write(ctx.join(weft_core::builds::HOST_RECIPE_FILE), serde_json::to_vec(&recipe(&ctx)).unwrap()).unwrap();
             let toolchain = fake::FakeToolchain::default();
             *toolchain.cargo.lock() = Some(answer);
-            let refused = compile(&toolchain, &machine, CompileIn::Seed, &ctx, dir.path().join("out"), &dir.path().join("build.log"), || {})
+            let out = Output { dir: dir.path().join("out"), replace: false, whole: false };
+            let refused = compile(&toolchain, &machine, CompileIn::Seed, &ctx, out, &dir.path().join("build.log"), |_| {})
                 .await
                 .unwrap_err()
                 .to_string();

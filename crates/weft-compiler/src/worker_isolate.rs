@@ -48,13 +48,10 @@ use std::process::{Command, ExitCode, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-/// The most bytes the record may take (see weft-core's constant).
-// SYNC: RECORD_LIMIT <-> crates/weft-core/src/builds.rs LEFT_OUT_RECORD_LIMIT
-const RECORD_LIMIT: usize = 4000;
-
-/// How short an error may be cut to make the record fit. Below this it
-/// says too little to be worth a line, and the build fails instead.
-const SHORTEST_ERROR: usize = 80;
+/// The most characters of an error the record keeps: a type written out
+/// in full can take pages, and a person reads this on one line. The build
+/// log has every error whole.
+const LONGEST_ERROR: usize = 1000;
 
 /// The fewest characters of an error's headline [`shorten`] keeps beside
 /// where the error points.
@@ -203,7 +200,7 @@ fn run() -> Result<ExitCode, String> {
     report.script_failures = script_failures.join().map_err(|_| "reading cargo's errors failed")?;
     let status = first.wait().map_err(|e| format!("wait for cargo: {e}"))?;
     if status.success() {
-        write_record(&fit_record(&[], RECORD_LIMIT)?)?;
+        write_record(&record_json(&[])?)?;
         return Ok(ExitCode::SUCCESS);
     }
     if candidates.packages.is_empty() {
@@ -223,7 +220,7 @@ fn run() -> Result<ExitCode, String> {
         eprintln!("weft: left package {} out of the worker: {}", package.package, package.error);
     }
     // Written before the second build: the worker's registry embeds it.
-    write_record(&fit_record(&decision.left_out, RECORD_LIMIT)?)?;
+    write_record(&record_json(&decision.left_out)?)?;
 
     let mut second = Command::new("cargo");
     second.args(["build", "--release", "--no-default-features", "--message-format=json-render-diagnostics"]);
@@ -504,31 +501,14 @@ fn nothing_traced(unbuilt: &[&str]) -> String {
     )
 }
 
-/// The record as JSON within `limit` bytes: every error is cut shorter
-/// until it fits, never below [`SHORTEST_ERROR`] characters, and never a
-/// package or a node type dropped. Too many packages to fit is an error
-/// naming them.
-fn fit_record(packages: &[LeftOutPackage], limit: usize) -> Result<String, String> {
-    let mut cap = packages.iter().map(|p| p.error.chars().count()).max().unwrap_or(0);
-    loop {
-        let record = Record {
-            packages: packages.iter().map(|p| LeftOutPackage { error: shorten(&p.error, cap), ..p.clone() }).collect(),
-        };
-        let json = serde_json::to_string(&record).map_err(|e| format!("write the record: {e}"))?;
-        if json.len() <= limit {
-            return Ok(json);
-        }
-        if cap <= SHORTEST_ERROR {
-            let names: Vec<&str> = packages.iter().map(|p| p.package.as_str()).collect();
-            return Err(format!(
-                "the record of the packages left out of the worker does not fit in {limit} bytes, even with every error cut to \
-                 {SHORTEST_ERROR} characters; these packages did not compile: {}",
-                names.join(", ")
-            ));
-        }
-        let step = (json.len() - limit).div_ceil(packages.len()).max(1);
-        cap = cap.saturating_sub(step).max(SHORTEST_ERROR);
-    }
+/// The record as JSON: every package left out, with all its node types and
+/// its error cut to [`LONGEST_ERROR`] characters. The record has no size
+/// limit of its own: how many packages a project may break is not this
+/// program's to say, and whoever carries the record off the build machine
+/// deals with the limits of that road (`weft-platform-gcp`'s result step).
+fn record_json(packages: &[LeftOutPackage]) -> Result<String, String> {
+    let packages = packages.iter().map(|p| LeftOutPackage { error: shorten(&p.error, LONGEST_ERROR), ..p.clone() }).collect();
+    serde_json::to_string(&Record { packages }).map_err(|e| format!("write the record: {e}"))
 }
 
 /// `text` cut to `cap` characters, the cut marked with "...". Where the
@@ -803,36 +783,32 @@ not a message
         LeftOutPackage { package: name.into(), node_types: vec![format!("{name}Type")], error: "e".repeat(error_len) }
     }
 
-    /// A record that fits is written whole, and it reads as weft-core's.
+    /// However many packages did not compile (a project whose copy of the
+    /// standard nodes is several releases old breaks most of them), each is
+    /// in the record with its node types and its error whole, and the
+    /// record reads as weft-core's.
     #[test]
-    fn a_record_that_fits_is_kept_whole() {
-        let json = fit_record(&[left("a", 300)], RECORD_LIMIT).unwrap();
-        let record: weft_core::builds::LeftOut = weft_core::builds::LeftOut::parse(json.as_bytes()).unwrap();
-        assert_eq!(record.packages[0].error.len(), 300);
-        assert_eq!(fit_record(&[], RECORD_LIMIT).unwrap(), r#"{"packages":[]}"#);
+    fn every_package_left_out_is_in_the_record_however_many() {
+        let packages: Vec<LeftOutPackage> = (0..200).map(|i| left(&format!("p{i}"), 300)).collect();
+        let record = weft_core::builds::LeftOut::parse(record_json(&packages).unwrap().as_bytes()).unwrap();
+        assert_eq!(record.packages.len(), 200);
+        for (kept, given) in record.packages.iter().zip(&packages) {
+            assert_eq!((&kept.package, &kept.node_types, &kept.error), (&given.package, &given.node_types, &given.error));
+        }
+        assert_eq!(record_json(&[]).unwrap(), r#"{"packages":[]}"#);
     }
 
-    /// A record too large has every error cut (marked "...") until it fits,
-    /// every package and node type kept; past the shortest an error may
-    /// get, the build fails naming the packages.
+    /// An error that runs for pages is cut to a line a person can read, the
+    /// cut marked "...", and where it points survives: the headline goes
+    /// first.
     #[test]
-    fn a_record_too_large_is_cut_to_fit_or_refused() {
-        let packages: Vec<LeftOutPackage> = (0..10).map(|i| left(&format!("p{i}"), 2000)).collect();
-        let json = fit_record(&packages, RECORD_LIMIT).unwrap();
-        assert!(json.len() <= RECORD_LIMIT, "{}", json.len());
-        let record: Record = serde_json::from_str(&json).unwrap();
-        assert_eq!(record.packages.len(), 10);
-        assert!(record.packages.iter().all(|p| p.error.ends_with("...") && p.error.chars().count() >= SHORTEST_ERROR && p.node_types.len() == 1));
-
-        // Where an error points survives the cut: the headline goes first.
+    fn an_endless_error_is_cut_and_keeps_where_it_points() {
         let place = " at /weft/project-nodes/nodes/base_catalog/logic/get_node_state/mod.rs:33";
-        let pointed: Vec<LeftOutPackage> =
-            (0..10).map(|i| LeftOutPackage { error: format!("{}{place}", "e".repeat(2000)), ..left(&format!("p{i}"), 0) }).collect();
-        let record: Record = serde_json::from_str(&fit_record(&pointed, RECORD_LIMIT).unwrap()).unwrap();
-        assert!(record.packages.iter().all(|p| p.error.ends_with(place) && p.error.contains("...")), "{:?}", record.packages[0].error);
-
-        let too_many: Vec<LeftOutPackage> = (0..60).map(|i| left(&format!("p{i}"), 2000)).collect();
-        let err = fit_record(&too_many, RECORD_LIMIT).unwrap_err();
-        assert!(err.contains("p0") && err.contains("p59"), "{err}");
+        let pointed = LeftOutPackage { error: format!("{}{place}", "e".repeat(5000)), ..left("a", 0) };
+        let record: Record = serde_json::from_str(&record_json(&[pointed, left("b", 5000)]).unwrap()).unwrap();
+        let [pointed, bare] = record.packages.as_slice() else { panic!("{record:?}") };
+        assert!(pointed.error.ends_with(&format!("...{place}")), "{}", pointed.error);
+        assert!(bare.error.ends_with("..."), "{}", bare.error);
+        assert!(record.packages.iter().all(|p| p.error.chars().count() == LONGEST_ERROR));
     }
 }

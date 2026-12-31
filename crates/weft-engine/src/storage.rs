@@ -566,7 +566,10 @@ impl WorkerStorage {
     /// attempt (dropped connection, expired URL) gets a FRESH URL for exactly
     /// this part via `resume` and tries again. On success the etag (verbatim
     /// response header) is reported to the broker. Retries re-send the
-    /// worker's own buffered bytes; nothing external is re-consumed.
+    /// worker's own buffered bytes; nothing external is re-consumed. When
+    /// the bucket itself failed the last attempt (a 5xx, which says no
+    /// more), the broker is asked once whether the bucket is full, so the
+    /// node's error says it.
     async fn put_part(
         &self,
         run_id: RunId,
@@ -575,7 +578,7 @@ impl WorkerStorage {
         bytes: bytes::Bytes,
     ) -> WeftResult<()> {
         const ATTEMPTS: u32 = 3;
-        let mut last_err = WeftError::NodeFailed(String::new());
+        let mut last = PartFailed { bucket_failed: false, error: WeftError::NodeFailed(String::new()) };
         for attempt in 1..=ATTEMPTS {
             if attempt > 1 {
                 let UploadResumeResponse { missing, .. } = self
@@ -611,48 +614,73 @@ impl WorkerStorage {
                     .await?;
                     return Ok(());
                 }
-                Err(e) => {
+                Err(failed) => {
                     tracing::warn!(
                         target: "weft_engine::storage",
-                        key = %key, part = part.part_number, attempt, error = %e,
+                        key = %key, part = part.part_number, attempt, error = %failed.error,
                         "part upload attempt failed"
                     );
-                    last_err = e;
+                    last = failed;
                 }
             }
         }
-        Err(last_err.reworded(|why| {
-            format!("storage: upload interrupted: part {} failed after {ATTEMPTS} attempts: {why}", part.part_number)
+        let full = if last.bucket_failed { self.why_full(run_id).await } else { None };
+        Err(last.error.reworded(|why| match full {
+            Some(full) => format!("storage: the file could not be stored: {full}. (Part {} failed after {ATTEMPTS} attempts: {why})", part.part_number),
+            None => format!("storage: upload interrupted: part {} failed after {ATTEMPTS} attempts: {why}", part.part_number),
         }))
+    }
+
+    /// Why the bucket has no room left, when that is what failed a write
+    /// to it. An answer that cannot be had is a line in the log: the
+    /// write's own failure is what the node hears.
+    async fn why_full(&self, run_id: RunId) -> Option<String> {
+        match self.get_json::<weft_core::storage::WhyFullResponse>("/v1/storage/why-full", run_id, "why the bucket failed").await {
+            Ok(answer) => answer.why,
+            Err(e) => {
+                tracing::warn!(target: "weft_engine::storage", error = %e, "the bucket failed to take a part, and could not be asked how much room it has");
+                None
+            }
+        }
     }
 
     /// One raw PUT of a part's bytes to its presigned URL. Returns the etag
     /// response header verbatim (quotes included).
-    async fn try_put_part(&self, part: &PresignedPart, bytes: &bytes::Bytes) -> WeftResult<String> {
+    async fn try_put_part(&self, part: &PresignedPart, bytes: &bytes::Bytes) -> Result<String, PartFailed> {
         use weft_core::retry::{failed_answer, failed_call};
+        let not_the_bucket = |error| PartFailed { bucket_failed: false, error };
         let resp = self
             .http
             .put(&part.url)
             .body(bytes.clone())
             .send()
             .await
-            .map_err(|e| failed_call(&e, false, format!("PUT part to bucket: {e}"), WeftError::NodeFailed))?;
+            .map_err(|e| not_the_bucket(failed_call(&e, false, format!("PUT part to bucket: {e}"), WeftError::NodeFailed)))?;
         if !resp.status().is_success() {
             let status = resp.status();
+            let refused = |error| PartFailed { bucket_failed: status.is_server_error(), error };
             let headers = resp.headers().clone();
             let body = resp.text().await.map_err(|e| {
                 let message = format!("bucket rejected part: {status}, and its body could not be read: {e}");
-                failed_call(&e, false, message, WeftError::NodeFailed)
+                refused(failed_call(&e, false, message, WeftError::NodeFailed))
             })?;
             let message = format!("bucket rejected part: {status}: {body}");
-            return Err(failed_answer(status, &headers, &body, false, message, WeftError::NodeFailed));
+            return Err(refused(failed_answer(status, &headers, &body, false, message, WeftError::NodeFailed)));
         }
         resp.headers()
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
-            .ok_or_else(|| WeftError::NodeFailed("bucket part response carried no etag".into()))
+            .ok_or_else(|| not_the_bucket(WeftError::NodeFailed("bucket part response carried no etag".into())))
     }
+}
+
+/// One failed PUT of a part to the bucket.
+struct PartFailed {
+    /// The bucket answered that it failed (a 5xx), rather than refusing
+    /// the request or never answering.
+    bucket_failed: bool,
+    error: WeftError,
 }
 
 #[async_trait]
@@ -1496,5 +1524,48 @@ mod abort_tests {
         assert_eq!(seen.parts_done.load(Ordering::SeqCst), 1, "the whole part that came first landed");
         assert_eq!(*seen.aborted.lock().unwrap(), vec!["run/r/f".to_string()]);
         assert_eq!(seen.completes.load(Ordering::SeqCst), 0, "a broken upload is never completed");
+    }
+
+    /// A broker whose bucket answers every part with `status`, and which
+    /// says the bucket has no room; it counts how often it was asked.
+    async fn full_bucket(status: StatusCode) -> (Arc<WorkerStorage>, Arc<AtomicU32>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let part = serde_json::json!({ "partNumber": 1, "sizeBytes": 4, "offsetBytes": 0, "url": format!("http://{addr}/bucket") });
+        let resumed = serde_json::json!({ "partSize": 4, "missing": [part.clone()], "reservedBytes": 4 });
+        let asked = Arc::new(AtomicU32::new(0));
+        let asks = asked.clone();
+        let app = axum::Router::new()
+            .route("/v1/storage/upload/parts", axum::routing::post(move || async move { axum::Json(serde_json::json!({ "parts": [part] })) }))
+            .route("/v1/storage/upload/resume", axum::routing::post(move || async move { axum::Json(resumed) }))
+            .route("/bucket", axum::routing::put(move || async move { (status, "InternalError") }))
+            .route(
+                "/v1/storage/why-full",
+                axum::routing::get(move || async move {
+                    asks.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(weft_core::storage::WhyFullResponse { why: Some("the disk is too full".into()) })
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = weft_broker_client::TokenSource::worker(Arc::new(weft_process::identity::FixedToken("t".into())), "r1");
+        (WorkerStorage::new(format!("http://{addr}"), token), asked)
+    }
+
+    /// A bucket with no room answers a bare 500, so the worker asks the
+    /// broker why, once and only after its last attempt, and the node's
+    /// error says the storage is full. A bucket that refused the request
+    /// (a 4xx) is not asked about.
+    #[tokio::test]
+    async fn a_full_bucket_is_said_in_the_node_s_error() {
+        let bytes = bytes::Bytes::from_static(b"abcd");
+        let (storage, asked) = full_bucket(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let failed = storage.upload_one_part(RunId::nil(), "run/r/f", 1, bytes.clone()).await.unwrap_err().to_string();
+        assert!(failed.contains("the disk is too full") && failed.contains("InternalError"), "{failed}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        let (storage, asked) = full_bucket(StatusCode::FORBIDDEN).await;
+        let failed = storage.upload_one_part(RunId::nil(), "run/r/f", 1, bytes).await.unwrap_err().to_string();
+        assert!(!failed.contains("the disk is too full"), "{failed}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
     }
 }

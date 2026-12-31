@@ -166,7 +166,7 @@ async fn route(State(door): State<Door>, mut request: Request) -> Response {
             let tenant = match door.state.projects.tenant_for(project).await {
                 Ok(Some(tenant)) => tenant,
                 Ok(None) => return (StatusCode::NOT_FOUND, "this domain's project no longer exists").into_response(),
-                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, format!("the domain's project: {e:#}")).into_response(),
+                Err(e) => return crate::api::unavailable_or_internal("read the domain's project", e).into_response(),
             };
             let path_and_query = request.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_else(|| "/".into());
             let Ok(uri) = api_path(&tenant, project, &path_and_query).parse::<Uri>() else {

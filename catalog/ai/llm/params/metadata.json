@@ -143,5 +143,8 @@
       "type": "Dict[String, String | Number | Boolean | List[String]]",
       "description": "Wire into one or more LLM nodes' params input."
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

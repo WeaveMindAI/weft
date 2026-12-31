@@ -40,7 +40,7 @@ pub async fn build(state: &DispatcherState, actor: &Actor, project: uuid::Uuid, 
         .projects
         .get(project)
         .await
-        .map_err(|e| BuildFailed::of(StatusCode::INTERNAL_SERVER_ERROR, format!("get project: {e:#}")))?
+        .map_err(|e| refused(crate::api::unavailable_or_internal("read the project", e)))?
         .ok_or_else(|| BuildFailed::of(StatusCode::NOT_FOUND, crate::authenticator::NO_SUCH_PROJECT.to_string()))?;
     summary.unless_removing().map_err(refused)?;
     let copy = super::versions::copy_of(state, project, request.working_copy).await.map_err(refused)?;
@@ -57,7 +57,7 @@ pub async fn build(state: &DispatcherState, actor: &Actor, project: uuid::Uuid, 
                 .versions
                 .version(project, version)
                 .await
-                .map_err(|e| BuildFailed::of(StatusCode::INTERNAL_SERVER_ERROR, format!("version: {e:#}")))?
+                .map_err(|e| refused(crate::api::unavailable_or_internal("read the version to build", e)))?
                 .ok_or_else(|| BuildFailed::of(StatusCode::NOT_FOUND, format!("no version {version} in this project")))?
                 .manifest
         }
@@ -88,7 +88,7 @@ pub(crate) async fn build_and_register(
     // version registers only over an older ask, whichever finishes first
     // (`crate::build::waiting`).
     let ask = state.projects.next_build_ask(id).await.map_err(|e| {
-        let (status, message) = crate::api::unavailable_or_internal("take the build's place in the project's order", e);
+        let (status, message) = crate::api::unwritten_or_internal("take the build's place in the project's order", e);
         BuildFailed::of(status, message)
     })?;
     // Claims every image the build plans from its first look at the

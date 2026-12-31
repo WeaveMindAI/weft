@@ -219,7 +219,7 @@ impl UploadPlane for DispatcherPlane<'_> {
         if status < 500 || !crate::client::is_loopback_address(self.0.base_url()) {
             return None;
         }
-        super::daemon::object_store_room().await.ok().flatten().and_then(|room| room.full())
+        weft_platform_local::object_store::why_full(&weft_platform_local::DockerCli).await.ok().flatten()
     }
 }
 

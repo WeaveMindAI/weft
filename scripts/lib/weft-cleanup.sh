@@ -306,7 +306,7 @@ weft_wipe_database() { # postgres-container dir install-label bucket
 # if it is stopped. No store, or no such bucket, is nothing to do. The
 # store's shell exits 0 on errors, so the listing afterwards says whether
 # the bucket is gone.
-# SYNC: weft-object-store <-> crates/weft-cli/src/commands/daemon.rs (OBJECT_STORE_CONTAINER, delete_bucket)
+# SYNC: weft-object-store <-> crates/weft-platform-local/src/object_store.rs (OBJECT_STORE_CONTAINER), crates/weft-cli/src/commands/daemon.rs (delete_bucket)
 weft_delete_bucket() { # bucket
   docker container inspect weft-object-store >/dev/null 2>&1 || return 0
   if [[ "$(docker inspect -f '{{.State.Running}}' weft-object-store 2>/dev/null)" != "true" ]]; then
@@ -342,7 +342,7 @@ weft_named_installs() {
 # carries the install label (infra units, each install's Postgres, the
 # tunnel), and the fixed names an older weft used before it labelled
 # them, with the object store's data volume.
-# SYNC: weft-object-store <-> crates/weft-cli/src/commands/daemon.rs (OBJECT_STORE_CONTAINER)
+# SYNC: weft-object-store <-> crates/weft-platform-local/src/object_store.rs (OBJECT_STORE_CONTAINER)
 weft_remove_containers_and_volumes() {
   local ids name
   ids="$(docker ps -aq --filter "label=${weft_install_label}" 2>/dev/null)" || true

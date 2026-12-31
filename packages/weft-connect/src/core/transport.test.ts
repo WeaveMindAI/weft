@@ -120,6 +120,15 @@ describe('the instance door', () => {
 		expect((notInstance as InstanceDoorError).notAnInstanceToken).toBe(true);
 		expect(((await refusal(502)) as InstanceDoorError).notAnInstanceToken).toBe(false);
 	});
+
+	it("tells weft's own refusal from one given in front of it", async () => {
+		const refusal = (headers: Record<string, string>) => {
+			const fetcher = (async () => new Response('refused', { status: 503, headers })) as unknown as typeof fetch;
+			return new InstanceDoor('t', { fetcher }).consentOutcome('st').catch((e: unknown) => e);
+		};
+		expect(await refusal({ 'x-weft-install': '1' })).toMatchObject({ status: 503, fromInstall: true });
+		expect(await refusal({})).toMatchObject({ status: 503, fromInstall: false });
+	});
 });
 
 describe('the program door', () => {

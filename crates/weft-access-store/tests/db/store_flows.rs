@@ -12,7 +12,7 @@ use weft_task_store::db::{self, Client as _, JsonText, Pool};
 
 use weft_access_store::{
     begin_oauth, complete_oauth, connect_direct, delete_grant, list_grants, lookup,
-    resolve_for_worker, take_connect_result, AccessError, GrantUser, ProviderSaid,
+    read_connect_result, resolve_for_worker, AccessError, GrantUser, ProviderSaid,
 };
 use weft_core::access::spec::Door;
 use weft_core::install::InstallKind;
@@ -282,6 +282,21 @@ async fn begin_consent(
 }
 
 /// Begin + complete one consent for `tenant`, returning the grant id.
+/// Park the outcome of a sign-in that made each connection, under `name`.
+async fn park_outcomes(pool: &Pool, made: &[(&str, uuid::Uuid)]) {
+    for (name, grant) in made {
+        let outcome = JsonText(json!({ "grant": { "id": grant, "identity": "someone@example.com" } }));
+        pool.execute("INSERT INTO access_connect_result (state, tenant_id, result_json) VALUES ($1, $2, $3)", &[name, &TENANT_A, &outcome])
+            .await
+            .unwrap();
+    }
+}
+
+/// The states with an outcome still parked.
+async fn parked_outcomes(pool: &Pool) -> Vec<String> {
+    pool.scalars("SELECT state FROM access_connect_result ORDER BY state", &[]).await.unwrap()
+}
+
 async fn full_consent(
     pool: &Pool,
     tenant: &str,
@@ -291,13 +306,13 @@ async fn full_consent(
 ) -> anyhow::Result<GrantSummary> {
     let state = begin_consent(pool, tenant, spec, scopes, upgrade).await?;
     // While the consent is open, the poll reads pending.
-    assert!(take_connect_result(pool, tenant, &state).await?.is_none());
+    assert!(read_connect_result(pool, tenant, &state).await?.is_none());
     let done = complete_oauth(pool, &state, &ProviderSaid::Code("the-code".into())).await?;
-    // The parked outcome is consumable exactly once, by the owning tenant.
-    let parked = take_connect_result(pool, tenant, &state).await?;
+    // The parked outcome is the owning tenant's to read, and to read again
+    // when the answer was lost.
+    let parked = read_connect_result(pool, tenant, &state).await?;
     assert!(parked.is_some(), "outcome parked for the editor's poll");
-    let again = take_connect_result(pool, tenant, &state).await.unwrap_err();
-    assert!(matches!(again.downcast_ref::<AccessError>(), Some(AccessError::Gone(_))), "{again}");
+    assert_eq!(read_connect_result(pool, tenant, &state).await?, parked);
     Ok(done.grant)
 }
 
@@ -579,14 +594,37 @@ async fn a_poll_on_a_state_with_nothing_live_answers_gone(pool: Pool) {
     .await
     .unwrap();
     for (tenant, state) in [(TENANT_A, "no-such-state"), (TENANT_B, started.state.as_str())] {
-        let err = take_connect_result(&pool, tenant, state).await.unwrap_err();
+        let err = read_connect_result(&pool, tenant, state).await.unwrap_err();
         assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Gone(_))), "{err}");
     }
-    assert!(take_connect_result(&pool, TENANT_A, &started.state).await.unwrap().is_none());
+    assert!(read_connect_result(&pool, TENANT_A, &started.state).await.unwrap().is_none());
+}
+
+/// An outcome that was read is over two minutes after the first read, and
+/// reading it again does not make that later; one nobody read yet waits
+/// for its reader.
+#[weft_db_macros::test]
+async fn an_outcome_that_was_read_is_over_soon_after(pool: Pool) {
+    weft_task_store::db::testing::with_groups(&pool, &[&weft_access_store::GROUP]).await;
+    pool.execute("INSERT INTO access_connect_result (state, tenant_id, result_json) VALUES ('s', $1, '{\"error\":\"no\"}')", &[&TENANT_A]).await.unwrap();
+    let pass = |minutes: i32| {
+        let pool = pool.clone();
+        async move { pool.execute("UPDATE access_connect_result SET created_at = created_at - make_interval(mins => $1)", &[&minutes]).await.unwrap() }
+    };
+    let outcome = Some(serde_json::json!({ "error": "no" }));
+    pass(5).await;
+    assert_eq!(read_connect_result(&pool, TENANT_A, "s").await.unwrap(), outcome, "nobody had read it");
+    pass(1).await;
+    assert_eq!(read_connect_result(&pool, TENANT_A, "s").await.unwrap(), outcome, "read again, its answer lost");
+    let other = read_connect_result(&pool, TENANT_B, "s").await.unwrap_err();
+    assert!(matches!(other.downcast_ref::<AccessError>(), Some(AccessError::Gone(_))), "{other}");
+    pass(1).await;
+    let over = read_connect_result(&pool, TENANT_A, "s").await.unwrap_err();
+    assert!(matches!(over.downcast_ref::<AccessError>(), Some(AccessError::Gone(_))), "{over}");
 }
 
 /// A sign-in the provider refused ends the consent it belongs to: the
-/// poll reads the refusal once, and the link is spent. A refusal under
+/// poll reads the refusal, and the link is spent. A refusal under
 /// a state nothing is pending under changes nothing.
 #[weft_db_macros::test]
 async fn a_refused_sign_in_ends_its_consent_with_the_reason(pool: Pool) {
@@ -598,13 +636,13 @@ async fn a_refused_sign_in_ends_its_consent_with_the_reason(pool: Pool) {
 
     let unknown = complete_oauth(&pool, "no-such-state", &refused).await.unwrap_err();
     assert!(matches!(unknown.downcast_ref::<AccessError>(), Some(AccessError::Invalid(_))), "{unknown}");
-    let nothing = take_connect_result(&pool, TENANT_A, "no-such-state").await.unwrap_err();
+    let nothing = read_connect_result(&pool, TENANT_A, "no-such-state").await.unwrap_err();
     assert!(matches!(nothing.downcast_ref::<AccessError>(), Some(AccessError::Gone(_))), "{nothing}");
 
     let state = begin_consent(&pool, TENANT_A, &spec, &["read"], None).await.unwrap();
     let err = complete_oauth(&pool, &state, &refused).await.unwrap_err();
     assert!(err.to_string().contains("access_denied"), "{err}");
-    let parked = take_connect_result(&pool, TENANT_A, &state).await.unwrap();
+    let parked = read_connect_result(&pool, TENANT_A, &state).await.unwrap();
     assert_eq!(
         parked,
         Some(serde_json::json!({ "error": "the provider refused the sign-in: access_denied" })),
@@ -2278,7 +2316,7 @@ async fn a_finished_pick_lands_its_grants_on_the_row(pool: Pool) {
     .expect("the pick finishes");
 
     // The pick parked for the editor's poll, and the grants landed.
-    let outcome = take_connect_result(&pool, TENANT_A, &state).await.unwrap();
+    let outcome = read_connect_result(&pool, TENANT_A, &state).await.unwrap();
     assert_eq!(outcome.unwrap()["picked"]["id"], "file-1");
     let listed = list_grants(&pool, TENANT_A, Some("fakestatic"), weft_access_store::GrantOwnerScope::Author).await.unwrap();
     let row = listed.iter().find(|g| g.id == grant.id).unwrap();
@@ -2691,12 +2729,15 @@ async fn a_instances_connection_and_values_stay_theirs(pool: Pool) {
     change_instance_values(&conn, TENANT_A, PROJECT_1, &ada, &[], &clear).await.unwrap();
     assert_eq!(nodes(instance_values(&pool, TENANT_A, PROJECT_1, &ada).await.unwrap()), vec!["post", "read"]);
 
+    park_outcomes(&pool, &[("ada", adas.id), ("bob", bobs.id)]).await;
     let err = delete_grant(&pool, TENANT_A, adas.id, GrantOwnerScope::Instance { project_id: PROJECT_1, instance: &bob })
         .await
         .unwrap_err();
     assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::NotFound)), "{err}");
     assert!(delete_grant(&pool, TENANT_A, adas.id, GrantOwnerScope::Author).await.is_err(), "the author cannot forget it either");
+    assert_eq!(parked_outcomes(&pool).await, ["ada", "bob"], "a refused forget takes nothing");
     delete_grant(&pool, TENANT_A, adas.id, as_ada).await.unwrap();
+    assert_eq!(parked_outcomes(&pool).await, ["bob"], "the outcome of ada's sign-in went with her connection");
     assert_eq!(
         nodes(instance_values(&pool, TENANT_A, PROJECT_1, &ada).await.unwrap()),
         vec!["read"],
@@ -2708,7 +2749,8 @@ async fn a_instances_connection_and_values_stay_theirs(pool: Pool) {
         .unwrap();
     assert!(instance_values(&pool, TENANT_A, PROJECT_1, &ada).await.unwrap().is_empty());
 
-    forget_instance_grants(&pool, TENANT_A, PROJECT_1, &bob).await.unwrap();
+    assert_eq!(forget_instance_grants(&pool, TENANT_A, PROJECT_1, &bob).await.unwrap(), 1);
+    assert!(parked_outcomes(&pool).await.is_empty(), "and bob's with his");
     assert!(instance_values(&pool, TENANT_A, PROJECT_1, &bob).await.unwrap().is_empty());
     let as_bob = GrantOwnerScope::Instance { project_id: PROJECT_1, instance: &bob };
     assert!(list_grants(&pool, TENANT_A, None, as_bob).await.unwrap().is_empty(), "bob's connection is gone");
@@ -2897,7 +2939,9 @@ async fn the_install_keeps_a_projects_connection_per_service(pool: Pool) {
     change_service_picks(&conn, TENANT_A, PROJECT_1, &[], &["fakestatic".to_string()]).await.unwrap();
     assert!(install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().services.is_empty(), "cleared");
     change_service_picks(&conn, TENANT_A, PROJECT_1, &whole(mine.id, "fakestatic"), &[]).await.unwrap();
+    park_outcomes(&pool, &[("ada", adas.id), ("mine", mine.id)]).await;
     forget_project_access(&conn, PROJECT_1).await.unwrap();
+    assert_eq!(parked_outcomes(&pool).await, ["mine"], "an instance's outcome goes with the project, the author's stays with their connection");
     assert!(install_picks(&pool, TENANT_A, PROJECT_1).await.unwrap().services.is_empty(), "it goes with its project");
     change_service_picks(&conn, TENANT_A, PROJECT_1, &whole(mine.id, "fakestatic"), &[]).await.unwrap();
     delete_grant(&pool, TENANT_A, mine.id, weft_access_store::GrantOwnerScope::Author).await.unwrap();
@@ -2941,13 +2985,16 @@ async fn a_connection_is_forgotten_only_once_nothing_picks_it(pool: Pool) {
     assert_eq!(picked_grants(&conn, TENANT_A, PROJECT_1, &field).await.unwrap(), vec![key.id]);
     assert!(picked_grants(&conn, TENANT_A, PROJECT_1, &[("vapi".into(), "other".into())]).await.unwrap().is_empty());
 
+    park_outcomes(&pool, &[("ada", adas.id), ("key", key.id)]).await;
     change_install_picks(&conn, TENANT_A, PROJECT_1, &[], &field).await.unwrap();
     assert!(!forget_if_unused(&conn, TENANT_A, key.id).await.unwrap(), "another project still picks it");
     change_install_picks(&conn, TENANT_A, other_project, &[], &field).await.unwrap();
     assert!(!forget_if_unused(&conn, TENANT_B, key.id).await.unwrap(), "another tenant's is not this to forget");
     assert!(!forget_if_unused(&conn, TENANT_A, adas.id).await.unwrap(), "an instance's is its own");
+    assert_eq!(parked_outcomes(&pool).await, ["ada", "key"]);
     assert!(forget_if_unused(&conn, TENANT_A, key.id).await.unwrap(), "nothing uses it any more");
     assert!(!forget_if_unused(&conn, TENANT_A, key.id).await.unwrap(), "a connection already gone is not forgotten again");
+    assert_eq!(parked_outcomes(&pool).await, ["ada"], "the outcome of its sign-in went with it");
     let left = list_grants(&pool, TENANT_A, None, weft_access_store::GrantOwnerScope::Author).await.unwrap();
     assert!(left.is_empty(), "{left:?}");
 }
@@ -3110,7 +3157,7 @@ async fn an_abandoned_connect_goes_when_the_next_is_made_or_a_poll_finds_it_gone
     assert_eq!(rows().await, vec![new.clone()], "the abandoned one went as the next was made");
 
     pool.execute("UPDATE access_connect SET created_at = now() - interval '16 minutes'", &[]).await.unwrap();
-    let err = take_connect_result(&pool, TENANT_A, &new).await.unwrap_err();
+    let err = read_connect_result(&pool, TENANT_A, &new).await.unwrap_err();
     assert!(matches!(err.downcast_ref::<AccessError>(), Some(AccessError::Gone(_))), "{err}");
     assert!(rows().await.is_empty(), "the poll that found it gone deleted it");
 }

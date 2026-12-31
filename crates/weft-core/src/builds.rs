@@ -179,13 +179,6 @@ pub struct HostRecipe {
 // SYNC: LEFT_OUT_RECORD_PATH <-> crates/weft-compiler/src/worker_image.rs (RUNTIME_STAGE_FRAGMENT, the record's COPY line)
 pub const LEFT_OUT_RECORD_PATH: &str = "/weft-left-out.json";
 
-/// The most bytes a record may take: what a Cloud Build step may hand back
-/// as its output. The build shortens each package's first error line to
-/// fit, and fails outright when even that does not fit (the full errors
-/// are in its log either way).
-// SYNC: LEFT_OUT_RECORD_LIMIT <-> crates/weft-compiler/src/worker_isolate.rs RECORD_LIMIT
-pub const LEFT_OUT_RECORD_LIMIT: usize = 4000;
-
 /// The node packages a worker image's build left out because they did
 /// not compile: the image is the worker without them, and their node types
 /// answer "package X didn't compile" if a run ever reaches one. Written by
@@ -211,8 +204,8 @@ pub struct LeftOutPackage {
     /// Every node type the package holds that the worker would have
     /// compiled in.
     pub node_types: Vec<String>,
-    /// The first line of its first compile error, shortened to fit the
-    /// record; the build log has them all.
+    /// The first line of its first compile error, cut when it runs for
+    /// pages; the build log has them all whole.
     pub error: String,
 }
 

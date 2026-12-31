@@ -3,10 +3,24 @@
 // landed, the provider refused, or the person stops waiting (a sign-in is
 // the person's own pace, so there is no deadline). A poll the server
 // refuses throws, which ends the wait: a sign-in that expired or is
-// unknown answers 410, and its message says to start again.
+// unknown answers 410, and its message says to start again. One it could
+// not answer for now (`polled`) does not.
 
 import type { ConnectTransport, ConsentStart } from './transport';
 import type { GrantSummary } from './wire';
+
+/** What one poll of a sign-in or a chooser answered; `null`, like one that
+ *  has not landed, when weft could not answer it for now (its own 503):
+ *  asked again it answers the same. */
+// SYNC: polled <-> crates/weft-core/src/install.rs (asks_again), src/core/transport.ts InstanceDoorError, packages/weft-graph/src/webview/host.ts AccessRefused
+export async function polled<T>(poll: Promise<T>): Promise<T | null> {
+	try {
+		return await poll;
+	} catch (e) {
+		if (e instanceof Error && 'status' in e && e.status === 503 && 'fromInstall' in e && e.fromInstall === true) return null;
+		throw e;
+	}
+}
 
 export interface ConsentWait {
 	/** Stop waiting (the person closed the page, or chose something
@@ -33,7 +47,7 @@ export async function runConsent(
 	for (;;) {
 		await sleep(wait.intervalMs ?? 2000);
 		if (wait.stopped()) return null;
-		const outcome = await transport.consentOutcome(started.state);
+		const outcome = await polled(transport.consentOutcome(started.state));
 		if (wait.stopped()) return null;
 		if (!outcome) continue;
 		if (outcome.error) throw new Error(outcome.error);

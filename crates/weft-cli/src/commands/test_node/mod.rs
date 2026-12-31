@@ -1708,7 +1708,8 @@ async fn ensure_test_server(
     );
     let log = weft_platform_local::InstallLayout::new(install.dir()).build_log(&image);
     eprintln!("compiling the test server for '{package}' on this machine (its log: {})", log.display());
-    match crate::host_programs::compile(&staged, dir.clone(), &log, crate::host_programs::any_lane()?).await? {
+    let out = host_build::Output { dir: dir.clone(), replace: false, whole: false };
+    match crate::host_programs::compile(&staged, out, &log, crate::host_programs::any_lane()?).await? {
         // Its one package is what it tests, so a package that does not
         // compile fails the build itself, never a record of it.
         host_build::HostBuilt::Built(_) => {}

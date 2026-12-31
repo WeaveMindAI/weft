@@ -22,6 +22,7 @@ pub fn tests() -> Vec<NodeTest> {
         NodeTest::fake("a_placeholder_without_a_port_refuses_before_dialing", missing_port),
         NodeTest::basic("row_carries_the_first_row_or_null", first_row_or_null),
         NodeTest::basic("the_placeholder_pattern_is_postgres_query_s", same_pattern),
+        NodeTest::basic("a_watched_statement_that_may_write_is_not_said_safe_to_repeat", may_write),
         NodeTest::fake("a_watcher_dials_the_database_s_door_for_watchers_when_it_has_one", watching_door),
     ]
 }
@@ -51,6 +52,16 @@ fn same_pattern() -> WeftResult<()> {
         PostgresExecuteQueryNode.manifest().placeholders_are_inputs,
     );
     assert!(PostgresWatchQueryNode.manifest().placeholders_are_inputs.is_some());
+    Ok(())
+}
+
+/// A statement that writes can be watched, so the node says when it ran
+/// it, as Postgres: Query does, and never that running it twice changes
+/// nothing.
+fn may_write() -> WeftResult<()> {
+    assert!(watched("INSERT INTO seen (at) VALUES (now()) RETURNING at").is_ok());
+    let features = &PostgresWatchQueryNode.manifest().features;
+    assert!(features.declares_outside_work && !features.safe_to_repeat);
     Ok(())
 }
 

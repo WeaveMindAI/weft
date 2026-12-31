@@ -5069,6 +5069,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

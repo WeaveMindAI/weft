@@ -169,5 +169,8 @@
         "port": "baseUrl"
       }
     }
-  ]
+  ],
+  "features": {
+    "declaresOutsideWork": true
+  }
 }

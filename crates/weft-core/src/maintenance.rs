@@ -136,6 +136,13 @@ pub struct Going {
     /// Runs queued or running (a run paused on a wait is not one: what it
     /// waits on is kept, and it carries on after the update).
     pub runs: u64,
+    /// Projects with a build under way, waiting on its images included: an
+    /// update would end a local one, and would register on the new weft
+    /// what this one compiled. The update's check asks the weft it is
+    /// about to replace, and one from before builds were counted says
+    /// nothing of them: that reads as none.
+    #[serde(default)]
+    pub builds: u64,
 }
 
 impl Going {
@@ -144,10 +151,10 @@ impl Going {
         *self == Going::default()
     }
 
-    /// Something is still going down on its own: a run finishing, a copy
-    /// being stopped. What `weft maintenance on` waits for.
+    /// Something is still ending on its own: a run finishing, a copy being
+    /// stopped, a build under way. What `weft maintenance on` waits for.
     pub fn still_going_down(&self) -> bool {
-        self.runs > 0 || self.copies_changing > 0
+        self.runs > 0 || self.copies_changing > 0 || self.builds > 0
     }
 
     /// What is on, as a person reads it; empty when nothing is.
@@ -162,6 +169,7 @@ impl Going {
         say(self.copies_up, "infra copy up", "infra copies up");
         say(self.copies_changing, "infra copy being stopped", "infra copies being stopped");
         say(self.runs, "run going", "runs going");
+        say(self.builds, "build going", "builds going");
         parts.join(", ")
     }
 }
@@ -183,11 +191,21 @@ pub fn update_refusal(state: &MaintenanceState, weft: impl Fn(&str) -> String, u
     Some(match state.since_unix {
         None => format!("weft cannot be updated while something is on, and this install has {on}. To update:{}", steps(vec![weft("maintenance on")])),
         Some(_) if state.going.triggers_on == 0 && state.going.copies_up == 0 => {
-            let wait = match (state.going.runs > 0, state.going.copies_changing > 0) {
-                (true, true) => format!("wait for the runs and the infra stopping (`{}` waits; add `--running cancel` to cancel the runs)", weft("maintenance on")),
-                (true, false) => format!("wait for the runs (`{}` waits; add `--running cancel` to cancel them)", weft("maintenance on")),
-                (false, _) => format!("wait for the infra to finish stopping (`{}` waits)", weft("maintenance on")),
-            };
+            // Only what is still going is named, with the way to end it.
+            let mut waits_for = Vec::new();
+            let mut how = format!("`{}` waits", weft("maintenance on"));
+            if state.going.runs > 0 {
+                waits_for.push("for the runs");
+                how.push_str("; add `--running cancel` to cancel the runs");
+            }
+            if state.going.builds > 0 {
+                waits_for.push("for the builds");
+                how.push_str(&format!("; `{}`, run in a project's folder, cancels its build", weft("cancel-build")));
+            }
+            if state.going.copies_changing > 0 {
+                waits_for.push("for the infra to finish stopping");
+            }
+            let wait = format!("wait {} ({how})", waits_for.join(", "));
             format!("the install is in maintenance but still has {on}. To update:{}", steps(vec![wait]))
         }
         Some(_) => format!("the install is in maintenance but still has {on}. To update:{}", steps(vec![weft("maintenance on")])),
@@ -366,15 +384,20 @@ mod tests {
         let running = MaintenanceState { since_unix: Some(1), going: Going { runs: 2, ..Default::default() }, ..Default::default() };
         let why = update_refusal(&running, weft, "./setup.sh").expect("refused");
         assert!(why.contains("1. wait for the runs") && why.contains("--running cancel"), "{why}");
-        assert!(!why.contains("infra"), "{why}");
+        assert!(!why.contains("infra") && !why.contains("build"), "{why}");
+        let building = MaintenanceState { since_unix: Some(1), going: Going { builds: 1, ..Default::default() }, ..Default::default() };
+        let why = update_refusal(&building, weft, "./setup.sh").expect("an update would end the build");
+        assert!(why.contains("1 build going") && why.contains("1. wait for the builds") && why.contains("`weft cancel-build --on cloud`"), "{why}");
+        assert!(!why.contains("--running cancel"), "no run is going: {why}");
         let on = MaintenanceState { since_unix: Some(1), going: Going { triggers_on: 1, ..Default::default() }, ..Default::default() };
         let why = update_refusal(&on, weft, "./setup.sh").expect("refused");
         assert!(why.contains("1. weft maintenance on --on cloud\n    2. ./setup.sh\n    3. weft maintenance off --on cloud"), "{why}");
     }
 
     #[test]
-    fn what_goes_down_on_its_own_is_runs_and_copies_stopping() {
+    fn what_goes_down_on_its_own_is_runs_builds_and_copies_stopping() {
         assert!(Going { runs: 1, ..Default::default() }.still_going_down());
+        assert!(Going { builds: 1, ..Default::default() }.still_going_down());
         assert!(Going { copies_changing: 1, ..Default::default() }.still_going_down());
         assert!(!Going { triggers_on: 1, copies_up: 1, ..Default::default() }.still_going_down());
     }
@@ -386,7 +409,12 @@ mod tests {
         let wire = serde_json::to_value(&state).unwrap();
         assert_eq!(wire["sinceUnix"], 3);
         assert_eq!(wire["going"]["copiesUp"], 1);
-        assert_eq!(serde_json::from_value::<MaintenanceState>(wire).unwrap(), state);
+        assert_eq!(serde_json::from_value::<MaintenanceState>(wire.clone()).unwrap(), state);
+        // What the weft being replaced answers, when it counts no builds:
+        // the update's check still reads it.
+        let mut older = wire;
+        older["going"].as_object_mut().unwrap().remove("builds").expect("counted today");
+        assert_eq!(serde_json::from_value::<MaintenanceState>(older).unwrap(), state);
         let task = uuid::Uuid::from_u128(9);
         let under_way = serde_json::to_value(LiftAnswer::UnderWay { task }).unwrap();
         assert_eq!(under_way["state"], "under_way");
